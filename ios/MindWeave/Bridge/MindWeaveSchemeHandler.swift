@@ -514,6 +514,57 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
+    enum ResolvedAssetOutcome: Sendable {
+        case file(URL)
+        case forbidden
+        case notFound
+    }
+
+    /// Resolves a bundled asset path with strict symlink containment (`resolvingSymlinksInPath()`)
+    /// and explicit `FileManager.default.fileExists(atPath:isDirectory:)` handling (`MW-095`):
+    /// - Any traversal or symlink escaping `bundleRoot` returns `.forbidden` (HTTP 403).
+    /// - Any non-root directory returns `.notFound` (HTTP 404, never HTTP 500).
+    /// - Bundle root `/` resolves `index.html` only after verifying symlink containment & non-directory status.
+    nonisolated static func resolveBundledAssetURL(
+        bundleRoot: URL,
+        relativePath: String
+    ) -> ResolvedAssetOutcome {
+        let resolvedRoot = bundleRoot.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+        let candidateURL = resolvedRoot.appendingPathComponent(relativePath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+
+        guard candidateURL.path == resolvedRoot.path || candidateURL.path.hasPrefix(rootPrefix) else {
+            return .forbidden
+        }
+
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidateURL.path, isDirectory: &isDirectory) else {
+            return .notFound
+        }
+
+        if isDirectory.boolValue {
+            guard candidateURL.path == resolvedRoot.path else {
+                return .notFound
+            }
+            let rootIndexURL = resolvedRoot.appendingPathComponent("index.html")
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            guard rootIndexURL.path.hasPrefix(rootPrefix) else {
+                return .forbidden
+            }
+            var indexIsDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: rootIndexURL.path, isDirectory: &indexIsDirectory),
+                  !indexIsDirectory.boolValue else {
+                return .notFound
+            }
+            return .file(rootIndexURL)
+        }
+
+        return .file(candidateURL)
+    }
+
     nonisolated private static func loadBundledAssetOffMain(
         bundleRoot: URL,
         relativePath: String,
@@ -521,41 +572,22 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         cache: OSAllocatedUnfairLock<[String: CachedBundleAsset]>,
         maxCachedBytes: Int
     ) -> LocalSchemePayload {
-        let resolvedRoot = bundleRoot.resolvingSymlinksInPath().standardizedFileURL
-        let candidateURL = resolvedRoot.appendingPathComponent(relativePath)
-            .resolvingSymlinksInPath()
-            .standardizedFileURL
-        let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
-
-        guard candidateURL.path == resolvedRoot.path || candidateURL.path.hasPrefix(rootPrefix) else {
+        let targetFileURL: URL
+        switch resolveBundledAssetURL(bundleRoot: bundleRoot, relativePath: relativePath) {
+        case .forbidden:
             return LocalSchemePayload(
                 statusCode: 403,
                 headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache"],
                 body: Data("Forbidden".utf8)
             )
-        }
-
-        var targetFileURL = candidateURL
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: targetFileURL.path, isDirectory: &isDirectory) else {
+        case .notFound:
             return LocalSchemePayload(
                 statusCode: 404,
                 headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache"],
                 body: Data("Not Found".utf8)
             )
-        }
-        if isDirectory.boolValue {
-            targetFileURL = targetFileURL.appendingPathComponent("index.html")
-                .resolvingSymlinksInPath()
-                .standardizedFileURL
-            guard targetFileURL.path.hasPrefix(rootPrefix),
-                  FileManager.default.fileExists(atPath: targetFileURL.path) else {
-                return LocalSchemePayload(
-                    statusCode: 404,
-                    headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache"],
-                    body: Data("Not Found".utf8)
-                )
-            }
+        case let .file(resolvedFileURL):
+            targetFileURL = resolvedFileURL
         }
 
         let mime = mimeType(for: targetFileURL.pathExtension)
@@ -1361,7 +1393,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         case "html", "htm":
             return "text/html; charset=utf-8"
         case "js", "mjs":
-            return "application/javascript; charset=utf-8"
+            return "text/javascript; charset=utf-8"
         case "css":
             return "text/css; charset=utf-8"
         case "webp":
@@ -1412,6 +1444,8 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             return "font/woff"
         case "ttf":
             return "font/ttf"
+        case "otf":
+            return "font/otf"
         case "txt":
             return "text/plain; charset=utf-8"
         default:

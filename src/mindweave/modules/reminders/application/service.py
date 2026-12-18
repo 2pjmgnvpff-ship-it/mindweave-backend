@@ -849,6 +849,13 @@ class ReminderService:
             except KeyShreddedError:
                 logger.warning("reminders.skip_shredded_user", reminder_id=str(reminder_id))
                 continue
+            except Exception as exc:
+                logger.error(
+                    "reminders.deliver_item_failed",
+                    reminder_id=str(reminder_id),
+                    error_type=type(exc).__name__,
+                )
+                continue
 
             if slot_delivered:
                 delivered_slots += 1
@@ -870,6 +877,12 @@ class ReminderService:
         reminder_id: UUID,
         now: datetime,
     ) -> tuple[bool, int, bool]:
+        claimed_delivery_id: UUID | None = None
+        pending_messages: list[PushMessage] = []
+        completed = False
+
+        # Phase 1: Short transaction holding FOR UPDATE SKIP LOCKED ONLY for DB claim & rollover.
+        # Commit and release row locks BEFORE performing any external APNs / WebPush network I/O.
         async with self._container.db.user_session(scope) as session:
             row = await session.scalar(
                 select(ReminderRow)
@@ -921,13 +934,13 @@ class ReminderService:
 
             if not targets:
                 channel = "in_app"
-                delivery_status = "no_device"
+                initial_status = "no_device"
             elif len({t.platform for t in targets}) == 1:
                 channel = targets[0].platform.value
-                delivery_status = "delivered"
+                initial_status = "dispatching"
             else:
                 channel = "multi"
-                delivery_status = "delivered"
+                initial_status = "dispatching"
 
             claimed_delivery_id = await self._reminders.claim_delivery_fire_slot(
                 session,
@@ -936,11 +949,10 @@ class ReminderService:
                 scheduled_for=scheduled_for,
                 lead_day=lead_day,
                 channel=channel,
-                status=delivery_status,
+                status=initial_status,
                 delivered_at=now,
             )
 
-            sent_count = 0
             if claimed_delivery_id is not None:
                 if targets:
                     copy = build_desensitized_push_copy(
@@ -949,20 +961,20 @@ class ReminderService:
                         reminder_id=row.id,
                     )
                     for target in targets:
-                        msg = PushMessage(
-                            device_id=target.id,
-                            user_id=scope.user_id,
-                            reminder_id=row.id,
-                            platform=target.platform,
-                            push_token=target.push_token,
-                            title=copy.title,
-                            body=copy.body,
-                            deeplink_path=copy.deeplink_path,
-                            scheduled_for=scheduled_for,
-                            lead_day=lead_day,
+                        pending_messages.append(
+                            PushMessage(
+                                device_id=target.id,
+                                user_id=scope.user_id,
+                                reminder_id=row.id,
+                                platform=target.platform,
+                                push_token=target.push_token,
+                                title=copy.title,
+                                body=copy.body,
+                                deeplink_path=copy.deeplink_path,
+                                scheduled_for=scheduled_for,
+                                lead_day=lead_day,
+                            )
                         )
-                        await self._push_provider.send(msg)
-                        sent_count += 1
                 row.last_fired_at = now
 
             effective_once_date = row.once_date
@@ -986,7 +998,6 @@ class ReminderService:
                 is_leap_month=row.is_leap_month,
                 after_utc=max(scheduled_for, now),
             )
-            completed = False
             if next_slot is None:
                 row.next_fire_at = None
                 row.next_lead_day = None
@@ -1000,7 +1011,50 @@ class ReminderService:
             row.version += 1
             row.updated_at = now
             await session.flush()
-            return claimed_delivery_id is not None, sent_count, completed
+
+        # Phase 2: Execute external push I/O completely outside DB transactions / row locks.
+        sent_count = 0
+        failed_count = 0
+        if claimed_delivery_id is not None and pending_messages:
+            for msg in pending_messages:
+                try:
+                    await self._push_provider.send(msg)
+                    sent_count += 1
+                except Exception as exc:
+                    failed_count += 1
+                    logger.warning(
+                        "reminders.push_device_failed",
+                        reminder_id=str(reminder_id),
+                        device_id=str(msg.device_id),
+                        platform=msg.platform.value,
+                        error_type=type(exc).__name__,
+                    )
+
+            # Phase 3: Finalize delivery status in an isolated short transaction.
+            if failed_count == 0:
+                final_status = "delivered"
+            elif sent_count > 0:
+                final_status = "partial_failure"
+            else:
+                final_status = "failed"
+            try:
+                async with self._container.db.user_session(scope) as status_session:
+                    await self._reminders.update_delivery_status(
+                        status_session,
+                        scope,
+                        delivery_id=claimed_delivery_id,
+                        status=final_status,
+                        delivered_at=_ensure_utc(self._container.clock.now()),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "reminders.delivery_status_update_failed",
+                    reminder_id=str(reminder_id),
+                    delivery_id=str(claimed_delivery_id),
+                    error_type=type(exc).__name__,
+                )
+
+        return claimed_delivery_id is not None, sent_count, completed
 
 
 async def scan_and_deliver_due_reminders(

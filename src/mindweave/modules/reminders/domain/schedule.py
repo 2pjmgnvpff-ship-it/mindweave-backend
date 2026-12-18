@@ -138,17 +138,33 @@ def _local_slot_to_utc(
     fire_minute: int,
     tz: ZoneInfo,
 ) -> datetime:
+    """Convert a local reminder wall-clock slot to UTC with deterministic DST handling.
+
+    - Fall-back (ambiguous/repeated local time): selects the first occurrence (`fold=0`).
+    - Spring-forward (nonexistent local gap): detects mismatch via UTC round-trip and advances
+      to the next valid local wall-clock instant (`fold=0`).
+    """
     fire_date = occurrence_date - timedelta(days=lead_day)
-    local_dt = datetime(
+    naive_dt = datetime(
         fire_date.year,
         fire_date.month,
         fire_date.day,
         fire_hour,
         fire_minute,
         0,
-        tzinfo=tz,
     )
-    return local_dt.astimezone(UTC)
+    local_dt = naive_dt.replace(tzinfo=tz, fold=0)
+    utc_dt = local_dt.astimezone(UTC)
+    if utc_dt.astimezone(tz).replace(tzinfo=None) == naive_dt:
+        return utc_dt
+
+    probe_naive = naive_dt
+    for _ in range(24 * 60):
+        probe_naive += timedelta(minutes=1)
+        probe_utc = probe_naive.replace(tzinfo=tz, fold=0).astimezone(UTC)
+        if probe_utc.astimezone(tz).replace(tzinfo=None) == probe_naive:
+            return probe_utc
+    return utc_dt
 
 
 def resolve_next_lunar_occurrence_date(

@@ -318,3 +318,35 @@ def parse_uuid_param(value: str, *, field_name: str = "id") -> UUID:
         return UUID(value)
     except ValueError as exc:
         raise ValidationFailedError(f"Invalid UUID for {field_name}") from exc
+
+
+def enforce_route_rate_limit(
+    container: AppContainer,
+    *,
+    bucket: str,
+    user_id: UUID,
+    client_ip: str | None,
+    prod_capacity: int,
+    dev_capacity: int,
+    window_seconds: float,
+    extras_override_key: str | None = None,
+) -> None:
+    """Enforce per-user and per-IP token-bucket rate limits on high-cost routes (MW-124)."""
+    is_deployed = container.settings.environment not in ("dev", "test")
+    capacity = prod_capacity if is_deployed else dev_capacity
+    if extras_override_key and extras_override_key in container.extras:
+        capacity = int(container.extras[extras_override_key])
+    effective_cap = max(1, capacity)
+    window = max(1.0, float(window_seconds))
+    container.rate_limiter.check(
+        f"rl:{bucket}:user:{user_id}",
+        capacity=effective_cap,
+        refill_per_second=effective_cap / window,
+    )
+    ip_key = (client_ip or "").strip() or "unknown"
+    ip_cap = max(effective_cap * 2, effective_cap)
+    container.rate_limiter.check(
+        f"rl:{bucket}:ip:{ip_key}",
+        capacity=ip_cap,
+        refill_per_second=ip_cap / window,
+    )

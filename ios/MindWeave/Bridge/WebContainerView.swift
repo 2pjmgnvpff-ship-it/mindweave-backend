@@ -24,6 +24,7 @@ private enum BridgeChannel: String, CaseIterable {
 /// `statusBarTapProxy` reliably receives status-bar taps, with ZERO private ObjC swizzling.
 @MainActor
 private final class MindWeaveWKWebView: WKWebView {
+    private nonisolated static let logger = Logger(subsystem: "app.mindweave.ios", category: "WebView")
     weak var uniqueStatusBarScrollView: UIScrollView?
 
     private lazy var dismissAccessoryToolbar: UIToolbar = {
@@ -59,9 +60,15 @@ private final class MindWeaveWKWebView: WKWebView {
     @objc private func handleKeyboardDoneTapped() {
         NativeHaptics.shared.trigger("porcelainTick")
         evaluateJavaScript(
-            "if (document.activeElement && typeof document.activeElement.blur === 'function') { document.activeElement.blur(); }",
-            completionHandler: nil
-        )
+            "if (document.activeElement && typeof document.activeElement.blur === 'function') { document.activeElement.blur(); }"
+        ) { _, error in
+            if let error {
+                let nsErr = error as NSError
+                Self.logger.error(
+                    "evaluateJavaScript(keyboardDoneBlur) failed: domain=\(nsErr.domain, privacy: .public) code=\(nsErr.code, privacy: .public) desc=\(nsErr.localizedDescription, privacy: .public)"
+                )
+            }
+        }
         endEditing(true)
     }
 
@@ -290,6 +297,7 @@ struct WebContainerView: UIViewRepresentable {
 
         if coordinator.lastReloadToken != config.reloadToken {
             coordinator.lastReloadToken = config.reloadToken
+            coordinator.markWebAppNotReadyForReload()
             coordinator.schemeHandler.cancelAllTasks()
             uiView.load(URLRequest(url: MindWeaveSchemeHandler.entryURL))
         }
@@ -322,6 +330,8 @@ struct WebContainerView: UIViewRepresentable {
         private var lastPathSatisfied: Bool = false
         private var notificationObservers: [NSObjectProtocol] = []
         private var recentTerminateUptimes: [TimeInterval] = []
+        private var isWebAppReady: Bool = false
+        private var pendingShortcutQueue: [String] = []
         var lastReloadToken: UUID
         var lastServerURL: String
         weak var webView: WKWebView?
@@ -361,7 +371,7 @@ struct WebContainerView: UIViewRepresentable {
                 biometricLock: biometricLock,
                 appearance: appearance,
                 onWebAppReady: { [weak self] in
-                    self?.flushPendingShortcutIfNeeded()
+                    self?.handleWebAppReady()
                 }
             ) { [weak self] dict in
                 self?.emitNativeEventDict(dict)
@@ -376,6 +386,8 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         func teardown(webView: WKWebView) {
+            isWebAppReady = false
+            pendingShortcutQueue.removeAll()
             for observer in notificationObservers {
                 NotificationCenter.default.removeObserver(observer)
             }
@@ -407,9 +419,51 @@ struct WebContainerView: UIViewRepresentable {
             webView.navigationDelegate = nil
         }
 
+        func markWebAppNotReadyForReload() {
+            isWebAppReady = false
+        }
+
+        private func handleWebAppReady() {
+            isWebAppReady = true
+            flushPendingShortcutIfNeeded()
+        }
+
+        private func enqueueOrEmitShortcut(_ shortcutType: String) {
+            guard !shortcutType.isEmpty else { return }
+            // Drain any matching cold-start box entry once Coordinator owns delivery.
+            _ = MindWeaveAppDelegate.consumePendingShortcut()
+            if isWebAppReady {
+                emitShortcutAction(shortcutType)
+            } else if !pendingShortcutQueue.contains(shortcutType) {
+                pendingShortcutQueue.append(shortcutType)
+            }
+        }
+
         private func flushPendingShortcutIfNeeded() {
-            if let pendingShortcut = MindWeaveAppDelegate.consumePendingShortcut() {
-                emitShortcutAction(pendingShortcut)
+            if let pendingShortcut = MindWeaveAppDelegate.consumePendingShortcut(),
+               !pendingShortcut.isEmpty,
+               !pendingShortcutQueue.contains(pendingShortcut) {
+                pendingShortcutQueue.append(pendingShortcut)
+            }
+            guard isWebAppReady, !pendingShortcutQueue.isEmpty else { return }
+            let queued = pendingShortcutQueue
+            pendingShortcutQueue.removeAll()
+            for shortcutType in queued {
+                emitShortcutAction(shortcutType)
+            }
+        }
+
+        /// Evaluates JavaScript on `WKWebView` and logs any failure with a non-PII diagnostic
+        /// (`context`, `domain`, `code`, `localizedDescription`) instead of swallowing errors (`MW-095`).
+        private func evaluateJS(_ script: String, context: String, in targetWebView: WKWebView? = nil) {
+            guard let activeWebView = targetWebView ?? webView else { return }
+            activeWebView.evaluateJavaScript(script) { _, error in
+                if let error {
+                    let nsErr = error as NSError
+                    Self.logger.error(
+                        "evaluateJavaScript(\(context, privacy: .public)) failed: domain=\(nsErr.domain, privacy: .public) code=\(nsErr.code, privacy: .public) desc=\(nsErr.localizedDescription, privacy: .public)"
+                    )
+                }
             }
         }
 
@@ -439,13 +493,8 @@ struct WebContainerView: UIViewRepresentable {
 
         /// Single unified Swift→JS push channel (`window.__mwNativeEvent?.(<json>)`).
         func emitNativeEventJSON(_ json: String) {
-            guard let webView else { return }
             let js = "window.__mwNativeEvent && window.__mwNativeEvent(\(json));"
-            webView.evaluateJavaScript(js) { _, error in
-                if let error {
-                    Self.logger.error("evaluateJavaScript nativeEvent failed: \(error.localizedDescription, privacy: .public)")
-                }
-            }
+            evaluateJS(js, context: "nativeEvent")
         }
 
         private func emitNativeEventDict(_ dict: [String: Any]) {
@@ -483,7 +532,7 @@ struct WebContainerView: UIViewRepresentable {
             window.__MW_API_BASE__ = "";
             """
             #endif
-            webView.evaluateJavaScript(js, completionHandler: nil)
+            evaluateJS(js, context: "syncRuntimeGlobals", in: webView)
         }
 
         #if DEBUG
@@ -570,7 +619,7 @@ struct WebContainerView: UIViewRepresentable {
                 let shortcutType = (note.userInfo?["shortcutType"] as? String) ?? ""
                 MainActor.assumeIsolated {
                     guard !shortcutType.isEmpty else { return }
-                    self?.emitShortcutAction(shortcutType)
+                    self?.enqueueOrEmitShortcut(shortcutType)
                 }
             }
             observers.append(shortcutObs)
@@ -650,7 +699,7 @@ struct WebContainerView: UIViewRepresentable {
               document.documentElement.classList.toggle('is-kb-open', \(kbOpenJS));
             })();
             """
-            webView.evaluateJavaScript(cssJS, completionHandler: nil)
+            evaluateJS(cssJS, context: "keyboardFrame", in: webView)
             emitNativeEventDict([
                 "type": "keyboard.change",
                 "height": insetPx,
@@ -694,7 +743,7 @@ struct WebContainerView: UIViewRepresentable {
               document.documentElement.classList.toggle('mw-reduce-motion', \(reduceMotionJS));
             })();
             """
-            webView.evaluateJavaScript(cssJS, completionHandler: nil)
+            evaluateJS(cssJS, context: "accessibilityTraits", in: webView)
             emitNativeEventDict([
                 "type": "a11y.change",
                 "preferredContentSize": category.rawValue,
@@ -747,9 +796,9 @@ struct WebContainerView: UIViewRepresentable {
                             "type": "network.ready",
                             "interface": iface,
                         ])
-                        self.webView?.evaluateJavaScript(
+                        self.evaluateJS(
                             "window.__mwOnNetworkPathReady && window.__mwOnNetworkPathReady();",
-                            completionHandler: nil
+                            context: "networkPathReady"
                         )
                     }
                 }
@@ -1305,6 +1354,7 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            isWebAppReady = false
             syncRuntimeGlobals(in: webView)
         }
 
@@ -1314,14 +1364,9 @@ struct WebContainerView: UIViewRepresentable {
             if let mwWebView = webView as? MindWeaveWKWebView {
                 mwWebView.enforceUniqueStatusBarScrollProxy()
             }
-            // Flush pending Home Screen Quick Action only if JS handler is already mounted;
-            // otherwise wait for `mwNativeUI({ action: "ready" })` so ES modules never drop it (`IOS-18`).
-            webView.evaluateJavaScript("typeof window.__mwNativeEvent === 'function'") { [weak self] result, _ in
-                guard (result as? Bool) == true else { return }
-                Task { @MainActor [weak self] in
-                    self?.flushPendingShortcutIfNeeded()
-                }
-            }
+            // Only flush queued cold-start Home Screen Quick Actions once JS has signaled
+            // `mwNativeUI({ action: "ready" })` so ES module listeners are guaranteed mounted (`MW-095`).
+            flushPendingShortcutIfNeeded()
         }
 
         func webView(
@@ -1338,6 +1383,7 @@ struct WebContainerView: UIViewRepresentable {
             recentTerminateUptimes = recentTerminateUptimes.filter { now - $0 < 30.0 }
             recentTerminateUptimes.append(now)
             if recentTerminateUptimes.count <= 2 {
+                isWebAppReady = false
                 webView.load(URLRequest(url: MindWeaveSchemeHandler.entryURL))
             }
         }
@@ -1351,6 +1397,7 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            isWebAppReady = false
             schemeHandler.cancelAllTasks()
             let now = ProcessInfo.processInfo.systemUptime
             recentTerminateUptimes = recentTerminateUptimes.filter { now - $0 < 30.0 }
@@ -1376,14 +1423,18 @@ struct WebContainerView: UIViewRepresentable {
             }
         }
 
-        /// Ensures 24h crisis hotlines (`tel:12356`, `tel:110`, etc.) remain actionable on iPad / Wi-Fi-only devices (`IOS-18`).
+        /// Ensures 24h crisis hotlines (`tel:12356`, `tel:110`, etc.) remain actionable on iPad / Wi-Fi-only devices (`MW-095`).
         private func presentDialFallbackAlert(for url: URL) {
-            let rawNumber = url.absoluteString
+            let rawNumber = (url.absoluteString
                 .replacingOccurrences(of: "tel:", with: "", options: [.caseInsensitive, .anchored])
-                .removingPercentEncoding ?? url.absoluteString
+                .removingPercentEncoding ?? url.absoluteString)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\n\r"))
             guard !rawNumber.isEmpty else { return }
             UIPasteboard.general.string = rawNumber
-            guard let presenter = topMostViewController() else { return }
+            guard let presenter = topMostViewController(),
+                  !(presenter is UIAlertController) else {
+                return
+            }
             let alert = UIAlertController(
                 title: "求助热线",
                 message: "当前设备不支持直接拨号，号码 \(rawNumber) 已复制，请使用手机拨打。",

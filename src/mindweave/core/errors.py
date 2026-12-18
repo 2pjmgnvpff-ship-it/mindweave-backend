@@ -123,13 +123,16 @@ def problem_response(
         "title": title,
         "status": status_code,
         "code": error_code,
+        "errorCode": error_code,
         "detail": detail,
         "instance": instance,
     }
     if request_id:
         payload["requestId"] = request_id
     if extensions:
-        payload.update(extensions)
+        for key, value in extensions.items():
+            if key not in ("type", "title", "status", "code", "errorCode", "detail", "instance"):
+                payload[key] = value
     return JSONResponse(
         status_code=status_code,
         content=payload,

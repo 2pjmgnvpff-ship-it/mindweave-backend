@@ -179,10 +179,9 @@ class Settings(BaseSettings):
                     "Compliance Gate M6: Gemini provider is strictly forbidden in prod_cn; "
                     "switch to a domestic filed model (dashscope / ark / deepseek)."
                 )
-        if self.environment in ("prod", "prod_cn"):
+        if is_deployed:
             if self.ai_primary_provider == "fake" or self.ai_fallback_provider == "fake":
                 raise ValueError(f"{self.environment} must not use fake AI provider")
-        if is_deployed:
             if self.kek_hex == DEFAULT_DEV_KEK_HEX:
                 raise ValueError(f"{self.environment} must not use DEFAULT_DEV_KEK_HEX")
             if self.jwt_secret == DEFAULT_DEV_JWT_SECRET:

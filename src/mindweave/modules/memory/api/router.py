@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -12,6 +13,7 @@ from starlette.datastructures import FormData, UploadFile
 
 from mindweave.core.dependencies import (
     AppContainer,
+    enforce_route_rate_limit,
     get_container,
     get_current_user_scope,
     get_media_user_scope,
@@ -52,6 +54,87 @@ from mindweave.shared.scopes import UserScope
 router = APIRouter(tags=["memory"])
 
 __all__ = ["expire_stale_venting_items", "router"]
+
+
+def _inline_json_schema_defs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Resolve local `#/$defs/...` references so `openapi_extra` schemas stay self-contained."""
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict):
+        return dict(schema)
+
+    def _resolve(node: Any) -> Any:
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                def_name = ref.removeprefix("#/$defs/")
+                target = defs.get(def_name)
+                if isinstance(target, dict):
+                    merged = {k: v for k, v in node.items() if k != "$ref"}
+                    resolved_target = _resolve(target)
+                    if isinstance(resolved_target, dict):
+                        return {**resolved_target, **{k: _resolve(v) for k, v in merged.items()}}
+            return {k: _resolve(v) for k, v in node.items() if k != "$defs"}
+        if isinstance(node, list):
+            return [_resolve(item) for item in node]
+        return node
+
+    resolved = _resolve(schema)
+    return resolved if isinstance(resolved, dict) else dict(schema)
+
+
+def _build_create_material_openapi_extra() -> dict[str, Any]:
+    json_schema = _inline_json_schema_defs(MaterialCreateRequest.model_json_schema(by_alias=True))
+    multipart_schema: dict[str, Any] = {
+        "type": "object",
+        "title": "MaterialCreateMultipartRequest",
+        "properties": {
+            "id": {"type": "string", "format": "uuid"},
+            "kind": {
+                "type": "string",
+                "enum": [k.value for k in RecordKind],
+                "default": RecordKind.NOTE.value,
+            },
+            "title": {"type": "string", "minLength": 1, "maxLength": 160},
+            "body": {"type": "string", "minLength": 1, "maxLength": 10000},
+            "snippet": {"type": "string", "maxLength": 300},
+            "stampCode": {"type": "string", "maxLength": 64},
+            "happenedOn": {"type": "string", "format": "date"},
+            "pinned": {"type": "boolean", "default": True},
+            "isFavorite": {"type": "boolean", "default": False},
+            "cardMeta": {
+                "type": "string",
+                "description": "Optional JSON-encoded metadata object.",
+            },
+            "photo": {
+                "type": "string",
+                "format": "binary",
+                "description": "Optional uploaded photo image file.",
+            },
+            "image": {
+                "type": "string",
+                "format": "binary",
+                "description": "Optional alias field for uploaded photo image file.",
+            },
+            "file": {
+                "type": "string",
+                "format": "binary",
+                "description": "Optional alias field for uploaded photo image file.",
+            },
+        },
+        "required": ["title", "body"],
+    }
+    return {
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {"schema": json_schema},
+                "multipart/form-data": {"schema": multipart_schema},
+            },
+        }
+    }
+
+
+_CREATE_MATERIAL_OPENAPI_EXTRA: dict[str, Any] = _build_create_material_openapi_extra()
 
 
 def _reject_null_bytes_in_form(form: FormData) -> None:
@@ -207,6 +290,7 @@ def _resign_material_hit_body(
     "/persons/{person_id}/materials",
     response_model=MaterialDto,
     status_code=201,
+    openapi_extra=_CREATE_MATERIAL_OPENAPI_EXTRA,
 )
 async def create_person_material(
     person_id: str,
@@ -216,6 +300,16 @@ async def create_person_material(
     container: AppContainer = Depends(get_container),
 ) -> Response:
     pid = parse_uuid_param(person_id, field_name="person_id")
+    enforce_route_rate_limit(
+        container,
+        bucket="person_material_create",
+        user_id=scope.user_id,
+        client_ip=request.client.host if request.client is not None else None,
+        prod_capacity=30,
+        dev_capacity=300,
+        window_seconds=60.0,
+        extras_override_key="material_create_rate_limit_capacity",
+    )
     req_dto, photo_bytes = await _parse_material_create_request(
         request,
         max_image_bytes=container.settings.max_image_bytes,

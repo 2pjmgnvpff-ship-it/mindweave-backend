@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 
 from mindweave.core.dependencies import (
     AppContainer,
+    enforce_route_rate_limit,
     get_container,
     get_current_user_scope,
     get_media_user_scope,
@@ -422,12 +423,23 @@ async def delete_person_alias(
 async def upload_person_photo(
     person_id: UUID,
     slot: PhotoSlot,
+    request: Request,
     response: Response,
     file: UploadFile = File(...),
     scope: UserScope = Depends(get_current_user_scope),
     idem_key: str = Depends(require_idempotency_key),
     container: AppContainer = Depends(get_container),
 ) -> PersonDTO:
+    enforce_route_rate_limit(
+        container,
+        bucket="person_photo_upload",
+        user_id=scope.user_id,
+        client_ip=request.client.host if request.client is not None else None,
+        prod_capacity=20,
+        dev_capacity=200,
+        window_seconds=60.0,
+        extras_override_key="photo_upload_rate_limit_capacity",
+    )
     service = PeopleService(container)
     raw_bytes = await read_upload_bounded(
         file,

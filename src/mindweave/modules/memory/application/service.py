@@ -1240,6 +1240,134 @@ class MemoryService:
     # Pending Inbox (InboxItemRow)
     # =========================================================================
 
+    async def _hydrate_inbox_items(
+        self,
+        session: AsyncSession,
+        *,
+        scope: UserScope,
+        dek: bytes,
+        rows: list[InboxItemRow],
+    ) -> list[InboxItemDto]:
+        if not rows:
+            return []
+
+        all_person_ids: set[UUID] = set()
+        all_fact_ids: set[UUID] = set()
+        for row in rows:
+            if row.person_id is not None:
+                all_person_ids.add(row.person_id)
+            if row.candidate_person_ids:
+                all_person_ids.update(row.candidate_person_ids)
+            if row.fact_ids:
+                all_fact_ids.update(row.fact_ids)
+
+        persons_by_id: dict[UUID, PersonRow] = {}
+        if all_person_ids:
+            person_rows = (
+                await session.scalars(
+                    select(PersonRow).where(
+                        PersonRow.user_id == scope.user_id,
+                        PersonRow.id.in_(list(all_person_ids)),
+                    )
+                )
+            ).all()
+            persons_by_id = {p.id: p for p in person_rows}
+
+        facts_by_id: dict[UUID, FactRow] = {}
+        if all_fact_ids:
+            fact_rows = (
+                await session.scalars(
+                    select(FactRow).where(
+                        FactRow.user_id == scope.user_id,
+                        FactRow.id.in_(list(all_fact_ids)),
+                    )
+                )
+            ).all()
+            facts_by_id = {f.id: f for f in fact_rows}
+
+        person_name_cache: dict[UUID, str] = {}
+        person_role_cache: dict[UUID, str] = {}
+        fact_dto_cache: dict[UUID, FactDto] = {}
+
+        def _get_person_name(person_row: PersonRow) -> str:
+            cached = person_name_cache.get(person_row.id)
+            if cached is None:
+                cached = decrypt_person_display_name(self.container.cipher, dek, person_row)
+                person_name_cache[person_row.id] = cached
+            return cached
+
+        def _get_person_role(person_row: PersonRow) -> str:
+            cached = person_role_cache.get(person_row.id)
+            if cached is None:
+                cached = decrypt_person_role_tag(self.container.cipher, dek, person_row)
+                person_role_cache[person_row.id] = cached
+            return cached
+
+        def _get_fact_dto(fact_row: FactRow) -> FactDto:
+            cached = fact_dto_cache.get(fact_row.id)
+            if cached is None:
+                cached = fact_row_to_dto(self.container.cipher, dek, fact_row)
+                fact_dto_cache[fact_row.id] = cached
+            return cached
+
+        hydrated: list[InboxItemDto] = []
+        for row in rows:
+            payload = decrypt_inbox_payload(self.container.cipher, dek, row)
+            summary = strip_forbidden_dev_jargon(str(payload.get("summary") or ""))
+            mention_val = payload.get("mention")
+            mention = str(mention_val) if isinstance(mention_val, str) and mention_val else None
+
+            person_name: str | None = None
+            if row.person_id is not None:
+                person_row = persons_by_id.get(row.person_id)
+                if person_row is not None and person_row.slug != UNASSIGNED_PERSON_SLUG:
+                    person_name = _get_person_name(person_row)
+
+            fact_dtos: list[FactDto] = []
+            for fid in row.fact_ids:
+                frow = facts_by_id.get(fid)
+                if frow is not None:
+                    fact_dtos.append(_get_fact_dto(frow))
+
+            candidate_dtos: list[InboxCandidatePersonDto] = []
+            for cid in row.candidate_person_ids:
+                p = persons_by_id.get(cid)
+                if p is not None and p.deleted_at is None and p.slug != UNASSIGNED_PERSON_SLUG:
+                    candidate_dtos.append(
+                        InboxCandidatePersonDto(
+                            person_id=p.id,
+                            display_name=_get_person_name(p),
+                            monogram=p.monogram,
+                            tier=Tier(p.tier),
+                            role_tag=_get_person_role(p),
+                            state=PersonState(p.state),
+                        )
+                    )
+
+            hydrated.append(
+                InboxItemDto(
+                    id=row.id,
+                    kind=InboxItemKind(row.kind),
+                    status=InboxItemStatus(row.status),
+                    person_id=row.person_id if person_name is not None else None,
+                    person_name=person_name,
+                    capture_id=row.capture_id,
+                    record_id=row.record_id,
+                    fact_ids=list(row.fact_ids),
+                    facts=fact_dtos,
+                    candidate_persons=candidate_dtos,
+                    summary=summary,
+                    mention=mention,
+                    resolution_action=InboxResolutionAction(row.resolution_action)
+                    if row.resolution_action
+                    else None,
+                    expires_at=row.expires_at,
+                    resolved_at=row.resolved_at,
+                    created_at=row.created_at,
+                )
+            )
+        return hydrated
+
     async def _hydrate_inbox_item(
         self,
         session: AsyncSession,
@@ -1248,83 +1376,8 @@ class MemoryService:
         dek: bytes,
         row: InboxItemRow,
     ) -> InboxItemDto:
-        payload = decrypt_inbox_payload(self.container.cipher, dek, row)
-        summary = strip_forbidden_dev_jargon(str(payload.get("summary") or ""))
-        mention_val = payload.get("mention")
-        mention = str(mention_val) if isinstance(mention_val, str) and mention_val else None
-
-        person_name: str | None = None
-        if row.person_id is not None:
-            person_row = await session.scalar(
-                select(PersonRow).where(
-                    PersonRow.id == row.person_id,
-                    PersonRow.user_id == scope.user_id,
-                )
-            )
-            if person_row is not None and person_row.slug != UNASSIGNED_PERSON_SLUG:
-                person_name = decrypt_person_display_name(self.container.cipher, dek, person_row)
-
-        fact_dtos: list[FactDto] = []
-        if row.fact_ids:
-            fact_rows = (
-                await session.scalars(
-                    select(FactRow).where(
-                        FactRow.user_id == scope.user_id,
-                        FactRow.id.in_(list(row.fact_ids)),
-                    )
-                )
-            ).all()
-            by_id = {f.id: f for f in fact_rows}
-            for fid in row.fact_ids:
-                if fid in by_id:
-                    fact_dtos.append(fact_row_to_dto(self.container.cipher, dek, by_id[fid]))
-
-        candidate_dtos: list[InboxCandidatePersonDto] = []
-        if row.candidate_person_ids:
-            cand_rows = (
-                await session.scalars(
-                    select(PersonRow).where(
-                        PersonRow.user_id == scope.user_id,
-                        PersonRow.id.in_(list(row.candidate_person_ids)),
-                        PersonRow.deleted_at.is_(None),
-                    )
-                )
-            ).all()
-            cand_by_id = {p.id: p for p in cand_rows if p.slug != UNASSIGNED_PERSON_SLUG}
-            for cid in row.candidate_person_ids:
-                p = cand_by_id.get(cid)
-                if p is not None:
-                    candidate_dtos.append(
-                        InboxCandidatePersonDto(
-                            person_id=p.id,
-                            display_name=decrypt_person_display_name(self.container.cipher, dek, p),
-                            monogram=p.monogram,
-                            tier=Tier(p.tier),
-                            role_tag=decrypt_person_role_tag(self.container.cipher, dek, p),
-                            state=PersonState(p.state),
-                        )
-                    )
-
-        return InboxItemDto(
-            id=row.id,
-            kind=InboxItemKind(row.kind),
-            status=InboxItemStatus(row.status),
-            person_id=row.person_id if person_name is not None else None,
-            person_name=person_name,
-            capture_id=row.capture_id,
-            record_id=row.record_id,
-            fact_ids=list(row.fact_ids),
-            facts=fact_dtos,
-            candidate_persons=candidate_dtos,
-            summary=summary,
-            mention=mention,
-            resolution_action=InboxResolutionAction(row.resolution_action)
-            if row.resolution_action
-            else None,
-            expires_at=row.expires_at,
-            resolved_at=row.resolved_at,
-            created_at=row.created_at,
-        )
+        items = await self._hydrate_inbox_items(session, scope=scope, dek=dek, rows=[row])
+        return items[0]
 
     async def list_inbox(
         self,
@@ -1357,10 +1410,7 @@ class MemoryService:
                 if has_more and page_rows
                 else None
             )
-            items = [
-                await self._hydrate_inbox_item(session, scope=scope, dek=dek, row=r)
-                for r in page_rows
-            ]
+            items = await self._hydrate_inbox_items(session, scope=scope, dek=dek, rows=page_rows)
             return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
 
     async def resolve_inbox_item(

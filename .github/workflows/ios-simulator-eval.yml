@@ -219,6 +219,7 @@ jobs:
 
           "${PG_BIN}/psql" -h 127.0.0.1 -p 55432 -U postgres -d mindweave <<'SQL'
           GRANT ALL PRIVILEGES ON DATABASE mindweave TO mindweave_owner;
+          ALTER SCHEMA public OWNER TO mindweave_owner;
           GRANT USAGE, CREATE ON SCHEMA public TO mindweave_owner;
           GRANT USAGE ON SCHEMA public TO mindweave_app, mindweave_system;
           SQL

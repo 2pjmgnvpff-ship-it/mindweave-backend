@@ -172,7 +172,30 @@ def probe_page_health(page: Page, session: str, screen: str, audit: AuditState) 
             '.s-pill, .scale-tab, .dossier-entry-btn, .arrow-pin-btn, .cupid-drawer-pill, .photo-hero-pill, .top-brand-pill'
           ).forEach((el) => {
             const r = el.getBoundingClientRect();
-            if (r.width > 0 && r.height > 42) {
+            if (r.width <= 0 || r.height <= 0) return;
+            const cs = getComputedStyle(el);
+            const fontSize = parseFloat(cs.fontSize) || 14;
+            const parsedLh = parseFloat(cs.lineHeight);
+            const lineHeight = Number.isFinite(parsedLh) ? parsedLh : fontSize * 1.3;
+            let textWrapped = false;
+            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+              if (!(node.nodeValue || '').trim()) continue;
+              const range = document.createRange();
+              range.selectNodeContents(node);
+              const lineTops = new Set(
+                Array.from(range.getClientRects())
+                  .filter((cr) => cr.width > 0.5 && cr.height > 0.5)
+                  .map((cr) => Math.round(cr.top / 4))
+              );
+              if (lineTops.size > 1) {
+                textWrapped = true;
+                break;
+              }
+            }
+            const excessiveHeight = r.height > 52 || el.scrollHeight > Math.max(52, lineHeight * 2.2);
+            if (textWrapped || excessiveHeight) {
               issues.push(`pill_wrapped_multiline: "${(el.textContent || '').trim().slice(0, 20)}" h=${r.height.toFixed(0)}px`);
             }
           });
@@ -467,15 +490,34 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
             audit.finding(
                 "HIGH", "S1", f"Solar Date Wheel POST /v1/reminders returned {rem_resp.status}"
             )
-        page.wait_for_timeout(600)
         expected_cn = f"{target_future.year}年{target_future.month}月{target_future.day}日"
         expected_dot = f"{target_future.year}·{target_future.month}·{target_future.day}"
-        patched_txt = page.locator("[data-open-wheel]").first.text_content() or ""
+        wheel_wait_err: str | None = None
+        try:
+            page.wait_for_function(
+                """([cn, dot]) => {
+                    const sheet = document.getElementById('dateWheelSheet');
+                    const el = document.querySelector('[data-open-wheel]');
+                    const txt = el ? (el.textContent || '') : '';
+                    return (!sheet || !sheet.classList.contains('is-open'))
+                        && (txt.includes(cn) || txt.includes(dot));
+                }""",
+                arg=[expected_cn, expected_dot],
+                timeout=8000,
+            )
+        except Exception as exc:
+            wheel_wait_err = str(exc).splitlines()[0]
+        patched_txt = (
+            page.locator("[data-open-wheel]").first.text_content() or ""
+            if page.locator("[data-open-wheel]").count() > 0
+            else ""
+        )
         if expected_cn not in patched_txt and expected_dot not in patched_txt:
+            suffix = f" (wait_error={wheel_wait_err})" if wheel_wait_err else ""
             audit.finding(
                 "HIGH",
                 "S1",
-                f"Solar Date Wheel did not patch draft slip with {expected_cn} / {expected_dot}; got {patched_txt!r}",
+                f"Solar Date Wheel did not patch draft slip with {expected_cn} / {expected_dot}; got {patched_txt!r}{suffix}",
             )
 
     # Lunar Yearly Date Wheel + Recurring `:done` advancement!

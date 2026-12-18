@@ -13,10 +13,13 @@ from pathlib import Path
 import structlog
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from sqlalchemy import text
+from starlette.datastructures import Headers
+from starlette.types import Receive, Scope, Send
 
 from mindweave.core.config import Settings, get_settings
 from mindweave.core.dependencies import AppContainer, get_container
@@ -58,12 +61,47 @@ _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("Cross-Origin-Opener-Policy", "same-origin"),
 )
 _DEFAULT_CSP = (
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "default-src 'self'; script-src 'self'; script-src-attr 'none'; "
+    "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' data:; "
     "connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; "
     "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 )
 _CSP_EXEMPT_PREFIXES: tuple[str, ...] = ("/docs", "/redoc", "/workbench")
+_STATIC_CACHE_CONTROL: dict[str, str] = {
+    "assets": "public, max-age=86400",
+    "styles": "public, max-age=300, must-revalidate",
+    "scripts": "public, max-age=300, must-revalidate",
+}
+
+
+class _SseSafeGZipMiddleware(GZipMiddleware):
+    """GZipMiddleware that bypasses SSE `text/event-stream` responses so streaming never buffers."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            req_headers = Headers(scope=scope)
+            accept = req_headers.get("accept", "").lower()
+            path = str(scope.get("path", ""))
+            if "text/event-stream" in accept or path.endswith("/chat/stream"):
+                await self.app(scope, receive, send)
+                return
+        await super().__call__(scope, receive, send)
+
+
+class _CachedStaticFiles(StaticFiles):
+    """StaticFiles mount emitting explicit Cache-Control headers on successful static responses."""
+
+    def __init__(self, *, directory: str, cache_control: str) -> None:
+        super().__init__(directory=directory)
+        self._cache_control = cache_control
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers.setdefault("Cache-Control", self._cache_control)
+        return response
+
 
 _ALL_MODULE_ROUTERS = (
     identity_router,
@@ -286,6 +324,8 @@ def create_app(
         structlog.contextvars.clear_contextvars()
         return response
 
+    app.add_middleware(_SseSafeGZipMiddleware, minimum_size=500)
+
     register_exception_handlers(app)
 
     @app.get("/healthz", response_model=HealthStatusResponse, tags=["ops"])
@@ -336,7 +376,10 @@ def create_app(
             if subdir.is_dir():
                 app.mount(
                     f"/{subdir_name}",
-                    StaticFiles(directory=str(subdir)),
+                    _CachedStaticFiles(
+                        directory=str(subdir),
+                        cache_control=_STATIC_CACHE_CONTROL[subdir_name],
+                    ),
                     name=f"webapp-{subdir_name}",
                 )
 

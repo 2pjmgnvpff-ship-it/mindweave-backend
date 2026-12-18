@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from mindweave.core.dependencies import (
     AppContainer,
     consume_step_up_reauth_token,
+    enforce_route_rate_limit,
     get_container,
     get_current_user_scope,
     parse_uuid_param,
@@ -75,6 +76,28 @@ async def create_data_export(
 ) -> ExportJobResponse | JSONResponse:
     del _auth_scope
     effective_payload = payload or CreateExportRequest()
+    if effective_payload.async_mode:
+        enforce_route_rate_limit(
+            container,
+            bucket="data_export_async",
+            user_id=scope.user_id,
+            client_ip=_client_ip(request),
+            prod_capacity=10,
+            dev_capacity=120,
+            window_seconds=3600.0,
+            extras_override_key="export_async_rate_limit_capacity",
+        )
+    else:
+        enforce_route_rate_limit(
+            container,
+            bucket="data_export_sync",
+            user_id=scope.user_id,
+            client_ip=_client_ip(request),
+            prod_capacity=3,
+            dev_capacity=60,
+            window_seconds=3600.0,
+            extras_override_key="export_sync_rate_limit_capacity",
+        )
     req_hash = hash_request_payload(effective_payload.model_dump(mode="json", by_alias=True))
     service = DataRightsService(container)
 

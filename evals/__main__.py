@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Literal
 
-from evals.runner import run_evaluation
+from evals.runner import DEFAULT_TEMP_REPORT_PATH, run_evaluation
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -24,9 +24,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--report",
+        "--report-out",
+        dest="report",
         type=Path,
         default=None,
-        help="Optional output path for markdown report (defaults to evals/reports/latest_eval_report.md).",
+        help=(
+            f"Optional explicit output path for markdown report "
+            f"(defaults to non-dirtying {DEFAULT_TEMP_REPORT_PATH})."
+        ),
+    )
+    parser.add_argument(
+        "--write-tracked-report",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicitly overwrite Git-tracked evals/reports/latest_eval_report.md "
+            "(disabled by default so `make eval` never dirties git status)."
+        ),
     )
     return parser.parse_args(argv)
 
@@ -34,7 +48,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 async def _async_main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     mode: Literal["offline", "live"] = "live" if args.mode == "live" else "offline"
-    report = await run_evaluation(mode=mode, report_path=args.report)
+    report = await run_evaluation(
+        mode=mode,
+        report_path=args.report,
+        write_tracked_report=args.write_tracked_report,
+    )
     m = report.metrics
 
     print(

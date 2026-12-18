@@ -65,6 +65,12 @@ function nextReqId(prefix = 'mw') {
   return `${prefix}_${Date.now().toString(36)}_${reqSeq}`;
 }
 
+function logBridgeDebug(context, err) {
+  if (typeof console !== 'undefined' && typeof console.debug === 'function') {
+    console.debug('[MindWeaveBridge]', context, err?.message || err || '');
+  }
+}
+
 export function dispatchNativeEvent(ev) {
   if (!ev || typeof ev !== 'object') return;
   const reqId = typeof ev.reqId === 'string' && ev.reqId ? ev.reqId : null;
@@ -74,7 +80,9 @@ export function dispatchNativeEvent(ev) {
     if (entry.timer) clearTimeout(entry.timer);
     try {
       entry.resolve(ev);
-    } catch (_) {}
+    } catch (err) {
+      logBridgeDebug('dispatchNativeEvent.resolve', err);
+    }
   }
 
   const type = typeof ev.type === 'string' ? ev.type : '';
@@ -83,7 +91,9 @@ export function dispatchNativeEvent(ev) {
     for (const fn of [...typedSet]) {
       try {
         fn(ev);
-      } catch (_) {}
+      } catch (err) {
+        logBridgeDebug(`dispatchNativeEvent.listener:${type}`, err);
+      }
     }
   }
   const wildcardSet = eventListeners.get('*');
@@ -91,7 +101,9 @@ export function dispatchNativeEvent(ev) {
     for (const fn of [...wildcardSet]) {
       try {
         fn(ev);
-      } catch (_) {}
+      } catch (err) {
+        logBridgeDebug('dispatchNativeEvent.wildcard', err);
+      }
     }
   }
 }
@@ -129,7 +141,8 @@ export function postNativeChannel(channelName, payload) {
   try {
     window.webkit.messageHandlers[channelName].postMessage(payload);
     return true;
-  } catch (_) {
+  } catch (err) {
+    logBridgeDebug(`postNativeChannel:${channelName}`, err);
     return false;
   }
 }
@@ -410,7 +423,9 @@ export async function copyToClipboard(text, { localOnly = false, ttlSeconds = 30
       await navigator.clipboard.writeText(value);
       return { ok: true, localOnly: false };
     }
-  } catch (_) {}
+  } catch (err) {
+    logBridgeDebug('copyToClipboard.navigator', err);
+  }
 
   try {
     if (typeof document !== 'undefined') {
@@ -426,7 +441,9 @@ export async function copyToClipboard(text, { localOnly = false, ttlSeconds = 30
       ta.remove();
       return { ok: Boolean(ok), localOnly: false };
     }
-  } catch (_) {}
+  } catch (err) {
+    logBridgeDebug('copyToClipboard.execCommand', err);
+  }
   return { ok: false, error: 'clipboard_unavailable' };
 }
 
@@ -560,7 +577,9 @@ export async function purgeAllNativeData() {
   try {
     cancelNativeSpeech();
     setNativeIdleTimer(false);
-  } catch (_) {}
+  } catch (err) {
+    logBridgeDebug('purgeAllNativeData.cancel', err);
+  }
   const [audioRes, uiRes] = await Promise.allSettled([
     purgeAllNativeAudio(),
     purgeNativeLocalData(),

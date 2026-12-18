@@ -5,6 +5,7 @@ Pure Python domain module — zero framework, database, or vendor imports.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -27,6 +28,13 @@ FORBIDDEN_UI_DEV_PHRASES: tuple[str, ...] = (
     "[rec_",
     "【rec_",
 )
+
+CSS_OBJECT_POSITION_PATTERN = (
+    r"^(?:left|center|right|top|bottom|(?:100|[1-9]?\d)%)"
+    r"\s+(?:left|center|right|top|bottom|(?:100|[1-9]?\d)%)$"
+)
+_CSS_OBJECT_POSITION_RE = re.compile(CSS_OBJECT_POSITION_PATTERN)
+_VALID_FACE_ZONES: frozenset[str] = frozenset({"left", "center", "right"})
 
 MAX_NAME_CN_LEN = 80
 MAX_MONOGRAM_LEN = 8
@@ -87,6 +95,33 @@ def validate_optional_copy_field(
     return cleaned
 
 
+def validate_css_object_position(value: str, *, field_name: str) -> str:
+    """Strictly validate CSS `object-position` values (`deskFocus` / `phoneFocus`, MW-088)."""
+    if "\x00" in value:
+        raise CopyPolicyViolationError(
+            f"Null bytes are not permitted in {field_name}.",
+            field_name=field_name,
+        )
+    cleaned = " ".join(value.strip().split())
+    if len(cleaned) > 32 or not _CSS_OBJECT_POSITION_RE.match(cleaned):
+        raise CopyPolicyViolationError(
+            f"Field '{field_name}' must be a valid CSS object-position value (e.g. '50% 22%' or 'center top').",
+            field_name=field_name,
+        )
+    return cleaned
+
+
+def validate_face_zone(value: str, *, field_name: str = "faceZone") -> str:
+    """Strictly validate horizontal portrait composition zone (`left` | `center` | `right`)."""
+    cleaned = value.strip()
+    if cleaned not in _VALID_FACE_ZONES:
+        raise CopyPolicyViolationError(
+            f"Field '{field_name}' must be one of 'left', 'center', or 'right'.",
+            field_name=field_name,
+        )
+    return cleaned
+
+
 def validate_traits(traits: Sequence[str]) -> list[str]:
     if len(traits) > MAX_TRAITS_COUNT:
         raise CopyPolicyViolationError(
@@ -142,7 +177,12 @@ def validate_visual_tokens(tokens: Mapping[str, Any]) -> dict[str, Any]:
                     field_name="visualTokens",
                 )
             assert_no_forbidden_ui_phrases(v, field_name=f"visualTokens.{key}")
-            cleaned[key] = v
+            if key in ("deskFocus", "phoneFocus") and v.strip():
+                cleaned[key] = validate_css_object_position(v, field_name=f"visualTokens.{key}")
+            elif key == "faceZone" and v.strip():
+                cleaned[key] = validate_face_zone(v, field_name="visualTokens.faceZone")
+            else:
+                cleaned[key] = v
         elif isinstance(v, int | float | bool) or v is None:
             cleaned[key] = v
         else:

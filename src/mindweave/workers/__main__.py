@@ -8,18 +8,22 @@ import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import and_, delete, or_, select, update
 
 from mindweave.core.config import get_settings
 from mindweave.core.dependencies import AppContainer
 from mindweave.core.logging import configure_logging, get_logger
 from mindweave.core.orm import (
+    BackgroundJobRow,
+    ConsumedReauthJtiRow,
+    EmailOtpChallengeRow,
     ExportJobRow,
     FactRow,
     IdempotencyKeyRow,
     InboxItemRow,
     PersonRow,
     RecordRow,
+    RefreshTokenRow,
     UserRow,
 )
 from mindweave.modules.capture.application.service import handle_process_capture_job
@@ -31,6 +35,7 @@ from mindweave.shared.enums import (
     FactStatus,
     InboxItemKind,
     InboxItemStatus,
+    JobStatus,
     RecordReviewState,
 )
 from mindweave.shared.scopes import UserScope
@@ -47,6 +52,14 @@ from mindweave.workers.runner import ClaimedJob, WorkerRunner
 from mindweave.workers.scheduler import PeriodicScheduler
 
 logger = get_logger(__name__)
+
+COMPLETED_JOB_RETENTION_DAYS = 7
+_TERMINAL_JOB_STATUSES: tuple[str, ...] = (
+    JobStatus.SUCCEEDED.value,
+    "cancelled",
+    JobStatus.FAILED.value,
+    JobStatus.DEAD.value,
+)
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -113,12 +126,36 @@ async def _default_expire_venting_inbox(container: AppContainer) -> int:
 
 
 async def _default_purge_soft_deleted(container: AppContainer) -> None:
-    """Default periodic maintenance handler purging expired idempotency keys, soft-deleted rows, and encrypted blobs."""
+    """Periodic maintenance purging expired auth/idempotency tables, old jobs, soft-deleted rows & blobs."""
     now = _ensure_utc(container.clock.now())
     cutoff = now - timedelta(days=container.settings.soft_delete_retention_days)
+    jobs_cutoff = now - timedelta(days=COMPLETED_JOB_RETENTION_DAYS)
     blob_keys_to_delete: set[str] = set()
     async with container.db.system_session() as sys_sess:
         await sys_sess.execute(delete(IdempotencyKeyRow).where(IdempotencyKeyRow.expires_at <= now))
+        await sys_sess.execute(
+            delete(EmailOtpChallengeRow).where(EmailOtpChallengeRow.expires_at <= now)
+        )
+        await sys_sess.execute(
+            delete(RefreshTokenRow).where(
+                or_(
+                    RefreshTokenRow.expires_at <= now,
+                    and_(
+                        RefreshTokenRow.revoked_at.is_not(None),
+                        RefreshTokenRow.revoked_at <= now,
+                    ),
+                )
+            )
+        )
+        await sys_sess.execute(
+            delete(ConsumedReauthJtiRow).where(ConsumedReauthJtiRow.expires_at <= now)
+        )
+        await sys_sess.execute(
+            delete(BackgroundJobRow).where(
+                BackgroundJobRow.status.in_(_TERMINAL_JOB_STATUSES),
+                BackgroundJobRow.updated_at <= jobs_cutoff,
+            )
+        )
 
         expired_exports = (
             await sys_sess.execute(

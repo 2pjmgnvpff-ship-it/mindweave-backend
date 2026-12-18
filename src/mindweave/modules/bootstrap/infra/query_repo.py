@@ -47,6 +47,7 @@ from mindweave.shared.scopes import UserScope
 TOP_MATERIALS_PER_PERSON = 10
 TOP_FACTS_PER_PERSON = 12
 TOP_REMINDERS_PER_PERSON = 6
+MAX_BOOTSTRAP_PERSONS = 200
 MAX_MATERIALS_PER_PERSON = 100
 MAX_FACTS_PER_PERSON = 200
 MAX_REMINDERS_PER_PERSON = 100
@@ -98,7 +99,10 @@ class BootstrapQueryRepository:
         self,
         session: AsyncSession,
         scope: UserScope,
+        *,
+        limit: int = MAX_BOOTSTRAP_PERSONS,
     ) -> list[PersonRow]:
+        effective_limit = max(1, min(limit, MAX_BOOTSTRAP_PERSONS))
         stmt = (
             select(PersonRow)
             .where(
@@ -109,6 +113,7 @@ class BootstrapQueryRepository:
                 PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
             )
             .order_by(PersonRow.rank.asc(), PersonRow.id.asc())
+            .limit(effective_limit)
         )
         return list((await session.scalars(stmt)).all())
 
@@ -124,6 +129,7 @@ class BootstrapQueryRepository:
         if not person_ids:
             return {}
 
+        effective_limit = max(1, min(per_person_limit, MAX_MATERIALS_PER_PERSON))
         rn_col = (
             func.row_number()
             .over(
@@ -145,12 +151,13 @@ class BootstrapQueryRepository:
         stmt = (
             select(RecordRow)
             .join(ranked_subq, RecordRow.id == ranked_subq.c.rec_id)
-            .where(ranked_subq.c.rn <= per_person_limit)
+            .where(ranked_subq.c.rn <= effective_limit)
             .order_by(
                 RecordRow.person_id.asc(),
                 RecordRow.created_at.desc(),
                 RecordRow.id.desc(),
             )
+            .limit(effective_limit * len(person_ids))
         )
 
         grouped: dict[UUID, list[MaterialPreview]] = {pid: [] for pid in person_ids}
@@ -227,8 +234,17 @@ class BootstrapQueryRepository:
         if not person_ids:
             return {}
 
-        stmt = (
-            select(FactRow)
+        effective_limit = max(1, min(per_person_limit, MAX_FACTS_PER_PERSON))
+        rn_col = (
+            func.row_number()
+            .over(
+                partition_by=FactRow.person_id,
+                order_by=(FactRow.created_at.desc(), FactRow.id.desc()),
+            )
+            .label("rn")
+        )
+        ranked_subq = (
+            select(FactRow.id.label("fact_id"), rn_col)
             .outerjoin(
                 RecordRow,
                 and_(
@@ -240,7 +256,14 @@ class BootstrapQueryRepository:
                 FactRow.user_id == scope.user_id,
                 FactRow.person_id.in_(person_ids),
                 FactRow.invalid_at.is_(None),
-                FactRow.status.in_((FactStatus.CONFIRMED.value, FactStatus.PENDING.value)),
+                # Pending items only surface in bootstrap if they are date/promise drafts
+                or_(
+                    FactRow.status == FactStatus.CONFIRMED.value,
+                    and_(
+                        FactRow.status == FactStatus.PENDING.value,
+                        FactRow.type.in_((FactType.DATE.value, FactType.PROMISE.value)),
+                    ),
+                ),
                 or_(
                     FactRow.record_id.is_(None),
                     and_(
@@ -250,7 +273,14 @@ class BootstrapQueryRepository:
                     ),
                 ),
             )
+            .subquery()
+        )
+        stmt = (
+            select(FactRow)
+            .join(ranked_subq, FactRow.id == ranked_subq.c.fact_id)
+            .where(ranked_subq.c.rn <= effective_limit)
             .order_by(FactRow.person_id.asc(), FactRow.created_at.desc(), FactRow.id.desc())
+            .limit(effective_limit * len(person_ids))
         )
 
         grouped: dict[UUID, list[FactPreview]] = {pid: [] for pid in person_ids}
@@ -258,13 +288,7 @@ class BootstrapQueryRepository:
             if row.person_id is None:
                 continue
             bucket = grouped.setdefault(row.person_id, [])
-            if len(bucket) >= per_person_limit:
-                continue
-            # Pending items only surface in bootstrap if they are date/promise drafts (non-venting)
-            if row.status == FactStatus.PENDING.value and row.type not in (
-                FactType.DATE.value,
-                FactType.PROMISE.value,
-            ):
+            if len(bucket) >= effective_limit:
                 continue
             content = self._cipher.decrypt_str(
                 dek,
@@ -304,8 +328,21 @@ class BootstrapQueryRepository:
         if not person_ids:
             return {}
 
-        stmt = (
-            select(ReminderRow)
+        effective_limit = max(1, min(per_person_limit, MAX_REMINDERS_PER_PERSON))
+        rn_col = (
+            func.row_number()
+            .over(
+                partition_by=ReminderRow.person_id,
+                order_by=(
+                    ReminderRow.next_fire_at.asc().nulls_last(),
+                    ReminderRow.created_at.desc(),
+                    ReminderRow.id.desc(),
+                ),
+            )
+            .label("rn")
+        )
+        ranked_subq = (
+            select(ReminderRow.id.label("rem_id"), rn_col)
             .where(
                 ReminderRow.user_id == scope.user_id,
                 ReminderRow.person_id.in_(person_ids),
@@ -313,17 +350,25 @@ class BootstrapQueryRepository:
                     (ReminderStatus.ACTIVE.value, ReminderStatus.PROPOSED.value)
                 ),
             )
+            .subquery()
+        )
+        stmt = (
+            select(ReminderRow)
+            .join(ranked_subq, ReminderRow.id == ranked_subq.c.rem_id)
+            .where(ranked_subq.c.rn <= effective_limit)
             .order_by(
                 ReminderRow.person_id.asc(),
                 ReminderRow.next_fire_at.asc().nulls_last(),
                 ReminderRow.created_at.desc(),
+                ReminderRow.id.desc(),
             )
+            .limit(effective_limit * len(person_ids))
         )
 
         grouped: dict[UUID, list[ReminderPreview]] = {pid: [] for pid in person_ids}
         for row in (await session.scalars(stmt)).all():
             bucket = grouped.setdefault(row.person_id, [])
-            if len(bucket) >= per_person_limit:
+            if len(bucket) >= effective_limit:
                 continue
             title = self._cipher.decrypt_str(
                 dek,

@@ -1,16 +1,18 @@
-.PHONY: help sync dev worker lint format typecheck arch unit integration test migrate openapi eval
+.PHONY: help sync dev worker lint format typecheck arch unit integration test migrate openapi eval sync-ios audit-webkit
 
 UV ?= uv
 
 help:
 	@echo "MindWeave Backend Make Targets:"
-	@echo "  make lint       - Run Ruff linter & formatting checks"
-	@echo "  make typecheck  - Run strict MyPy type checker across src/"
-	@echo "  make arch       - Verify hexagonal import contracts & architecture invariants"
-	@echo "  make test       - Run full unit, architecture, contract, and integration test suite"
-	@echo "  make migrate    - Upgrade PostgreSQL schema to Alembic head"
-	@echo "  make openapi    - Export OpenAPI 3.1 schema snapshot to openapi/openapi.json"
-	@echo "  make eval       - Run offline deterministic AI evaluation suite"
+	@echo "  make lint         - Run Ruff linter & formatting checks"
+	@echo "  make typecheck    - Run strict MyPy type checker across src/"
+	@echo "  make arch         - Verify hexagonal import contracts & architecture invariants"
+	@echo "  make test         - Run full unit, architecture, contract, and integration test suite"
+	@echo "  make migrate      - Upgrade PostgreSQL schema to Alembic head"
+	@echo "  make openapi      - Export OpenAPI 3.1 schema snapshot to openapi/openapi.json"
+	@echo "  make eval         - Run offline deterministic AI evaluation suite (non-dirtying)"
+	@echo "  make sync-ios     - Atomically sync src/mindweave/webapp/ -> ios/MindWeave/WebBundle/"
+	@echo "  make audit-webkit - Run hardened Playwright WebKit E2E audit script"
 
 sync:
 	$(UV) sync --extra dev
@@ -53,3 +55,9 @@ openapi:
 
 eval:
 	$(UV) run python -m evals --mode offline
+
+sync-ios:
+	./scripts/sync_ios_web_bundle.sh
+
+audit-webkit:
+	$(UV) run python scripts/audit_webkit_e2e.py

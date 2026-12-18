@@ -23,6 +23,8 @@ from mindweave.modules.people.domain.copy_policy import (
     MAX_SHORT_MEMO_LEN,
     derive_monogram,
     validate_alias_text,
+    validate_css_object_position,
+    validate_face_zone,
     validate_name_cn,
     validate_optional_copy_field,
     validate_traits,
@@ -833,14 +835,34 @@ class PeopleService:
         serialize_profile: Any,
     ) -> tuple[dict[str, Any], int]:
         """Promote an existing photo material on this person's journal to their background portrait."""
+        # Validate framing parameters strictly BEFORE any DB or storage write (prevents orphan blobs, MW-088).
+        try:
+            validated_face_zone = (
+                validate_face_zone(face_zone, field_name="faceZone")
+                if face_zone is not None
+                else None
+            )
+            validated_desk_focus = (
+                validate_css_object_position(desk_focus, field_name="deskFocus")
+                if desk_focus is not None
+                else None
+            )
+            validated_phone_focus = (
+                validate_css_object_position(phone_focus, field_name="phoneFocus")
+                if phone_focus is not None
+                else None
+            )
+        except CopyPolicyViolationError as exc:
+            raise _translate_domain_error(exc) from exc
+
         path = f"/v1/persons/{person_id}/background:from-material"
         req_hash = hash_request_payload(
             {
                 "personId": str(person_id),
                 "materialId": str(material_id),
-                "faceZone": face_zone,
-                "deskFocus": desk_focus,
-                "phoneFocus": phone_focus,
+                "faceZone": validated_face_zone,
+                "deskFocus": validated_desk_focus,
+                "phoneFocus": validated_phone_focus,
             }
         )
 
@@ -905,23 +927,12 @@ class PeopleService:
                 else {}
             )
             token_updates["activeHeroMaterialId"] = str(material_id)
-            if face_zone is not None:
-                token_updates["faceZone"] = face_zone
-            try:
-                if desk_focus is not None:
-                    if "\x00" in desk_focus:
-                        raise ValidationFailedError("Null bytes are not permitted in deskFocus.")
-                    token_updates["deskFocus"] = validate_optional_copy_field(
-                        desk_focus, field_name="deskFocus", max_length=32
-                    )
-                if phone_focus is not None:
-                    if "\x00" in phone_focus:
-                        raise ValidationFailedError("Null bytes are not permitted in phoneFocus.")
-                    token_updates["phoneFocus"] = validate_optional_copy_field(
-                        phone_focus, field_name="phoneFocus", max_length=32
-                    )
-            except CopyPolicyViolationError as exc:
-                raise _translate_domain_error(exc) from exc
+            if validated_face_zone is not None:
+                token_updates["faceZone"] = validated_face_zone
+            if validated_desk_focus is not None:
+                token_updates["deskFocus"] = validated_desk_focus
+            if validated_phone_focus is not None:
+                token_updates["phoneFocus"] = validated_phone_focus
 
             now = self._container.clock.now()
             row, old_object_key = await self._repo.set_photo_object_key(

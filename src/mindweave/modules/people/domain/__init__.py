@@ -1,12 +1,15 @@
 """Pure domain policies and entities for the People module."""
 
 from mindweave.modules.people.domain.copy_policy import (
+    CSS_OBJECT_POSITION_PATTERN,
     FORBIDDEN_UI_DEV_PHRASES,
     assert_no_forbidden_ui_phrases,
     derive_cupid_title,
     derive_monogram,
     find_forbidden_phrase,
     validate_alias_text,
+    validate_css_object_position,
+    validate_face_zone,
     validate_name_cn,
     validate_optional_copy_field,
     validate_traits,
@@ -34,6 +37,7 @@ from mindweave.modules.people.domain.tier_transition import (
 )
 
 __all__ = [
+    "CSS_OBJECT_POSITION_PATTERN",
     "FORBIDDEN_UI_DEV_PHRASES",
     "CopyPolicyViolationError",
     "InvalidMoveError",
@@ -56,6 +60,8 @@ __all__ = [
     "find_forbidden_phrase",
     "partition_person_ids",
     "validate_alias_text",
+    "validate_css_object_position",
+    "validate_face_zone",
     "validate_name_cn",
     "validate_optional_copy_field",
     "validate_traits",
