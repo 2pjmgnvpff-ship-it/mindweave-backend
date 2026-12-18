@@ -383,6 +383,7 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             "S1: Date Wheel sheet MUST open with 确认落墨"
         )
         mark("s1_07_lunar_wheel_open", hold: 0.9)
+        XCTAssertEqual(app.keyboards.count, 0, "Opening Date Wheel sheet MUST NOT auto-pop software keyboard")
         if targetFutureMonth != tomorrowMonth {
             XCTAssertTrue(
                 tapButton(containing: targetFutureMonthLabel, timeout: 8, settle: 0.45),
@@ -394,6 +395,10 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             "S1: Must select dynamic future day \(targetFutureDayLabel)"
         )
         XCTAssertTrue(tapButton(containing: "确认落墨", timeout: 10, settle: 1.2), "S1: Confirm dynamic future date wheel")
+        XCTAssertFalse(
+            firstButton(containing: "确认落墨", timeout: 2.5).exists,
+            "S1: Date Wheel sheet MUST dismiss after 确认落墨"
+        )
         mark("s1_08_lunar_wheel_confirmed", hold: 0.9)
 
         func findCupidChatInput(timeout: TimeInterval = 10) -> XCUIElement {

@@ -4786,9 +4786,19 @@ function focusFirstElementInModal(modalEl) {
   if (!modalEl) return;
   const active = document.activeElement;
   if (active && active !== document.body && modalEl.contains(active)) return;
-  const preferred = modalEl.querySelector('[autofocus], input:not([disabled]):not([type="hidden"]), textarea:not([disabled])');
-  const focusables = getFocusableElements(modalEl);
-  const target = (preferred && focusables.includes(preferred)) ? preferred : (focusables[0] || modalEl);
+  const isCoarsePointer = Boolean(
+    typeof window !== 'undefined'
+    && window.matchMedia
+    && window.matchMedia('(pointer: coarse)').matches,
+  );
+  let target = modalEl;
+  if (!isNativeIos() && !isCoarsePointer) {
+    const explicitAutofocus = modalEl.querySelector('[autofocus]');
+    const focusables = getFocusableElements(modalEl);
+    if (explicitAutofocus && focusables.includes(explicitAutofocus)) {
+      target = explicitAutofocus;
+    }
+  }
   if (target === modalEl && !modalEl.hasAttribute('tabindex')) {
     modalEl.setAttribute('tabindex', '-1');
   }
@@ -8429,7 +8439,9 @@ function openSpotlight() {
   overlay.classList.add('is-open');
   renderSpotlight();
   syncModalAriaState();
-  setTimeout(() => document.getElementById('spotInput')?.focus(), 40);
+  if (!isNativeIos()) {
+    setTimeout(() => document.getElementById('spotInput')?.focus(), 40);
+  }
 }
 function closeSpotlight({ suppressReturnFocus = false } = {}) {
   const overlay = document.getElementById('spotlightOverlay');
@@ -9508,7 +9520,7 @@ function wireEvents() {
       const inp = document.getElementById('stepUpOtpInput');
       if (inp && state.stepUpState?.devOtpCode) {
         inp.value = state.stepUpState.devOtpCode;
-        inp.focus();
+        document.getElementById('btnStepUpConfirm')?.focus({ preventScroll: true });
       }
     });
   }

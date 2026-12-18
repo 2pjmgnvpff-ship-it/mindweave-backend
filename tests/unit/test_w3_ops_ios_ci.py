@@ -488,3 +488,36 @@ def test_xcuitest_labels_cross_checked_against_live_webapp_sources() -> None:
         assert label in webapp_combined, (
             f"Live webapp (index.html / app.mjs) missing XCUITest label {label!r}!"
         )
+    assert "Opening Date Wheel sheet MUST NOT auto-pop software keyboard" in xcui_src
+    assert "S1: Date Wheel sheet MUST dismiss after 确认落墨" in xcui_src
+
+
+def test_modal_focus_trap_never_auto_focuses_generic_inputs_on_ios() -> None:
+    """Prevent iOS WKWebView soft keyboard from auto-popping and obscuring modal sheets."""
+    app_mjs = _read(WEBAPP_SRC_DIR / "scripts" / "app.mjs")
+
+    focus_match = re.search(
+        r"function focusFirstElementInModal\([^)]*\)\s*\{(?P<body>.*?)\n\}",
+        app_mjs,
+        re.DOTALL,
+    )
+    assert focus_match is not None, "focusFirstElementInModal() not found in app.mjs"
+    focus_body = focus_match.group("body")
+    assert "input:not([disabled])" not in focus_body, (
+        "focusFirstElementInModal() MUST NOT auto-focus generic <input> elements (pops iOS keyboard)"
+    )
+    assert "textarea:not([disabled])" not in focus_body, (
+        "focusFirstElementInModal() MUST NOT auto-focus generic <textarea> elements (pops iOS keyboard)"
+    )
+    assert "tabindex" in focus_body
+
+    dev_fill_match = re.search(
+        r"getElementById\(['\"]btnStepUpDevFill['\"]\)(?P<body>.{0,500})",
+        app_mjs,
+        re.DOTALL,
+    )
+    assert dev_fill_match is not None, "btnStepUpDevFill handler not found in app.mjs"
+    dev_fill_body = dev_fill_match.group("body")
+    assert "inp.focus(" not in dev_fill_body, (
+        "btnStepUpDevFill MUST NOT call inp.focus() (pops iOS keyboard over '验证并导出')"
+    )

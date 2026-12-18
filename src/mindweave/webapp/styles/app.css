@@ -7027,5 +7027,9 @@ svg.rings-svg .rings-node text {
 .spotlight-backdrop {
   will-change: opacity;
 }
+[role="dialog"]:focus:not(:focus-visible) {
+  outline: none;
+}
+
 
 
