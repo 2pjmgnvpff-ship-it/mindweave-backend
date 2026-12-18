@@ -29,6 +29,12 @@ from mindweave.modules.capture.application.service import (
     CapturePipelineService,
     decode_optional_base64,
 )
+from mindweave.modules.memory.api.media_http import (
+    MULTIPART_FORM_OVERHEAD_BYTES,
+    check_content_length_bounded,
+    read_request_body_bounded,
+    read_upload_bounded,
+)
 from mindweave.shared.enums import CaptureSource, RouteMode
 from mindweave.shared.scopes import UserScope
 
@@ -100,12 +106,19 @@ async def _parse_capture_ingest_request(
     scope: UserScope,
     idem_key: str | None,
     sync_query: bool | None,
+    max_audio_bytes: int,
+    max_image_bytes: int,
     default_voice_endpoint: bool = False,
 ) -> CaptureIngestCommand:
     content_type = request.headers.get("content-type", "").lower()
     if content_type.startswith("multipart/form-data") or content_type.startswith(
         "application/x-www-form-urlencoded"
     ):
+        check_content_length_bounded(
+            request,
+            max_bytes=max_audio_bytes + max_image_bytes + MULTIPART_FORM_OVERHEAD_BYTES,
+            label="Capture multipart payload",
+        )
         form = await request.form()
         _reject_null_bytes_in_form(form)
         audio_bytes: bytes | None = None
@@ -114,7 +127,11 @@ async def _parse_capture_ingest_request(
         for audio_field in ("audio", "voice", "file"):
             up = form.get(audio_field)
             if isinstance(up, UploadFile):
-                data = await up.read()
+                data = await read_upload_bounded(
+                    up,
+                    max_bytes=max_audio_bytes,
+                    label="Uploaded audio file",
+                )
                 if data:
                     audio_bytes = data
                     break
@@ -122,7 +139,11 @@ async def _parse_capture_ingest_request(
         for image_field in ("image", "screenshot", "photo"):
             up_img = form.get(image_field)
             if isinstance(up_img, UploadFile):
-                data_img = await up_img.read()
+                data_img = await read_upload_bounded(
+                    up_img,
+                    max_bytes=max_image_bytes,
+                    label="Uploaded image file",
+                )
                 if data_img:
                     image_bytes = data_img
                     break
@@ -174,7 +195,13 @@ async def _parse_capture_ingest_request(
             route_path=request.url.path,
         )
 
-    raw_body = await request.body()
+    max_media = max(max_audio_bytes, max_image_bytes)
+    max_json_bytes = ((max_media + 2) // 3) * 4 + MULTIPART_FORM_OVERHEAD_BYTES
+    raw_body = await read_request_body_bounded(
+        request,
+        max_bytes=max_json_bytes,
+        label="Capture JSON payload",
+    )
     if not raw_body or not raw_body.strip():
         raise ValidationFailedError("Request body must not be empty")
     try:
@@ -182,8 +209,16 @@ async def _parse_capture_ingest_request(
     except ValidationError as exc:
         raise ValidationFailedError("Invalid capture JSON payload") from exc
 
-    audio_b = decode_optional_base64(dto.audio_base64, field_name="audioBase64")
-    image_b = decode_optional_base64(dto.image_base64, field_name="imageBase64")
+    audio_b = decode_optional_base64(
+        dto.audio_base64,
+        field_name="audioBase64",
+        max_decoded_bytes=max_audio_bytes,
+    )
+    image_b = decode_optional_base64(
+        dto.image_base64,
+        field_name="imageBase64",
+        max_decoded_bytes=max_image_bytes,
+    )
 
     source = dto.source
     if audio_b is not None and dto.source is CaptureSource.TEXT and not dto.text:
@@ -236,6 +271,8 @@ async def create_capture(
         scope=scope,
         idem_key=idem_key,
         sync_query=sync,
+        max_audio_bytes=container.settings.max_audio_bytes,
+        max_image_bytes=container.settings.max_image_bytes,
         default_voice_endpoint=False,
     )
     svc = CapturePipelineService(container)
@@ -261,6 +298,8 @@ async def ingest_voice(
         scope=scope,
         idem_key=idem_key,
         sync_query=True,
+        max_audio_bytes=container.settings.max_audio_bytes,
+        max_image_bytes=container.settings.max_image_bytes,
         default_voice_endpoint=True,
     )
     svc = CapturePipelineService(container)

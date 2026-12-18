@@ -2,12 +2,13 @@ import Combine
 import Foundation
 import LocalAuthentication
 import SwiftUI
+import UIKit
 
 /// Strictly `Sendable` result crossing from `LocalAuthentication` back to `@MainActor`.
 enum BiometricEvalResult: Sendable {
     case authenticated
     case cancelled
-    case unavailable(String)
+    case passcodeUnavailable(String)
     case failed(String)
 }
 
@@ -21,30 +22,60 @@ struct BiometricCapabilities: Sendable {
     let graceSeconds: Int    // 0 | 60 | 300
 }
 
+/// Non-isolated owner of `NotificationCenter` observer tokens so `deinit` cleanly unregisters
+/// observers without violating Swift 6 `@MainActor` isolation or `OSAllocatedUnfairLock` `Sendable` bounds.
+private final class NotificationObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func append(_ token: NSObjectProtocol) {
+        lock.lock()
+        tokens.append(token)
+        lock.unlock()
+    }
+
+    deinit {
+        lock.lock()
+        let copy = tokens
+        tokens.removeAll()
+        lock.unlock()
+        for token in copy {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 /// Swift 6 strict-concurrency-safe, iOS 16+ compatible Face ID / Touch ID / Passcode App Lock
-/// & App-Switcher Porcelain Privacy Veil manager (User Locked C2).
+/// & App-Switcher Porcelain Privacy Veil manager (`MW-044`).
 ///
 /// Design invariants:
 /// - Uses `ObservableObject` + `@Published` (NEVER iOS 17-only `@Observable` since deployment target is 16.0).
 /// - Fresh `LAContext()` is instantiated ONLY inside `nonisolated static func evaluatePolicyAsync`
 ///   so non-`Sendable` `LAContext` never crosses actor boundaries.
-/// - Anti-loop `scenePhase` FSM: `.inactive` toggles ONLY `isPrivacyShieldVisible` (blocking App
-///   Switcher screenshots) without mutating `isLocked`; `.background` records `backgroundUptime`
-///   and locks when returning after `graceSeconds` (`0`, `60`, or `300`).
+/// - Instant 0ms veil on `willResignActiveNotification` / `.inactive` prevents App Switcher leakage.
+/// - Strict background lock enforcement: transient modal grace NEVER bypasses `.background` shielding
+///   or re-locking when returning from background after `graceSeconds` expires.
+/// - Zero permanent lockout: if device passcode/biometry is disabled while App Lock is enabled
+///   (`.passcodeNotSet` / `.biometryNotAvailable`), gracefully offers MindWeave session re-auth
+///   fallback & auto-disable with a clear notice instead of bricking the app.
 @MainActor
 final class BiometricLockManager: ObservableObject {
     static let storageKey = "app.mindweave.biometricLockEnabled"
     static let graceStorageKey = "app.mindweave.biometricLockGraceSeconds"
     private static let allowedGraceValues: Set<Int> = [0, 60, 300]
+    private static let maxTransientInactiveSuppression: TimeInterval = 2.5
 
     @Published private(set) var isEnabled: Bool
     @Published private(set) var isLocked: Bool
     @Published private(set) var isPrivacyShieldVisible: Bool = false
     @Published private(set) var isAuthenticating: Bool = false
+    @Published private(set) var isPasscodeUnavailable: Bool = false
     @Published private(set) var graceSeconds: Int
     @Published private(set) var lastErrorMessage: String?
+    @Published private(set) var fallbackNoticeMessage: String?
 
     private let userDefaults: UserDefaults
+    private let observerBag = NotificationObserverBag()
     private var userCancelledCurrentSession: Bool = false
     private var backgroundUptime: TimeInterval?
     private var suppressInactiveUntilUptime: TimeInterval = 0
@@ -57,10 +88,16 @@ final class BiometricLockManager: ObservableObject {
     /// Callback consulted before locking so an active voice recording is never interrupted.
     var isVoiceRecordingActive: (() -> Bool)?
 
-    /// Suppresses spurious App-Switcher / Face ID re-locks while presenting native iOS modals
-    /// (Photo Picker, Quick Look, Share Sheet, or in-app Safari sheet).
-    func suppressNextInactiveLock(forSeconds duration: TimeInterval = 4.0) {
-        let target = ProcessInfo.processInfo.systemUptime + max(0.5, duration)
+    /// Callback invoked when App Lock gracefully disables due to removed device passcode so
+    /// `WebContainerView` can trigger MindWeave session re-auth / display a clear notice (`MW-044`).
+    var onPasscodeDisabledFallback: (@MainActor (String) -> Void)?
+
+    /// Briefly suppresses ONLY transient foreground `.inactive` flickering while presenting
+    /// an out-of-process system modal (e.g. `PHPicker` or permission prompt).
+    /// NEVER bypasses `.background` shielding or background grace re-locking (`MW-044`).
+    func suppressNextInactiveLock(forSeconds duration: TimeInterval = 2.0) {
+        let clamped = max(0.3, min(duration, Self.maxTransientInactiveSuppression))
+        let target = ProcessInfo.processInfo.systemUptime + clamped
         if target > suppressInactiveUntilUptime {
             suppressInactiveUntilUptime = target
         }
@@ -74,13 +111,76 @@ final class BiometricLockManager: ObservableObject {
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
         let savedEnabled = userDefaults.bool(forKey: Self.storageKey)
-        let rawGrace = (userDefaults.object(forKey: Self.graceStorageKey) as? Int) ?? 60
+        let rawGrace = (userDefaults.object(forKey: Self.graceStorageKey) as? Int) ?? 0
         self.isEnabled = savedEnabled
         self.isLocked = savedEnabled
-        self.graceSeconds = Self.allowedGraceValues.contains(rawGrace) ? rawGrace : 60
+        self.graceSeconds = Self.allowedGraceValues.contains(rawGrace) ? rawGrace : 0
         let initial = Self.queryBiometryInfo()
         self.cachedBiometryKind = initial.kind
         self.cachedBiometryLabelCn = initial.label
+        if savedEnabled && !initial.available {
+            self.isPasscodeUnavailable = true
+            self.lastErrorMessage = "设备未开启系统密码或生物识别，可前往系统设置开启，或重新验证心络账号并关闭应用锁"
+        }
+        installLifecycleObservers()
+    }
+
+    private func installLifecycleObservers() {
+        let resignToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleWillResignActive()
+            }
+        }
+        observerBag.append(resignToken)
+
+        let bgToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleDidEnterBackground()
+            }
+        }
+        observerBag.append(bgToken)
+    }
+
+    private func setPrivacyShieldInstant(_ visible: Bool) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            isPrivacyShieldVisible = visible
+        }
+    }
+
+    private func handleWillResignActive() {
+        guard isEnabled else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        if !isAuthenticating && nowUptime > suppressInactiveUntilUptime {
+            // Synchronous 0ms veil insertion BEFORE iOS captures the App Switcher snapshot (`MW-044`).
+            setPrivacyShieldInstant(true)
+        }
+    }
+
+    private func handleDidEnterBackground() {
+        guard isEnabled else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        // Entering background ALWAYS cancels any transient modal grace window (`MW-044` anti-bypass!).
+        suppressInactiveUntilUptime = 0
+        lastAuthTask?.cancel()
+        isAuthenticating = false
+        userCancelledCurrentSession = false
+        if backgroundUptime == nil {
+            backgroundUptime = nowUptime
+        }
+        setPrivacyShieldInstant(true)
+        if graceSeconds == 0 && !(isVoiceRecordingActive?() ?? false) {
+            isLocked = true
+        }
     }
 
     private static func queryBiometryInfo() -> (available: Bool, kind: String, label: String) {
@@ -102,6 +202,11 @@ final class BiometricLockManager: ObservableObject {
         let info = Self.queryBiometryInfo()
         cachedBiometryKind = info.kind
         cachedBiometryLabelCn = info.label
+        if isEnabled && !info.available {
+            isPasscodeUnavailable = true
+        } else if info.available {
+            isPasscodeUnavailable = false
+        }
         return BiometricCapabilities(
             available: info.available,
             enabled: isEnabled,
@@ -121,24 +226,30 @@ final class BiometricLockManager: ObservableObject {
         return clamped
     }
 
-    /// Observe SwiftUI `@Environment(\.scenePhase)` here — immune to Face ID `.inactive` loops.
+    /// Observe SwiftUI `@Environment(\.scenePhase)` here — immune to Face ID `.inactive` loops
+    /// and hardened against modal-grace background bypass (`MW-044`).
     func handleScenePhaseChange(_ phase: ScenePhase) {
         guard isEnabled else {
             isPrivacyShieldVisible = false
             isLocked = false
+            isPasscodeUnavailable = false
             backgroundUptime = nil
+            suppressInactiveUntilUptime = 0
             return
         }
 
         let nowUptime = ProcessInfo.processInfo.systemUptime
         switch phase {
         case .background:
-            // Always cover content in App Switcher snapshots, even if a modal grace timer was set.
+            // Entering background ALWAYS revokes any transient modal suppression and covers content immediately.
+            suppressInactiveUntilUptime = 0
             lastAuthTask?.cancel()
             isAuthenticating = false
             userCancelledCurrentSession = false
-            backgroundUptime = nowUptime
-            isPrivacyShieldVisible = true
+            if backgroundUptime == nil {
+                backgroundUptime = nowUptime
+            }
+            setPrivacyShieldInstant(true)
             if graceSeconds == 0
                 && !(isVoiceRecordingActive?() ?? false) {
                 isLocked = true
@@ -146,13 +257,21 @@ final class BiometricLockManager: ObservableObject {
         case .inactive:
             // Cover App Switcher snapshot immediately WITHOUT mutating `isLocked` (prevents Face ID loop!).
             if !isAuthenticating && nowUptime > suppressInactiveUntilUptime {
-                isPrivacyShieldVisible = true
+                setPrivacyShieldInstant(true)
             }
         case .active:
             isPrivacyShieldVisible = false
+            // Refresh device passcode availability on return from iOS Settings.
+            let info = Self.queryBiometryInfo()
+            cachedBiometryKind = info.kind
+            cachedBiometryLabelCn = info.label
+            isPasscodeUnavailable = !info.available
+
             if let bgTime = backgroundUptime {
                 let elapsed = nowUptime - bgTime
                 backgroundUptime = nil
+                // Returning from background ALWAYS enforces grace window — modalGrace NEVER bypasses lock!
+                suppressInactiveUntilUptime = 0
                 if elapsed >= Double(graceSeconds)
                     && !(isVoiceRecordingActive?() ?? false) {
                     isLocked = true
@@ -162,7 +281,7 @@ final class BiometricLockManager: ObservableObject {
                 triggerUnlock(userInitiated: false)
             }
         @unknown default:
-            isPrivacyShieldVisible = true
+            setPrivacyShieldInstant(true)
         }
     }
 
@@ -182,13 +301,20 @@ final class BiometricLockManager: ObservableObject {
             switch result {
             case .authenticated:
                 NativeHaptics.shared.trigger("memorySeal")
+                self.isPasscodeUnavailable = false
                 self.lastErrorMessage = nil
+                self.fallbackNoticeMessage = nil
                 self.userCancelledCurrentSession = false
                 self.isLocked = false
             case .cancelled:
                 self.userCancelledCurrentSession = true
                 self.lastErrorMessage = nil
-            case .unavailable(let msg), .failed(let msg):
+            case .passcodeUnavailable(let msg):
+                NativeHaptics.shared.trigger("warning")
+                self.isPasscodeUnavailable = true
+                self.userCancelledCurrentSession = true
+                self.lastErrorMessage = msg
+            case .failed(let msg):
                 NativeHaptics.shared.trigger("warning")
                 self.userCancelledCurrentSession = true
                 self.lastErrorMessage = msg
@@ -196,7 +322,40 @@ final class BiometricLockManager: ObservableObject {
         }
     }
 
+    /// Graceful lockout recovery when device passcode/biometry was disabled in iOS Settings (`MW-044`):
+    /// disables App Lock, lifts the curtain, and signals JS to re-verify via MindWeave session with clear notice.
+    func recoverFromUnavailablePasscode() {
+        let info = Self.queryBiometryInfo()
+        guard !info.available else {
+            // User re-enabled passcode in iOS Settings — proceed directly with normal owner verification!
+            isPasscodeUnavailable = false
+            triggerUnlock(userInitiated: true)
+            return
+        }
+        let notice = "检测到系统已关闭设备密码，已自动关闭应用锁，请重新验证心络账号以继续使用。"
+        isEnabled = false
+        userDefaults.set(false, forKey: Self.storageKey)
+        isLocked = false
+        isPrivacyShieldVisible = false
+        isPasscodeUnavailable = false
+        isAuthenticating = false
+        userCancelledCurrentSession = false
+        backgroundUptime = nil
+        suppressInactiveUntilUptime = 0
+        lastErrorMessage = nil
+        fallbackNoticeMessage = notice
+        NativeHaptics.shared.trigger("gentleWarn")
+        onPasscodeDisabledFallback?(notice)
+    }
+
+    /// Opens iOS Settings so the user can re-enable a device passcode or Face ID / Touch ID.
+    func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+
     /// Settings JS toggle (`mwBiometrics`): verifies owner identity BEFORE enabling or disabling lock.
+    /// If disabling while device passcode was turned off, degrades gracefully instead of bricking the toggle.
     func setLockEnabled(_ enable: Bool) async -> (ok: Bool, enabled: Bool, error: String?) {
         if enable == isEnabled {
             return (true, isEnabled, nil)
@@ -209,6 +368,7 @@ final class BiometricLockManager: ObservableObject {
         case .authenticated:
             isEnabled = enable
             userDefaults.set(enable, forKey: Self.storageKey)
+            isPasscodeUnavailable = false
             if !enable {
                 isLocked = false
                 isPrivacyShieldVisible = false
@@ -218,7 +378,19 @@ final class BiometricLockManager: ObservableObject {
             return (true, isEnabled, nil)
         case .cancelled:
             return (false, isEnabled, "已取消验证")
-        case .unavailable(let msg), .failed(let msg):
+        case .passcodeUnavailable(let msg):
+            if !enable {
+                // Never trap the user with an un-toggleable lock after they removed device passcode!
+                isEnabled = false
+                userDefaults.set(false, forKey: Self.storageKey)
+                isLocked = false
+                isPrivacyShieldVisible = false
+                isPasscodeUnavailable = false
+                backgroundUptime = nil
+                return (true, false, nil)
+            }
+            return (false, isEnabled, msg)
+        case .failed(let msg):
             return (false, isEnabled, msg)
         }
     }
@@ -229,7 +401,15 @@ final class BiometricLockManager: ObservableObject {
         context.localizedCancelTitle = "稍后再看"
         var canErr: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &canErr) else {
-            return .unavailable("请先在系统设置中开启面容 ID 或设备密码")
+            if let laErr = canErr as? LAError {
+                switch laErr.code {
+                case .passcodeNotSet, .biometryNotAvailable, .biometryNotEnrolled:
+                    return .passcodeUnavailable("检测到设备未开启密码或面容 ID，可前往系统设置开启，或使用心络账号重新验证以解除锁屏")
+                default:
+                    break
+                }
+            }
+            return .passcodeUnavailable("当前设备未开启系统密码或面容 ID，可前往系统设置开启，或使用心络账号重新验证以解除锁屏")
         }
         do {
             let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
@@ -238,8 +418,10 @@ final class BiometricLockManager: ObservableObject {
             switch error.code {
             case .userCancel, .systemCancel, .appCancel:
                 return .cancelled
-            case .passcodeNotSet, .biometryNotEnrolled, .biometryNotAvailable:
-                return .unavailable("请先在系统设置中开启面容 ID 或设备密码")
+            case .passcodeNotSet, .biometryNotAvailable:
+                return .passcodeUnavailable("检测到设备未开启密码或面容 ID，可前往系统设置开启，或使用心络账号重新验证以解除锁屏")
+            case .biometryNotEnrolled:
+                return .passcodeUnavailable("设备尚未录入生物识别且无法验证密码，请前往系统设置开启或重新验证心络账号")
             default:
                 return .failed("暂时无法验证身份，请轻点重试")
             }

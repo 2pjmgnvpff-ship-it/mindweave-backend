@@ -44,10 +44,11 @@
   --card-ink-muted: rgba(250, 246, 240, 0.74);
   --bezel-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.30) 0%, rgba(255, 255, 255, 0.08) 55%, rgba(255, 255, 255, 0.22) 100%);
   --bezel-border: color-mix(in srgb, var(--real-light, #F0E6D8) 46%, rgba(255, 255, 255, 0.32));
+  --focus-ring: #D4A359;
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
-/* Silver Arrow (`银箭 · 记恨与边界`) & Photo-less Crystal (`水晶箭 · 记繁琐`): Architectural Porcelain Glass */
+/* Silver Arrow (`银箭 · 记恨与边界`) & Photo-less Crystal/Gold (`水晶箭 / 无图金箭`): Architectural Porcelain Glass (Daylight) */
 html[data-tier="silver"],
 html[data-has-photo="false"] {
   --lg-surface: rgba(255, 255, 255, 0.76);
@@ -55,16 +56,20 @@ html[data-has-photo="false"] {
   --lg-lens-bg: rgba(255, 255, 255, 0.96);
   --lg-lens-shadow: inset 0 1px 0 #FFFFFF, 0 3px 10px rgba(20, 32, 46, 0.10), 0 0 0 0.5px rgba(20, 32, 46, 0.08);
   --lg-ink: #1A242F;
-  --lg-ink-muted: rgba(26, 36, 47, 0.62);
+  --lg-ink-muted: rgba(26, 36, 47, 0.66);
   --lg-border: rgba(24, 36, 50, 0.14);
   --lg-shadow:
     inset 0 1px 0 #FFFFFF,
     0 0 0 0.75px rgba(24, 36, 50, 0.10),
     0 12px 30px rgba(20, 32, 46, 0.10);
   --card-ink: #1A242F;
-  --card-ink-muted: rgba(26, 36, 47, 0.65);
+  --card-ink-muted: rgba(26, 36, 47, 0.68);
   --bezel-bg: rgba(255, 255, 255, 0.74);
   --bezel-border: rgba(24, 36, 50, 0.13);
+  --focus-ring: #2E5B88;
+}
+html[data-tier="gold"][data-has-photo="false"]:not([data-lighting="evening"]) {
+  --focus-ring: #9A6728;
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -317,28 +322,43 @@ html.mw-booting .tri-dock-wrap {
   background: #141618;
   transition: background 500ms ease;
 }
+/* Daylight No-Photo Gold: warm morning ivory-gold porcelain */
 html[data-has-photo="false"] .photo-backdrop {
   background:
     radial-gradient(circle at 20% 14%, rgba(236, 198, 148, 0.34) 0%, transparent 50%),
     radial-gradient(circle at 82% 24%, rgba(218, 174, 134, 0.22) 0%, transparent 46%),
-    linear-gradient(180deg, #FAF5EE 0%, #F4ECE1 56%, #EDE2D3 100%) !important;
+    linear-gradient(180deg, #FAF5EE 0%, #F4ECE1 56%, #EDE2D3 100%);
 }
-html[data-lighting="evening"][data-has-photo="false"]:not([data-tier="silver"]) .photo-backdrop {
-  background:
-    radial-gradient(circle at 22% 16%, rgba(224, 168, 108, 0.36) 0%, transparent 52%),
-    radial-gradient(circle at 82% 24%, rgba(188, 142, 114, 0.24) 0%, transparent 48%),
-    linear-gradient(180deg, #F1E5D5 0%, #E8D9C5 56%, #DFCCB5 100%) !important;
-}
-html[data-tier="silver"] .photo-backdrop {
-  background:
-    repeating-linear-gradient(90deg, rgba(32, 52, 74, 0.028) 0 1px, transparent 1px 28px),
-    linear-gradient(180deg, #EDF2F7 0%, #E3EBF3 55%, #DCE5EF 100%) !important;
-}
+/* Daylight No-Photo Crystal: cool ice-blue porcelain (never hijacked by Gold!) */
 html[data-tier="crystal"][data-has-photo="false"] .photo-backdrop {
   background:
     radial-gradient(circle at 22% 14%, rgba(168, 206, 232, 0.30) 0%, transparent 48%),
     radial-gradient(circle at 82% 22%, rgba(212, 198, 236, 0.22) 0%, transparent 44%),
-    linear-gradient(180deg, #F3F6FA 0%, #E8EEF5 100%) !important;
+    linear-gradient(180deg, #F3F6FA 0%, #E8EEF5 100%);
+}
+/* Daylight Silver Shield: zero-portrait, zero-glow architectural borosilicate flutes */
+html[data-tier="silver"] .photo-backdrop {
+  background:
+    repeating-linear-gradient(90deg, rgba(32, 52, 74, 0.028) 0 1px, transparent 1px 28px),
+    linear-gradient(180deg, #EDF2F7 0%, #E3EBF3 55%, #DCE5EF 100%);
+}
+/* Evening Mode (`暮色深琉璃`) Backdrops — Cleanly Separated Across All 3 Tiers (MW-063) */
+html[data-lighting="evening"][data-tier="gold"][data-has-photo="false"] .photo-backdrop {
+  background:
+    radial-gradient(circle at 22% 14%, rgba(212, 152, 92, 0.18) 0%, transparent 52%),
+    radial-gradient(circle at 80% 28%, rgba(154, 108, 76, 0.14) 0%, transparent 48%),
+    linear-gradient(180deg, #1B1612 0%, #14100D 56%, #0F0C0A 100%);
+}
+html[data-lighting="evening"][data-tier="crystal"][data-has-photo="false"] .photo-backdrop {
+  background:
+    radial-gradient(circle at 22% 14%, rgba(114, 166, 214, 0.16) 0%, transparent 50%),
+    radial-gradient(circle at 82% 24%, rgba(138, 134, 196, 0.12) 0%, transparent 46%),
+    linear-gradient(180deg, #111722 0%, #0D131D 56%, #090E16 100%);
+}
+html[data-lighting="evening"][data-tier="silver"] .photo-backdrop {
+  background:
+    repeating-linear-gradient(90deg, rgba(196, 216, 236, 0.04) 0 1px, transparent 1px 28px),
+    linear-gradient(180deg, #131A22 0%, #10161E 55%, #0C1118 100%);
 }
 .photo-backdrop-img {
   position: absolute;
@@ -350,33 +370,47 @@ html[data-tier="crystal"][data-has-photo="false"] .photo-backdrop {
   transition: opacity 550ms ease, filter 500ms ease;
   opacity: 1;
 }
+html[data-lighting="evening"][data-has-photo="true"]:not([data-tier="silver"]) .photo-backdrop-img {
+  filter: brightness(0.76) contrast(1.06) saturate(0.92);
+}
 html[data-tier="silver"] .photo-backdrop-img,
 html[data-has-photo="false"] .photo-backdrop-img {
   opacity: 0 !important;
   visibility: hidden !important;
 }
-/* Gentle editorial gradient scrim ONLY at lower reading half & extreme top edge so the portrait stays 100% crisp & unblurred! */
+/* Gentle editorial gradient scrim: crisp portrait window + subtle top/lower legibility (MW-063, MW-064, MW-065) */
 .photo-backdrop-scrim {
   position: absolute;
   inset: 0;
   pointer-events: none;
   background:
     linear-gradient(180deg,
-      rgba(12, 14, 15, 0.24) 0%,
-      rgba(12, 14, 15, 0.02) 18%,
-      rgba(12, 14, 15, 0.00) 34%,
-      rgba(12, 14, 15, 0.26) 54%,
-      rgba(12, 14, 15, 0.44) 100%
+      rgba(10, 12, 16, 0.30) 0%,
+      rgba(10, 12, 16, 0.10) 14%,
+      rgba(10, 12, 16, 0.00) 26%,
+      rgba(10, 12, 16, 0.00) 44%,
+      rgba(10, 12, 16, 0.22) 66%,
+      rgba(10, 12, 16, 0.42) 100%
     );
-  transition: opacity 450ms ease;
+  transition: opacity 450ms ease, background 450ms ease;
 }
-html[data-lighting="evening"] .photo-backdrop-scrim {
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .photo-backdrop-scrim {
   background:
     linear-gradient(180deg,
-      rgba(10, 11, 14, 0.36) 0%,
-      rgba(10, 11, 14, 0.14) 26%,
-      rgba(10, 11, 14, 0.42) 56%,
-      rgba(10, 11, 14, 0.64) 100%
+      rgba(255, 252, 248, 0.22) 0%,
+      rgba(255, 252, 248, 0.04) 16%,
+      rgba(255, 252, 248, 0.00) 34%,
+      rgba(250, 246, 240, 0.12) 68%,
+      rgba(246, 241, 234, 0.32) 100%
+    );
+}
+html[data-lighting="evening"][data-has-photo="true"]:not([data-tier="silver"]) .photo-backdrop-scrim {
+  background:
+    linear-gradient(180deg,
+      rgba(8, 9, 14, 0.56) 0%,
+      rgba(8, 9, 14, 0.28) 24%,
+      rgba(8, 9, 14, 0.46) 54%,
+      rgba(6, 7, 12, 0.78) 100%
     );
 }
 html[data-tier="silver"] .photo-backdrop-scrim,
@@ -384,28 +418,66 @@ html[data-has-photo="false"] .photo-backdrop-scrim {
   opacity: 0;
 }
 
-/* iOS 26 Progressive Edge Blur Curtains */
+/* iOS 26 Progressive Edge Blur + Tinted Scroll Clearance Curtains (MW-069) */
 .edge-blur-top {
   position: fixed;
   top: 0; left: 0; right: 0;
-  height: 108px;
+  height: calc(max(12px, env(safe-area-inset-top, 12px)) + 66px);
   z-index: 22;
   pointer-events: none;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  mask-image: linear-gradient(to bottom, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0.35) 54%, transparent 100%);
-  -webkit-mask-image: linear-gradient(to bottom, rgba(0,0,0,0.88) 0%, rgba(0,0,0,0.35) 54%, transparent 100%);
+  background: linear-gradient(to bottom, rgba(12, 14, 18, 0.74) 0%, rgba(12, 14, 18, 0.38) 58%, transparent 100%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  mask-image: linear-gradient(to bottom, rgba(0,0,0,0.96) 0%, rgba(0,0,0,0.52) 60%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0,0,0,0.96) 0%, rgba(0,0,0,0.52) 60%, transparent 100%);
+}
+html.is-native-ios .edge-blur-top {
+  height: calc(max(58px, env(safe-area-inset-top, 58px)) + 52px);
+}
+html.v15-iphone-sim .edge-blur-top {
+  height: 112px;
 }
 .edge-blur-bottom {
   position: fixed;
   bottom: 0; left: 0; right: 0;
-  height: 106px;
+  height: calc(114px + env(safe-area-inset-bottom, 0px));
   z-index: 22;
   pointer-events: none;
+  background: linear-gradient(to top, rgba(10, 12, 16, 0.80) 0%, rgba(10, 12, 16, 0.40) 56%, transparent 100%);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  mask-image: linear-gradient(to top, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.4) 55%, transparent 100%);
-  -webkit-mask-image: linear-gradient(to top, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.4) 55%, transparent 100%);
+  mask-image: linear-gradient(to top, rgba(0,0,0,0.96) 0%, rgba(0,0,0,0.52) 58%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to top, rgba(0,0,0,0.96) 0%, rgba(0,0,0,0.52) 58%, transparent 100%);
+}
+html[data-has-photo="false"]:not([data-lighting="evening"]) .edge-blur-top {
+  background: linear-gradient(to bottom, rgba(248, 241, 231, 0.96) 0%, rgba(248, 241, 231, 0.68) 62%, transparent 100%);
+}
+html[data-has-photo="false"]:not([data-lighting="evening"]) .edge-blur-bottom {
+  background: linear-gradient(to top, rgba(240, 230, 217, 0.96) 0%, rgba(240, 230, 217, 0.64) 58%, transparent 100%);
+}
+html[data-tier="crystal"][data-has-photo="false"]:not([data-lighting="evening"]) .edge-blur-top {
+  background: linear-gradient(to bottom, rgba(242, 246, 251, 0.96) 0%, rgba(242, 246, 251, 0.68) 62%, transparent 100%);
+}
+html[data-tier="crystal"][data-has-photo="false"]:not([data-lighting="evening"]) .edge-blur-bottom {
+  background: linear-gradient(to top, rgba(233, 239, 246, 0.96) 0%, rgba(233, 239, 246, 0.64) 58%, transparent 100%);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .edge-blur-top {
+  background: linear-gradient(to bottom, rgba(236, 242, 247, 0.96) 0%, rgba(236, 242, 247, 0.70) 62%, transparent 100%);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .edge-blur-bottom {
+  background: linear-gradient(to top, rgba(224, 233, 242, 0.96) 0%, rgba(224, 233, 242, 0.66) 58%, transparent 100%);
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .edge-blur-top {
+  background: linear-gradient(to bottom, rgba(250, 246, 240, 0.86) 0%, rgba(250, 246, 240, 0.44) 58%, transparent 100%);
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .edge-blur-bottom {
+  background: linear-gradient(to top, rgba(248, 243, 236, 0.88) 0%, rgba(248, 243, 236, 0.46) 56%, transparent 100%);
+}
+html[data-lighting="evening"] .edge-blur-top {
+  background: linear-gradient(to bottom, rgba(10, 12, 17, 0.92) 0%, rgba(10, 12, 17, 0.56) 60%, transparent 100%);
+}
+html[data-lighting="evening"] .edge-blur-bottom {
+  background: linear-gradient(to top, rgba(10, 12, 17, 0.94) 0%, rgba(10, 12, 17, 0.58) 58%, transparent 100%);
 }
 
 /* ============================================================================
@@ -563,15 +635,17 @@ html.v15-iphone-sim .desktop-only { display: none !important; }
   position: relative;
   z-index: 5;
   width: 100%;
+  max-width: 100%;
   min-height: 100vh;
-  padding: 0 clamp(16px, 4vw, 48px) calc(132px + env(safe-area-inset-bottom, 0px));
+  overflow-x: hidden;
+  padding: 0 clamp(16px, 4vw, 48px) calc(32px + env(safe-area-inset-bottom, 0px));
 }
 html.v15-iphone-sim .main-scroller {
   height: 852px;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 0 16px 132px;
+  padding: 0 16px 32px;
   scrollbar-width: none;
 }
 html.is-native-ios .main-scroller {
@@ -582,7 +656,7 @@ html.is-native-ios .main-scroller {
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
-  padding: 0 16px calc(136px + env(safe-area-inset-bottom, 0px));
+  padding: 0 16px calc(32px + env(safe-area-inset-bottom, 0px));
   scrollbar-width: none;
 }
 html.v15-iphone-sim .main-scroller::-webkit-scrollbar,
@@ -596,42 +670,49 @@ html.is-native-ios .main-scroller::-webkit-scrollbar { display: none; }
     overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
-    padding: 0 16px calc(136px + env(safe-area-inset-bottom, 0px));
+    padding: 0 16px calc(32px + env(safe-area-inset-bottom, 0px));
     scrollbar-width: none;
   }
   .main-scroller::-webkit-scrollbar { display: none; }
 }
 
 .journal-column {
+  width: 100%;
   max-width: 680px;
+  min-width: 0;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
 }
-/* Desktop editorial balance: shift column gently left when portrait is on the right side! */
+/* Desktop editorial balance: shift column away from face zone (MW-066) */
 @media (min-width: 1080px) {
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]) .journal-column {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="left"]) .journal-column {
     margin: 0 auto 0 clamp(44px, 7vw, 120px);
+    max-width: 610px;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .journal-column {
+    margin: 0 clamp(44px, 7vw, 120px) 0 auto;
     max-width: 610px;
   }
 }
 
-/* Upper Portrait Breathing Window: keeps face clear on photo pages AND prevents any overlap on Silver/Crystal non-photo pages! */
+/* Upper Portrait Breathing Window: viewport-safe & zero WebKit min-height transition collapse (MW-068) */
 .portrait-window {
   height: auto;
-  min-height: 296px;
-  padding-top: 108px;
+  min-height: clamp(196px, 44dvh, 396px);
+  min-width: 0;
+  max-width: 100%;
+  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 56px);
   padding-bottom: 12px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  transition: min-height 320ms var(--ease-spring);
 }
 html[data-tier="silver"] .portrait-window,
 html[data-has-photo="false"] .portrait-window {
   min-height: 0;
-  padding-top: 108px;
+  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 58px);
 }
 @media (min-width: 1080px) {
   html:not(.v15-iphone-sim) .portrait-window {
@@ -646,25 +727,72 @@ html[data-has-photo="false"] .portrait-window {
   }
 }
 
-/* Person Masthead: Name + 人物档案 › (Original V6 Layout!) */
-.person-masthead {
+/* Person Masthead: Name + 人物档案 › + Localized High-Contrast Readability Halo (MW-064, MW-067) */
+.person-masthead,
+.hero-masthead {
+  position: relative;
+  isolation: isolate;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
-.person-name-h1 {
+.person-masthead > *,
+.hero-masthead > * {
+  position: relative;
+  z-index: 1;
+}
+html[data-has-photo="true"]:not([data-tier="silver"]) .person-masthead::before,
+html[data-has-photo="true"]:not([data-tier="silver"]) .hero-masthead::before {
+  content: "";
+  position: absolute;
+  inset: -12px -12px -8px -12px;
+  border-radius: 26px;
+  pointer-events: none;
+  z-index: 0;
+  background: radial-gradient(
+    ellipse 96% 92% at 34% 58%,
+    rgba(8, 10, 14, 0.66) 0%,
+    rgba(8, 10, 14, 0.48) 54%,
+    rgba(8, 10, 14, 0.14) 82%,
+    transparent 100%
+  );
+  filter: blur(8px);
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .person-masthead::before,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .hero-masthead::before {
+  background: radial-gradient(
+    ellipse 96% 92% at 34% 58%,
+    rgba(255, 253, 249, 0.78) 0%,
+    rgba(255, 253, 249, 0.50) 56%,
+    transparent 100%
+  );
+}
+.person-name-h1,
+.hero-name {
   margin: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-family: var(--font-serif);
   font-size: 34px;
   font-weight: 600;
   letter-spacing: 0.04em;
-  line-height: 1.08;
+  line-height: 1.12;
   color: var(--lg-ink);
-  text-shadow: 0 2px 18px rgba(0, 0, 0, 0.34);
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.76),
+    0 2px 14px rgba(0, 0, 0, 0.60),
+    0 4px 26px rgba(0, 0, 0, 0.38);
 }
 html[data-tier="silver"] .person-name-h1,
-html[data-has-photo="false"] .person-name-h1 {
+html[data-has-photo="false"] .person-name-h1,
+html[data-tier="silver"] .hero-name,
+html[data-has-photo="false"] .hero-name {
   text-shadow: none;
 }
 .dossier-entry-btn {
@@ -695,6 +823,8 @@ html[data-has-photo="false"] .person-name-h1 {
   justify-content: space-between;
   gap: 10px;
   margin-top: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 .scale-tabs {
   display: inline-flex;
@@ -706,6 +836,7 @@ html[data-has-photo="false"] .person-name-h1 {
   backdrop-filter: blur(22px) saturate(180%);
   -webkit-backdrop-filter: blur(22px) saturate(180%);
   box-shadow: var(--lg-shadow);
+  flex-shrink: 0;
 }
 .scale-tab {
   height: 30px;
@@ -734,12 +865,16 @@ html[data-has-photo="false"] .person-name-h1 {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
 }
 
 /* Luminous Upcoming Care Ribbon (Original V6 Reminder Strip!) */
 .care-ribbon-btn {
   margin-top: 11px;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   padding: 9px 14px;
   border-radius: 16px;
   display: flex;
@@ -775,8 +910,12 @@ html[data-tier="crystal"] .care-ribbon-dot { background: #6A98BC; box-shadow: no
 /* ============================================================================
    4. TRUE APPLE MUSIC TWISTED-ARTWORK CRYSTAL CARDS (PURE RESTING SLIP LAW!)
    ============================================================================ */
-.feed-viewport {
+.feed-viewport,
+#feedViewport {
   margin-top: 14px;
+  min-width: 0;
+  max-width: 100%;
+  padding-bottom: calc(116px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 13px;
@@ -785,6 +924,8 @@ html[data-tier="crystal"] .care-ribbon-dot { background: #6A98BC; box-shadow: no
 /* Concentric Crystal Bezel Shell */
 .slip-shell {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
   padding: 4px;
   border-radius: 23px;
   background: var(--bezel-bg);
@@ -797,8 +938,9 @@ html[data-tier="crystal"] .care-ribbon-dot { background: #6A98BC; box-shadow: no
 @media (hover: hover) and (pointer: fine) {
   .slip-shell:hover { transform: translateY(-2px); }
 }
-.slip-shell.is-flash {
-  box-shadow: 0 0 0 2px var(--real-warm, #EAC696), 0 18px 44px rgba(0, 0, 0, 0.44);
+.slip-shell.is-flash,
+.slip-shell.is-jump-flash {
+  box-shadow: 0 0 0 2.5px var(--real-warm, #EAC696), 0 18px 44px rgba(0, 0, 0, 0.44);
 }
 @supports (corner-shape: squircle) {
   .slip-shell { border-radius: 26px; corner-shape: squircle; }
@@ -812,6 +954,8 @@ html[data-tier="silver"] .slip-shell {
 
 .slip-inner {
   position: relative;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   border-radius: 19px;
   color: var(--card-ink);
@@ -884,6 +1028,10 @@ html[data-has-photo="false"] .slip-inner {
 .slip-body {
   position: relative;
   z-index: 3;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   padding: 15px 16px 13px;
   display: flex;
   flex-direction: column;
@@ -896,12 +1044,14 @@ html[data-has-photo="false"] .slip-inner {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   font-size: 11.5px;
   color: var(--card-ink-muted);
 }
 .slip-fav-btn {
   width: 24px; height: 24px;
   border-radius: 50%;
+  flex-shrink: 0;
   display: inline-flex; align-items: center; justify-content: center;
   font-size: 13px; opacity: 0.78;
   transition: transform 160ms ease, opacity 160ms ease;
@@ -930,10 +1080,20 @@ html[data-tier="silver"] .slip-fav-btn.is-fav { color: #4A6D8C; }
 @media (hover: hover) and (pointer: fine) {
   .slip-shell:hover .photo-slip-stage img { transform: scale(1.025); }
 }
+/* Strengthened multi-stop bottom scrim protecting multi-line white captions over bright lower-photo zones (MW-065) */
 .photo-slip-scrim {
   position: absolute;
   inset: 0;
-  background: linear-gradient(180deg, rgba(10,12,14,0.14) 0%, transparent 36%, rgba(10,12,14,0.68) 100%);
+  background: linear-gradient(
+    180deg,
+    rgba(10, 12, 16, 0.24) 0%,
+    rgba(10, 12, 16, 0.04) 20%,
+    rgba(10, 12, 16, 0.00) 34%,
+    rgba(10, 12, 16, 0.28) 48%,
+    rgba(10, 12, 16, 0.58) 66%,
+    rgba(10, 12, 16, 0.78) 84%,
+    rgba(8, 10, 14, 0.90) 100%
+  );
   pointer-events: none;
 }
 .photo-pigments {
@@ -956,12 +1116,18 @@ html[data-tier="silver"] .slip-fav-btn.is-fav { color: #4A6D8C; }
   left: 14px; right: 14px; bottom: 12px;
   z-index: 2;
   color: #FAF6F0;
+  min-width: 0;
+  max-width: calc(100% - 28px);
 }
 .photo-slip-caption {
   font-family: var(--font-serif);
   font-size: 14px;
   line-height: 1.5;
-  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.45);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.78),
+    0 2px 12px rgba(0, 0, 0, 0.58);
 }
 .photo-slip-meta {
   display: flex;
@@ -969,7 +1135,7 @@ html[data-tier="silver"] .slip-fav-btn.is-fav { color: #4A6D8C; }
   justify-content: space-between;
   margin-top: 5px;
   font-size: 11px;
-  opacity: 0.82;
+  opacity: 0.86;
 }
 
 /* Card Type B: Voice Capsule with ElevenLabs Waveform + Kokonut Synced Transcript */
@@ -977,6 +1143,10 @@ html[data-tier="silver"] .slip-fav-btn.is-fav { color: #4A6D8C; }
   font-family: var(--font-serif);
   font-size: 14.5px;
   line-height: 1.72;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .voice-seg {
   transition: color 240ms ease, background 240ms ease;
@@ -990,6 +1160,7 @@ html[data-tier="silver"] .slip-fav-btn.is-fav { color: #4A6D8C; }
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
   padding: 8px 11px;
   border-radius: 14px;
   background: rgba(8, 10, 13, 0.28);
@@ -1013,6 +1184,7 @@ html[data-tier="crystal"][data-has-photo="false"] .voice-play-orb {
 }
 .voice-bars {
   flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 3px;
@@ -1033,6 +1205,7 @@ html[data-has-photo="false"] .voice-bars i.is-lit { background: #3E678A; }
   font-family: var(--font-mono);
   font-size: 11px;
   opacity: 0.78;
+  flex-shrink: 0;
 }
 
 /* Card Type C: Decomposed Individual WeChat Micro-Exchange Card */
@@ -1043,18 +1216,27 @@ html[data-has-photo="false"] .voice-bars i.is-lit { background: #3E678A; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  min-width: 0;
 }
 .chat-exchange {
   display: flex;
   flex-direction: column;
   gap: 7px;
+  min-width: 0;
 }
 .chat-msg-row {
   display: flex;
   gap: 7px;
   align-items: baseline;
+  min-width: 0;
   font-size: 13.5px;
   line-height: 1.58;
+}
+.chat-msg-row > span:not(.chat-speaker) {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .chat-speaker {
   font-size: 11px;
@@ -1063,6 +1245,10 @@ html[data-has-photo="false"] .voice-bars i.is-lit { background: #3E678A; }
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.14);
   flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 html[data-has-photo="false"] .chat-speaker { background: rgba(24, 36, 50, 0.08); }
 .chat-msg-row.is-me .chat-speaker {
@@ -1083,6 +1269,10 @@ html[data-has-photo="false"] .chat-speaker { background: rgba(24, 36, 50, 0.08);
   background: rgba(255, 255, 255, 0.12);
   border: 0.75px solid rgba(255, 255, 255, 0.24);
   width: fit-content;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-align: left;
   cursor: pointer;
 }
 
@@ -1091,6 +1281,8 @@ html[data-has-photo="false"] .chat-speaker { background: rgba(24, 36, 50, 0.08);
   position: relative;
   border-radius: 11px;
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
   padding: 12px 13px;
   background: rgba(232, 239, 246, 0.55);
   border: 0.75px solid rgba(30, 48, 68, 0.12);
@@ -1099,6 +1291,8 @@ html[data-has-photo="false"] .chat-speaker { background: rgba(24, 36, 50, 0.08);
   font-size: 13.5px;
   line-height: 1.65;
   color: #1A242F;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   transition: filter 280ms ease;
 }
 .fluted-veil-box.is-veiled .fluted-raw-text {
@@ -1111,6 +1305,7 @@ html[data-has-photo="false"] .chat-speaker { background: rgba(24, 36, 50, 0.08);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 0 14px;
   background:
     repeating-linear-gradient(90deg,
@@ -1132,6 +1327,7 @@ html[data-has-photo="false"] .chat-speaker { background: rgba(24, 36, 50, 0.08);
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 600;
+  flex-shrink: 0;
   background: rgba(255, 255, 255, 0.92);
   color: #1A242F;
   box-shadow: 0 2px 8px rgba(18, 28, 40, 0.12);
@@ -1141,17 +1337,29 @@ html[data-has-photo="false"] .chat-speaker { background: rgba(24, 36, 50, 0.08);
 .question-whisper-btn {
   margin-top: 4px;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   padding: 11px 15px;
   border-radius: 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  text-align: left;
   font-size: 12.5px;
   background: var(--lg-surface);
   color: var(--lg-ink-muted);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   box-shadow: var(--lg-shadow);
+}
+.question-whisper-btn > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.question-whisper-btn > span:last-child {
+  flex-shrink: 0;
 }
 @media (hover: hover) and (pointer: fine) {
   .question-whisper-btn:hover { color: var(--lg-ink); }
@@ -1164,29 +1372,48 @@ html[data-has-photo="false"] .chat-speaker { background: rgba(24, 36, 50, 0.08);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
-.season-tile-shell { grid-column: span 1; cursor: pointer; }
+.season-month-head,
+.season-group-title {
+  grid-column: 1 / -1;
+  font-family: var(--font-serif);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--lg-ink);
+  opacity: 0.88;
+  padding: 6px 4px 2px;
+}
+.season-tile-shell { grid-column: span 1; cursor: pointer; min-width: 0; }
 .season-tile-shell.is-featured { grid-column: span 2; }
 .season-tile {
   min-height: 176px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
 }
 .season-tile-shell.is-featured .season-tile { min-height: 224px; }
 
+.rings-stage {
+  padding-bottom: calc(116px + env(safe-area-inset-bottom, 0px));
+}
 .rings-card-body {
   display: flex;
   flex-direction: column;
   gap: 12px;
   align-items: center;
+  min-width: 0;
 }
 .rings-svg { width: 100%; max-width: 296px; height: auto; overflow: visible; }
 @media (max-width: 768px) {
-  .rings-svg { max-width: 244px; max-height: 244px; }
+  .rings-svg { max-width: 236px; max-height: 236px; }
 }
-html.v15-iphone-sim .rings-svg { max-width: 244px; max-height: 244px; }
-.rings-inspector { width: 100%; display: flex; flex-direction: column; gap: 8px; }
+html.v15-iphone-sim .rings-svg { max-width: 236px; max-height: 236px; }
+.rings-inspector { width: 100%; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.rings-inspector > div:last-child { flex-wrap: wrap; }
 .rings-thumb { width: 100%; height: 118px; border-radius: 13px; object-fit: cover; }
 
 /* ============================================================================
@@ -1198,12 +1425,12 @@ html.v15-iphone-sim .rings-svg { max-width: 244px; max-height: 244px; }
   left: 0;
   right: 0;
   margin-inline: auto;
-  width: min(366px, calc(100% - 26px));
+  width: min(370px, calc(100% - 20px));
   z-index: 48;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   pointer-events: none;
 }
 html.v15-iphone-sim .tri-dock-wrap { bottom: 24px; }
@@ -1215,8 +1442,8 @@ html.v15-iphone-sim .tri-dock-wrap { bottom: 24px; }
 
 /* Left: 52px Voice Hold / Quick-Tap Orb (Locked against iOS long-press callout & selection) */
 .dock-voice-orb {
-  width: 52px;
-  height: 52px;
+  width: 50px;
+  height: 50px;
   border-radius: 50%;
   flex-shrink: 0;
   display: inline-flex;
@@ -1247,11 +1474,11 @@ html.v15-iphone-sim .tri-dock-wrap { bottom: 24px; }
 }
 html[data-tier="silver"] .dock-voice-dot { background: #5B7996; box-shadow: none; }
 
-/* Center: Liquid Glass People Seal Cluster Capsule + ☷ Directory Trigger */
+/* Center: Liquid Glass People Seal Cluster Capsule + ☷ Directory Trigger (MW-070 Zero-Clip) */
 .dock-center-capsule {
   flex: 1;
   height: 52px;
-  padding: 0 7px 0 9px;
+  padding: 0 6px 0 6px;
   border-radius: 999px;
   background: var(--lg-surface-strong);
   backdrop-filter: blur(30px) saturate(195%);
@@ -1260,29 +1487,43 @@ html[data-tier="silver"] .dock-voice-dot { background: #5B7996; box-shadow: none
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
-.dock-seals-cluster {
+.dock-seals-cluster,
+.tri-dock-avatars,
+.dock-seal-strip {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex: 1;
   min-width: 0;
-  overflow: hidden;
+  height: 100%;
+  padding: 4px 5px;
+  overflow-x: auto;
+  overflow-y: visible;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.dock-seals-cluster::-webkit-scrollbar,
+.tri-dock-avatars::-webkit-scrollbar,
+.dock-seal-strip::-webkit-scrollbar {
+  display: none;
 }
 .dock-seal-btn {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   padding: 0;
   flex-shrink: 0;
+  scroll-snap-align: center;
   overflow: hidden;
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   font-family: var(--font-serif);
   background: rgba(255, 255, 255, 0.16);
@@ -1303,16 +1544,16 @@ html[data-tier="silver"] .dock-voice-dot { background: #5B7996; box-shadow: none
 }
 .dock-seal-btn.is-active {
   border-color: var(--real-warm, #F3D2A2);
-  transform: scale(1.10);
-  box-shadow: 0 0 12px color-mix(in srgb, var(--real-warm, #E6BE86) 55%, transparent);
+  transform: scale(1.08);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--real-warm, #E6BE86) 52%, transparent);
 }
 html[data-tier="silver"] .dock-seal-btn.is-active {
   border-color: #3E5D7A;
-  box-shadow: 0 2px 8px rgba(30, 48, 68, 0.24);
+  box-shadow: 0 2px 6px rgba(30, 48, 68, 0.22);
 }
 .dock-dir-btn {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   flex-shrink: 0;
   display: inline-flex;
@@ -1328,10 +1569,10 @@ html[data-tier="silver"] .dock-seal-btn.is-active {
 html[data-tier="silver"] .dock-dir-btn,
 html[data-has-photo="false"] .dock-dir-btn { background: rgba(24, 36, 50, 0.06); }
 
-/* Right: 52px Independent Photo-Reactive Living Cupid Fluid Orb */
+/* Right: 50px Independent Photo-Reactive Living Cupid Fluid Orb */
 .dock-cupid-orb {
-  width: 52px;
-  height: 52px;
+  width: 50px;
+  height: 50px;
   border-radius: 50%;
   padding: 4px;
   overflow: hidden;
@@ -1351,11 +1592,15 @@ html[data-has-photo="false"] .dock-dir-btn { background: rgba(24, 36, 50, 0.06);
     transform: scale(1.08);
     box-shadow: var(--lg-shadow), 0 0 22px color-mix(in srgb, var(--real-warm, #E6BE86) 45%, transparent);
   }
+  html[data-tier="silver"] .dock-cupid-orb:hover {
+    transform: scale(1.06);
+    box-shadow: var(--lg-shadow);
+  }
 }
 .dock-cupid-orb:active { transform: scale(0.92); }
 .dock-cupid-canvas {
-  width: 42px;
-  height: 42px;
+  width: 40px;
+  height: 40px;
   border-radius: 50%;
   display: block;
   pointer-events: none;
@@ -1365,6 +1610,42 @@ html[data-has-photo="false"] .dock-dir-btn { background: rgba(24, 36, 50, 0.06);
   color: #FFFDF8;
   pointer-events: none;
   filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.42));
+}
+/* Compact iPhone SE (<=385px) Tri-Dock: guarantees ALL 5 seals + active ring fit with zero clipping (MW-070) */
+@media (max-width: 385px) {
+  .tri-dock-wrap {
+    width: calc(100% - 16px);
+    gap: 6px;
+  }
+  .dock-voice-orb,
+  .dock-cupid-orb {
+    width: 46px;
+    height: 46px;
+  }
+  .dock-cupid-canvas {
+    width: 38px;
+    height: 38px;
+  }
+  .dock-center-capsule {
+    height: 48px;
+    padding: 0 5px;
+    gap: 3px;
+  }
+  .dock-seals-cluster,
+  .tri-dock-avatars,
+  .dock-seal-strip {
+    gap: 4px;
+    padding: 4px 4px;
+  }
+  .dock-seal-btn {
+    width: 30px;
+    height: 30px;
+    font-size: 12px;
+  }
+  .dock-dir-btn {
+    width: 32px;
+    height: 32px;
+  }
 }
 
 /* ============================================================================
@@ -1518,6 +1799,7 @@ html[data-has-photo="false"] .dock-dir-btn { background: rgba(24, 36, 50, 0.06);
   margin-inline: auto;
   bottom: calc(max(12px, env(safe-area-inset-bottom, 12px)) + 78px);
   width: min(362px, calc(100% - 28px));
+  max-width: calc(100% - 28px);
   padding: 14px 16px;
   border-radius: 22px;
   background: rgba(18, 20, 26, 0.94);
@@ -1527,6 +1809,9 @@ html[data-has-photo="false"] .dock-dir-btn { background: rgba(24, 36, 50, 0.06);
   box-shadow: var(--lg-shadow), 0 24px 60px rgba(0, 0, 0, 0.42);
   z-index: 62;
   display: none;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 html[data-tier="silver"] .dispatch-receipt,
 html[data-has-photo="false"] .dispatch-receipt {
@@ -1541,9 +1826,18 @@ html[data-has-photo="false"] .dispatch-receipt {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   padding: 7px 0;
   border-top: 0.75px solid rgba(255, 255, 255, 0.14);
   font-size: 12.5px;
+}
+.receipt-row > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.receipt-row > button {
+  flex-shrink: 0;
 }
 html[data-has-photo="false"] .receipt-row { border-top-color: rgba(24, 36, 50, 0.10); }
 
@@ -1559,6 +1853,7 @@ html[data-has-photo="false"] .receipt-row { border-top-color: rgba(24, 36, 50, 0
   flex-direction: column;
   background: #0E1014;
   color: #FAF6F0;
+  overflow: hidden;
 }
 .cupid-fullscreen.is-open {
   display: flex;
@@ -1577,6 +1872,7 @@ html[data-has-photo="false"] .cupid-fullscreen {
   justify-content: space-between;
   gap: 8px;
   flex-shrink: 0;
+  min-width: 0;
 }
 html.v15-iphone-sim .cupid-head { padding: 56px 16px 10px; }
 @media (max-width: 768px) {
@@ -1592,12 +1888,14 @@ html.v15-iphone-sim .cupid-head { padding: 56px 16px 10px; }
   background: var(--lg-surface);
   box-shadow: var(--lg-shadow);
   min-width: 0;
+  max-width: 100%;
 }
 .cupid-medallion-cv {
   width: 32px; height: 32px; border-radius: 50%; flex-shrink: 0; display: block;
 }
 .cupid-head-title {
   font-size: 13.5px; font-weight: 600; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; min-width: 0;
 }
 .cupid-head-tier-img { width: 18px; height: 18px; object-fit: contain; flex-shrink: 0; }
 
@@ -1610,6 +1908,7 @@ html.v15-iphone-sim .cupid-head { padding: 56px 16px 10px; }
   color: var(--lg-ink);
   font-size: 12px;
   font-weight: 500;
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1620,6 +1919,7 @@ html.v15-iphone-sim .cupid-head { padding: 56px 16px 10px; }
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 8px 16px 18px;
   width: 100%;
   max-width: 680px;
@@ -1635,6 +1935,8 @@ html.v15-iphone-sim .cupid-head { padding: 56px 16px 10px; }
   background: rgba(255, 255, 255, 0.08);
   border: 0.75px solid rgba(255, 255, 255, 0.16);
   overflow: hidden;
+  min-width: 0;
+  max-width: 100%;
 }
 html[data-tier="silver"] .cupid-trace-pill,
 html[data-has-photo="false"] .cupid-trace-pill {
@@ -1659,15 +1961,76 @@ html[data-has-photo="false"] .cupid-trace-pill {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .cupid-trace-list.is-collapsed { display: none; }
 
-.cupid-msg {
+/* Cupid Chat Bubbles: Bulletproof URL Wrapping + Newline/Markdown Support (MW-058, MW-067) */
+.cupid-msg,
+.cupid-msg-bubble {
   padding: 13px 15px;
   border-radius: 20px;
   font-size: 14px;
   line-height: 1.72;
+  min-width: 0;
   max-width: 92%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.cupid-msg-text {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.cupid-msg p,
+.cupid-msg-text p {
+  margin: 0 0 0.55em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.cupid-msg p:last-child,
+.cupid-msg-text p:last-child {
+  margin-bottom: 0;
+}
+.cupid-msg ul,
+.cupid-msg ol,
+.cupid-msg-text ul,
+.cupid-msg-text ol {
+  margin: 0.35em 0 0.55em;
+  padding-left: 1.35em;
+  white-space: normal;
+}
+.cupid-msg li,
+.cupid-msg-text li {
+  margin: 0.2em 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.cupid-msg code,
+.cupid-msg-text code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.cupid-msg pre,
+.cupid-msg-text pre {
+  margin: 0.45em 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.24);
+  overflow-x: auto;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .cupid-msg.is-ai {
   align-self: flex-start;
@@ -1688,6 +2051,10 @@ html[data-has-photo="false"] .cupid-msg.is-ai {
   border-color: rgba(24, 36, 50, 0.11);
   box-shadow: 0 4px 14px rgba(20, 32, 46, 0.05);
 }
+html[data-tier="silver"] .cupid-msg.is-ai code,
+html[data-has-photo="false"] .cupid-msg.is-ai code {
+  background: rgba(24, 36, 50, 0.08);
+}
 html[data-tier="silver"] .cupid-msg.is-user,
 html[data-has-photo="false"] .cupid-msg.is-user {
   background: #233344;
@@ -1700,6 +2067,7 @@ html[data-has-photo="false"] .cupid-msg.is-user {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 9px;
+  white-space: normal;
 }
 .cupid-cite-chip {
   padding: 5px 10px;
@@ -1711,6 +2079,9 @@ html[data-has-photo="false"] .cupid-msg.is-user {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 html[data-tier="silver"] .cupid-cite-chip,
 html[data-has-photo="false"] .cupid-cite-chip {
@@ -1726,6 +2097,10 @@ html[data-has-photo="false"] .cupid-cite-chip {
   border: 0.75px solid color-mix(in srgb, var(--real-warm, #E5BC8B) 38%, rgba(255, 255, 255, 0.16));
   font-size: 13px;
   line-height: 1.64;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .cupid-action-card {
   padding: 12px 14px;
@@ -1736,6 +2111,13 @@ html[data-has-photo="false"] .cupid-cite-chip {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+.cupid-action-card > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 html[data-tier="silver"] .cupid-action-card,
 html[data-has-photo="false"] .cupid-action-card {
@@ -1809,6 +2191,8 @@ html[data-has-photo="false"] .cupid-prompt-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .cupid-shimmer-shell {
   border-radius: 999px;
@@ -1846,8 +2230,9 @@ html[data-has-photo="false"] .cupid-input-bar {
 html[data-tier="silver"] .cupid-plus-btn,
 html[data-has-photo="false"] .cupid-plus-btn { background: rgba(24, 36, 50, 0.06); }
 .cupid-input {
-  flex: 1; min-width: 0; border: none; background: transparent; color: inherit; font-size: 16px; outline: none;
+  flex: 1; min-width: 0; border: none; background: transparent; color: inherit; font-size: 16px;
 }
+.cupid-input:focus:not(:focus-visible) { outline: none; }
 .cupid-input::placeholder { color: inherit; opacity: 0.52; }
 .cupid-send-btn {
   width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0;
@@ -1892,7 +2277,7 @@ html[data-has-photo="false"] .cupid-send-btn { background: #233344; color: #FFFF
 }
 .cupid-material-drawer.is-open { transform: translateX(0); visibility: visible; pointer-events: auto; transition: transform 280ms var(--ease-spring), visibility 0s linear 0s; }
 .drawer-list {
-  flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+  flex: 1; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 8px;
 }
 .drawer-item {
   padding: 10px 12px;
@@ -1905,6 +2290,10 @@ html[data-has-photo="false"] .cupid-send-btn { background: #233344; color: #FFFF
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 html[data-tier="silver"] .drawer-item,
 html[data-has-photo="false"] .drawer-item {
@@ -1928,13 +2317,15 @@ html[data-has-photo="false"] .drawer-item {
 }
 .sheet-backdrop.is-open { display: block; }
 
-.glass-sheet {
+.glass-sheet,
+.dossier-sheet {
   position: fixed;
   left: 0;
   right: 0;
   margin-inline: auto;
   bottom: var(--mw-kb-inset, 0px);
   width: min(560px, 100%);
+  max-width: 100%;
   max-height: min(88%, calc(100% - max(54px, env(safe-area-inset-top, 54px)) - var(--mw-kb-inset, 0px) - 8px));
   padding-bottom: env(safe-area-inset-bottom, 0px);
   border-radius: 30px 30px 0 0;
@@ -1948,6 +2339,7 @@ html[data-has-photo="false"] .drawer-item {
   z-index: 66;
   display: none;
   flex-direction: column;
+  overflow-x: hidden;
   transition: bottom var(--mw-kb-dur, 240ms) var(--mw-kb-curve, var(--ease-spring));
 }
 html.is-kb-open .glass-sheet {
@@ -1964,6 +2356,8 @@ html.is-kb-open .glass-sheet {
   border: 0.9px solid rgba(255, 255, 255, 0.22);
   color: inherit;
   font-size: 16px;
+}
+.s-field-input:focus:not(:focus-visible) {
   outline: none;
 }
 .s-field-input::placeholder {
@@ -1996,15 +2390,29 @@ html[data-has-photo="false"] .s-field-input:focus {
   justify-content: space-between;
   gap: 10px;
   flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+.sheet-head > div {
+  flex-shrink: 0;
 }
 .sheet-title {
   margin: 0;
+  min-width: 0;
+  flex: 1 1 auto;
   font-family: var(--font-serif);
   font-size: 18px;
   font-weight: 600;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
 .sheet-close-btn {
   width: 32px; height: 32px; border-radius: 50%;
+  flex-shrink: 0;
   background: rgba(255, 255, 255, 0.14);
   display: inline-flex; align-items: center; justify-content: center;
 }
@@ -2013,7 +2421,9 @@ html[data-has-photo="false"] .sheet-close-btn { background: rgba(24, 36, 50, 0.0
 .sheet-scroll {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 0 18px 34px;
   display: flex;
   flex-direction: column;
@@ -2029,6 +2439,16 @@ html[data-has-photo="false"] .sheet-close-btn { background: rgba(24, 36, 50, 0.0
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.s-card > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 html[data-tier="silver"] .s-card,
 html[data-has-photo="false"] .s-card {
@@ -2038,8 +2458,14 @@ html[data-has-photo="false"] .s-card {
 .s-label {
   font-size: 11px; letter-spacing: 0.10em; opacity: 0.65;
   display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex-wrap: wrap; min-width: 0;
 }
-.s-pill-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.s-label > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.s-pill-row { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .s-pill {
   height: 32px; padding: 0 12px; border-radius: 999px; font-size: 12.5px;
   white-space: nowrap; flex-shrink: 0;
@@ -2101,7 +2527,8 @@ html[data-has-photo="false"] .s-btn-ghost {
 .bg-pick-btn.is-active img { border-color: var(--real-warm, #F0C990); }
 
 /* Directory Row */
-.dir-person-row {
+.dir-person-row,
+.roster-item {
   display: flex;
   align-items: center;
   gap: 11px;
@@ -2111,6 +2538,24 @@ html[data-has-photo="false"] .s-btn-ghost {
   border: 0.75px solid rgba(255, 255, 255, 0.14);
   text-align: left;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.dir-person-row > span:nth-child(2) {
+  min-width: 0;
+  overflow: hidden;
+}
+.dir-person-row strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dir-person-row > span:last-child {
+  flex-shrink: 0;
 }
 html[data-tier="silver"] .dir-person-row,
 html[data-has-photo="false"] .dir-person-row {
@@ -2269,14 +2714,16 @@ html[data-has-photo="false"] .wheel-warn-line {
   color: #B8352E;
 }
 
-/* Spotlight ⌘K Command Palette */
-.spotlight-overlay {
+/* Spotlight ⌘K Command Palette (MW-045 Keyboard Clearance + MW-067 Wrapping) */
+.spotlight-overlay,
+.spotlight-panel {
   position: fixed;
   top: calc(max(12px, env(safe-area-inset-top, 12px)) + 56px);
   left: 0;
   right: 0;
   margin-inline: auto;
   width: min(520px, calc(100% - 28px));
+  max-height: calc(100dvh - var(--mw-kb-inset, 0px) - 96px);
   padding: 10px;
   border-radius: 24px;
   background: rgba(19, 21, 27, 0.92);
@@ -2288,14 +2735,27 @@ html[data-has-photo="false"] .wheel-warn-line {
   display: none;
   flex-direction: column;
   gap: 8px;
+  overflow: hidden;
+  transition: max-height var(--mw-kb-dur, 240ms) var(--mw-kb-curve, var(--ease-spring));
 }
 html[data-tier="silver"] .spotlight-overlay,
 html[data-has-photo="false"] .spotlight-overlay {
   background: rgba(248, 251, 254, 0.96);
 }
-html.v15-iphone-sim .spotlight-overlay { top: 104px; }
+html.v15-iphone-sim .spotlight-overlay {
+  top: 104px;
+  max-height: calc(852px - 104px - var(--mw-kb-inset, 0px) - 24px);
+}
+html.is-native-ios .spotlight-overlay {
+  top: calc(max(58px, env(safe-area-inset-top, 58px)) + 10px);
+  max-height: calc(100dvh - max(58px, env(safe-area-inset-top, 58px)) - var(--mw-kb-inset, 0px) - 26px);
+}
 @media (max-width: 768px) {
-  .spotlight-overlay { top: calc(max(12px, env(safe-area-inset-top, 12px)) + 54px); }
+  .spotlight-overlay,
+  .spotlight-panel {
+    top: calc(max(12px, env(safe-area-inset-top, 12px)) + 54px);
+    max-height: calc(100dvh - max(12px, env(safe-area-inset-top, 12px)) - var(--mw-kb-inset, 0px) - 72px);
+  }
 }
 .spotlight-overlay.is-open {
   display: flex;
@@ -2304,6 +2764,7 @@ html.v15-iphone-sim .spotlight-overlay { top: 104px; }
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
   padding: 7px 8px 7px 12px;
   border-radius: 16px;
   background: rgba(255, 255, 255, 0.09);
@@ -2316,9 +2777,10 @@ html[data-has-photo="false"] .spot-input-row {
 }
 .spot-input {
   flex: 1; min-width: 0; border: none; background: transparent;
-  color: var(--lg-ink); caret-color: var(--lg-ink); font-size: 16px; outline: none;
+  color: var(--lg-ink); caret-color: var(--lg-ink); font-size: 16px;
   -webkit-appearance: none;
 }
+.spot-input:focus:not(:focus-visible) { outline: none; }
 .spot-input::-webkit-search-cancel-button {
   -webkit-appearance: none;
   appearance: none;
@@ -2327,6 +2789,7 @@ html[data-has-photo="false"] .spot-input-row {
 .spot-input::placeholder { color: var(--lg-ink-muted); }
 .spot-mini-btn {
   height: 26px; padding: 0 9px; border-radius: 999px; font-size: 11.5px;
+  flex-shrink: 0;
   background: rgba(255, 255, 255, 0.14);
   border: 0.75px solid rgba(255, 255, 255, 0.20);
   color: var(--lg-ink);
@@ -2336,15 +2799,36 @@ html[data-has-photo="false"] .spot-mini-btn {
   background: rgba(24, 36, 50, 0.07);
   border-color: rgba(24, 36, 50, 0.14);
 }
-.spot-results {
-  max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+#spotFilterRow {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
 }
-.spot-item {
+#spotFilterRow::-webkit-scrollbar { display: none; }
+.spot-results {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: min(340px, calc(100dvh - var(--mw-kb-inset, 0px) - 210px));
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.spot-item,
+.spotlight-item {
   display: flex; align-items: center; gap: 9px; padding: 8px 10px;
   border-radius: 13px; text-align: left; width: 100%;
+  max-width: 100%; min-width: 0; overflow: hidden;
+  overflow-wrap: anywhere; word-break: break-word;
 }
 @media (hover: hover) and (pointer: fine) {
-  .spot-item:hover { background: rgba(255, 255, 255, 0.12); }
+  .spot-item:hover,
+  .spotlight-item:hover { background: rgba(255, 255, 255, 0.12); }
 }
 .spot-mark {
   background: color-mix(in srgb, var(--real-warm, #E8B878) 42%, transparent);
@@ -2396,6 +2880,7 @@ html.v15-iphone-sim .lightbox-overlay { padding: 58px 16px 28px; }
   background: rgba(24, 26, 32, 0.66);
   border: 0.75px solid rgba(255, 255, 255, 0.22);
   display: flex; flex-direction: column; gap: 10px;
+  overflow-wrap: anywhere; word-break: break-word;
 }
 .lb-thumbs { display: inline-flex; gap: 6px; }
 .lb-thumb-btn {
@@ -2421,8 +2906,9 @@ html[data-has-photo="false"] .cap-wave-cv {
   width: 100%; min-height: 82px; padding: 12px 14px; border-radius: 16px;
   background: rgba(10, 12, 16, 0.28);
   border: 0.75px solid rgba(255, 255, 255, 0.18);
-  color: var(--lg-ink); font-size: 16px; line-height: 1.55; outline: none; resize: none;
+  color: var(--lg-ink); font-size: 16px; line-height: 1.55; resize: none;
 }
+.cap-textarea:focus:not(:focus-visible) { outline: none; }
 html[data-tier="silver"] .cap-textarea,
 html[data-has-photo="false"] .cap-textarea {
   background: rgba(255, 255, 255, 0.90);
@@ -2464,43 +2950,48 @@ html.v15-iphone-sim .toast-pill { top: 106px; }
 
 /* -------- 1. RICHER HAND-BLOWN CRYSTAL & TRUE APPLE MUSIC MULTI-COLOR OPTICS -------- */
 .slip-shell {
-  padding: 4.5px !important;
+  padding: 4.5px;
   background: linear-gradient(
     148deg,
     color-mix(in srgb, var(--shell-rim, var(--real-light, #F4E8D8)) 38%, rgba(255, 255, 255, 0.34)) 0%,
     rgba(255, 255, 255, 0.08) 46%,
     color-mix(in srgb, var(--shell-rim, var(--real-warm, #E6BE86)) 34%, rgba(255, 255, 255, 0.24)) 100%
-  ) !important;
-  border: 1px solid color-mix(in srgb, var(--shell-rim, var(--real-light, #F2E7D8)) 64%, rgba(255, 255, 255, 0.42)) !important;
+  );
+  border: 1px solid color-mix(in srgb, var(--shell-rim, var(--real-light, #F2E7D8)) 64%, rgba(255, 255, 255, 0.42));
   box-shadow:
     0 20px 44px -12px rgba(4, 6, 10, 0.42),
     0 0 24px -6px color-mix(in srgb, var(--shell-rim, var(--real-warm, #E6BE86)) 34%, transparent),
     inset 0 1px 0.75px rgba(255, 255, 255, 0.68),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.16) !important;
+    inset 0 -1px 0 rgba(255, 255, 255, 0.16);
 }
 html[data-tier="silver"] .slip-shell,
 html[data-has-photo="false"] .slip-shell {
-  background: rgba(255, 255, 255, 0.78) !important;
-  border: 1px solid rgba(24, 36, 50, 0.13) !important;
-  box-shadow: 0 10px 26px -8px rgba(18, 28, 40, 0.09), inset 0 1px 0 #FFFFFF !important;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(24, 36, 50, 0.13);
+  box-shadow: 0 10px 26px -8px rgba(18, 28, 40, 0.09), inset 0 1px 0 #FFFFFF;
 }
 
 /* Luminous multi-color Apple Music artwork — banish muddy gray, restore glowing jewel marbling
    (Pure-JS separable blur + subtle CSS blur guarantees silky liquid light on Apple WebKit & iOS WKWebView!) */
 .am-art-base {
-  opacity: 0.96 !important;
-  filter: blur(8px) saturate(1.24) brightness(1.02) contrast(1.04) !important;
+  opacity: 0.96;
+  filter: blur(8px) saturate(1.24) brightness(1.02) contrast(1.04);
 }
 .am-art-eddy {
-  opacity: 0.72 !important;
-  mix-blend-mode: soft-light !important;
-  filter: blur(10px) saturate(1.32) brightness(1.05) !important;
+  opacity: 0.72;
+  mix-blend-mode: soft-light;
+  filter: blur(10px) saturate(1.32) brightness(1.05);
 }
 .am-art-veil {
-  background: var(--card-veil, linear-gradient(150deg, rgba(16, 14, 12, 0.22) 0%, rgba(10, 10, 13, 0.40) 100%)) !important;
+  background: var(--card-veil, linear-gradient(150deg, rgba(16, 14, 12, 0.22) 0%, rgba(10, 10, 13, 0.40) 100%));
 }
-html[data-photo-luma="bright"] .am-art-veil {
-  background: linear-gradient(150deg, rgba(14, 16, 20, 0.42) 0%, rgba(10, 12, 16, 0.56) 100%) !important;
+/* MW-065: High-key luminous porcelain veil on bright pastel photos (NEVER muddy battleship gray!) */
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .am-art-veil {
+  background: linear-gradient(150deg, rgba(255, 253, 249, 0.72) 0%, rgba(247, 242, 236, 0.82) 100%);
+}
+/* MW-063: Deep smoked evening glass veil on photo cards */
+html[data-lighting="evening"][data-has-photo="true"]:not([data-tier="silver"]) .am-art-veil {
+  background: linear-gradient(150deg, rgba(10, 9, 13, 0.50) 0%, rgba(6, 7, 11, 0.68) 100%);
 }
 /* Optical crystal top-left glass refraction sheen inside every crystal card */
 .slip-inner::after {
@@ -2531,11 +3022,11 @@ html[data-has-photo="false"] .slip-inner::after {
   --card-art-main: var(--am-art-airy);
   --card-art-eddy: var(--am-art-warm);
   --card-veil: linear-gradient(145deg, rgba(18, 16, 14, 0.18) 0%, rgba(12, 12, 14, 0.34) 100%);
-  border-radius: 999px !important;
+  border-radius: 30px !important;
   corner-shape: round !important;
 }
 .slip-shell.kind-fact .slip-inner {
-  border-radius: 999px !important;
+  border-radius: 26px !important;
   corner-shape: round !important;
 }
 .slip-shell.kind-fact .slip-body {
@@ -2587,65 +3078,47 @@ html[data-tier="silver"] .slip-shell.kind-fact .slip-inner {
 }
 
 /* -------- 2. UNOBSTRUCTED IPHONE PORTRAIT BREATHING WINDOW + STAGGERED PETITE VESSELS -------- */
-/* Lighter, cleaner gradient scrim so the portrait glows at maximum unblurred richness! */
-.photo-backdrop-scrim {
-  background: linear-gradient(
-    180deg,
-    rgba(10, 12, 14, 0.22) 0%,
-    rgba(10, 12, 14, 0.00) 16%,
-    rgba(10, 12, 14, 0.00) 44%,
-    rgba(10, 12, 14, 0.18) 66%,
-    rgba(10, 12, 14, 0.36) 100%
-  ) !important;
-}
-html[data-photo-luma="bright"] .photo-backdrop-scrim {
-  background: linear-gradient(
-    180deg,
-    rgba(10, 12, 16, 0.40) 0%,
-    rgba(10, 12, 16, 0.14) 22%,
-    rgba(10, 12, 16, 0.28) 46%,
-    rgba(10, 12, 16, 0.44) 72%,
-    rgba(10, 12, 16, 0.58) 100%
-  ) !important;
-}
+/* Note: .photo-backdrop-scrim lives cleanly in Section 1 without !important so Daylight, Bright & Evening modes all cascade cleanly (MW-063, MW-064, MW-065). */
 
-/* iPhone / Narrow: Generous upper portrait window in Folio mode so face & smile stay 100% unobstructed;
-   smoothly compacts in Season/Rings so the full astrolabe & gallery sit cleanly above Tri-Dock! */
+/* iPhone / Narrow: Generous viewport-scaled upper portrait window in Folio mode;
+   compacts cleanly in Season/Rings/Landscape without WebKit resize collapse (MW-068) */
 .portrait-window {
-  min-height: 418px !important;
-  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 54px) !important;
-  padding-bottom: 10px !important;
+  min-height: clamp(196px, 46dvh, 418px);
+  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 54px);
+  padding-bottom: 10px;
 }
 html.v15-iphone-sim .portrait-window {
-  min-height: 446px !important;
-  padding-top: 106px !important;
+  min-height: 432px;
+  padding-top: 106px;
 }
 html[data-scale="rings"] .portrait-window,
 html[data-scale="season"] .portrait-window {
-  min-height: 0 !important;
-  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 56px) !important;
-  padding-bottom: 8px !important;
+  min-height: 0;
+  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 56px);
+  padding-bottom: 8px;
 }
 html.v15-iphone-sim[data-scale="rings"] .portrait-window,
 html.v15-iphone-sim[data-scale="season"] .portrait-window {
-  padding-top: 104px !important;
+  min-height: 0;
+  padding-top: 104px;
 }
 html[data-tier="silver"] .portrait-window,
 html[data-has-photo="false"] .portrait-window {
-  min-height: 0 !important;
-  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 58px) !important;
-  padding-bottom: 12px !important;
+  min-height: 0;
+  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 58px);
+  padding-bottom: 12px;
 }
 html.v15-iphone-sim[data-tier="silver"] .portrait-window,
 html.v15-iphone-sim[data-has-photo="false"] .portrait-window {
-  padding-top: 108px !important;
+  min-height: 0;
+  padding-top: 108px;
 }
 
-.person-name-h1 {
-  font-size: 38px !important;
-  font-weight: 500 !important;
-  letter-spacing: 0.05em !important;
-  text-shadow: 0 3px 24px rgba(0, 0, 0, 0.40) !important;
+.person-name-h1,
+.hero-name {
+  font-size: 38px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
 }
 
 /* Staggered Petite Breathing Rhythm on iPhone (Shows real photograph AROUND every card!) */
@@ -2677,6 +3150,13 @@ html[data-has-photo="false"] .feed-viewport > .slip-shell {
 }
 
 /* Fact Pill Micro-Typography */
+.fact-pill,
+.fact-pill-kicker {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .fact-pill-kicker {
   display: inline-flex;
   align-items: center;
@@ -2690,6 +3170,7 @@ html[data-has-photo="false"] .feed-viewport > .slip-shell {
   width: 6px;
   height: 6px;
   border-radius: 50%;
+  flex-shrink: 0;
   background: var(--real-warm, #E6BE86);
   box-shadow: 0 0 8px var(--real-warm, #E6BE86);
 }
@@ -2697,6 +3178,10 @@ html[data-has-photo="false"] .feed-viewport > .slip-shell {
   font-family: var(--font-serif);
   font-size: 13.5px;
   line-height: 1.48;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Richer Photo Card Top Bar + Quick `映作背景` Pill (matching v13 museum photo print!) */
@@ -2747,6 +3232,7 @@ html[data-has-photo="false"] .feed-viewport > .slip-shell {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 .chat-tag-pill {
   display: inline-flex;
@@ -2757,6 +3243,11 @@ html[data-has-photo="false"] .feed-viewport > .slip-shell {
   font-size: 11px;
   background: rgba(10, 12, 15, 0.32);
   border: 0.75px solid rgba(255, 255, 255, 0.18);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 html[data-tier="silver"] .chat-tag-pill,
 html[data-has-photo="false"] .chat-tag-pill {
@@ -2770,68 +3261,71 @@ html[data-has-photo="false"] .chat-tag-pill {
   border: 0.75px solid color-mix(in srgb, var(--real-warm, #E6BE86) 36%, rgba(255, 255, 255, 0.14));
   font-size: 12px;
   line-height: 1.5;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 html[data-has-photo="false"] .chat-takeaway {
   background: rgba(24, 36, 50, 0.045);
   border-color: rgba(24, 36, 50, 0.10);
 }
 
-/* -------- 3. DESKTOP FACE-AWARE MUSEUM GALLERY (TWO-WING FOR CENTERED FACES + OPEN RIGHT-HALF BAY FOR RIGHT FACES!) -------- */
+/* -------- 3. DESKTOP FACE-AWARE MUSEUM GALLERY (TWO-WING CENTER + LEFT BAY FOR RIGHT FACES + RIGHT BAY FOR LEFT FACES — MW-066) -------- */
 @media (min-width: 1120px) {
-  /* A. Centered portraits (小满, 阿乐, 庭院暖茶, 午后开怀): Peripheral Two-Wing Museum Stage (Col 1 + Open Center Portrait + Col 3) */
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]) .journal-column {
+  /* A. Centered portraits: Peripheral Two-Wing Museum Stage (Col 1 + Open Center Portrait + Col 3) */
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .journal-column {
     max-width: 1360px !important;
     margin: 0 auto !important;
     padding: 0 12px;
   }
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]) .portrait-window {
-    min-height: 0 !important;
-    padding-top: 74px !important;
-    padding-bottom: 14px !important;
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .portrait-window {
+    min-height: 0;
+    padding-top: 74px;
+    padding-bottom: 14px;
     max-width: 376px;
   }
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]) .feed-viewport.is-folio-wings {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .feed-viewport.is-folio-wings {
     display: grid !important;
     grid-template-columns: minmax(310px, 376px) minmax(280px, 1fr) minmax(310px, 376px) !important;
     gap: 18px 24px !important;
     align-items: start;
   }
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]) .feed-viewport.is-folio-wings > .is-stagger-left {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .feed-viewport.is-folio-wings > .is-stagger-left {
     grid-column: 1;
     width: 100% !important;
     align-self: start !important;
   }
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]) .feed-viewport.is-folio-wings > .is-stagger-right {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .feed-viewport.is-folio-wings > .is-stagger-right {
     grid-column: 3;
     width: 100% !important;
     align-self: start !important;
   }
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]) .feed-viewport.is-folio-wings > .kind-fact.is-stagger-left {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .feed-viewport.is-folio-wings > .kind-fact.is-stagger-left {
     width: 90% !important;
   }
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]) .feed-viewport.is-folio-wings > .kind-fact.is-stagger-right {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .feed-viewport.is-folio-wings > .kind-fact.is-stagger-right {
     width: 90% !important;
     justify-self: end;
   }
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]) .feed-viewport.is-folio-wings > .question-whisper-btn {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .feed-viewport.is-folio-wings > .question-whisper-btn {
     grid-column: 1;
   }
-  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]) .season-grid {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .season-grid {
     max-width: 820px;
     grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
   }
 
-  /* B. Right-side portraits (妈妈·花园暖笑, 姥姥·沙发鲜橘): Left Staggered Crystal Gallery Bay (x <= 44%)
-     leaving the ENTIRE right 56% of the 1440px canvas 100% open & unobstructed for their radiant smiles! */
+  /* B. Right-side portraits: Left Staggered Crystal Gallery Bay (x <= 44%) leaving right 56% completely open */
   html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="right"] .journal-column {
     max-width: 576px !important;
     margin: 0 auto 0 clamp(28px, 3.8vw, 56px) !important;
     padding: 0 8px;
   }
   html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="right"] .portrait-window {
-    min-height: 0 !important;
-    padding-top: 70px !important;
-    padding-bottom: 10px !important;
+    min-height: 0;
+    padding-top: 70px;
+    padding-bottom: 10px;
     max-width: 490px;
   }
   html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="right"] .feed-viewport.is-folio-wings {
@@ -2858,6 +3352,47 @@ html[data-has-photo="false"] .chat-takeaway {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
   }
 
+  /* C. Left-side portraits (MW-066): Symmetric Right Staggered Crystal Gallery Bay (x >= 56%)
+     leaving the ENTIRE left 56% of the desktop canvas 100% open & unobstructed for left-side faces! */
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .journal-column {
+    max-width: 576px !important;
+    margin: 0 clamp(28px, 3.8vw, 56px) 0 auto !important;
+    padding: 0 8px;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .portrait-window {
+    min-height: 0;
+    padding-top: 70px;
+    padding-bottom: 10px;
+    max-width: 490px;
+    margin-left: auto;
+    width: 100%;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .feed-viewport.is-folio-wings {
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 15px !important;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .feed-viewport.is-folio-wings > .is-stagger-left {
+    width: 82% !important;
+    align-self: flex-start !important;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .feed-viewport.is-folio-wings > .is-stagger-right {
+    width: 82% !important;
+    align-self: flex-end !important;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .feed-viewport.is-folio-wings > .kind-fact {
+    width: 72% !important;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .feed-viewport.is-folio-wings > .kind-photo {
+    width: 68% !important;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .season-grid {
+    max-width: 560px;
+    margin-left: auto;
+    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
   /* Silver / Crystal desktop stays clean centered architectural folio */
   html:not(.v15-iphone-sim)[data-tier="silver"] .journal-column,
   html:not(.v15-iphone-sim)[data-has-photo="false"] .journal-column {
@@ -2866,9 +3401,9 @@ html[data-has-photo="false"] .chat-takeaway {
   }
   html:not(.v15-iphone-sim)[data-tier="silver"] .portrait-window,
   html:not(.v15-iphone-sim)[data-has-photo="false"] .portrait-window {
-    min-height: 0 !important;
-    padding-top: 76px !important;
-    padding-bottom: 16px !important;
+    min-height: 0;
+    padding-top: 76px;
+    padding-bottom: 16px;
   }
   /* Rings desktop sizing */
   html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]) .rings-card-body {
@@ -2889,40 +3424,42 @@ html.v15-iphone-sim .feed-viewport > .slip-shell.is-stagger-right { width: 86% !
 html.v15-iphone-sim .feed-viewport > .slip-shell.kind-fact { width: 78% !important; }
 html.v15-iphone-sim .feed-viewport > .slip-shell.kind-photo { width: 76% !important; }
 
-/* -------- 4. PHOTO-INFUSED AMBIENT CRYSTAL BACKDROP INSIDE CUPID & SHEETS -------- */
+/* -------- 4. PHOTO-INFUSED AMBIENT CRYSTAL BACKDROP INSIDE CUPID & SHEETS (Daylight Base — Cleanly Overridable by Evening!) -------- */
 .cupid-fullscreen {
-  background-color: #0E1014 !important;
+  background-color: #0E1014;
   background-image:
     radial-gradient(circle at 22% 14%, color-mix(in srgb, var(--real-warm, #E5BC8B) 24%, transparent) 0%, transparent 54%),
-    radial-gradient(circle at 82% 76%, color-mix(in srgb, var(--real-cool, #88A89A) 18%, transparent) 0%, transparent 56%) !important;
+    radial-gradient(circle at 82% 76%, color-mix(in srgb, var(--real-cool, #88A89A) 18%, transparent) 0%, transparent 56%);
 }
-html[data-tier="silver"] .cupid-fullscreen,
-html[data-has-photo="false"] .cupid-fullscreen {
-  background-color: #F2F6FB !important;
-  background-image:
-    repeating-linear-gradient(90deg, rgba(32, 52, 74, 0.024) 0 1px, transparent 1px 28px) !important;
-}
-html[data-has-photo="false"]:not([data-tier="silver"]) .cupid-fullscreen {
-  background-color: #FAF5EE !important;
+html[data-tier="gold"][data-has-photo="false"] .cupid-fullscreen {
+  background-color: #FAF5EE;
   background-image:
     radial-gradient(circle at 20% 14%, rgba(236, 198, 148, 0.24) 0%, transparent 50%),
-    linear-gradient(180deg, #FAF5EE 0%, #F4ECE1 100%) !important;
+    linear-gradient(180deg, #FAF5EE 0%, #F4ECE1 100%);
 }
-html[data-lighting="evening"][data-has-photo="false"]:not([data-tier="silver"]) .cupid-fullscreen {
-  background-color: #F2E7D8 !important;
+html[data-tier="crystal"][data-has-photo="false"] .cupid-fullscreen {
+  background-color: #F3F6FA;
   background-image:
-    radial-gradient(circle at 22% 16%, rgba(224, 168, 108, 0.30) 0%, transparent 52%),
-    linear-gradient(180deg, #F3E8D9 0%, #E7D8C3 100%) !important;
+    radial-gradient(circle at 22% 14%, rgba(168, 206, 232, 0.24) 0%, transparent 48%),
+    linear-gradient(180deg, #F3F6FA 0%, #E8EEF5 100%);
 }
-.glass-sheet {
-  background-color: rgba(18, 20, 26, 0.95) !important;
+html[data-tier="silver"] .cupid-fullscreen {
+  background-color: #EDF2F7;
   background-image:
-    radial-gradient(circle at 18% 0%, color-mix(in srgb, var(--real-warm, #E5BC8B) 18%, transparent) 0%, transparent 48%) !important;
+    repeating-linear-gradient(90deg, rgba(32, 52, 74, 0.024) 0 1px, transparent 1px 28px);
+}
+.glass-sheet,
+.dossier-sheet {
+  background-color: rgba(18, 20, 26, 0.95);
+  background-image:
+    radial-gradient(circle at 18% 0%, color-mix(in srgb, var(--real-warm, #E5BC8B) 18%, transparent) 0%, transparent 48%);
 }
 html[data-tier="silver"] .glass-sheet,
-html[data-has-photo="false"] .glass-sheet {
-  background-color: rgba(248, 251, 254, 0.98) !important;
-  background-image: none !important;
+html[data-has-photo="false"] .glass-sheet,
+html[data-tier="silver"] .dossier-sheet,
+html[data-has-photo="false"] .dossier-sheet {
+  background-color: rgba(248, 251, 254, 0.98);
+  background-image: none;
 }
 
 /* Luminous iOS 26 Refractive Liquid Glass polish on Tri-Dock */
@@ -2933,7 +3470,7 @@ html[data-has-photo="false"] .glass-sheet {
     inset 0 1.2px 0.75px rgba(255, 255, 255, 0.62),
     inset 0 -1px 0 rgba(255, 255, 255, 0.16),
     0 0 0 0.75px color-mix(in srgb, var(--real-light, #F2E7D8) 38%, rgba(255, 255, 255, 0.24)),
-    0 18px 42px rgba(0, 0, 0, 0.36) !important;
+    0 18px 42px rgba(0, 0, 0, 0.36);
 }
 html[data-tier="silver"] .dock-center-capsule,
 html[data-tier="silver"] .dock-voice-orb,
@@ -2944,7 +3481,7 @@ html[data-has-photo="false"] .dock-cupid-orb {
   box-shadow:
     inset 0 1px 0 #FFFFFF,
     0 0 0 0.75px rgba(24, 36, 50, 0.11),
-    0 12px 30px rgba(20, 32, 46, 0.11) !important;
+    0 12px 30px rgba(20, 32, 46, 0.11);
 }
 
 
@@ -3011,8 +3548,8 @@ html.v15-iphone-sim .auth-gate-overlay { position: absolute; border-radius: 51px
   border: 0.85px solid rgba(255, 255, 255, 0.20);
   color: #FFFDF8;
   font-size: 16px;
-  outline: none;
 }
+.auth-field:focus:not(:focus-visible) { outline: none; }
 .auth-field::placeholder { color: rgba(255, 250, 242, 0.48); }
 .auth-field:focus { border-color: rgba(236, 194, 138, 0.72); background: rgba(255, 255, 255, 0.13); }
 
@@ -3487,6 +4024,9 @@ html.is-native-ios #stepUpOtpInput {
   font-family: var(--font-mono);
   letter-spacing: 0.24em;
   text-align: center;
+}
+input.stepup-otp-input:focus:not(:focus-visible),
+#stepUpOtpInput:focus:not(:focus-visible) {
   outline: none;
 }
 input.stepup-otp-input:focus,
@@ -3620,6 +4160,784 @@ html[data-has-photo="false"] .voice-mode-badge {
   border-color: rgba(24, 36, 50, 0.14);
 }
 
+/* ============================================================================
+   WAVE 2A REMEDIATION: EVENING MODE (`暮色深琉璃`), BRIGHT PASTEL HIGH-KEY GLASS,
+   TABLET/LANDSCAPE/SE RESPONSIVE, SINGLE-ROW CAPTURE, JUMP-FLASH & :focus-visible
+   (Zero translateX(-50%); all :hover media-gated; Silver Shield zero-portrait/zero-glow!)
+   ============================================================================ */
+
+/* -------- A. MW-065 HIGH-KEY PORCELAIN GLASS FOR BRIGHT / PASTEL PHOTOS (DAYLIGHT) -------- */
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) {
+  --lg-surface: rgba(255, 253, 249, 0.74);
+  --lg-surface-strong: rgba(255, 253, 249, 0.88);
+  --lg-lens-bg: rgba(255, 255, 255, 0.96);
+  --lg-lens-shadow: inset 0 1px 0 #FFFFFF, 0 3px 10px rgba(20, 30, 42, 0.10), 0 0 0 0.5px rgba(20, 30, 42, 0.08);
+  --lg-ink: #18202A;
+  --lg-ink-muted: rgba(24, 32, 42, 0.70);
+  --lg-border: rgba(24, 32, 42, 0.14);
+  --lg-shadow:
+    inset 0 1px 0 #FFFFFF,
+    0 0 0 0.75px rgba(24, 32, 42, 0.10),
+    0 12px 28px rgba(20, 30, 42, 0.12);
+  --card-ink: #18202A;
+  --card-ink-muted: rgba(24, 32, 42, 0.70);
+  --bezel-bg: rgba(255, 253, 249, 0.74);
+  --bezel-border: rgba(24, 32, 42, 0.14);
+  --focus-ring: #2E5B88;
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .ios-status-bar {
+  color: #18202A;
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .ios-home-bar {
+  background: rgba(24, 32, 42, 0.36);
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .person-name-h1,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .hero-name {
+  color: #18202A;
+  text-shadow:
+    0 1px 2px rgba(255, 255, 255, 0.90),
+    0 2px 16px rgba(255, 255, 255, 0.78);
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .slip-shell {
+  background: rgba(255, 253, 249, 0.72);
+  border-color: rgba(24, 32, 42, 0.14);
+  box-shadow: 0 12px 28px -8px rgba(20, 30, 42, 0.14), inset 0 1px 0 #FFFFFF;
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .voice-bar-row,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .chat-tag-pill,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .chat-takeaway,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .draft-pencil-hint,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .voice-mode-badge {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.13);
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .chat-speaker,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dock-dir-btn {
+  background: rgba(24, 36, 50, 0.08);
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .voice-play-orb {
+  background: #1F2C3A;
+  color: #FFFFFF;
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .voice-bars i {
+  background: rgba(24, 36, 50, 0.24);
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .voice-bars i.is-lit {
+  background: #8B5E34;
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .glass-sheet,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dossier-sheet,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .spotlight-overlay,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .spotlight-panel,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dispatch-receipt {
+  background-color: rgba(252, 249, 245, 0.96);
+  background-image: none;
+  color: #18202A;
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-fullscreen {
+  background-color: #FAF6F0;
+  background-image:
+    radial-gradient(circle at 20% 14%, rgba(236, 198, 148, 0.22) 0%, transparent 50%),
+    linear-gradient(180deg, #FAF6F0 0%, #F2EAE0 100%);
+  color: #18202A;
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .s-card,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dir-person-row,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .roster-item,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-msg.is-ai,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-action-card,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-input-bar {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(24, 36, 50, 0.12);
+  color: #18202A;
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .s-field-input,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cap-textarea,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .wheel-title-input,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .spot-input-row,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .s-pill,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .s-btn-ghost,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .sheet-close-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .spot-mini-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .drawer-item,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-trace-pill,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-cite-chip,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-prompt-chip,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-plus-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cap-wave-cv,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cap-photo-drop,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .wheel-col,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .wheel-seg-group {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.14);
+  color: #18202A;
+}
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .s-pill.is-active,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .s-btn-primary,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-msg.is-user,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-send-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-action-btn {
+  background: #233344;
+  color: #FFFFFF;
+  border-color: transparent;
+}
+html[data-tier="silver"] .fact-pill-dot {
+  background: #52708C;
+  box-shadow: none;
+}
+html[data-lighting="evening"][data-tier="silver"] .fact-pill-dot {
+  background: #8FB2D4;
+  box-shadow: none;
+}
+
+/* -------- B. MW-063 COMPLETE "暮色深琉璃" EVENING MODE (ALL TIERS, PHOTO, NO-PHOTO & SHEETS) -------- */
+html[data-lighting="evening"],
+html[data-lighting="evening"][data-has-photo="false"],
+html[data-lighting="evening"][data-tier="silver"],
+html[data-lighting="evening"][data-tier="crystal"],
+html[data-lighting="evening"][data-tier="gold"] {
+  --lg-surface: rgba(14, 16, 22, 0.64);
+  --lg-surface-strong: rgba(16, 19, 26, 0.84);
+  --lg-lens-bg: rgba(255, 244, 226, 0.16);
+  --lg-lens-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 4px 14px rgba(0, 0, 0, 0.36);
+  --lg-ink: #F5EFE6;
+  --lg-ink-muted: rgba(245, 239, 230, 0.74);
+  --lg-border: rgba(255, 242, 222, 0.16);
+  --lg-shadow:
+    inset 0 1px 0.75px rgba(255, 255, 255, 0.18),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.36),
+    0 0 0 0.75px rgba(255, 255, 255, 0.12),
+    0 16px 38px rgba(0, 0, 0, 0.48);
+  --card-ink: #F5EFE6;
+  --card-ink-muted: rgba(245, 239, 230, 0.72);
+  --bezel-bg: linear-gradient(155deg, rgba(255, 246, 232, 0.14) 0%, rgba(255, 255, 255, 0.04) 52%, rgba(255, 240, 218, 0.10) 100%);
+  --bezel-border: rgba(255, 242, 222, 0.16);
+  --focus-ring: #E8BA72;
+}
+/* Evening Crystal & Silver: Cool Slate-Obsidian Architectural Tokens (Silver stays strictly ZERO-PORTRAIT & ZERO-GLOW!) */
+html[data-lighting="evening"][data-tier="crystal"] {
+  --lg-surface: rgba(14, 20, 30, 0.70);
+  --lg-surface-strong: rgba(15, 21, 32, 0.88);
+  --lg-lens-bg: rgba(168, 208, 242, 0.18);
+  --lg-ink: #EDF3FA;
+  --lg-ink-muted: rgba(237, 243, 250, 0.74);
+  --lg-border: rgba(176, 206, 234, 0.18);
+  --card-ink: #EDF3FA;
+  --card-ink-muted: rgba(237, 243, 250, 0.72);
+  --focus-ring: #88B4DC;
+}
+html[data-lighting="evening"][data-tier="silver"] {
+  --lg-surface: rgba(18, 24, 33, 0.78);
+  --lg-surface-strong: rgba(19, 26, 36, 0.92);
+  --lg-lens-bg: rgba(184, 206, 228, 0.16);
+  --lg-ink: #E8EFF6;
+  --lg-ink-muted: rgba(232, 239, 246, 0.72);
+  --lg-border: rgba(180, 202, 224, 0.18);
+  --lg-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.10),
+    0 0 0 0.75px rgba(180, 202, 224, 0.14),
+    0 12px 28px rgba(0, 0, 0, 0.42);
+  --card-ink: #E8EFF6;
+  --card-ink-muted: rgba(232, 239, 246, 0.72);
+  --bezel-bg: rgba(24, 33, 45, 0.86);
+  --bezel-border: rgba(180, 202, 224, 0.18);
+  --focus-ring: #88B4DC;
+}
+html[data-lighting="evening"] .ios-status-bar {
+  color: #F4F6FA;
+}
+html[data-lighting="evening"] .ios-home-bar {
+  background: rgba(244, 246, 250, 0.62);
+}
+
+/* Evening Cards (No-Photo Gold, No-Photo Crystal, Silver Architectural Glass) */
+html[data-lighting="evening"][data-has-photo="false"] .slip-shell {
+  background: rgba(30, 25, 22, 0.82);
+  border-color: rgba(234, 198, 150, 0.18);
+  box-shadow: 0 14px 32px -8px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 242, 224, 0.10);
+}
+html[data-lighting="evening"][data-tier="crystal"][data-has-photo="false"] .slip-shell {
+  background: rgba(19, 27, 40, 0.84);
+  border-color: rgba(154, 196, 232, 0.18);
+  box-shadow: 0 14px 32px -8px rgba(0, 0, 0, 0.54), inset 0 1px 0 rgba(210, 232, 252, 0.10);
+}
+html[data-lighting="evening"][data-tier="silver"] .slip-shell {
+  background: rgba(21, 29, 39, 0.90);
+  border-color: rgba(176, 198, 220, 0.18);
+  box-shadow: 0 10px 26px -8px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(220, 234, 248, 0.08);
+}
+html[data-lighting="evening"][data-has-photo="false"] .slip-inner {
+  background: rgba(24, 20, 18, 0.92);
+}
+html[data-lighting="evening"][data-tier="crystal"][data-has-photo="false"] .slip-inner {
+  background: rgba(16, 22, 33, 0.92);
+}
+html[data-lighting="evening"][data-tier="silver"] .slip-inner {
+  background: rgba(18, 25, 34, 0.94);
+}
+html[data-lighting="evening"][data-tier="silver"] .slip-inner::after,
+html[data-lighting="evening"][data-has-photo="false"] .slip-inner::after {
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, transparent 42%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+html[data-lighting="evening"][data-tier="silver"] .slip-fav-btn.is-fav {
+  color: #8FB2D4;
+}
+html[data-lighting="evening"][data-tier="silver"] .care-ribbon-dot {
+  background: #8FB2D4;
+  box-shadow: none;
+}
+
+/* Evening Silver Shield Fluted Privacy Veil (Dark Architectural Borosilicate — Zero Glow) */
+html[data-lighting="evening"] .fluted-veil-box {
+  background: rgba(14, 20, 28, 0.86);
+  border-color: rgba(176, 198, 220, 0.18);
+}
+html[data-lighting="evening"] .fluted-raw-text {
+  color: #E6EEF6;
+}
+html[data-lighting="evening"] .fluted-glass-overlay {
+  background:
+    repeating-linear-gradient(90deg,
+      rgba(26, 36, 48, 0.72) 0px,
+      rgba(16, 23, 32, 0.84) 3px,
+      rgba(34, 46, 62, 0.62) 6px,
+      rgba(14, 20, 28, 0.78) 9px
+    );
+}
+html[data-lighting="evening"] .fluted-glass-overlay > span {
+  color: #DCE7F2 !important;
+}
+html[data-lighting="evening"] .fluted-unveil-btn {
+  background: rgba(226, 236, 246, 0.16);
+  color: #EDF4FA;
+  border: 0.75px solid rgba(196, 216, 236, 0.28);
+  box-shadow: none;
+}
+
+/* Evening Sheets, Drawers, Inputs, Cards & Controls (NO Blinding White Sheets!) */
+html[data-lighting="evening"] .glass-sheet,
+html[data-lighting="evening"] .dossier-sheet {
+  background-color: rgba(17, 19, 25, 0.96);
+  background-image: radial-gradient(circle at 18% 0%, color-mix(in srgb, var(--real-warm, #E5BC8B) 14%, transparent) 0%, transparent 46%);
+  color: var(--lg-ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 -18px 60px rgba(0, 0, 0, 0.64);
+}
+html[data-lighting="evening"][data-tier="gold"][data-has-photo="false"] .glass-sheet,
+html[data-lighting="evening"][data-tier="gold"][data-has-photo="false"] .dossier-sheet {
+  background-color: rgba(23, 19, 16, 0.97);
+  background-image: radial-gradient(circle at 18% 0%, rgba(212, 152, 92, 0.14) 0%, transparent 46%);
+}
+html[data-lighting="evening"][data-tier="crystal"][data-has-photo="false"] .glass-sheet,
+html[data-lighting="evening"][data-tier="crystal"][data-has-photo="false"] .dossier-sheet {
+  background-color: rgba(14, 19, 29, 0.97);
+  background-image: radial-gradient(circle at 18% 0%, rgba(114, 166, 214, 0.12) 0%, transparent 46%);
+}
+html[data-lighting="evening"][data-tier="silver"] .glass-sheet,
+html[data-lighting="evening"][data-tier="silver"] .dossier-sheet {
+  background-color: rgba(16, 22, 30, 0.98);
+  background-image: none;
+}
+html[data-lighting="evening"] .s-card,
+html[data-lighting="evening"] .dir-person-row,
+html[data-lighting="evening"] .roster-item {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.13);
+  color: var(--lg-ink);
+}
+html[data-lighting="evening"] .s-field-input,
+html[data-lighting="evening"] .wheel-title-input,
+html[data-lighting="evening"] .cap-textarea {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: var(--lg-ink);
+}
+html[data-lighting="evening"] .s-field-input:focus {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: var(--focus-ring, #E8BA72);
+}
+html[data-lighting="evening"] .s-pill,
+html[data-lighting="evening"] .s-btn-ghost,
+html[data-lighting="evening"] .sheet-close-btn,
+html[data-lighting="evening"] .spot-mini-btn {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: var(--lg-ink);
+}
+html[data-lighting="evening"] .s-pill.is-active,
+html[data-lighting="evening"] .s-btn-primary {
+  background: rgba(246, 238, 226, 0.92);
+  color: #151412;
+  border-color: transparent;
+}
+html[data-lighting="evening"][data-tier="silver"] .s-pill.is-active,
+html[data-lighting="evening"][data-tier="silver"] .s-btn-primary,
+html[data-lighting="evening"][data-tier="crystal"] .s-pill.is-active,
+html[data-lighting="evening"][data-tier="crystal"] .s-btn-primary {
+  background: #DCE8F4;
+  color: #101A24;
+}
+html[data-lighting="evening"] .wheel-seg-group,
+html[data-lighting="evening"] .wheel-col,
+html[data-lighting="evening"] .wheel-leap-row,
+html[data-lighting="evening"] .cap-wave-cv,
+html[data-lighting="evening"] .cap-photo-drop,
+html[data-lighting="evening"] .voice-bar-row,
+html[data-lighting="evening"] .chat-tag-pill,
+html[data-lighting="evening"] .chat-takeaway,
+html[data-lighting="evening"] .voice-mode-badge {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lg-ink);
+}
+html[data-lighting="evening"] .wheel-warn-line {
+  color: #F4A89E;
+}
+html[data-lighting="evening"] .consent-row,
+html[data-lighting="evening"] .receipt-row {
+  border-top-color: rgba(255, 255, 255, 0.12);
+}
+html[data-lighting="evening"] .voice-play-orb {
+  background: rgba(245, 239, 230, 0.90);
+  color: #161513;
+}
+html[data-lighting="evening"] .voice-bars i {
+  background: rgba(245, 239, 230, 0.28);
+}
+html[data-lighting="evening"] .voice-bars i.is-lit {
+  background: var(--focus-ring, #E8BA72);
+}
+html[data-lighting="evening"] .chat-speaker,
+html[data-lighting="evening"] .dock-dir-btn {
+  background: rgba(255, 255, 255, 0.11);
+  color: var(--lg-ink);
+}
+
+/* Evening Spotlight, Dispatch Receipt, Tri-Dock & Zero-State Welcome Card */
+html[data-lighting="evening"] .spotlight-overlay,
+html[data-lighting="evening"] .spotlight-panel {
+  background: rgba(15, 18, 24, 0.96);
+  color: var(--lg-ink);
+}
+html[data-lighting="evening"] .spot-input-row {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+html[data-lighting="evening"] .dispatch-receipt {
+  background: rgba(16, 19, 26, 0.96);
+  color: var(--lg-ink);
+}
+html[data-lighting="evening"] .empty-welcome-card {
+  background: rgba(19, 24, 34, 0.88);
+  border-color: rgba(176, 204, 232, 0.18);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  color: var(--lg-ink);
+}
+html[data-lighting="evening"] .seed-progress-track {
+  background: rgba(255, 255, 255, 0.12);
+}
+html[data-lighting="evening"] .dock-center-capsule,
+html[data-lighting="evening"] .dock-voice-orb,
+html[data-lighting="evening"] .dock-cupid-orb {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 0 0 0.75px rgba(255, 255, 255, 0.14),
+    0 16px 38px rgba(0, 0, 0, 0.52);
+}
+html[data-lighting="evening"][data-tier="silver"] .dock-seal-btn.is-active {
+  border-color: #8FB2D4;
+  box-shadow: none;
+}
+
+/* Evening Fullscreen Cupid & Material Drawer */
+html[data-lighting="evening"] .cupid-fullscreen {
+  background-color: #0B0D12;
+  background-image:
+    radial-gradient(circle at 22% 14%, color-mix(in srgb, var(--real-warm, #E5BC8B) 16%, transparent) 0%, transparent 52%),
+    radial-gradient(circle at 82% 76%, color-mix(in srgb, var(--real-cool, #88A89A) 12%, transparent) 0%, transparent 54%);
+  color: var(--lg-ink);
+}
+html[data-lighting="evening"][data-tier="gold"][data-has-photo="false"] .cupid-fullscreen {
+  background-color: #14100D;
+  background-image:
+    radial-gradient(circle at 22% 14%, rgba(212, 152, 92, 0.14) 0%, transparent 50%),
+    linear-gradient(180deg, #1B1612 0%, #110E0B 100%);
+}
+html[data-lighting="evening"][data-tier="crystal"][data-has-photo="false"] .cupid-fullscreen {
+  background-color: #0D131D;
+  background-image:
+    radial-gradient(circle at 22% 14%, rgba(114, 166, 214, 0.14) 0%, transparent 50%),
+    linear-gradient(180deg, #111722 0%, #0A0F17 100%);
+}
+html[data-lighting="evening"][data-tier="silver"] .cupid-fullscreen {
+  background-color: #0F151D;
+  background-image:
+    repeating-linear-gradient(90deg, rgba(196, 216, 236, 0.036) 0 1px, transparent 1px 28px);
+}
+html[data-lighting="evening"] .cupid-msg.is-ai,
+html[data-lighting="evening"] .cupid-action-card,
+html[data-lighting="evening"] .cupid-trace-pill,
+html[data-lighting="evening"] .cupid-cite-chip,
+html[data-lighting="evening"] .cupid-prompt-chip,
+html[data-lighting="evening"] .drawer-item {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--lg-ink);
+  box-shadow: none;
+}
+html[data-lighting="evening"] .cupid-msg.is-ai code {
+  background: rgba(255, 255, 255, 0.12);
+}
+html[data-lighting="evening"] .cupid-msg.is-user {
+  background: color-mix(in srgb, var(--real-warm, #C89B62) 26%, rgba(255, 255, 255, 0.12));
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #FAF6F0;
+}
+html[data-lighting="evening"][data-tier="silver"] .cupid-msg.is-user,
+html[data-lighting="evening"][data-tier="crystal"] .cupid-msg.is-user {
+  background: #223548;
+  border-color: rgba(176, 204, 232, 0.22);
+  color: #F0F6FC;
+}
+html[data-lighting="evening"] .cupid-input-bar {
+  background: rgba(14, 17, 23, 0.88);
+  box-shadow: inset 0 0 0 0.75px rgba(255, 255, 255, 0.16);
+}
+html[data-lighting="evening"] .cupid-plus-btn {
+  background: rgba(255, 255, 255, 0.10);
+  color: var(--lg-ink);
+}
+html[data-lighting="evening"] .cupid-send-btn,
+html[data-lighting="evening"] .cupid-action-btn {
+  background: rgba(246, 238, 226, 0.92);
+  color: #161412;
+}
+html[data-lighting="evening"][data-tier="silver"] .cupid-send-btn,
+html[data-lighting="evening"][data-tier="silver"] .cupid-action-btn {
+  background: #DCE8F4;
+  color: #101A24;
+}
+html[data-lighting="evening"] .cupid-action-btn.is-done {
+  background: rgba(94, 214, 146, 0.22);
+  color: #DDFCEB;
+  border-color: rgba(94, 214, 146, 0.44);
+}
+html[data-lighting="evening"] .cupid-crisis-card {
+  background: rgba(164, 52, 46, 0.26);
+  border-color: rgba(255, 174, 166, 0.42);
+  color: #FFF4F2;
+}
+html[data-lighting="evening"] .cupid-crisis-sms {
+  background: rgba(0, 0, 0, 0.24);
+  border-color: rgba(255, 200, 194, 0.28);
+  color: #FFF4F2;
+}
+html[data-lighting="evening"] .cupid-crisis-link,
+html[data-lighting="evening"] .cupid-crisis-card a.crisis-sms-link {
+  color: #FFD7D2;
+  background: rgba(184, 53, 46, 0.56);
+  border-color: rgba(255, 196, 190, 0.40);
+}
+@media (hover: hover) and (pointer: fine) {
+  html[data-lighting="evening"] .arrow-opt-btn:hover,
+  html[data-lighting="evening"] .spot-item:hover,
+  html[data-lighting="evening"] .spotlight-item:hover {
+    background: rgba(255, 255, 255, 0.12);
+  }
+  html[data-lighting="evening"] .dock-dir-btn:hover {
+    background: rgba(255, 255, 255, 0.20);
+  }
+}
+
+/* -------- C. MW-068 & MW-069 RESPONSIVE: TABLET (768-1119px), SHORT PORTRAIT SE, LANDSCAPE (852x393) -------- */
+.empty-welcome-stage {
+  padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px));
+}
+.empty-welcome-card {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Tablet Portrait & Landscape (768px..1119px): prevent WebKit 0px portrait-window collapse + face avoidance (MW-068) */
+@media (min-width: 768px) and (max-width: 1119px) {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-scale="season"]):not([data-scale="rings"]) .portrait-window {
+    min-height: clamp(220px, 34dvh, 340px);
+    padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 56px);
+    padding-bottom: 12px;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]):not([data-scale="season"]):not([data-scale="rings"]) .portrait-window {
+    min-height: clamp(240px, 38dvh, 360px);
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="right"] .journal-column {
+    max-width: min(520px, 58vw);
+    margin: 0 auto 0 clamp(20px, 3vw, 40px);
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .journal-column {
+    max-width: min(520px, 58vw);
+    margin: 0 clamp(20px, 3vw, 40px) 0 auto;
+  }
+  html:not(.v15-iphone-sim) .feed-viewport,
+  html:not(.v15-iphone-sim) #feedViewport {
+    padding-bottom: calc(128px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* iPhone SE / Short Portrait (<=700px height): keep Rings astrolabe & actions cleanly above Tri-Dock (MW-069) */
+@media (max-height: 700px) {
+  html:not(.v15-iphone-sim) .rings-svg {
+    max-width: 188px;
+    max-height: 188px;
+  }
+  html:not(.v15-iphone-sim) .rings-card-body {
+    gap: 8px;
+  }
+  html:not(.v15-iphone-sim) .rings-thumb {
+    height: 88px;
+  }
+  html:not(.v15-iphone-sim) .rings-inspector {
+    gap: 6px;
+  }
+  html:not(.v15-iphone-sim)[data-scale="rings"] .portrait-window {
+    padding-bottom: 4px;
+  }
+  html:not(.v15-iphone-sim)[data-scale="rings"] .person-name-h1,
+  html:not(.v15-iphone-sim)[data-scale="rings"] .hero-name {
+    font-size: 28px;
+  }
+  html:not(.v15-iphone-sim)[data-scale="rings"] .care-ribbon-btn {
+    margin-top: 6px;
+    padding: 7px 12px;
+  }
+  html:not(.v15-iphone-sim)[data-scale="rings"] .feed-viewport {
+    margin-top: 8px !important;
+  }
+}
+
+/* Mobile Landscape (e.g. 852x393): compact chrome & masthead rhythm so Tri-Dock never collides with tabs/cards (MW-068) */
+@media (max-height: 500px) and (orientation: landscape) {
+  html:not(.v15-iphone-sim) .top-bar {
+    padding: calc(max(6px, env(safe-area-inset-top, 6px)) + 2px) 16px 6px;
+  }
+  html:not(.v15-iphone-sim) .edge-blur-top {
+    height: 60px;
+  }
+  html:not(.v15-iphone-sim) .edge-blur-bottom {
+    height: 68px;
+  }
+  html:not(.v15-iphone-sim) .portrait-window {
+    min-height: 0 !important;
+    padding-top: calc(max(8px, env(safe-area-inset-top, 8px)) + 48px) !important;
+    padding-bottom: 6px !important;
+  }
+  html:not(.v15-iphone-sim) .person-name-h1,
+  html:not(.v15-iphone-sim) .hero-name {
+    font-size: 25px;
+    line-height: 1.1;
+  }
+  html:not(.v15-iphone-sim) .scale-bar-row {
+    margin-top: 6px;
+  }
+  html:not(.v15-iphone-sim) .care-ribbon-btn {
+    margin-top: 6px;
+    padding: 6px 12px;
+  }
+  html:not(.v15-iphone-sim) .tri-dock-wrap {
+    bottom: calc(max(6px, env(safe-area-inset-bottom, 6px)) + 2px);
+    gap: 8px;
+  }
+  html:not(.v15-iphone-sim) .dock-voice-orb,
+  html:not(.v15-iphone-sim) .dock-cupid-orb {
+    width: 44px;
+    height: 44px;
+  }
+  html:not(.v15-iphone-sim) .dock-cupid-canvas {
+    width: 36px;
+    height: 36px;
+  }
+  html:not(.v15-iphone-sim) .dock-center-capsule {
+    height: 44px;
+  }
+  html:not(.v15-iphone-sim) .dock-seal-btn {
+    width: 30px;
+    height: 30px;
+  }
+  html:not(.v15-iphone-sim) .dock-dir-btn {
+    width: 32px;
+    height: 32px;
+  }
+  html:not(.v15-iphone-sim) .feed-viewport,
+  html:not(.v15-iphone-sim) #feedViewport {
+    margin-top: 8px !important;
+    padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+  }
+  html:not(.v15-iphone-sim) .rings-card-body {
+    flex-direction: row;
+    align-items: center;
+    gap: 14px;
+  }
+  html:not(.v15-iphone-sim) .rings-svg {
+    max-width: 164px;
+    max-height: 164px;
+  }
+}
+
+/* -------- D. MW-073 CAPTURE SHEET SINGLE-ROW MODE PILLS -------- */
+#captureSheet .sheet-scroll > div:first-child,
+.capture-mode-bar,
+.cap-modes {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap !important;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 2px;
+}
+#captureSheet .sheet-scroll > div:first-child::-webkit-scrollbar,
+.capture-mode-bar::-webkit-scrollbar,
+.cap-modes::-webkit-scrollbar {
+  display: none;
+}
+#captureSheet .sheet-scroll > div:first-child > .s-pill-row {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+#captureSheet [data-cap-mode],
+#captureSheet #btnLaunchSplitArc,
+.capture-mode-bar .s-pill,
+.cap-modes .s-pill {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* -------- E. MW-067 SEMANTIC OVERFLOW SAFETY NET -------- */
+.feed-card,
+.glass-card,
+.reminder-row {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* -------- F. MW-082 `.is-jump-flash` & `.is-flash` LUMINOUS RING PULSE -------- */
+@keyframes mwJumpFlash {
+  0% {
+    box-shadow:
+      0 0 0 0 color-mix(in srgb, var(--real-warm, #EAC696) 92%, #FFFFFF),
+      0 18px 44px rgba(0, 0, 0, 0.40);
+    transform: scale(1.015);
+  }
+  30% {
+    box-shadow:
+      0 0 0 3px color-mix(in srgb, var(--real-warm, #EAC696) 96%, #FFFFFF),
+      0 0 26px color-mix(in srgb, var(--real-warm, #EAC696) 56%, transparent),
+      0 20px 46px rgba(0, 0, 0, 0.44);
+    transform: scale(1.012);
+  }
+  72% {
+    box-shadow:
+      0 0 0 2.5px color-mix(in srgb, var(--real-warm, #EAC696) 78%, #FFFFFF),
+      0 0 16px color-mix(in srgb, var(--real-warm, #EAC696) 32%, transparent),
+      0 18px 42px rgba(0, 0, 0, 0.38);
+    transform: scale(1.004);
+  }
+  100% {
+    box-shadow:
+      0 0 0 2px color-mix(in srgb, var(--real-warm, #EAC696) 45%, transparent),
+      0 16px 38px rgba(0, 0, 0, 0.34);
+    transform: scale(1);
+  }
+}
+@keyframes mwJumpFlashSilver {
+  0% {
+    box-shadow: 0 0 0 0 #4A7094, 0 10px 26px -8px rgba(18, 28, 40, 0.14);
+  }
+  32% {
+    box-shadow: 0 0 0 3px #4A7094, 0 10px 26px -8px rgba(18, 28, 40, 0.18);
+  }
+  100% {
+    box-shadow: 0 0 0 2px rgba(74, 112, 148, 0.55), 0 10px 26px -8px rgba(18, 28, 40, 0.10);
+  }
+}
+.slip-shell.is-flash,
+.slip-shell.is-jump-flash,
+.is-jump-flash {
+  box-shadow:
+    0 0 0 2.5px color-mix(in srgb, var(--real-warm, #EAC696) 92%, #FFFFFF),
+    0 0 22px color-mix(in srgb, var(--real-warm, #EAC696) 48%, transparent),
+    0 18px 44px rgba(0, 0, 0, 0.42) !important;
+  animation: mwJumpFlash 1.15s var(--ease-spring) 1;
+}
+html[data-tier="silver"] .slip-shell.is-flash,
+html[data-tier="silver"] .slip-shell.is-jump-flash,
+html[data-tier="silver"] .is-jump-flash {
+  box-shadow: 0 0 0 2.5px #4A7094, 0 10px 26px -8px rgba(18, 28, 40, 0.16) !important;
+  animation: mwJumpFlashSilver 1.15s var(--ease-spring) 1;
+}
+html[data-lighting="evening"][data-tier="silver"] .slip-shell.is-flash,
+html[data-lighting="evening"][data-tier="silver"] .slip-shell.is-jump-flash,
+html[data-lighting="evening"][data-tier="silver"] .is-jump-flash {
+  box-shadow: 0 0 0 2.5px #8FB2D4, 0 10px 26px -8px rgba(0, 0, 0, 0.48) !important;
+}
+
+/* -------- G. MW-084 GLOBAL ACCESSIBLE `:focus-visible` FOCUS RINGS -------- */
+:is(
+  button,
+  a[href],
+  input,
+  textarea,
+  select,
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"],
+  [tabindex="0"],
+  [data-ring-id],
+  .slip-shell[tabindex],
+  .season-tile-shell[tabindex],
+  .photo-slip-stage[tabindex]
+):focus-visible {
+  outline: 2px solid var(--focus-ring, #D4A359);
+  outline-offset: 2px;
+}
+.s-field-input:focus-visible,
+.cap-textarea:focus-visible,
+.auth-field:focus-visible,
+.wheel-title-input:focus-visible,
+input.stepup-otp-input:focus-visible,
+#stepUpOtpInput:focus-visible {
+  outline: 2px solid var(--focus-ring, #D4A359);
+  outline-offset: 2px;
+}
+.cupid-input:focus-visible,
+.spot-input:focus-visible {
+  outline: 2px solid var(--focus-ring, #D4A359);
+  outline-offset: 1px;
+  border-radius: 8px;
+}
+.cupid-input-bar:has(.cupid-input:focus-visible),
+.spot-input-row:has(.spot-input:focus-visible) {
+  outline: 2px solid var(--focus-ring, #D4A359);
+  outline-offset: 2px;
+}
+.cupid-input-bar:has(.cupid-input:focus-visible) .cupid-input:focus-visible,
+.spot-input-row:has(.spot-input:focus-visible) .spot-input:focus-visible {
+  outline: none;
+}
+
 /* iOS Accessibility Traits synced via a11y.change (MW-009) */
 html.mw-reduce-motion *,
 html.mw-reduce-motion *::before,
@@ -3632,5 +4950,968 @@ html.mw-reduce-motion *::after {
 html.mw-bold-text body {
   font-weight: 500;
 }
+
+/* ============================================================================
+   WAVE 2B-1: 3-TIER IDENTITY, OFFLINE BANNER, CUPID CONTROLS & DOSSIER CRUD
+   (MW-029, MW-043, MW-055..059, MW-062, MW-071, MW-072)
+   ============================================================================ */
+
+/* -------- 1. MW-062 THREE-TIER VISUAL IDENTITY & SILVER RESTRAINT -------- */
+html[data-tier="gold"][data-has-photo="false"]:not([data-lighting="evening"]) {
+  --real-warm: #C99552;
+  --real-cool: #B08558;
+  --real-light: #FAF5EE;
+  --real-vivid: #B8783C;
+}
+.dock-seal-btn.is-gold-seal {
+  background: linear-gradient(145deg, #FAF5EE, #E8D4B4);
+  color: #3D2B18;
+}
+html[data-lighting="evening"] .dock-seal-btn.is-gold-seal {
+  background: linear-gradient(145deg, #4B3A28, #2F2318);
+  color: #F6E6CE;
+}
+
+/* Photo Crystal (`水晶箭` with photo): Distinct Cool Ice-Glass Architectural Identity */
+html[data-tier="crystal"][data-has-photo="true"] {
+  --bezel-border: rgba(164, 214, 248, 0.44);
+  --focus-ring: #7EB8E6;
+}
+html[data-tier="crystal"][data-has-photo="true"]:not([data-lighting="evening"]) .photo-backdrop-scrim {
+  background:
+    linear-gradient(180deg,
+      rgba(16, 36, 56, 0.30) 0%,
+      rgba(18, 42, 66, 0.10) 16%,
+      rgba(18, 42, 66, 0.00) 30%,
+      rgba(16, 36, 56, 0.06) 50%,
+      rgba(14, 32, 52, 0.28) 72%,
+      rgba(12, 26, 44, 0.48) 100%
+    );
+}
+html[data-tier="crystal"][data-has-photo="true"] .arrow-pin-btn {
+  border: 1px solid rgba(158, 212, 248, 0.54);
+  box-shadow: var(--lg-shadow), inset 0 0 0 1px rgba(214, 240, 255, 0.22);
+}
+html[data-tier="crystal"][data-has-photo="true"] .slip-shell {
+  border-color: rgba(168, 216, 248, 0.36);
+}
+html[data-tier="crystal"][data-has-photo="true"] .care-ribbon-dot,
+html[data-tier="crystal"][data-has-photo="true"] .fact-pill-dot {
+  background: #8CC4EE;
+  box-shadow: 0 0 8px rgba(140, 196, 238, 0.65);
+}
+html[data-tier="crystal"][data-has-photo="true"] .dock-seal-btn.is-active {
+  border-color: #93C9F2;
+  box-shadow: 0 0 12px rgba(147, 201, 242, 0.56);
+}
+html[data-tier="crystal"][data-has-photo="true"] .dossier-entry-btn {
+  border: 0.75px solid rgba(164, 214, 248, 0.42);
+}
+
+/* Silver Shield Tri-Dock Desaturation & Strictly Zero-Neon Restraint */
+html[data-tier="silver"] .dock-seal-btn img {
+  filter: grayscale(0.86) contrast(0.92) brightness(0.96);
+}
+html[data-tier="silver"] .dock-cupid-orb {
+  box-shadow: var(--lg-shadow);
+}
+html[data-tier="silver"] .dock-cupid-spark {
+  color: #EBF2F8;
+  filter: none;
+}
+
+/* -------- 2. MW-043 NON-DESTRUCTIVE OFFLINE / RECONNECTING BANNER -------- */
+.offline-banner[hidden] {
+  display: none !important;
+}
+.offline-banner {
+  position: fixed;
+  top: calc(max(12px, env(safe-area-inset-top, 12px)) + 54px);
+  left: 14px;
+  right: 14px;
+  max-width: 520px;
+  margin: 0 auto;
+  z-index: 86;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px 9px 14px;
+  border-radius: 16px;
+  background: rgba(24, 28, 36, 0.90);
+  color: #FAF6F0;
+  border: 0.75px solid rgba(240, 196, 122, 0.36);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.34);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+html.v15-iphone-sim .offline-banner {
+  top: 108px;
+}
+html.is-native-ios .offline-banner {
+  top: calc(max(58px, env(safe-area-inset-top, 58px)) + 58px);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .offline-banner,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .offline-banner {
+  background: rgba(255, 255, 255, 0.94);
+  color: #1A242F;
+  border-color: rgba(186, 124, 42, 0.34);
+  box-shadow: 0 10px 26px rgba(20, 32, 46, 0.14);
+}
+.offline-banner-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #E8A64A;
+}
+.offline-banner-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.offline-retry-btn {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(232, 166, 74, 0.24);
+  color: inherit;
+  border: 0.75px solid rgba(232, 166, 74, 0.56);
+}
+@media (hover: hover) and (pointer: fine) {
+  .offline-retry-btn:hover {
+    background: rgba(232, 166, 74, 0.38);
+  }
+}
+
+/* -------- 3. MW-029 SILVER ZERO-PHOTO PRIVACY SHIELD IN CAPTURE -------- */
+.silver-photo-shield-notice[hidden] {
+  display: none !important;
+}
+.silver-photo-shield-notice {
+  padding: 9px 12px;
+  border-radius: 13px;
+  font-size: 12px;
+  line-height: 1.5;
+  background: rgba(82, 112, 140, 0.12);
+  border: 0.75px solid rgba(82, 112, 140, 0.30);
+  color: inherit;
+}
+html[data-lighting="evening"] .silver-photo-shield-notice {
+  background: rgba(136, 174, 212, 0.14);
+  border-color: rgba(136, 174, 212, 0.32);
+}
+#captureSheet [data-cap-mode="photo"]:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* -------- 4. MW-055..059 CUPID TRACE, MARKDOWN, STOP & SAFE CLEAR-CHAT -------- */
+.cupid-chat-body > *,
+.cupid-trace-pill,
+.cupid-msg,
+.cupid-prompts-strip,
+.cupid-thread-danger-bar,
+.cupid-crisis-card {
+  flex-shrink: 0;
+}
+.cupid-msg-text.is-markdown {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.cupid-msg-text.is-markdown strong {
+  font-weight: 700;
+}
+.cupid-send-btn.is-stop {
+  width: auto;
+  min-width: 54px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(214, 72, 68, 0.90) !important;
+  color: #FFFFFF !important;
+  border: 0.75px solid rgba(255, 180, 176, 0.45);
+}
+.cupid-prompt-chip:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.cupid-fallback-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 7px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--font-sans);
+  opacity: 0.74;
+  background: rgba(255, 255, 255, 0.08);
+  border: 0.75px solid rgba(255, 255, 255, 0.16);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-fallback-badge,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-fallback-badge {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.14);
+}
+.cupid-thread-danger-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 0.75px solid rgba(255, 255, 255, 0.12);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-thread-danger-bar,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-thread-danger-bar {
+  border-top-color: rgba(24, 36, 50, 0.12);
+}
+.cupid-clear-danger-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #F28B82;
+  background: rgba(214, 72, 68, 0.12);
+  border: 0.75px solid rgba(214, 72, 68, 0.34);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-clear-danger-btn,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-clear-danger-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-clear-danger-btn {
+  color: #B42318;
+  background: rgba(180, 35, 24, 0.08);
+  border-color: rgba(180, 35, 24, 0.28);
+}
+.cupid-clear-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 14px;
+  background: rgba(180, 35, 24, 0.14);
+  border: 0.75px solid rgba(242, 139, 130, 0.42);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-clear-confirm-box,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-clear-confirm-box,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-clear-confirm-box {
+  background: rgba(180, 35, 24, 0.07);
+  border-color: rgba(180, 35, 24, 0.26);
+  color: #7A1812;
+}
+.cupid-clear-confirm-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+/* -------- 5. MW-071 & MW-072 DOSSIER FACT CATEGORIES, CRUD & PORTRAIT RESTORE -------- */
+.fact-cat-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.fact-cat-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 0.75px solid rgba(255, 255, 255, 0.18);
+  color: inherit;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .fact-cat-pill,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .fact-cat-pill,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .fact-cat-pill {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.14);
+}
+.fact-cat-pill.is-active {
+  background: rgba(255, 255, 255, 0.90);
+  color: #1A1612;
+  border-color: transparent;
+  font-weight: 600;
+}
+.fact-cat-pill.is-taboo-opt.is-active {
+  background: #C94A3F;
+  color: #FFFFFF;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .fact-cat-pill.is-active,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .fact-cat-pill.is-active,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .fact-cat-pill.is-active {
+  background: #233344;
+  color: #FFFFFF;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .fact-cat-pill.is-taboo-opt.is-active,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .fact-cat-pill.is-taboo-opt.is-active,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .fact-cat-pill.is-taboo-opt.is-active {
+  background: #C94A3F;
+  color: #FFFFFF;
+}
+.fact-auto-hint {
+  font-size: 11.5px;
+  opacity: 0.78;
+  min-height: 16px;
+}
+.fact-kind-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 6px;
+  margin-right: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.12);
+}
+.fact-kind-badge.is-taboo {
+  background: rgba(214, 72, 68, 0.22);
+  color: #FFB4AE;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .fact-kind-badge,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .fact-kind-badge,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .fact-kind-badge {
+  background: rgba(24, 36, 50, 0.08);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .fact-kind-badge.is-taboo,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .fact-kind-badge.is-taboo,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .fact-kind-badge.is-taboo {
+  background: rgba(180, 35, 24, 0.12);
+  color: #B42318;
+}
+.fact-pill-kicker.is-taboo-kicker .fact-pill-dot {
+  background: #D64844 !important;
+}
+
+#newFactInput,
+.dossier-inline-input,
+.dossier-inline-textarea {
+  font-size: 16px !important;
+  line-height: 1.45;
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 0.75px solid rgba(255, 255, 255, 0.18);
+  color: inherit;
+}
+.dossier-inline-textarea {
+  min-height: 68px;
+  resize: vertical;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) #newFactInput,
+html[data-has-photo="false"]:not([data-lighting="evening"]) #newFactInput,
+html[data-tier="silver"]:not([data-lighting="evening"]) .dossier-inline-input,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dossier-inline-input,
+html[data-tier="silver"]:not([data-lighting="evening"]) .dossier-inline-textarea,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dossier-inline-textarea,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) #newFactInput,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dossier-inline-input,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dossier-inline-textarea {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.16);
+  color: #1A242F;
+}
+
+.dossier-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.dossier-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.dossier-mini-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: rgba(255, 255, 255, 0.09);
+  border: 0.75px solid rgba(255, 255, 255, 0.16);
+  color: inherit;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .dossier-mini-btn,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dossier-mini-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dossier-mini-btn {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.14);
+}
+.dossier-mini-btn.is-danger {
+  color: #F28B82;
+  border-color: rgba(214, 72, 68, 0.34);
+  background: rgba(214, 72, 68, 0.12);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .dossier-mini-btn.is-danger,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dossier-mini-btn.is-danger,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dossier-mini-btn.is-danger {
+  color: #B42318;
+  border-color: rgba(180, 35, 24, 0.28);
+  background: rgba(180, 35, 24, 0.08);
+}
+
+.slip-del-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  opacity: 0.72;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.08);
+  border: 0.75px solid rgba(255, 255, 255, 0.16);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .slip-del-btn,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .slip-del-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .slip-del-btn {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.14);
+}
+@media (hover: hover) and (pointer: fine) {
+  .slip-del-btn:hover {
+    opacity: 1;
+    color: #F28B82;
+    border-color: rgba(214, 72, 68, 0.42);
+  }
+}
+.lb-del-btn {
+  color: #FFB4AE !important;
+  border-color: rgba(242, 139, 130, 0.42) !important;
+}
+
+.dossier-bg-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.bg-pick-btn.is-orig-portrait {
+  border-style: dashed;
+}
+
+/* -------- 6. REUSABLE IN-APP CONFIRMATION DIALOG (ZERO window.confirm) -------- */
+.mw-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 165;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(8, 10, 14, 0.66);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.mw-confirm-overlay.is-open {
+  display: flex;
+}
+.mw-confirm-card {
+  width: min(352px, 100%);
+  padding: 20px;
+  border-radius: 22px;
+  background: rgba(22, 25, 32, 0.96);
+  color: #FAF6F0;
+  border: 0.75px solid rgba(255, 255, 255, 0.20);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.56);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-confirm-card,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-confirm-card,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .mw-confirm-card {
+  background: rgba(252, 249, 245, 0.98);
+  color: #1A242F;
+  border-color: rgba(24, 36, 50, 0.14);
+  box-shadow: 0 20px 50px rgba(20, 32, 46, 0.22);
+}
+.mw-confirm-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 17px;
+  font-weight: 600;
+}
+.mw-confirm-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.58;
+  opacity: 0.86;
+}
+.mw-confirm-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+.mw-confirm-btn {
+  flex: 1;
+  height: 40px;
+}
+
+/* ============================================================================
+   WAVE 2B-2: CAPTURE 3-MODE, MULTI-RECEIPT, INBOX, SEASON HEADERS, QUICK-ADD & A11Y
+   (MW-073, MW-074, MW-075, MW-076, MW-077, MW-078, MW-081, MW-082, MW-083, MW-084, MW-085)
+   ============================================================================ */
+
+/* -------- 1. MW-085 & MW-076: TRI-DOCK QUICK-ADD `+`, INBOX BADGE & ZERO-CLIP 393/375/360px -------- */
+.tri-dock-wrap {
+  width: min(376px, calc(100% - 16px));
+  gap: 6px;
+}
+.dock-voice-orb,
+.dock-cupid-orb {
+  width: 46px;
+  height: 46px;
+}
+.dock-cupid-canvas {
+  width: 38px;
+  height: 38px;
+}
+.dock-center-capsule {
+  height: 50px;
+  padding: 0 5px;
+  gap: 3px;
+  overflow: visible;
+}
+.dock-quick-add-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--lg-ink);
+  background: rgba(255, 255, 255, 0.16);
+  border: 0.75px solid rgba(255, 255, 255, 0.22);
+  transition: transform 160ms var(--ease-spring), background 160ms ease;
+}
+.dock-quick-add-btn:active {
+  transform: scale(0.92);
+}
+@media (hover: hover) and (pointer: fine) {
+  .dock-quick-add-btn:hover {
+    background: rgba(255, 255, 255, 0.28);
+  }
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .dock-quick-add-btn,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dock-quick-add-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dock-quick-add-btn {
+  background: rgba(24, 36, 50, 0.08);
+  border-color: rgba(24, 36, 50, 0.16);
+  color: #1A242F;
+}
+html[data-lighting="evening"] .dock-quick-add-btn {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.20);
+  color: #F4ECE2;
+}
+.dock-seals-cluster,
+.tri-dock-avatars,
+.dock-seal-strip {
+  gap: 4px;
+  padding: 4px 3px;
+}
+.dock-seal-btn {
+  width: 31px;
+  height: 31px;
+  font-size: 12px;
+}
+.dock-dir-btn {
+  width: 32px;
+  height: 32px;
+  position: relative;
+  overflow: visible;
+}
+.dock-inbox-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #D64844;
+  color: #FFFFFF;
+  border: 1.5px solid rgba(255, 255, 255, 0.90);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.34);
+  pointer-events: none;
+}
+.dock-inbox-badge[hidden] {
+  display: none !important;
+}
+html[data-tier="silver"] .dock-inbox-badge {
+  background: #425C76;
+  border-color: #EEF3F8;
+  box-shadow: none;
+}
+@media (max-width: 385px) {
+  .tri-dock-wrap {
+    width: calc(100% - 14px);
+    gap: 5px;
+  }
+  .dock-voice-orb,
+  .dock-cupid-orb {
+    width: 44px;
+    height: 44px;
+  }
+  .dock-cupid-canvas {
+    width: 36px;
+    height: 36px;
+  }
+  .dock-center-capsule {
+    height: 46px;
+    padding: 0 4px;
+    gap: 2px;
+  }
+  .dock-quick-add-btn,
+  .dock-dir-btn {
+    width: 30px;
+    height: 30px;
+  }
+  .dock-seals-cluster,
+  .tri-dock-avatars,
+  .dock-seal-strip {
+    gap: 3px;
+    padding: 4px 3px;
+  }
+  .dock-seal-btn {
+    width: 30px;
+    height: 30px;
+    font-size: 11.5px;
+  }
+}
+
+/* -------- 2. MW-073: CAPTURE SHEET 3-MODE PANELS (VOICE / WECHAT OCR / CARE DATE) -------- */
+.cap-voice-panel[hidden],
+.cap-wechat-drop[hidden],
+.cap-care-panel[hidden] {
+  display: none !important;
+}
+.cap-voice-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cap-voice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cap-voice-rec-btn.is-recording {
+  background: #C94A3F !important;
+  color: #FFFFFF !important;
+  border-color: transparent !important;
+}
+.cap-voice-status {
+  font-size: 12px;
+  opacity: 0.78;
+  flex: 1;
+  min-width: 140px;
+}
+.cap-wechat-drop,
+.cap-care-panel {
+  padding: 11px 12px;
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 0.75px dashed rgba(255, 255, 255, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cap-care-panel {
+  border-style: solid;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cap-wechat-drop,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cap-wechat-drop,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cap-wechat-drop,
+html[data-tier="silver"]:not([data-lighting="evening"]) .cap-care-panel,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cap-care-panel,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cap-care-panel {
+  background: rgba(24, 36, 50, 0.045);
+  border-color: rgba(24, 36, 50, 0.16);
+}
+html[data-lighting="evening"] .cap-wechat-drop,
+html[data-lighting="evening"] .cap-care-panel {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+.cap-wechat-drop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cap-wechat-preview {
+  width: 44px;
+  height: 44px;
+  border-radius: 9px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 0.75px solid rgba(255, 255, 255, 0.26);
+}
+.cap-wechat-info {
+  flex: 1;
+  min-width: 140px;
+  font-size: 12px;
+  line-height: 1.45;
+  opacity: 0.84;
+}
+.cap-wechat-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.cap-care-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cap-care-label {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.cap-date-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 16px !important;
+  height: 38px;
+}
+.cap-date-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  opacity: 0.74;
+}
+
+/* -------- 3. MW-074: MULTI-RECEIPT 5s UNDO STACK -------- */
+.dispatch-receipt.is-open {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  max-height: 54dvh;
+  overflow-y: auto;
+}
+.receipt-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.receipt-card + .receipt-card {
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .receipt-card + .receipt-card,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .receipt-card + .receipt-card,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .receipt-card + .receipt-card {
+  border-top-color: rgba(24, 36, 50, 0.12);
+}
+.receipt-undo-btn {
+  height: 28px;
+  min-width: 68px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+/* -------- 4. MW-075: INBOX DISAMBIGUATION, CONFLICT, TIER PICKER & 72h COUNTDOWN -------- */
+.inbox-card.is-conflict-card {
+  border-color: rgba(214, 134, 68, 0.42);
+}
+.inbox-facts-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .inbox-facts-preview,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .inbox-facts-preview,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .inbox-facts-preview {
+  background: rgba(24, 36, 50, 0.045);
+}
+.inbox-fact-line {
+  font-size: 12.5px;
+  line-height: 1.48;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.inbox-tier-picker {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.inbox-tier-picker-label {
+  font-size: 11.5px;
+  opacity: 0.74;
+}
+.inbox-tier-opt {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+.inbox-cooling-countdown {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(214, 163, 89, 0.20);
+  color: #F3D2A2;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .inbox-cooling-countdown,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .inbox-cooling-countdown,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .inbox-cooling-countdown {
+  background: rgba(182, 118, 42, 0.12);
+  color: #8A5316;
+}
+
+/* -------- 5. MW-077: ACCURATE REMINDER EVENT DATE LEAD CHIPS -------- */
+.care-lead-chip,
+.reminder-lead-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: middle;
+  background: rgba(255, 255, 255, 0.16);
+  border: 0.75px solid rgba(255, 255, 255, 0.24);
+  white-space: nowrap;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .care-lead-chip,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .care-lead-chip,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .care-lead-chip,
+html[data-tier="silver"]:not([data-lighting="evening"]) .reminder-lead-chip,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .reminder-lead-chip,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .reminder-lead-chip {
+  background: rgba(24, 36, 50, 0.07);
+  border-color: rgba(24, 36, 50, 0.16);
+  color: #203042;
+}
+
+/* -------- 6. MW-081 & MW-082: FOLIO FACTS TOGGLE + SEASON MONTH HEADINGS & EMPTY STATE -------- */
+.folio-facts-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--lg-ink);
+  background: var(--lg-surface-strong);
+  border: 0.75px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  box-shadow: var(--lg-shadow);
+  align-self: flex-start;
+  width: fit-content;
+}
+@media (hover: hover) and (pointer: fine) {
+  .folio-facts-toggle-btn:hover {
+    filter: brightness(1.06);
+  }
+}
+@media (min-width: 1120px) {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .feed-viewport.is-folio-wings > .folio-facts-toggle-btn {
+    grid-column: 1;
+    width: fit-content !important;
+  }
+}
+.season-month-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+}
+.season-month-group + .season-month-group {
+  margin-top: 14px;
+}
+.season-month-heading {
+  margin: 0;
+  padding: 4px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-serif);
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--lg-ink);
+  border-bottom: 0.75px solid rgba(255, 255, 255, 0.20);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.28);
+}
+.season-month-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.74;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .season-month-heading,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .season-month-heading,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .season-month-heading {
+  color: #1A242F;
+  border-bottom-color: rgba(24, 36, 50, 0.14);
+  text-shadow: none;
+}
+@media (min-width: 1120px) {
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"]):not([data-face-zone="right"]):not([data-face-zone="left"]) .season-month-group {
+    max-width: 820px;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="right"] .season-month-group {
+    max-width: 560px;
+  }
+  html:not(.v15-iphone-sim)[data-has-photo="true"]:not([data-tier="silver"])[data-face-zone="left"] .season-month-group {
+    max-width: 560px;
+    margin-left: auto;
+  }
+}
+.season-empty-card {
+  width: 100%;
+  max-width: 540px;
+}
+
+/* -------- 7. MW-084: KEYBOARD FOCUS VISIBILITY ON SVG RINGS NODES -------- */
+svg.rings-svg g[data-ring-id]:focus-visible {
+  outline: 2px solid var(--focus-ring, #D4A359);
+  outline-offset: 2px;
+}
+
+
 
 

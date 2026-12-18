@@ -611,8 +611,9 @@ async def test_invariant_i2_commits_received_capture_before_gateway_and_falls_ba
             },
         )
         assert resp.status_code == 201, resp.text
-        # Prove CaptureRow(status='received') was ALREADY committed in PostgreSQL before AI ran!
-        assert observed_pre_ai_statuses == ["received"]
+        # Prove CaptureRow was ALREADY committed in PostgreSQL before AI ran (and atomically
+        # transitioned received -> extracting via MW-032's FOR UPDATE claim)!
+        assert observed_pre_ai_statuses == ["extracting"]
 
         payload = resp.json()
         assert payload["status"] == "saved_as_note"

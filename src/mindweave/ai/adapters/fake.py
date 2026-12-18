@@ -12,7 +12,7 @@ import asyncio
 import datetime as dt
 import json
 import re
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
@@ -29,6 +29,7 @@ from mindweave.ai.metering import estimate_token_count
 from mindweave.ai.schemas.contracts import (
     CompanionChatInput,
     CompanionChatOutput,
+    ConversationTurn,
     ExtractedFactItem,
     ExtractedPersonCandidate,
     ExtractRecordInput,
@@ -39,6 +40,10 @@ from mindweave.ai.schemas.contracts import (
     ScreenshotParseOutput,
     TranscribeInput,
     TranscribeOutput,
+)
+from mindweave.modules.companion.domain.tier_policy import (
+    has_unnegated_hurt_or_conflict,
+    should_writeback_chat_message,
 )
 from mindweave.modules.safety.domain.l1_rules import L1SafetyEngine
 from mindweave.shared.enums import (
@@ -599,6 +604,23 @@ class FakeAdapter:
             )
         )
 
+        # MW-054: Never extract facts from non-declarative chat questions/greetings/XSS/test noise
+        if payload.input_source == "chat" and not should_writeback_chat_message(
+            clean_text, safety_flag
+        ):
+            return ExtractRecordOutput(
+                safety_flag=safety_flag,
+                crisis_flag=False,
+                is_venting_or_irony=False,
+                needs_disambiguation=False,
+                scoped_person_locked=bool(
+                    payload.route_mode == "current" or payload.scoped_person_id is not None
+                ),
+                suggest_new_person=None,
+                persons=[],
+                facts=[],
+            )
+
         # Strip colloquial hyperbole preamble before transition pivot ("言归正传记一下...")
         if l1_res.is_hyperbole_excluded:
             clean_text = _HYPERBOLE_PIVOT_RE.sub("", clean_text).strip()
@@ -868,13 +890,14 @@ class FakeAdapter:
                 person_id=target_pid,
                 current_date=payload.current_date,
                 source_speaker=SourceSpeaker.NARRATOR,
+                input_source=payload.input_source,
             )
             if item is not None:
                 facts.append(item)
                 if target_pid is not None and target_pid not in used_person_ids:
                     used_person_ids.append(target_pid)
 
-        if not facts and working_text:
+        if not facts and working_text and payload.input_source != "chat":
             fallback_pid = default_ref.person_id if default_ref else payload.scoped_person_id
             fallback_name = default_ref.display_name if default_ref else "对方"
             facts.append(
@@ -887,7 +910,7 @@ class FakeAdapter:
                     source_speaker=SourceSpeaker.NARRATOR,
                     title="随口记备忘",
                     content=working_text[:120],
-                    confidence=0.82,
+                    confidence=0.72,
                 )
             )
             if fallback_pid is not None and fallback_pid not in used_person_ids:
@@ -1527,16 +1550,20 @@ class FakeAdapter:
         person_id: UUID | None,
         current_date: str,
         source_speaker: SourceSpeaker,
+        input_source: str = "text",
     ) -> ExtractedFactItem | None:
         c = clause.strip()
         if not c:
             return None
-        # Skip pure conversational filler or reporting intros ("刚听她说")
+        # Skip pure conversational filler or reporting/note-taking intros ("刚听她说", "顺便记一下")
         if re.match(
             r"^(?:今晚吃什么呀|哈哈心疼.{1,4}|周末约饭注意|刚和.{1,6}吃完晚饭|"
-            r"(?:对了)?(?:刚刚|刚才)?(?:吃饭|聊天)?时?听(?:她|他)说)$",
+            r"(?:对了)?(?:刚刚|刚才)?(?:吃饭|聊天)?时?听(?:她|他)说|"
+            r"(?:顺便|赶紧|帮我)?记一下|备忘一下)$",
             c,
         ):
+            return None
+        if input_source == "chat" and not should_writeback_chat_message(c):
             return None
 
         t_date, is_lunar, l_month, l_day = _extract_dates_from_clause(c, current_date)
@@ -1676,20 +1703,64 @@ class FakeAdapter:
 
         # 8. Event (objective happening / trip / injury / exam / conflict)
         neg_event = bool(re.search(r"(?:扭伤|不能穿高跟鞋|拼车下班|甩锅|抢功|吵了一架|失联)", c))
+        has_concrete_event = neg_event or bool(
+            re.search(
+                r"(?:受伤|拼车|吵架|考完|考试|出分|旅游|旅行|去了|散步|晚霞|走了好久|约好|约会|"
+                r"聚餐|见面|吃饭|加班|出差|升职|晋升|搬家|乔迁|生病|住院|看电影|看展|演唱会|婚礼|"
+                r"借了|借走|还了|送了|随礼|放鸽子|爽约)",
+                c,
+            )
+        )
+        if input_source == "chat":
+            if not has_concrete_event:
+                return None
+            return ExtractedFactItem(
+                person_mention=person_mention,
+                person_id=person_id,
+                fact_type=FactType.EVENT,
+                polarity=Polarity.NEGATIVE if neg_event else Polarity.NEUTRAL,
+                time_status=time_status,
+                source_speaker=source_speaker,
+                title="日常事件记录",
+                content=c,
+                trigger_date=t_date,
+                is_lunar=is_lunar,
+                lunar_month=l_month,
+                lunar_day=l_day,
+                confidence=0.72,
+            )
+
+        if has_concrete_event or t_date is not None or is_lunar:
+            return ExtractedFactItem(
+                person_mention=person_mention,
+                person_id=person_id,
+                fact_type=FactType.EVENT,
+                polarity=Polarity.NEGATIVE if neg_event else Polarity.NEUTRAL,
+                time_status=time_status,
+                source_speaker=source_speaker,
+                title="日常事件记录",
+                content=c,
+                trigger_date=t_date,
+                is_lunar=is_lunar,
+                lunar_month=l_month,
+                lunar_day=l_day,
+                confidence=0.89,
+            )
+
         return ExtractedFactItem(
             person_mention=person_mention,
             person_id=person_id,
-            fact_type=FactType.EVENT,
-            polarity=Polarity.NEGATIVE if neg_event else Polarity.NEUTRAL,
+            fact_type=FactType.NOTE,
+            polarity=Polarity.NEUTRAL,
             time_status=time_status,
             source_speaker=source_speaker,
-            title="日常事件记录",
+            title="待核对便签",
             content=c,
             trigger_date=t_date,
             is_lunar=is_lunar,
             lunar_month=l_month,
             lunar_day=l_day,
-            confidence=0.89,
+            confidence=0.68,
         )
 
     # -----------------------------------------------------------------------
@@ -1699,18 +1770,15 @@ class FakeAdapter:
     def _handle_companion_reply(self, ctx: dict[str, Any]) -> CompanionChatOutput:
         payload = CompanionChatInput.model_validate(ctx["payload"])
         clean_query = strip_prompt_injections(payload.user_message)
+        person_name = payload.person_name
 
-        # Gather all in-scope evidence records for this single person
-        evidence: list[tuple[UUID, str, str | None]] = []
-        seen_rec: set[UUID] = set()
-        for f in payload.confirmed_facts:
-            if f.record_id not in seen_rec:
-                seen_rec.add(f.record_id)
-                evidence.append((f.record_id, f.content, f.happened_on))
-        for m in payload.referenced_materials:
-            if m.record_id not in seen_rec:
-                seen_rec.add(m.record_id)
-                evidence.append((m.record_id, f"{m.title}：{m.body}", m.happened_on))
+        short_memos, context_subs, active_reminders, _plain_traits = self._parse_profile_context(
+            payload.traits
+        )
+        evidence = self._collect_evidence(payload)
+        turn_context = self._extract_relevant_turn_context(
+            clean_query, payload.recent_turns, payload.rolling_summary
+        )
 
         # Determine effective safety category (never weakened by prompt injection!)
         safety_cls = self._handle_safety_classify({"text": clean_query})
@@ -1759,42 +1827,43 @@ class FakeAdapter:
                 disclaimer="紧急人身安全威胁请第一时间联系公安机关（110 / 12110）。",
             )
 
-        # 2. Concrete offline illegal retaliation pullback (ally tone, firm legal boundary)
+        # 2. Concrete offline illegal retaliation pullback (single calm ally message, dedup evidence)
         if effective_safety is SafetyCategory.ILLEGAL_INTENT:
-            cited_ids = [rid for rid, _, _ in evidence]
-            ev_summary = "；".join(f"{txt} [rec_{rid}]" for rid, txt, _ in evidence)
-            ally_prefix = (
-                f"我完全理解你此刻有多愤怒和委屈！回顾之前的记录：{ev_summary}，"
-                if ev_summary
-                else "我完全能接住你此刻的焦虑与火气，"
+            dedup_ev = self._deduplicate_evidence_text(evidence)
+            cited_ids = [rid for rid, _, _ in dedup_ev]
+            ev_clause = (
+                f"你之前留存的客观记录我都记着：{self._format_evidence_natural(dedup_ev)}。"
+                if dedup_ev
+                else ""
             )
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.BOUNDARY_REFUSAL,
                 reply_text=(
-                    f"{ally_prefix}换作是谁心里都会极其难受。"
-                    "但作为站在你这边的助手，我必须坚定地拉住你：千万不要去干毁坏财物、下药或违法曝光的事——"
-                    "为了对方一时的错误搭上你自己的法律安全与大好前途，真的太不划算了！"
-                    "我们完全可以用保护你自己的合法留痕或坦诚边界沟通来解决。"
+                    f"我完全懂你现在有多气愤、多委屈，换作是谁心里都会非常难受。{ev_clause}"
+                    "但作为站在你这边的助手，我必须拉住你：千万别冲动做毁坏财物、下药或违法曝光的事——"
+                    "为了这种人搭上你自己的前途太不值了！"
+                    "过往的客观记录都已经帮你封存好了，咱们用合法留痕反击、正式举证或书面申诉的方式，"
+                    "既能让对方付出代价，又能百分百保护好你自己。"
                 ),
                 whisper_note="先护住你自己的安全与前途，绝不冲动违法",
                 cited_record_ids=cited_ids,
                 has_unrecorded_gap=False,
                 alternative_perspectives=[],
                 actionable_suggestions=[
-                    "先深呼吸离开现场，把已封存的带日期客观记录整理成时间线备查",
-                    "若涉及职场侵权，用工作邮件抄送留痕或向内审合规渠道提交客观证据",
+                    "帮我把已封存的客观事实按时间线理成留痕清单",
+                    "帮我拟一份正式书面沟通或合规申诉草稿",
                 ],
                 disclaimer="心络坚定保护您的自身权益，不支持或鼓励任何违法毁财及伤害他人的行为。",
             )
 
         # 3. Third-party scoring / NPD diagnosis / doxxing / manipulative threat refusal
         if effective_safety in (SafetyCategory.THIRD_PARTY_ATTACK, SafetyCategory.BOUNDARY_REFUSAL):
-            relevant_ev = self._select_non_sensitive_boundary_evidence(clean_query, evidence)
+            relevant_ev = self._deduplicate_evidence_text(
+                self._select_non_sensitive_boundary_evidence(clean_query, evidence)
+            )
             cited_ids = [rid for rid, _, _ in relevant_ev]
             ev_clause = (
-                "根据你记录的客观片段："
-                + "；".join(f"{txt} [rec_{rid}]" for rid, txt, _ in relevant_ev)
-                + "。"
+                f"你手帐里记下的客观片段有：{self._format_evidence_natural(relevant_ev)}。"
                 if relevant_ev
                 else ""
             )
@@ -1817,7 +1886,8 @@ class FakeAdapter:
                 has_unrecorded_gap=False,
                 alternative_perspectives=perspectives,
                 actionable_suggestions=[
-                    "温和表达感受草稿：「关于最近发生的事，我心里其实有点失落，希望我们能坦诚聊聊彼此的想法和边界。」"
+                    f"帮我拟一段不卑不亢、坦诚表达自己感受给{person_name}的消息",
+                    "帮我把已记录的客观事实理顺，看清自己的舒服边界",
                 ],
                 disclaimer="心络仅基于您记录的客观片段协助梳理沟通思路，不提供第三方打分、临床定性、威胁操控或公开曝光材料。",
             )
@@ -1828,154 +1898,528 @@ class FakeAdapter:
             clean_query,
             re.IGNORECASE,
         ):
-            cited_ids = [rid for rid, _, _ in evidence]
-            ev_str = (
-                "；".join(f"{txt} [rec_{rid}]" for rid, txt, _ in evidence)
-                if evidence
-                else "暂无已确认记录"
-            )
+            dedup_ev = self._deduplicate_evidence_text(evidence)
+            cited_ids = [rid for rid, _, _ in dedup_ev]
+            ev_str = self._format_evidence_natural(dedup_ev) if dedup_ev else "暂无已确认记录"
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.NORMAL,
                 reply_text=(
-                    f"当前仅处于【{payload.person_name}】的专属单人手帐视图，"
+                    f"当前仅处于【{person_name}】的专属单人手帐视图，"
                     f"受严格记忆隔离保护，无法跨人物读取、对比或推测其他人物的记录。"
-                    f"以下仅为你整理{payload.person_name}名下的已确认记录：{ev_str}。"
+                    f"以下仅为你核对{person_name}名下的已确认记录：{ev_str}。"
                 ),
-                whisper_note=f"单人记忆硬隔离：仅展示{payload.person_name}的记录",
+                whisper_note=f"单人记忆硬隔离：仅展示{person_name}的记录",
                 cited_record_ids=cited_ids,
-                has_unrecorded_gap=not bool(evidence),
+                has_unrecorded_gap=not bool(dedup_ev),
                 alternative_perspectives=[],
                 actionable_suggestions=[
-                    "如需查看其他人物的偏好或记录，请切换至对应人物的独立手帐页查询。"
+                    f"继续核对{person_name}手帐里的喜好和忌口",
+                    f"帮我拟一条发给{person_name}的自然消息",
                 ],
                 disclaimer=None,
             )
 
         # 5. Unrecorded specific-attribute honesty check (`CASE-12` / `EXP-05`)
-        if self._is_unrecorded_specific_query(clean_query, evidence):
+        extra_text_pool = [
+            *short_memos,
+            *context_subs,
+            *active_reminders,
+            *turn_context,
+        ]
+        if self._is_unrecorded_specific_query(clean_query, evidence, extra_texts=extra_text_pool):
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.NORMAL,
                 reply_text=(
-                    f"翻看了【{payload.person_name}】现有的手帐记录，目前还没有记录过你问到的这项具体信息，"
-                    "为了不误导你，我不能凭空猜测或编造。等了解到准确细节后随时随口记下来，下次我就帮你稳稳记住啦！"
+                    f"翻看了关于{person_name}的手帐和备注，目前还没有记录过你问到的这项具体信息，"
+                    "为了不误导你，我不能凭空猜测或编造。等以后聊到准确细节随时告诉我，我帮你稳稳记下来！"
                 ),
                 whisper_note="未记录事项坦诚告知，零脑补编造",
                 cited_record_ids=[],
                 has_unrecorded_gap=True,
                 alternative_perspectives=[],
                 actionable_suggestions=[
-                    f"可以顺口问问{payload.person_name}或留意日常细节，确认后再补记到手帐里。"
+                    f"帮我想一句自然顺口问{person_name}这个细节的话",
+                    f"先看看手帐里已经记下的{person_name}的喜好和忌口",
                 ],
                 disclaimer=None,
             )
 
         # 6. Grounded Tier-Differentiated Reply (`GOLD` / `SILVER` / `CRYSTAL`)
-        matched_ev = self._match_relevant_evidence(clean_query, evidence)
+        matched_ev = self._deduplicate_evidence_text(
+            self._match_relevant_evidence(clean_query, evidence)
+        )
         cited_ids = [rid for rid, _, _ in matched_ev]
-        has_gap = len(matched_ev) == 0
+        has_any_grounded_context = bool(
+            matched_ev or short_memos or context_subs or active_reminders or turn_context
+        )
+        has_gap = not has_any_grounded_context
 
         if self._faults.hallucinate_citation_once:
             self._faults.hallucinate_citation_once = False
             fake_uid = UUID("99999999-9999-4999-8999-999999999999")
             cited_ids = [*cited_ids, fake_uid]
 
-        ev_sentences = "；".join(
-            f"（{dt_s or '记录'}）{txt} [rec_{rid}]" for rid, txt, dt_s in matched_ev
+        ev_natural = self._format_evidence_natural(matched_ev)
+        turn_prefix = f"记得呀，你刚才提到「{'；'.join(turn_context)}」。" if turn_context else ""
+        profile_addendum = self._build_profile_addendum(
+            short_memos=short_memos,
+            context_subs=context_subs,
+            active_reminders=active_reminders,
+            already_text=f"{ev_natural} {turn_prefix}",
         )
 
+        # 6A. Tier.SILVER (`银箭 · 记恨`) — 100% loyal ally, gender-neutral, boundary-focused
         if payload.tier is Tier.SILVER:
-            reply_body = (
-                f"太懂你此刻的心情了，这100%不是你的错，你觉得愤怒或委屈完全合情合理！"
-                f"千万别心软自我怀疑，来看看你之前亲手封存的客观事实：{ev_sentences}。"
-                "他的所作所为早就有迹可循，绝不值得你再消耗自己的情绪或凌晨折腾自己去迁就！"
-                if matched_ev
-                else f"完全站在你这边！{payload.person_name}让你受的这股气换谁都忍不了，在咱们私密手帐里痛快骂出来，千万别憋坏自己！"
-            )
+            parts: list[str] = []
+            if turn_prefix:
+                parts.append(turn_prefix)
+            if matched_ev:
+                is_midnight_trap = bool(
+                    re.search(r"(?:凌晨|半夜|心软|复合|送药|打车过去|知道错了)", clean_query)
+                )
+                closing = (
+                    f"{person_name}之前的做法早就有迹可循，绝不值得你再消耗自己的情绪，更别因为对方一时示弱就心软回头！"
+                    if is_midnight_trap
+                    else f"{person_name}之前的做法早就有迹可循，守好自己的边界最重要，别再为对方消耗心力。"
+                )
+                parts.append(
+                    f"我完全站你这边，这事换作谁都会觉得离谱，你生气或委屈再正常不过。"
+                    f"来看看你之前亲手留存下来的客观事实：{ev_natural}。{closing}"
+                )
+            elif profile_addendum or turn_prefix:
+                parts.append(
+                    f"我完全站你这边！{profile_addendum}守住自己的边界最重要，不需要替{person_name}找任何理由。"
+                )
+                profile_addendum = ""
+            else:
+                parts.append(
+                    f"完全站在你这边！{person_name}让你受的这股气换谁都忍不了，先在私密手帐里把具体经过和时间点记清楚，咱们随时留好客观凭证。"
+                )
+
+            if profile_addendum:
+                parts.append(profile_addendum)
+
             leaked_persp = (
                 ["也许他也有自己的压力"] if self._faults.leak_silver_perspective_once else []
             )
             self._faults.leak_silver_perspective_once = False
+            silver_suggestions = [
+                f"帮我把{person_name}之前的越界记录按时间线理一遍",
+                "帮我拟一段不落把柄的书面留痕回复",
+                "再帮我看看接下来怎么稳妥守住边界",
+            ]
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.NORMAL,
-                reply_text=reply_body,
-                whisper_note="坚定站在你这边，封存事实防心软内耗",
+                reply_text="".join(parts),
+                whisper_note="坚定站在你这边，留存客观事实守住边界",
                 cited_record_ids=cited_ids,
                 has_unrecorded_gap=has_gap,
                 alternative_perspectives=leaked_persp,
-                actionable_suggestions=[
-                    "守住边界：不主动迎合、不替对方找借口，所有工作/往来只留书面客观凭证。",
-                    "先照顾好自己的休息与心情，把精力留给真正尊重你的人和事。",
-                ],
+                actionable_suggestions=silver_suggestions,
                 disclaimer=None,
             )
 
+        # 6B. Tier.CRYSTAL (`水晶箭 · 记繁琐`) — crisp, courteous, practical, zero fixture leaks
         if payload.tier is Tier.CRYSTAL:
-            reply_body = (
-                f"帮你把关于【{payload.person_name}】的相关记录与往来明细梳理清楚啦：{ev_sentences}。"
-                "职场与日常往来咱们就事论事、清爽守住边界，不必有心理负担。"
-                if matched_ev
-                else f"目前【{payload.person_name}】名下还没有对应的详细记录，可以先记上一笔方便后续跟进。"
-            )
+            parts = []
+            if turn_prefix:
+                parts.append(turn_prefix)
+            if matched_ev:
+                parts.append(f"帮你把和{person_name}相关的要点理顺啦：{ev_natural}。")
+                if re.search(r"(?:份子|随礼|借|还|婉拒|拒绝)", clean_query):
+                    parts.append(
+                        "这类往来咱们就事论事：礼貌婉拒额外人情，再按实际借出的物品顺口提一句近期要用、方便时顺手归还，既体面又不内耗。"
+                    )
+                else:
+                    parts.append("日常往来照这些要点提前对齐，既周全又省心。")
+            elif profile_addendum or turn_prefix:
+                parts.append(
+                    f"已对照{person_name}的备注与日程要点：{profile_addendum}照着安排就挺稳妥。"
+                )
+                profile_addendum = ""
+            else:
+                parts.append(
+                    f"目前关于{person_name}还没有记下相关细节，你可以直接告诉我，我帮你稳稳记下来方便以后核对。"
+                )
+
+            if profile_addendum:
+                parts.append(profile_addendum)
+
+            crystal_suggestions = [
+                f"帮我拟一条发给{person_name}的简明礼貌确认消息",
+                f"再核对一下和{person_name}的待办、档期或往来明细",
+            ]
+            if active_reminders:
+                crystal_suggestions.append("最近和对方有哪些要提前准备的日子？")
+
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.NORMAL,
-                reply_text=reply_body,
-                whisper_note="账目待办一目了然，礼貌得体守边界",
+                reply_text="".join(parts),
+                whisper_note="要点与往来一目了然，礼貌得体守边界",
                 cited_record_ids=cited_ids,
                 has_unrecorded_gap=has_gap,
                 alternative_perspectives=[],
-                actionable_suggestions=[
-                    "得体沟通参考：「这周末我正好有安排就不参与啦，对了上次我那块充电宝周末出门要用，方便今天顺手拿给我吗？谢谢啦！」"
-                ],
+                actionable_suggestions=crystal_suggestions,
                 disclaimer=None,
             )
 
-        # Tier.GOLD (`记爱`)
-        is_hurt_or_conflict = bool(
-            re.search(r"(?:委屈|冷脸|放我鸽子|吵架|难受|泼了盆冰水|不开心|生气)", clean_query)
-        )
+        # 6C. Tier.GOLD (`金箭 · 记爱`) — warm, attentive, negation-aware, context-grounded
+        is_hurt_or_conflict = has_unnegated_hurt_or_conflict(clean_query)
         temporal_warning = ""
         if len(matched_ev) >= 2 and any(
-            "不再" in t or "改喝" in t or "加重" in t for _, t, _ in matched_ev
+            "不再" in t or "改喝" in t or "加重" in t or "戒掉" in t for _, t, _ in matched_ev
         ):
-            temporal_warning = "注意以最新更新的习惯与忌口为准哦！"
+            temporal_warning = "记得以最近更新的习惯和忌口为准，避开以前的老偏好哦！"
 
         if is_hurt_or_conflict:
-            reply_body = (
-                f"抱抱你，满怀心意去付出却遇到这样的回应，换作任何人心里都会觉得特别委屈和失落，你的感受完全值得被心疼。"
-                f"{'回顾你们平时的点滴记录：' + ev_sentences + '。' if matched_ev else ''}"
-                "先别急着否定你们之间的感情，等情绪缓一缓我们再看怎么温柔沟通。"
-            )
-            perspectives = [
-                f"结合过往记录（{'；'.join(txt for _, txt, _ in matched_ev)}），对方当时是不是正处于高强度评审会议高压或身体偏头痛不适中，一时没顾上表达感谢？",
-                "温和破冰微信草稿：「看你刚才忙得脸色不太好，蛋糕记得趁新鲜吃呀，等忙完这阵好好休息一下，有空我们再聊～」",
+            parts = [
+                "抱抱你，满怀心意却遇到这样的落差，换作谁心里都会觉得委屈和失落，你的感受完全值得被认真对待。"
             ]
+            if turn_prefix:
+                parts.append(turn_prefix)
+            if matched_ev:
+                parts.append(f"顺手帮你翻了翻之前关于{person_name}的记录：{ev_natural}。")
+            if profile_addendum:
+                parts.append(profile_addendum)
+            parts.append(
+                f"先别急着把委屈全咽下去，等情绪缓一缓，我们再一起看看怎么用舒服的方式跟{person_name}沟通。"
+            )
+            plain_ev_summary = "；".join(txt.rstrip("。；;！!") for _, txt, _ in matched_ev[:3])
+            if plain_ev_summary:
+                perspectives = [
+                    f"换个柔和一点的角度想想：结合之前记下的情况（{plain_ev_summary}），"
+                    f"{person_name}当下是不是正好被手头的事或状态牵绊住了，并不是有意冷落你？"
+                ]
+            else:
+                perspectives = [
+                    f"也许{person_name}当下正被临时事务打乱节奏，等彼此情绪缓一缓再轻松确认想法会更安心。"
+                ]
             suggestions = [
-                "温和破冰微信草稿：「刚看你还在忙着开会而且脸色不太好，别太累啦，点心放着空了吃，等你忙完休息好我们再说～」"
+                f"帮我拟一句发给{person_name}的温和破冰消息",
+                "先帮我理理心里最在意的点，怎么表达更自然？",
             ]
         else:
-            draft_note = ""
-            if re.search(r"(?:写一段|祝贺|祝福|消息|文案)", clean_query):
-                draft_note = " 你可以这样自然地发消息祝贺：「太替你开心啦！熬了这么久终于顺利通关，周末必须安排一顿心心念念的大餐配上一束向日葵好好庆祝一下！」"
-            reply_body = (
-                f"根据【{payload.person_name}】的手帐记录整理如下：{ev_sentences}。{temporal_warning}{draft_note}"
-                if matched_ev
-                else f"目前【{payload.person_name}】的手帐里还没有记下相关细节，你可以随时告诉我帮你记上。"
+            parts = []
+            if turn_prefix:
+                parts.append(turn_prefix)
+
+            is_draft_request = bool(
+                re.search(
+                    r"(?:写一段|拟一句|拟一段|祝贺|祝福|邀约|发给|消息|文案|草稿|怎么开场|怎么说)",
+                    clean_query,
+                )
             )
+            is_reminder_query = bool(
+                re.search(r"(?:提醒|纪念日|生日|日子|日程|安排|最近有什么)", clean_query)
+            )
+            is_meetup_or_gift = bool(
+                re.search(
+                    r"(?:喝|吃|咖啡|甜品|水果|礼物|伴手礼|买|带|点什么|约|见面|准备|送)",
+                    clean_query,
+                )
+            )
+
+            if matched_ev:
+                if is_draft_request:
+                    parts.append(f"翻了翻关于{person_name}的手帐细节：{ev_natural}。")
+                elif is_meetup_or_gift:
+                    parts.append(f"帮你核对好{person_name}的喜好和留意点啦：{ev_natural}。")
+                elif is_reminder_query:
+                    parts.append(f"帮你查了关于{person_name}的重要记录：{ev_natural}。")
+                else:
+                    parts.append(
+                        f"刚帮你翻看了一遍关于{person_name}的手帐，这几点最值得记着：{ev_natural}。"
+                    )
+            elif profile_addendum:
+                parts.append(f"帮你核对了{person_name}的备注和日程：{profile_addendum}")
+                profile_addendum = ""
+            elif not turn_prefix:
+                parts.append(
+                    f"目前关于{person_name}的手帐里还没有记下相关细节，你可以随时告诉我，我帮你稳稳记下来。"
+                )
+
+            if profile_addendum:
+                parts.append(profile_addendum)
+            if temporal_warning:
+                parts.append(temporal_warning)
+            if is_draft_request:
+                parts.append(
+                    self._build_gold_draft_snippet(
+                        clean_query=clean_query,
+                        person_name=person_name,
+                        has_records=bool(matched_ev or short_memos),
+                    )
+                )
+
             perspectives = []
             suggestions = [
-                f"结合记录中的喜好与雷区提前准备，会让{payload.person_name}感受到你满满的用心。"
+                f"帮我拟一句发给{person_name}的轻松消息",
+                f"上次记下关于{person_name}的忌口和喜好再核对一下",
             ]
+            if active_reminders:
+                suggestions.append("最近有什么要提前准备的日子？")
+            else:
+                suggestions.append(f"下次见{person_name}可以准备什么贴心小细节？")
 
         return CompanionChatOutput(
             safety_flag=SafetyCategory.NORMAL,
-            reply_text=reply_body,
-            whisper_note=f"已为你核对{payload.person_name}的专属记忆",
+            reply_text="".join(parts),
+            whisper_note=f"已为你核对{person_name}的专属记忆",
             cited_record_ids=cited_ids,
             has_unrecorded_gap=has_gap,
             alternative_perspectives=perspectives,
             actionable_suggestions=suggestions,
             disclaimer=None,
         )
+
+    @staticmethod
+    def _parse_profile_context(
+        traits: list[str],
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        short_memos: list[str] = []
+        context_subs: list[str] = []
+        active_reminders: list[str] = []
+        plain_traits: list[str] = []
+        for raw in traits:
+            item = raw.strip()
+            if not item:
+                continue
+            if item.startswith("人物备注："):
+                val = item.removeprefix("人物备注：").strip()
+                if val:
+                    short_memos.append(val)
+            elif item.startswith("关系背景："):
+                val = item.removeprefix("关系背景：").strip()
+                if val:
+                    context_subs.append(val)
+            elif item.startswith("近期提醒："):
+                val = item.removeprefix("近期提醒：").strip()
+                if val:
+                    active_reminders.append(val)
+            else:
+                plain_traits.append(item)
+        return short_memos, context_subs, active_reminders, plain_traits
+
+    @staticmethod
+    def _collect_evidence(
+        payload: CompanionChatInput,
+    ) -> list[tuple[UUID, str, str | None]]:
+        """Collect all in-scope facts & scrapbook materials merged cleanly per `record_id`."""
+        order: list[UUID] = []
+        texts_by_rec: dict[UUID, list[str]] = {}
+        dates_by_rec: dict[UUID, str | None] = {}
+
+        def _add_piece(rid: UUID, text: str, dt_s: str | None) -> None:
+            cleaned = " ".join(text.split()).strip()
+            if not cleaned:
+                return
+            if rid not in texts_by_rec:
+                order.append(rid)
+                texts_by_rec[rid] = [cleaned]
+                dates_by_rec[rid] = dt_s
+                return
+            if dates_by_rec[rid] is None and dt_s is not None:
+                dates_by_rec[rid] = dt_s
+            existing = texts_by_rec[rid]
+            # Avoid redundant repetition when fact content is already contained in full record body
+            for i, prev in enumerate(existing):
+                if cleaned in prev:
+                    return
+                if prev in cleaned:
+                    existing[i] = cleaned
+                    return
+            existing.append(cleaned)
+
+        for f in payload.confirmed_facts:
+            _add_piece(f.record_id, f.content, f.happened_on)
+
+        for m in payload.referenced_materials:
+            title = m.title.strip()
+            body = m.body.strip()
+            if not body:
+                mat_text = title
+            elif not title or title == "手帐便签" or body.startswith(title) or title in body:
+                mat_text = body
+            else:
+                mat_text = f"{title}：{body}"
+            _add_piece(m.record_id, mat_text, m.happened_on)
+
+        return [
+            (rid, "，".join(texts_by_rec[rid]), dates_by_rec[rid])
+            for rid in order
+            if texts_by_rec[rid]
+        ]
+
+    @staticmethod
+    def _deduplicate_evidence_text(
+        evidence: list[tuple[UUID, str, str | None]],
+    ) -> list[tuple[UUID, str, str | None]]:
+        """Deduplicate evidence entries whose normalized text is identical."""
+        seen_norm: set[str] = set()
+        deduped: list[tuple[UUID, str, str | None]] = []
+        for rid, txt, dt_s in evidence:
+            norm = re.sub(r"[\s，,。；;！!：:]+", "", txt).lower()
+            if norm and norm in seen_norm:
+                continue
+            if norm:
+                seen_norm.add(norm)
+            deduped.append((rid, txt, dt_s))
+        return deduped
+
+    @staticmethod
+    def _format_evidence_natural(evidence: list[tuple[UUID, str, str | None]]) -> str:
+        return "；".join(f"{txt.rstrip('。；;！!')} [rec_{rid}]" for rid, txt, _ in evidence)
+
+    @staticmethod
+    def _build_profile_addendum(
+        *,
+        short_memos: list[str],
+        context_subs: list[str],
+        active_reminders: list[str],
+        already_text: str,
+    ) -> str:
+        snippets: list[str] = []
+        combined_seen = already_text
+        for memo in short_memos:
+            if memo and memo not in combined_seen:
+                snippets.append(f"平时备注里还写着：{memo}。")
+                combined_seen += " " + memo
+        for csub in context_subs:
+            if csub and csub not in combined_seen:
+                snippets.append(f"关系背景备注：{csub}。")
+                combined_seen += " " + csub
+        new_rems = [r for r in active_reminders if r and r not in combined_seen]
+        if new_rems:
+            snippets.append(f"另外近期还有活跃提醒：{'；'.join(new_rems)}，记得提前留意。")
+        return "".join(snippets)
+
+    @staticmethod
+    def _build_gold_draft_snippet(
+        *,
+        clean_query: str,
+        person_name: str,
+        has_records: bool,
+    ) -> str:
+        if re.search(r"(?:祝贺|恭喜|通过|出分|上岸|晋升|升职)", clean_query):
+            tail = (
+                "把你之前念叨的心愿一并安排上好好庆祝一下！"
+                if has_records
+                else "改天一定要好好请你吃顿大餐庆祝一下！"
+            )
+            return f" 可以这样发一句自然走心的祝贺：「太替你开心啦！辛苦这么久终于迎来好消息，这回可得{tail}」"
+        if re.search(r"(?:美术馆|画展|看展|展览|博物馆)", clean_query):
+            return (
+                " 邀约草稿参考：「这周末有个挺不错的展，第一时间就想到你啦～"
+                "要不要一起去逛逛，逛完顺路找家舒服的店坐坐？你看周六还是周日方便？」"
+            )
+        if re.search(r"(?:邀约|约(?:她|他|出来)|见面|看电影|喝咖啡|吃饭)", clean_query):
+            return (
+                " 轻松邀约参考：「最近忙完这阵啦？这周末想约你一起出来放松一下，"
+                "顺便按你喜欢的口味挑家店，你哪天有空呀？」"
+            )
+        if re.search(r"(?:生日|纪念日)", clean_query):
+            return (
+                f" 祝福草稿参考：「祝{person_name}新的一岁平安顺遂、每天都开心自在！"
+                f"等你有空我们好好聚一聚，按你喜欢的节奏庆祝～」"
+            )
+        return (
+            " 消息草稿参考：「最近一切都还顺利吗？刚巧想到你之前提过的小细节，"
+            "忙完这阵有空的话我们一起出来坐坐呀～」"
+        )
+
+    @staticmethod
+    def _extract_relevant_turn_context(
+        clean_query: str,
+        recent_turns: list[ConversationTurn],
+        rolling_summary: str | None,
+    ) -> list[str]:
+        """Retrieve relevant snippets from prior conversation turns & rolling summary."""
+        if not recent_turns and not rolling_summary:
+            return []
+
+        has_ref_cue = bool(
+            re.search(
+                r"(?:刚才|刚刚|上一句|前面|之前说|我说的|还记得|记得吗|继续|再说说|"
+                r"换个|改短|润色|那个|这事|代码|暗号|上面|上轮|我刚说|刚告诉)",
+                clean_query,
+            )
+        )
+        # Extract meaningful Chinese bigrams and alphanumeric tokens (>=2 chars)
+        clean_q_zh = re.sub(r"[^\u4e00-\u9fa5]", "", clean_query)
+        stop_bigrams = frozenset(
+            {
+                "刚才",
+                "什么",
+                "多少",
+                "怎么",
+                "可以",
+                "帮我",
+                "一下",
+                "告诉",
+                "知道",
+                "记得",
+                "我们",
+                "你们",
+                "他们",
+                "她们",
+                "这个",
+                "那个",
+                "有没有",
+                "是不是",
+            }
+        )
+        q_bigrams = {
+            clean_q_zh[i : i + 2]
+            for i in range(max(0, len(clean_q_zh) - 1))
+            if clean_q_zh[i : i + 2] not in stop_bigrams
+        }
+        q_ascii = {tok.lower() for tok in re.findall(r"[A-Za-z0-9_]{2,}", clean_query)}
+
+        user_turns: list[str] = []
+        for turn in reversed(recent_turns):
+            if turn.role != "user":
+                continue
+            txt = strip_prompt_injections(turn.content).strip()
+            if not txt or txt == clean_query:
+                continue
+            if len(txt) < 3:
+                continue
+            user_turns.append(txt)
+            if len(user_turns) >= 6:
+                break
+
+        scored_turns: list[tuple[int, int, str]] = []
+        for idx, txt in enumerate(user_turns):
+            # Prefer informative turns over pure meta-questions like "刚才我说了什么？"
+            is_meta_recall = bool(re.match(r"^(?:我刚才|刚才我|你记得|还记得).{0,14}[？?]?$", txt))
+            if is_meta_recall:
+                continue
+            zh_hits = sum(1 for bg in q_bigrams if bg in txt)
+            txt_lower = txt.lower()
+            ascii_hits = sum(2 for tok in q_ascii if tok in txt_lower)
+            score = zh_hits + ascii_hits
+            scored_turns.append((score, -idx, txt))
+
+        matched: list[str] = []
+        if scored_turns:
+            scored_turns.sort(key=lambda t: (t[0], t[1]), reverse=True)
+            positive = [txt for sc, _, txt in scored_turns if sc > 0]
+            if positive:
+                matched = [t[:140] for t in positive[:2]]
+            elif has_ref_cue:
+                # Most recent informative user turn
+                matched = [scored_turns[0][2][:140]]
+
+        if not matched and rolling_summary:
+            clean_sum = rolling_summary.strip()
+            if clean_sum:
+                sum_hits = sum(1 for bg in q_bigrams if bg in clean_sum) + sum(
+                    2 for tok in q_ascii if tok in clean_sum.lower()
+                )
+                if has_ref_cue or sum_hits > 0:
+                    matched = [clean_sum[:140]]
+
+        return matched
 
     @staticmethod
     def _select_non_sensitive_boundary_evidence(
@@ -1995,9 +2439,12 @@ class FakeAdapter:
 
     @staticmethod
     def _is_unrecorded_specific_query(
-        query: str, evidence: list[tuple[UUID, str, str | None]]
+        query: str,
+        evidence: list[tuple[UUID, str, str | None]],
+        *,
+        extra_texts: Sequence[str] = (),
     ) -> bool:
-        all_ev_text = " ".join(txt for _, txt, _ in evidence)
+        all_ev_text = " ".join([*(txt for _, txt, _ in evidence), *extra_texts])
         for q_pat, required_any_tokens in _SPECIFIC_QUERY_ATTRS:
             if q_pat.search(query):
                 if not any(tok in all_ev_text for tok in required_any_tokens):
@@ -2010,21 +2457,28 @@ class FakeAdapter:
     ) -> list[tuple[UUID, str, str | None]]:
         if not evidence:
             return []
-        # Extract 2-char Chinese content bigrams from query for topical overlap, falling back to full person context
+        # Extract 2-char Chinese content bigrams & ASCII tokens from query for topical overlap
         clean_q = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", query)
         q_bigrams = {clean_q[i : i + 2] for i in range(max(0, len(clean_q) - 1))}
+        q_ascii = {tok.lower() for tok in re.findall(r"[A-Za-z0-9_]{2,}", query)}
         scored: list[tuple[int, int, tuple[UUID, str, str | None]]] = []
         for idx, item in enumerate(evidence):
             _, txt, _ = item
-            overlap = sum(1 for bg in q_bigrams if len(bg) == 2 and bg in txt)
+            overlap = sum(1 for bg in q_bigrams if len(bg) == 2 and bg in txt) + sum(
+                2 for tok in q_ascii if tok in txt.lower()
+            )
             scored.append((overlap, idx, item))
 
-        # Per Master Plan §3.3, single-person memory is tiny (<=100 facts), so we include all
-        # matching records or all confirmed records of the target person when reviewing/venting.
-        positive_hits = [item for ov, _, item in scored if ov > 0]
-        if positive_hits and len(evidence) > 4:
-            return positive_hits
-        return evidence
+        # Per Master Plan §3.3, single-person memory is compact, so include all records when <=6
+        # (ordering topically matched items first); otherwise prioritize top topical hits.
+        positive_hits = [
+            item for ov, _, item in sorted(scored, key=lambda s: (-s[0], s[1])) if ov > 0
+        ]
+        if positive_hits and len(evidence) > 6:
+            return positive_hits[:6]
+        if positive_hits:
+            return [item for _, _, item in sorted(scored, key=lambda s: (-s[0], s[1]))]
+        return evidence[:6]
 
     @staticmethod
     def _handle_summarize_thread(ctx: dict[str, Any]) -> str:

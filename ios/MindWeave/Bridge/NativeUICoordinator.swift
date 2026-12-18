@@ -1,8 +1,9 @@
 import Foundation
 import ImageIO
+import os
 @preconcurrency import PhotosUI
 @preconcurrency import QuickLook
-import SafariServices
+@preconcurrency import SafariServices
 import UIKit
 import UniformTypeIdentifiers
 @preconcurrency import UserNotifications
@@ -63,14 +64,16 @@ private struct DecodedImagePayload: Sendable {
 /// - `copySensitive`: Local-only expiring `UIPasteboard` (`localOnly: true`, 300s TTL) for Silver privacy.
 /// - `requestNotificationPermission` & `syncReminders`: `UNUserNotificationCenter` (`<= 48` chronological
 ///   slots, `hiddenPreviewsBodyPlaceholder = "你有一条心络提醒"`, `badge = nil`, `记完了` / `明天再提醒`,
-///   strictly classic `nonisolated` completion-handler delegate methods — NEVER `async` delegate overloads!).
+///   real completion-awaited `scheduledCount`, strictly classic `nonisolated` completion-handler delegate methods).
 /// - `setIdleTimer`: Guards screen wake during active voice recording.
 /// - `setStatusBarStyle`: Dynamically adapts status bar contrast for dark vs light backdrops (`MW-013`).
+/// - Every `reqId` carries a deterministic watchdog timeout & error settlement (`MW-048`) so JS Promises never hang.
 @MainActor
 final class NativeUICoordinator: NSObject,
     @preconcurrency PHPickerViewControllerDelegate,
     @preconcurrency QLPreviewControllerDataSource,
     @preconcurrency QLPreviewControllerDelegate,
+    @preconcurrency SFSafariViewControllerDelegate,
     UNUserNotificationCenterDelegate {
 
     static let porcelainBarTint = UIColor(red: 0.988, green: 0.984, blue: 0.976, alpha: 1.0) // #FCFBF9
@@ -89,11 +92,15 @@ final class NativeUICoordinator: NSObject,
     private let onWebAppReady: (@MainActor () -> Void)?
 
     /// Weak reference to the currently presented native modal; self-heals if UIKit drops or
-    /// interactively dismisses presentation (`IOS-16`, eliminating permanent `isPresentingModal` deadlocks).
+    /// interactively dismisses presentation (`MW-048`, eliminating permanent `isPresentingModal` deadlocks).
     private weak var activePresentedController: UIViewController?
     private var isPresentingModal: Bool {
         activePresentedController?.presentingViewController != nil
     }
+
+    /// Per-`reqId` watchdog timers guaranteeing every bridged JS Promise settles once (never hangs forever).
+    private var pendingRequestTimeouts: [String: Task<Void, Never>] = [:]
+    private var pendingRequestTypes: [String: String] = [:]
 
     // PHPicker state
     private var activePhotoReqId: String?
@@ -103,9 +110,6 @@ final class NativeUICoordinator: NSObject,
     private var quickLookItems: [MindWeaveQuickLookItem] = []
     private var quickLookTempDir: URL?
     private var activePreviewReqId: String?
-
-    // Ephemeral UIMenu anchor button for native context menu presentation
-    private weak var contextMenuAnchorButton: UIButton?
 
     init(
         config: ServerConfigStore,
@@ -125,13 +129,71 @@ final class NativeUICoordinator: NSObject,
 
     func teardown() {
         UIApplication.shared.isIdleTimerDisabled = false
+        for (reqId, task) in pendingRequestTimeouts {
+            task.cancel()
+            let eventType = pendingRequestTypes[reqId] ?? "nativeUI.error"
+            emitEvent([
+                "type": eventType,
+                "reqId": reqId,
+                "ok": false,
+                "cancelled": true,
+                "error": "coordinator_teardown",
+            ])
+        }
+        pendingRequestTimeouts.removeAll()
+        pendingRequestTypes.removeAll()
+        activePhotoReqId = nil
+        activePreviewReqId = nil
         cleanupQuickLookTempDir()
         activePresentedController = nil
-        contextMenuAnchorButton?.removeFromSuperview()
-        contextMenuAnchorButton = nil
         if UNUserNotificationCenter.current().delegate === self {
             UNUserNotificationCenter.current().delegate = nil
         }
+    }
+
+    /// Registers a bounded watchdog timeout for an async `reqId` so JS Promises can NEVER hang indefinitely (`MW-048`).
+    private func armRequestWatchdog(
+        reqId: String,
+        eventType: String,
+        timeoutSeconds: Double,
+        cancelledOnTimeout: Bool = true
+    ) {
+        guard !reqId.isEmpty else { return }
+        pendingRequestTimeouts[reqId]?.cancel()
+        pendingRequestTypes[reqId] = eventType
+        let ns = UInt64(max(1.0, timeoutSeconds) * 1_000_000_000.0)
+        pendingRequestTimeouts[reqId] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: ns)
+            guard let self, !Task.isCancelled else { return }
+            guard self.pendingRequestTimeouts.removeValue(forKey: reqId) != nil else { return }
+            self.pendingRequestTypes.removeValue(forKey: reqId)
+            if self.activePhotoReqId == reqId {
+                self.activePhotoReqId = nil
+            }
+            if self.activePreviewReqId == reqId {
+                self.activePreviewReqId = nil
+            }
+            var payload: [String: Any] = [
+                "type": eventType,
+                "reqId": reqId,
+                "ok": false,
+                "error": "timeout",
+            ]
+            if cancelledOnTimeout {
+                payload["cancelled"] = true
+            }
+            self.emitEvent(payload)
+        }
+    }
+
+    /// Settles a tracked `reqId` exactly once, cancelling its watchdog timer.
+    private func settleRequest(reqId: String, payload: [String: Any]) {
+        if !reqId.isEmpty {
+            let hadPending = pendingRequestTimeouts.removeValue(forKey: reqId)
+            hadPending?.cancel()
+            pendingRequestTypes.removeValue(forKey: reqId)
+        }
+        emitEvent(payload)
     }
 
     // MARK: - Unified `mwNativeUI` Bridge Dispatcher
@@ -152,7 +214,7 @@ final class NativeUICoordinator: NSObject,
             if let rawURL = dict["url"] as? String, let url = URL(string: rawURL) {
                 openSafari(url, reqId: reqId)
             } else if !reqId.isEmpty {
-                emitEvent([
+                settleRequest(reqId: reqId, payload: [
                     "type": "nativeUI.safariResult",
                     "reqId": reqId,
                     "ok": false,
@@ -173,7 +235,7 @@ final class NativeUICoordinator: NSObject,
             let disabled = (dict["disabled"] as? Bool) ?? false
             UIApplication.shared.isIdleTimerDisabled = disabled
             if !reqId.isEmpty {
-                emitEvent([
+                settleRequest(reqId: reqId, payload: [
                     "type": "nativeUI.idleTimerResult",
                     "reqId": reqId,
                     "ok": true,
@@ -187,7 +249,7 @@ final class NativeUICoordinator: NSObject,
                 ?? "auto"
             let applied = appearance?.applyStatusBarStyle(rawStyle) ?? "auto"
             if !reqId.isEmpty {
-                emitEvent([
+                settleRequest(reqId: reqId, payload: [
                     "type": "nativeUI.statusBarResult",
                     "reqId": reqId,
                     "ok": true,
@@ -198,7 +260,7 @@ final class NativeUICoordinator: NSObject,
             let deleted = NativeAudioStore.shared.purgeAllLocalAudio()
             cleanupQuickLookTempDir()
             if !reqId.isEmpty {
-                emitEvent([
+                settleRequest(reqId: reqId, payload: [
                     "type": "nativeUI.purgeResult",
                     "reqId": reqId,
                     "ok": true,
@@ -207,8 +269,22 @@ final class NativeUICoordinator: NSObject,
             }
         case "ready":
             onWebAppReady?()
+            if !reqId.isEmpty {
+                settleRequest(reqId: reqId, payload: [
+                    "type": "nativeUI.readyResult",
+                    "reqId": reqId,
+                    "ok": true,
+                ])
+            }
         default:
-            break
+            if !reqId.isEmpty {
+                settleRequest(reqId: reqId, payload: [
+                    "type": "nativeUI.error",
+                    "reqId": reqId,
+                    "ok": false,
+                    "error": "unsupported_action",
+                ])
+            }
         }
     }
 
@@ -217,7 +293,7 @@ final class NativeUICoordinator: NSObject,
     private func handlePickPhoto(_ dict: [String: Any], reqId: String) {
         let tier = ((dict["tier"] as? String) ?? "").lowercased()
         if tier == "silver" {
-            emitEvent([
+            settleRequest(reqId: reqId, payload: [
                 "type": "nativeUI.photoResult",
                 "reqId": reqId,
                 "ok": false,
@@ -228,8 +304,10 @@ final class NativeUICoordinator: NSObject,
             return
         }
 
-        guard !isPresentingModal, let presenter = topMostViewController() else {
-            emitEvent([
+        guard !isPresentingModal,
+              let presenter = topMostViewController(),
+              presenter.presentedViewController == nil else {
+            settleRequest(reqId: reqId, payload: [
                 "type": "nativeUI.photoResult",
                 "reqId": reqId,
                 "ok": false,
@@ -257,7 +335,8 @@ final class NativeUICoordinator: NSObject,
         activePhotoReqId = reqId
         activePhotoMaxPixelSize = maxPixelSize
         activePresentedController = picker
-        biometricLock?.suppressNextInactiveLock(forSeconds: 10.0)
+        armRequestWatchdog(reqId: reqId, eventType: "nativeUI.photoResult", timeoutSeconds: 170.0)
+        biometricLock?.suppressNextInactiveLock(forSeconds: 2.0)
         presenter.present(picker, animated: true)
     }
 
@@ -276,7 +355,7 @@ final class NativeUICoordinator: NSObject,
                 self.activePresentedController = nil
 
                 guard !providerBoxes.isEmpty else {
-                    self.emitEvent([
+                    self.settleRequest(reqId: reqId, payload: [
                         "type": "nativeUI.photoResult",
                         "reqId": reqId,
                         "ok": true,
@@ -300,7 +379,7 @@ final class NativeUICoordinator: NSObject,
                             "byteLength": img.byteLength,
                         ]
                     }
-                    self.emitEvent([
+                    self.settleRequest(reqId: reqId, payload: [
                         "type": "nativeUI.photoResult",
                         "reqId": reqId,
                         "ok": !payloadImages.isEmpty,
@@ -392,7 +471,7 @@ final class NativeUICoordinator: NSObject,
     private func handlePreviewMedia(_ dict: [String: Any], reqId: String, webView: WKWebView?) {
         let tier = ((dict["tier"] as? String) ?? "").lowercased()
         if tier == "silver" {
-            emitEvent([
+            settleRequest(reqId: reqId, payload: [
                 "type": "nativeUI.previewResult",
                 "reqId": reqId,
                 "ok": false,
@@ -403,7 +482,7 @@ final class NativeUICoordinator: NSObject,
 
         guard !isPresentingModal else {
             if !reqId.isEmpty {
-                emitEvent([
+                settleRequest(reqId: reqId, payload: [
                     "type": "nativeUI.previewResult",
                     "reqId": reqId,
                     "ok": false,
@@ -416,7 +495,7 @@ final class NativeUICoordinator: NSObject,
         let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawURL.isEmpty else {
             if !reqId.isEmpty {
-                emitEvent([
+                settleRequest(reqId: reqId, payload: [
                     "type": "nativeUI.previewResult",
                     "reqId": reqId,
                     "ok": false,
@@ -429,7 +508,7 @@ final class NativeUICoordinator: NSObject,
         let allowedBaseURL = config.apiBaseURL
         guard let targetURL = resolveAuthenticatedMediaURL(rawURL, allowedBaseURL: allowedBaseURL) else {
             if !reqId.isEmpty {
-                emitEvent([
+                settleRequest(reqId: reqId, payload: [
                     "type": "nativeUI.previewResult",
                     "reqId": reqId,
                     "ok": false,
@@ -441,6 +520,12 @@ final class NativeUICoordinator: NSObject,
 
         let authHeader = (dict["authorization"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         activePreviewReqId = reqId
+        armRequestWatchdog(
+            reqId: reqId,
+            eventType: "nativeUI.previewResult",
+            timeoutSeconds: 28.0,
+            cancelledOnTimeout: false
+        )
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -452,11 +537,13 @@ final class NativeUICoordinator: NSObject,
             )
             guard let (tempDir, localFileURL) = fetched,
                   !self.isPresentingModal,
-                  let presenter = topMostViewController() else {
+                  let presenter = topMostViewController(),
+                  presenter.presentedViewController == nil else {
                 if let (tempDir, _) = fetched {
                     try? FileManager.default.removeItem(at: tempDir)
                 }
-                self.emitEvent([
+                self.activePreviewReqId = nil
+                self.settleRequest(reqId: reqId, payload: [
                     "type": "nativeUI.previewResult",
                     "reqId": reqId,
                     "ok": false,
@@ -479,10 +566,10 @@ final class NativeUICoordinator: NSObject,
             previewController.modalPresentationStyle = .fullScreen
 
             self.activePresentedController = previewController
-            self.biometricLock?.suppressNextInactiveLock(forSeconds: 10.0)
+            self.biometricLock?.suppressNextInactiveLock(forSeconds: 2.0)
             presenter.present(previewController, animated: true) { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.emitEvent([
+                    self?.settleRequest(reqId: reqId, payload: [
                         "type": "nativeUI.previewResult",
                         "reqId": reqId,
                         "ok": true,
@@ -660,16 +747,27 @@ final class NativeUICoordinator: NSObject,
     func openSafari(_ url: URL, reqId: String = "") {
         guard let scheme = url.scheme?.lowercased() else {
             if !reqId.isEmpty {
-                emitEvent(["type": "nativeUI.safariResult", "reqId": reqId, "ok": false, "error": "invalid_url"])
+                settleRequest(reqId: reqId, payload: [
+                    "type": "nativeUI.safariResult",
+                    "reqId": reqId,
+                    "ok": false,
+                    "error": "invalid_url",
+                ])
             }
             return
         }
         guard scheme == "http" || scheme == "https" else {
             if scheme == "tel" || scheme == "mailto" || scheme == "sms" {
+                armRequestWatchdog(
+                    reqId: reqId,
+                    eventType: "nativeUI.safariResult",
+                    timeoutSeconds: 8.0,
+                    cancelledOnTimeout: false
+                )
                 UIApplication.shared.open(url, options: [:]) { [weak self] opened in
                     guard !reqId.isEmpty else { return }
                     Task { @MainActor [weak self] in
-                        self?.emitEvent([
+                        self?.settleRequest(reqId: reqId, payload: [
                             "type": "nativeUI.safariResult",
                             "reqId": reqId,
                             "ok": opened,
@@ -677,13 +775,25 @@ final class NativeUICoordinator: NSObject,
                     }
                 }
             } else if !reqId.isEmpty {
-                emitEvent(["type": "nativeUI.safariResult", "reqId": reqId, "ok": false, "error": "unsupported_scheme"])
+                settleRequest(reqId: reqId, payload: [
+                    "type": "nativeUI.safariResult",
+                    "reqId": reqId,
+                    "ok": false,
+                    "error": "unsupported_scheme",
+                ])
             }
             return
         }
-        guard !isPresentingModal, let presenter = topMostViewController() else {
+        guard !isPresentingModal,
+              let presenter = topMostViewController(),
+              presenter.presentedViewController == nil else {
             if !reqId.isEmpty {
-                emitEvent(["type": "nativeUI.safariResult", "reqId": reqId, "ok": false, "error": "modal_busy"])
+                settleRequest(reqId: reqId, payload: [
+                    "type": "nativeUI.safariResult",
+                    "reqId": reqId,
+                    "ok": false,
+                    "error": "modal_busy",
+                ])
             }
             return
         }
@@ -692,28 +802,45 @@ final class NativeUICoordinator: NSObject,
         safariConfig.barCollapsingEnabled = true
 
         let safariVC = SFSafariViewController(url: url, configuration: safariConfig)
+        safariVC.delegate = self
         safariVC.preferredBarTintColor = Self.porcelainBarTint
         safariVC.preferredControlTintColor = Self.warmInkTint
         safariVC.dismissButtonStyle = .close
         safariVC.modalPresentationStyle = .pageSheet
 
         activePresentedController = safariVC
-        biometricLock?.suppressNextInactiveLock(forSeconds: 8.0)
-        presenter.present(safariVC, animated: true)
-        if !reqId.isEmpty {
-            emitEvent([
-                "type": "nativeUI.safariResult",
-                "reqId": reqId,
-                "ok": true,
-            ])
+        armRequestWatchdog(
+            reqId: reqId,
+            eventType: "nativeUI.safariResult",
+            timeoutSeconds: 8.0,
+            cancelledOnTimeout: false
+        )
+        biometricLock?.suppressNextInactiveLock(forSeconds: 2.0)
+        presenter.present(safariVC, animated: true) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !reqId.isEmpty else { return }
+                self.settleRequest(reqId: reqId, payload: [
+                    "type": "nativeUI.safariResult",
+                    "reqId": reqId,
+                    "ok": true,
+                ])
+            }
+        }
+    }
+
+    func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+        if activePresentedController === controller {
+            activePresentedController = nil
         }
     }
 
     // MARK: - 4. Native Action Sheets & Destructive Confirms (`UIAlertController`)
 
     private func handleShowSheet(_ dict: [String: Any], reqId: String) {
-        guard !isPresentingModal, let presenter = topMostViewController() else {
-            emitEvent([
+        guard !isPresentingModal,
+              let presenter = topMostViewController(),
+              presenter.presentedViewController == nil else {
+            settleRequest(reqId: reqId, payload: [
                 "type": "nativeUI.sheetResult",
                 "reqId": reqId,
                 "selectedId": NSNull(),
@@ -754,7 +881,7 @@ final class NativeUICoordinator: NSObject,
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.activePresentedController = nil
-                    self.emitEvent([
+                    self.settleRequest(reqId: reqId, payload: [
                         "type": "nativeUI.sheetResult",
                         "reqId": reqId,
                         "selectedId": actionStyle == .cancel ? NSNull() : itemId,
@@ -769,7 +896,7 @@ final class NativeUICoordinator: NSObject,
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.activePresentedController = nil
-                    self.emitEvent([
+                    self.settleRequest(reqId: reqId, payload: [
                         "type": "nativeUI.sheetResult",
                         "reqId": reqId,
                         "selectedId": NSNull(),
@@ -791,7 +918,8 @@ final class NativeUICoordinator: NSObject,
         }
 
         activePresentedController = alert
-        biometricLock?.suppressNextInactiveLock(forSeconds: 6.0)
+        armRequestWatchdog(reqId: reqId, eventType: "nativeUI.sheetResult", timeoutSeconds: 170.0)
+        biometricLock?.suppressNextInactiveLock(forSeconds: 2.0)
         presenter.present(alert, animated: true)
     }
 
@@ -801,9 +929,6 @@ final class NativeUICoordinator: NSObject,
         let tier = ((dict["tier"] as? String) ?? "").lowercased()
         let isSilver = (tier == "silver")
         let rawItems = (dict["items"] as? [[String: Any]]) ?? []
-
-        contextMenuAnchorButton?.removeFromSuperview()
-        contextMenuAnchorButton = nil
 
         let sheetItems: [[String: Any]] = rawItems.compactMap { item in
             let itemId = (item["id"] as? String) ?? ""
@@ -817,7 +942,7 @@ final class NativeUICoordinator: NSObject,
         }
 
         guard !sheetItems.isEmpty else {
-            emitEvent([
+            settleRequest(reqId: reqId, payload: [
                 "type": "nativeUI.contextMenuResult",
                 "reqId": reqId,
                 "selectedId": NSNull(),
@@ -838,8 +963,10 @@ final class NativeUICoordinator: NSObject,
     }
 
     private func handleShowSheetForContextMenu(_ dict: [String: Any], reqId: String) {
-        guard !isPresentingModal, let presenter = topMostViewController() else {
-            emitEvent([
+        guard !isPresentingModal,
+              let presenter = topMostViewController(),
+              presenter.presentedViewController == nil else {
+            settleRequest(reqId: reqId, payload: [
                 "type": "nativeUI.contextMenuResult",
                 "reqId": reqId,
                 "selectedId": NSNull(),
@@ -860,7 +987,7 @@ final class NativeUICoordinator: NSObject,
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.activePresentedController = nil
-                    self.emitEvent([
+                    self.settleRequest(reqId: reqId, payload: [
                         "type": "nativeUI.contextMenuResult",
                         "reqId": reqId,
                         "selectedId": itemId,
@@ -873,7 +1000,7 @@ final class NativeUICoordinator: NSObject,
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.activePresentedController = nil
-                self.emitEvent([
+                self.settleRequest(reqId: reqId, payload: [
                     "type": "nativeUI.contextMenuResult",
                     "reqId": reqId,
                     "selectedId": NSNull(),
@@ -892,7 +1019,8 @@ final class NativeUICoordinator: NSObject,
             popover.permittedArrowDirections = []
         }
         activePresentedController = alert
-        biometricLock?.suppressNextInactiveLock(forSeconds: 6.0)
+        armRequestWatchdog(reqId: reqId, eventType: "nativeUI.contextMenuResult", timeoutSeconds: 170.0)
+        biometricLock?.suppressNextInactiveLock(forSeconds: 2.0)
         presenter.present(alert, animated: true)
     }
 
@@ -908,7 +1036,7 @@ final class NativeUICoordinator: NSObject,
         ]
         UIPasteboard.general.setItems([item], options: options)
         if !reqId.isEmpty {
-            emitEvent([
+            settleRequest(reqId: reqId, payload: [
                 "type": "nativeUI.copyResult",
                 "reqId": reqId,
                 "ok": true,
@@ -947,7 +1075,13 @@ final class NativeUICoordinator: NSObject,
 
     private func handleRequestNotificationPermission(reqId: String) {
         let center = UNUserNotificationCenter.current()
-        biometricLock?.suppressNextInactiveLock(forSeconds: 8.0)
+        armRequestWatchdog(
+            reqId: reqId,
+            eventType: "nativeUI.remindersResult",
+            timeoutSeconds: 40.0,
+            cancelledOnTimeout: false
+        )
+        biometricLock?.suppressNextInactiveLock(forSeconds: 2.0)
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
             let errMsg = error?.localizedDescription
             DispatchQueue.main.async {
@@ -961,7 +1095,7 @@ final class NativeUICoordinator: NSObject,
                     if let errMsg, !errMsg.isEmpty {
                         payload["error"] = errMsg
                     }
-                    self?.emitEvent(payload)
+                    self?.settleRequest(reqId: reqId, payload: payload)
                 }
             }
         }
@@ -969,6 +1103,12 @@ final class NativeUICoordinator: NSObject,
 
     private func handleSyncReminders(_ dict: [String: Any], reqId: String) {
         let rawItems = (dict["items"] as? [[String: Any]]) ?? []
+        armRequestWatchdog(
+            reqId: reqId,
+            eventType: "nativeUI.remindersResult",
+            timeoutSeconds: 10.0,
+            cancelledOnTimeout: false
+        )
 
         // Parse & sort upcoming reminders chronologically, capping at <= 48 slots (iOS 64-slot OS cap).
         struct ParsedReminder: Sendable {
@@ -1018,7 +1158,7 @@ final class NativeUICoordinator: NSObject,
             guard authorized else {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        self?.emitEvent([
+                        self?.settleRequest(reqId: reqId, payload: [
                             "type": "nativeUI.remindersResult",
                             "reqId": reqId,
                             "ok": true,
@@ -1039,7 +1179,15 @@ final class NativeUICoordinator: NSObject,
                     activeCenter.removePendingNotificationRequests(withIdentifiers: staleIds)
                 }
 
-                var scheduled = 0
+                // Await EVERY `UNUserNotificationCenter.add` completion so `scheduledCount` is truthful (`MW-048`)!
+                struct ReminderScheduleCounts: Sendable {
+                    var scheduled: Int = 0
+                    var failed: Int = 0
+                }
+                let group = DispatchGroup()
+                let countsLock = OSAllocatedUnfairLock<ReminderScheduleCounts>(
+                    initialState: ReminderScheduleCounts()
+                )
                 let calendar = Calendar.current
                 for rem in capped {
                     let content = UNMutableNotificationContent()
@@ -1064,19 +1212,29 @@ final class NativeUICoordinator: NSObject,
                         content: content,
                         trigger: trigger
                     )
-                    activeCenter.add(request, withCompletionHandler: nil)
-                    scheduled += 1
+                    group.enter()
+                    activeCenter.add(request) { error in
+                        countsLock.withLock { counts in
+                            if error == nil {
+                                counts.scheduled += 1
+                            } else {
+                                counts.failed += 1
+                            }
+                        }
+                        group.leave()
+                    }
                 }
 
-                let finalCount = scheduled
-                DispatchQueue.main.async {
+                group.notify(queue: .main) {
+                    let finalCounts = countsLock.withLock { $0 }
                     MainActor.assumeIsolated {
-                        self?.emitEvent([
+                        self?.settleRequest(reqId: reqId, payload: [
                             "type": "nativeUI.remindersResult",
                             "reqId": reqId,
                             "ok": true,
                             "authorized": true,
-                            "scheduledCount": finalCount,
+                            "scheduledCount": finalCounts.scheduled,
+                            "failedCount": finalCounts.failed,
                         ])
                     }
                 }

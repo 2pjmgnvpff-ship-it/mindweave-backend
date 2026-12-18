@@ -124,6 +124,9 @@ class IdentitySystemRepository:
         email_hmac: bytes,
     ) -> None:
         """Acquire a transaction-scoped advisory lock keyed on email_hmac[:8] to serialize OTP issuance."""
+        conn = await session.connection()
+        if conn.dialect.name != "postgresql":
+            return
         lock_key = int.from_bytes(email_hmac[:8], "big", signed=True)
         await session.execute(
             text("SELECT pg_advisory_xact_lock(:key)"),
@@ -152,16 +155,22 @@ class IdentitySystemRepository:
         email_hmac: bytes,
         purpose: OtpPurpose,
         now: datetime,
+        created_before: datetime | None = None,
+        exclude_challenge_id: UUID | None = None,
     ) -> int:
-        """Mark all prior unconsumed challenges for (email_hmac, purpose) as consumed before re-issuing."""
+        """Mark prior unconsumed challenges for `(email_hmac, purpose)` as consumed."""
+        conditions = [
+            EmailOtpChallengeRow.email_hmac == email_hmac,
+            EmailOtpChallengeRow.purpose == purpose.value,
+            EmailOtpChallengeRow.consumed_at.is_(None),
+        ]
+        if created_before is not None:
+            conditions.append(EmailOtpChallengeRow.created_at <= created_before)
+        if exclude_challenge_id is not None:
+            conditions.append(EmailOtpChallengeRow.id != exclude_challenge_id)
+
         result = await session.execute(
-            update(EmailOtpChallengeRow)
-            .where(
-                EmailOtpChallengeRow.email_hmac == email_hmac,
-                EmailOtpChallengeRow.purpose == purpose.value,
-                EmailOtpChallengeRow.consumed_at.is_(None),
-            )
-            .values(consumed_at=now)
+            update(EmailOtpChallengeRow).where(*conditions).values(consumed_at=now)
         )
         await session.flush()
         return int(result.rowcount or 0)  # type: ignore[attr-defined]

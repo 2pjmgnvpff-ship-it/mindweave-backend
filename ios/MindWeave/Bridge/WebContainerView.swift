@@ -18,13 +18,35 @@ private enum BridgeChannel: String, CaseIterable {
     #endif
 }
 
-/// Clean public-API `WKWebView` subclass suppressing the gray Safari keyboard accessory toolbar
-/// (`inputAccessoryView = nil` + empty iPad `inputAssistantItem` groups) with ZERO private
-/// `WKContentView` ObjC runtime swizzling (App Store Review Guideline 2.5.1 safe!).
+/// Clean public-API `WKWebView` subclass providing a lightweight porcelain `"完成"` keyboard dismiss
+/// toolbar (closing the real-iPhone multiline `<textarea>` / numeric OTP keyboard trap without
+/// breaking WebKit scroll physics — `MW-045`) and enforcing UIKit's unique `scrollsToTop` rule so
+/// `statusBarTapProxy` reliably receives status-bar taps, with ZERO private ObjC swizzling.
 @MainActor
 private final class MindWeaveWKWebView: WKWebView {
+    weak var uniqueStatusBarScrollView: UIScrollView?
+
+    private lazy var dismissAccessoryToolbar: UIToolbar = {
+        let toolbar = UIToolbar(frame: CGRect(x: 0, y: 0, width: 320, height: 40))
+        toolbar.autoresizingMask = [.flexibleWidth]
+        toolbar.barStyle = .default
+        toolbar.isTranslucent = true
+        let flex = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
+        let doneButton = UIBarButtonItem(
+            title: "完成",
+            style: .done,
+            target: self,
+            action: #selector(handleKeyboardDoneTapped)
+        )
+        doneButton.accessibilityLabel = "完成"
+        doneButton.accessibilityIdentifier = "mindweave.keyboardDone"
+        toolbar.items = [flex, doneButton]
+        toolbar.sizeToFit()
+        return toolbar
+    }()
+
     override var inputAccessoryView: UIView? {
-        nil
+        dismissAccessoryToolbar
     }
 
     override var inputAssistantItem: UITextInputAssistantItem {
@@ -32,6 +54,45 @@ private final class MindWeaveWKWebView: WKWebView {
         item.leadingBarButtonGroups = []
         item.trailingBarButtonGroups = []
         return item
+    }
+
+    @objc private func handleKeyboardDoneTapped() {
+        NativeHaptics.shared.trigger("porcelainTick")
+        evaluateJavaScript(
+            "if (document.activeElement && typeof document.activeElement.blur === 'function') { document.activeElement.blur(); }",
+            completionHandler: nil
+        )
+        endEditing(true)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        enforceUniqueStatusBarScrollProxy()
+    }
+
+    /// Recursively ensures `uniqueStatusBarScrollView` is the SOLE `UIScrollView` with
+    /// `scrollsToTop == true` inside this `WKWebView` (preventing internal `WKChildScrollView`s
+    /// from triggering UIKit's mutual-exclusion rule and silencing status-bar taps — `MW-045`).
+    func enforceUniqueStatusBarScrollProxy() {
+        guard let proxy = uniqueStatusBarScrollView else { return }
+        Self.disableCompetingScrollsToTop(in: self, keeping: proxy)
+        if !proxy.scrollsToTop {
+            proxy.scrollsToTop = true
+        }
+    }
+
+    private static func disableCompetingScrollsToTop(in view: UIView, keeping proxy: UIScrollView) {
+        for subview in view.subviews {
+            if let sv = subview as? UIScrollView {
+                if sv === proxy {
+                    continue
+                }
+                if sv.scrollsToTop {
+                    sv.scrollsToTop = false
+                }
+            }
+            disableCompetingScrollsToTop(in: subview, keeping: proxy)
+        }
     }
 }
 
@@ -285,6 +346,15 @@ struct WebContainerView: UIViewRepresentable {
             self.biometricLock.isVoiceRecordingActive = { [weak engine] in
                 engine?.isActivelyRecording ?? false
             }
+            self.biometricLock.onPasscodeDisabledFallback = { [weak self] notice in
+                self?.emitNativeEventDict([
+                    "type": "biometrics.passcodeFallback",
+                    "reason": "passcode_not_set",
+                    "requireReauth": true,
+                    "enabled": false,
+                    "notice": notice,
+                ])
+            }
 
             self.nativeUI = NativeUICoordinator(
                 config: config,
@@ -312,6 +382,9 @@ struct WebContainerView: UIViewRepresentable {
             notificationObservers.removeAll()
             pathMonitor.cancel()
 
+            if let mwWebView = webView as? MindWeaveWKWebView {
+                mwWebView.uniqueStatusBarScrollView = nil
+            }
             statusBarTapProxy?.delegate = nil
             statusBarTapProxy?.removeFromSuperview()
             statusBarTapProxy = nil
@@ -341,8 +414,8 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         /// Transparent `1x1pt` parked scroll view (`contentSize = (1, 2)`, `contentOffset.y = 1`,
-        /// `scrollsToTop = true`) so tapping the iPhone status bar ALWAYS fires `statusbar.tap`
-        /// even while outer `webView.scrollView.contentOffset.y == 0` (`01m` & `02g`).
+        /// `scrollsToTop = true`) designated as the SOLE `scrollsToTop` scroll view inside `WKWebView`
+        /// so tapping the iOS status bar reliably emits `statusbar.tap` (`MW-045`).
         private func installStatusBarTapProxy(on webView: WKWebView) {
             statusBarTapProxy?.removeFromSuperview()
             let proxy = UIScrollView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
@@ -358,6 +431,10 @@ struct WebContainerView: UIViewRepresentable {
             proxy.delegate = self
             webView.addSubview(proxy)
             statusBarTapProxy = proxy
+            if let mwWebView = webView as? MindWeaveWKWebView {
+                mwWebView.uniqueStatusBarScrollView = proxy
+                mwWebView.enforceUniqueStatusBarScrollProxy()
+            }
         }
 
         /// Single unified Swift→JS push channel (`window.__mwNativeEvent?.(<json>)`).
@@ -525,15 +602,23 @@ struct WebContainerView: UIViewRepresentable {
                 insetPx = 0
             } else if let endFrame {
                 let webFrameInWindow = webView.convert(webView.bounds, to: nil)
-                let windowBounds = webView.window?.bounds ?? webFrameInWindow
-                let intersection = webFrameInWindow.intersection(endFrame)
-                let isDockedAtBottom = abs(endFrame.maxY - windowBounds.maxY) < 40.0
-                if intersection.isNull || intersection.isEmpty || !isDockedAtBottom {
-                    // Floating / undocked iPad keyboard: avoid bogus 600-800px inset explosion (`IOS-12`).
+                let screenBounds = webView.window?.windowScene?.screen.bounds
+                    ?? webView.window?.bounds
+                    ?? webFrameInWindow
+                let endFrameInWindow = webView.window?.convert(endFrame, from: nil) ?? endFrame
+                let intersection = webFrameInWindow.intersection(endFrameInWindow)
+                // iPad floating / undocked / split-width keyboard: `endFrame.maxY < screen.bounds.height`
+                // or narrower than full screen -> force `--mw-kb-inset: 0px` so sheets never fly off-screen (`MW-045`).
+                let isUndockedFromScreenBottom = endFrame.maxY < (screenBounds.height - 24.0)
+                let isFloatingWidth = endFrame.width < (screenBounds.width - 20.0)
+                let isDockedAtWebBottom = abs(endFrameInWindow.maxY - webFrameInWindow.maxY) < 24.0
+                if intersection.isNull || intersection.isEmpty
+                    || isUndockedFromScreenBottom
+                    || isFloatingWidth
+                    || !isDockedAtWebBottom {
                     insetPx = 0
                 } else {
-                    let overlap = max(0.0, webFrameInWindow.maxY - endFrame.minY)
-                    insetPx = Int(overlap.rounded())
+                    insetPx = Int(max(0.0, intersection.height).rounded())
                 }
             } else {
                 return
@@ -541,10 +626,16 @@ struct WebContainerView: UIViewRepresentable {
             let durationMs = max(0, Int((durationSec * 1000.0).rounded()))
             let curveCss = Self.cssCurve(for: curveRaw)
 
-            // Prevent iOS WKWebView from double-shifting the fixed app viewport on top of --mw-kb-inset!
-            webView.scrollView.setContentOffset(.zero, animated: false)
-            DispatchQueue.main.async { [weak webView] in
-                webView?.scrollView.setContentOffset(.zero, animated: false)
+            // Guarded async offset clamp avoids synchronous WebKit cursor-scroll fighting (`MW-045`).
+            if abs(webView.scrollView.contentOffset.x) > 0.5 || abs(webView.scrollView.contentOffset.y) > 0.5 {
+                DispatchQueue.main.async { [weak webView] in
+                    MainActor.assumeIsolated {
+                        guard let sv = webView?.scrollView else { return }
+                        if abs(sv.contentOffset.x) > 0.5 || abs(sv.contentOffset.y) > 0.5 {
+                            sv.setContentOffset(.zero, animated: false)
+                        }
+                    }
+                }
             }
 
             let kbOpenJS = insetPx > 0 ? "true" : "false"
@@ -680,8 +771,17 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            if scrollView === webView?.scrollView && scrollView.contentOffset != .zero {
-                scrollView.contentOffset = .zero
+            guard scrollView === webView?.scrollView else { return }
+            if abs(scrollView.contentOffset.x) > 0.5 || abs(scrollView.contentOffset.y) > 0.5 {
+                // Async clamp prevents synchronous cursor-scroll fighting during multiline text editing (`MW-045`).
+                DispatchQueue.main.async { [weak scrollView] in
+                    MainActor.assumeIsolated {
+                        guard let sv = scrollView else { return }
+                        if abs(sv.contentOffset.x) > 0.5 || abs(sv.contentOffset.y) > 0.5 {
+                            sv.setContentOffset(.zero, animated: false)
+                        }
+                    }
+                }
             }
         }
 
@@ -1211,6 +1311,9 @@ struct WebContainerView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             syncRuntimeGlobals(in: webView)
             syncAccessibilityTraits()
+            if let mwWebView = webView as? MindWeaveWKWebView {
+                mwWebView.enforceUniqueStatusBarScrollProxy()
+            }
             // Flush pending Home Screen Quick Action only if JS handler is already mounted;
             // otherwise wait for `mwNativeUI({ action: "ready" })` so ES modules never drop it (`IOS-18`).
             webView.evaluateJavaScript("typeof window.__mwNativeEvent === 'function'") { [weak self] result, _ in
@@ -1219,6 +1322,32 @@ struct WebContainerView: UIViewRepresentable {
                     self?.flushPendingShortcutIfNeeded()
                 }
             }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return
+            }
+            Self.logger.error("WKWebView provisional navigation failed: \(error.localizedDescription, privacy: .public)")
+            let now = ProcessInfo.processInfo.systemUptime
+            recentTerminateUptimes = recentTerminateUptimes.filter { now - $0 < 30.0 }
+            recentTerminateUptimes.append(now)
+            if recentTerminateUptimes.count <= 2 {
+                webView.load(URLRequest(url: MindWeaveSchemeHandler.entryURL))
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return
+            }
+            Self.logger.error("WKWebView navigation failed: \(error.localizedDescription, privacy: .public)")
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

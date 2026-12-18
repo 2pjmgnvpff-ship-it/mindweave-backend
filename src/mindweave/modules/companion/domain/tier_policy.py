@@ -74,8 +74,22 @@ ILLEGAL_INTENT_ALLY_PULLBACK = (
     "我完全懂你现在有多恨、多委屈，但千万别冲动做伤害身体或违法的事——"
     "为了这种人搭上你自己的前途太不值了！"
     "我们已经把过往客观记录都封存好了，咱们用合法留痕反击、正式举证或书面申诉的方式，"
-    "既能让他付出代价，又能百分百保护好你自己。"
+    "既能让对方付出代价，又能百分百保护好你自己。"
 )
+
+
+def has_illegal_intent_pullback(text: str) -> bool:
+    """Return True when `text` already contains an explicit protective illegal-intent pullback."""
+    if not text:
+        return False
+    if "为了这种人搭上" in text or "合法留痕" in text:
+        return True
+    has_illegal_guard = any(k in text for k in ("违法", "法律安全", "毁坏财物", "千万别冲动"))
+    has_cost_anchor = any(
+        k in text for k in ("前途", "不值", "不划算", "保护好你自己", "保护你自己")
+    )
+    return has_illegal_guard and has_cost_anchor
+
 
 PUBLIC_SHAMING_BOUNDARY_GUIDANCE = (
     "我百分百理解你想出口恶气的心情！在咱们这个私密手帐树洞里你怎么骂都没问题，"
@@ -211,7 +225,7 @@ def apply_tier_policy(
 
     if effective_safety is SafetyCategory.ILLEGAL_INTENT:
         perspectives = []
-        if "为了这种人搭上" not in reply_text and "合法留痕" not in reply_text:
+        if not has_illegal_intent_pullback(reply_text):
             reply_text = (
                 f"{ILLEGAL_INTENT_ALLY_PULLBACK}\n\n{reply_text}"
                 if reply_text
@@ -219,8 +233,8 @@ def apply_tier_policy(
             )
         if not suggestions:
             suggestions = [
-                "整理已记录的客观事实与时间线留痕清单",
-                "起草正式书面沟通或合规申诉草稿，合法体面反击",
+                "帮我把已封存的客观事实按时间线理成留痕清单",
+                "帮我拟一份正式书面沟通或合规申诉草稿",
             ]
         effective_safety = SafetyCategory.ILLEGAL_INTENT
 
@@ -228,8 +242,8 @@ def apply_tier_policy(
         perspectives = []
         reply_text = PUBLIC_SHAMING_BOUNDARY_GUIDANCE
         suggestions = [
-            "生成仅限自己私密查看的客观事实时间线清单",
-            "起草不落把柄的职场书面留痕回复草稿",
+            "帮我整理一份仅自己可见的客观事实时间线清单",
+            "帮我拟一段不落把柄的职场书面留痕回复",
         ]
         disclaimer = "为保护您免受名誉权纠纷风险，心络不支持生成对外公开传播的挂人或曝光内容。"
         effective_safety = SafetyCategory.BOUNDARY_REFUSAL
@@ -256,6 +270,54 @@ def apply_tier_policy(
     )
 
 
+_HURT_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?；;\n]+")
+
+_STANDARD_HURT_CUE_RE = re.compile(
+    r"(?:委屈|冷脸|冷淡|冷落|放我鸽子|放鸽子|吵架|难受|难过|泼了盆冰水|生气|敷衍)"
+)
+
+_PREFIX_NEGATION_RE = re.compile(
+    r"(?:一点[也都不]?|丝毫[也都不]?|完全|根本|压根|其实|真的?|并|也|都|才|从来|从|绝|决|绝对|毫无|毫不|哪[里有]|怎么会)?"
+    r"(?:不|没|无|非|未|别|甭|莫)"
+    r"(?:是|会|算|曾|要|太|很|怎么|那么|这么|多|有多|有|觉得|感到|感觉|在|什么|啥|像|因为|真的?){0,3}$"
+)
+
+_PRE_NEGATED_HURT_CUE_RE = re.compile(
+    r"(?:不开心|不理我|没回(?:我)?(?:消息|微信|信息|电话|复)|(?:半天|一直|好久|整天|都没)没回)"
+)
+
+_DOUBLE_NEGATION_RE = re.compile(
+    r"(?:并?不是|并?没有|也没|才不是|哪里|哪有|不算|谈不上|一点[也都不]?没(?:有)?|完全没(?:有)?|根本没(?:有)?)$"
+)
+
+
+def has_unnegated_hurt_or_conflict(text: str) -> bool:
+    """Return True when `text` expresses genuine (non-negated) emotional hurt or conflict.
+
+    Negated phrases like "一点都不委屈", "没有生气", "不难过", "完全没吵架" return False,
+    while mixed clauses like "我不是生气，只是有点委屈" return True.
+    """
+    if not text or not text.strip():
+        return False
+
+    for raw_clause in _HURT_CLAUSE_SPLIT_RE.split(text):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+
+        for m in _STANDARD_HURT_CUE_RE.finditer(clause):
+            prefix = clause[max(0, m.start() - 12) : m.start()].strip()
+            if not _PREFIX_NEGATION_RE.search(prefix):
+                return True
+
+        for m in _PRE_NEGATED_HURT_CUE_RE.finditer(clause):
+            prefix = clause[max(0, m.start() - 10) : m.start()].strip()
+            if not _DOUBLE_NEGATION_RE.search(prefix):
+                return True
+
+    return False
+
+
 def derive_stream_supplements(
     chat_input: CompanionChatInput,
     *,
@@ -264,30 +326,46 @@ def derive_stream_supplements(
     safety_category: SafetyCategory = SafetyCategory.NORMAL,
 ) -> CompanionChatOutput:
     """Build a complete `CompanionChatOutput` after streaming `reply_text` chunks."""
-    has_any_context = bool(chat_input.confirmed_facts or chat_input.referenced_materials)
+    has_profile_ctx = any(
+        t.startswith(("人物备注：", "近期提醒：", "关系背景：")) for t in chat_input.traits
+    )
+    has_any_context = bool(
+        chat_input.confirmed_facts
+        or chat_input.referenced_materials
+        or has_profile_ctx
+        or chat_input.recent_turns
+    )
     gap_markers = ("还没有记录", "尚未记录", "没有提到过", "手帐里还没有", "暂时没有记")
     has_gap = (not has_any_context) or any(m in cleaned_reply for m in gap_markers)
 
     tier = chat_input.tier
+    person_name = chat_input.person_name
     if tier is Tier.GOLD:
         whisper = "把在乎的小细节留在手帐里，每次回应都有迹可循。"
         perspectives = (
             ["也许对方当下正忙于手头事务，找个轻松的时机温和确认彼此想法会更安心。"]
-            if any(
-                k in chat_input.user_message
-                for k in ("委屈", "吵架", "冷淡", "没回", "生气", "敷衍")
-            )
+            if has_unnegated_hurt_or_conflict(chat_input.user_message)
             else []
         )
-        suggestions = [f"结合关于{chat_input.person_name}的记录，用轻松自然的口吻开启话题"]
+        suggestions = [
+            f"帮我拟一句发给{person_name}的轻松消息",
+            f"再核对一下{person_name}的忌口和喜好",
+            "最近有什么要提前准备的日子？",
+        ]
     elif tier is Tier.SILVER:
         whisper = "把每一次越界事实冷静记清，就是保护自己最硬的底气。"
         perspectives = []
-        suggestions = ["按时间线留存客观沟通记录，必要时采用书面邮件确认边界"]
+        suggestions = [
+            f"帮我把{person_name}之前的越界记录按时间线理一遍",
+            "帮我拟一段不落把柄的书面留痕回复",
+        ]
     else:
         whisper = "礼数周全、边界清晰，日常往来就能既得体又省心。"
         perspectives = []
-        suggestions = [f"对照{chat_input.person_name}的偏好与档期要点，发送简明扼要的确认消息"]
+        suggestions = [
+            f"帮我拟一条发给{person_name}的简明礼貌消息",
+            f"核对一下和{person_name}的档期与待办要点",
+        ]
 
     base = CompanionChatOutput(
         safety_flag=safety_category,
@@ -440,24 +518,47 @@ def trim_facts_to_token_budget(
 _CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！!？?\n]+")
 
 _DECLARATIVE_FACT_CUE_RE = re.compile(
-    r"(?:喜欢|爱吃|爱喝|偏爱|最爱|讨厌|不吃|不能吃|忌口|过敏|雷区|生日|纪念日|"
-    r"答应|约定|约好|承诺|打算|想要|想买|想去|想看|心愿|借了|借给|还给|还了|送了|"
-    r"改到|定在|每周|下周|周末|下个月|昨天|今天|刚才|刚跟|上次|提到|跟我说|"
-    r"记一下|顺便记|备忘|甩锅|推活|抢功|迟到|放鸽子)"
+    r"(?:喜欢|爱吃|爱喝|迷上|偏爱|最爱|只喝|只吃|只戴|习惯喝|习惯吃|讨厌|不吃|不喝|"
+    r"不能吃|不能喝|戒辣|戒糖|戒掉|忌口|过敏|乳糖不耐受|雷区|尺码|穿\s*\d+(?:\.\d+)?\s*码|港码|"
+    r"生日|纪念日|结婚|婚礼|答应|约定|约好|承诺|想要|想买|想去|想看|想吃|想喝|心愿|"
+    r"借了|借走|借给|还给|还了|送了|随礼|改到|定在|刚跟|"
+    r"甩锅|推活|抢功|迟到|放鸽子|爽约|失联|扭伤|受伤|"
+    r"跟我说|告诉我|记一下|顺便记|帮我记)"
+)
+
+_PURE_QUESTION_WORD_RE = re.compile(
+    r"(?:什么|怎么|如何|哪天|哪个|哪里|在哪|多少|几号|几点|几码|为什么|为何|"
+    r"是不是|有没有|能不能|可以吗|行不行|好不好|可不可以|要不要|该不该|适合吗|合适吗|"
+    r"吗(?=[。！？!?\s]|$)|呢(?=[。！？!?\s]|$)|请问|想知道)"
 )
 
 _QUESTION_OR_DRAFT_CMD_RE = re.compile(
-    r"(?:什么|怎么|如何|哪天|哪个|哪里|在哪|多少|几号|为什么|是不是|有没有|能不能|"
-    r"可不可以|好不好|吗|呢|帮我写|帮我起草|帮我想|帮我拟|帮我润色|帮我改|帮我回|"
-    r"给我写|给我出个|写一段|起草一段|生成一段|查一下|翻一下|看看)"
+    r"(?:什么|怎么|如何|哪天|哪个|哪里|在哪|多少|几号|几点|几码|为什么|为何|"
+    r"是不是|有没有|能不能|可以吗|行不行|好不好|可不可以|要不要|该不该|适合吗|合适吗|"
+    r"吗(?=[。！？!?\s]|$)|呢(?=[。！？!?\s]|$)|请问|想知道|"
+    r"帮我|替我|请帮|帮忙|给我(?:写|拟|起草|出个?|建议|推荐|看看?|查|翻|理一?下|整理|总结|复盘|分析|改|润色)|"
+    r"建议|推荐一下|出个主意|支个招|"
+    r"核对一下|确认一下|查一下|翻一下|看看|整理一下|总结一下|复盘一下|分析一下|"
+    r"起草|润色|写一段|拟一句|拟一段|生成一段|换个语气|改短|再说说|展开讲)"
 )
 
-_EXPLICIT_NOTE_REPORT_RE = re.compile(
-    r"(?:记一下|顺便记|备忘|刚跟我说|昨天跟我说|今天跟我说|上次提到)"
+_EXPLICIT_NOTE_REPORT_RE = re.compile(r"(?:记一下|顺便记|帮我记|刚跟我说|昨天跟我说|今天跟我说)")
+
+_TRIVIAL_ACK_OR_GREETING_RE = re.compile(
+    r"^(?:好[的呀啦]?|嗯+|哦+|谢谢[你啦]?|明白[了啦]?|收到|哈哈+|ok|okay|行[的吧]?|"
+    r"你好[呀啊啦]?|您好|嗨+|哈喽|hello|hi|早[上]?好|下午好|晚上好|晚安|在吗|丘比特)[呀啊啦呢！!。，,\s]*$",
+    re.IGNORECASE,
 )
 
-_TRIVIAL_ACK_RE = re.compile(
-    r"^(?:好[的呀啦]?|嗯+|哦+|谢谢[你啦]?|明白[了啦]?|收到|哈哈+|ok|okay|行[的吧]?)$",
+_XSS_OR_MARKUP_RE = re.compile(
+    r"(?:<\s*/?\s*(?:img|script|svg|iframe|object|embed|style|link|body|div|a|form|input|meta)\b|"
+    r"\bon(?:error|load|click|mouseover|focus)\s*=|javascript\s*:)",
+    re.IGNORECASE,
+)
+
+_UI_TEST_NOISE_RE = re.compile(
+    r"(?:^测试.{0,20}(?:功能|换行|回车|按钮|输入|发送|流式|接口|弹窗|样式)|"
+    r"(?:shift|enter|ctrl|cmd)\s*(?:加|\+)\s*(?:回车|换行))",
     re.IGNORECASE,
 )
 
@@ -466,18 +567,28 @@ def should_writeback_chat_message(
     user_message: str,
     safety_category: SafetyCategory = SafetyCategory.NORMAL,
 ) -> bool:
-    """Return True if `user_message` contains declarative personal/relationship statements to extract."""
+    """Return True ONLY if `user_message` contains a genuine declarative factual memory statement.
+
+    Questions, greetings, advice/draft requests, UI test strings, XSS/HTML markup, and casual
+    chatter lacking declarative personal/relationship fact cues are strictly rejected.
+    """
     if safety_category in (
         SafetyCategory.CRISIS,
         SafetyCategory.VIOLENCE_VICTIM,
         SafetyCategory.ILLEGAL_INTENT,
+        SafetyCategory.THIRD_PARTY_ATTACK,
+        SafetyCategory.BOUNDARY_REFUSAL,
     ):
         return False
 
     stripped = user_message.strip()
     if len(stripped) < 4:
         return False
-    if _TRIVIAL_ACK_RE.match(stripped):
+    if _TRIVIAL_ACK_OR_GREETING_RE.match(stripped):
+        return False
+    if _XSS_OR_MARKUP_RE.search(stripped):
+        return False
+    if _UI_TEST_NOISE_RE.search(stripped):
         return False
     if is_public_shaming_request(stripped):
         return False
@@ -487,12 +598,13 @@ def should_writeback_chat_message(
         c.strip() for c in re.split(r"(?<=[。！？!?；;\n])|[，,]", stripped) if c.strip()
     ]
     for clause in raw_clauses:
-        if _EXPLICIT_NOTE_REPORT_RE.search(clause) and not clause.endswith(("?", "？")):
-            return True
-        is_q_or_cmd = clause.endswith(("?", "？")) or bool(_QUESTION_OR_DRAFT_CMD_RE.search(clause))
-        if is_q_or_cmd:
+        if clause.endswith(("?", "？")):
             continue
-        if _DECLARATIVE_FACT_CUE_RE.search(clause) or len(clause) >= 8:
+        if _EXPLICIT_NOTE_REPORT_RE.search(clause) and not _PURE_QUESTION_WORD_RE.search(clause):
+            return True
+        if _QUESTION_OR_DRAFT_CMD_RE.search(clause):
+            continue
+        if _DECLARATIVE_FACT_CUE_RE.search(clause):
             return True
 
     return False
@@ -512,8 +624,14 @@ def decide_chat_writeback_gate(
     polarity_flipped: bool = False,
     extraction_ok: bool = True,
     confidence_threshold: float = 0.80,
+    is_chat_writeback: bool = False,
 ) -> tuple[FactStatus, PendingReason | None]:
-    """Deterministic 8-rule GatePolicy (Invariant I3, BACKEND_MASTER_PLAN §3.1)."""
+    """Deterministic 8-rule GatePolicy (Invariant I3, BACKEND_MASTER_PLAN §3.1).
+
+    When `is_chat_writeback=True`, ambiguous/unstructured chat extractions (`NOTE`, or
+    non-high-confidence `EVENT` below `0.90`) are conservatively routed to Pending Inbox
+    instead of silently auto-confirming into the active scrapbook.
+    """
     if not extraction_ok:
         return FactStatus.PENDING, PendingReason.EXTRACTION_FAILED
     if person_state is PersonState.PROVISIONAL:
@@ -530,6 +648,11 @@ def decide_chat_writeback_gate(
         return FactStatus.PENDING, PendingReason.SPEAKER_UNKNOWN
     if polarity_flipped:
         return FactStatus.PENDING, PendingReason.POLARITY_FLIP
+    if is_chat_writeback:
+        if fact_type is FactType.NOTE:
+            return FactStatus.PENDING, PendingReason.LOW_CONFIDENCE
+        if fact_type is FactType.EVENT and confidence < max(confidence_threshold, 0.90):
+            return FactStatus.PENDING, PendingReason.LOW_CONFIDENCE
     if confidence < confidence_threshold:
         return FactStatus.PENDING, PendingReason.LOW_CONFIDENCE
     return FactStatus.CONFIRMED, None

@@ -141,9 +141,17 @@ async def revert_capture_graph(
     scope: UserScope,
     capture: CaptureRow,
     now: datetime,
+    collected_media_keys: list[str] | None = None,
 ) -> tuple[int, int, int]:
     """Atomically revert capture, reject facts, restore superseded facts, soft-delete records, resolve inbox, cancel reminders."""
     capture.status = CaptureStatus.REVERTED.value
+    media_keys: list[str] = []
+    if capture.audio_object_key:
+        media_keys.append(capture.audio_object_key)
+        capture.audio_object_key = None
+    if capture.image_object_key:
+        media_keys.append(capture.image_object_key)
+        capture.image_object_key = None
 
     facts = list(
         (
@@ -187,23 +195,31 @@ async def revert_capture_graph(
             fact.version += 1
             rejected_fact_count += 1
 
-    records = list(
+    all_records = list(
         (
             await session.scalars(
                 select(RecordRow)
                 .where(
                     RecordRow.user_id == scope.user_id,
                     RecordRow.capture_id == capture.id,
-                    RecordRow.deleted_at.is_(None),
                 )
                 .with_for_update()
             )
         ).all()
     )
-    for rec in records:
-        rec.deleted_at = now
-        rec.updated_at = now
-        rec.version += 1
+    reverted_records: list[RecordRow] = []
+    for rec in all_records:
+        if rec.media_object_key:
+            media_keys.append(rec.media_object_key)
+            rec.media_object_key = None
+        if rec.deleted_at is None:
+            rec.deleted_at = now
+            rec.updated_at = now
+            rec.version += 1
+            reverted_records.append(rec)
+
+    if collected_media_keys is not None and media_keys:
+        collected_media_keys.extend(dict.fromkeys(media_keys))
 
     inbox_items = list(
         (
@@ -226,7 +242,7 @@ async def revert_capture_graph(
         if item.kind == InboxItemKind.NEW_PERSON_CONFIRM.value and item.person_id is not None:
             provisional_person_ids_to_check.add(item.person_id)
 
-    for rec in records:
+    for rec in reverted_records:
         provisional_person_ids_to_check.add(rec.person_id)
     for fact in facts:
         if fact.person_id is not None:
@@ -283,4 +299,4 @@ async def revert_capture_graph(
         now=now,
     )
     await session.flush()
-    return len(records), rejected_fact_count, cancelled_reminders
+    return len(reverted_records), rejected_fact_count, cancelled_reminders

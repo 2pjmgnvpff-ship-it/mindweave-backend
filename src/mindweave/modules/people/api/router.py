@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 
 from mindweave.core.dependencies import (
@@ -16,6 +16,10 @@ from mindweave.core.dependencies import (
     get_media_user_scope,
     parse_if_match_version,
     require_idempotency_key,
+)
+from mindweave.modules.memory.api.media_http import (
+    build_range_media_response,
+    read_upload_bounded,
 )
 from mindweave.modules.people.api.schemas import (
     AliasSeedItem,
@@ -42,8 +46,6 @@ from mindweave.shared.enums import AliasKind
 from mindweave.shared.scopes import UserScope
 
 router = APIRouter(tags=["people"])
-
-_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 def _profile_to_dto(service: PeopleService, scope: UserScope, profile: PersonProfile) -> PersonDTO:
@@ -427,8 +429,11 @@ async def upload_person_photo(
     container: AppContainer = Depends(get_container),
 ) -> PersonDTO:
     service = PeopleService(container)
-    max_read = container.settings.max_image_bytes + 1
-    raw_bytes = await file.read(max_read)
+    raw_bytes = await read_upload_bounded(
+        file,
+        max_bytes=container.settings.max_image_bytes,
+        label="Uploaded photo",
+    )
 
     def _serialize(profile: PersonProfile) -> dict[str, Any]:
         return _profile_to_dto(service, scope, profile).model_dump(mode="json", by_alias=True)
@@ -484,21 +489,14 @@ async def set_person_background_from_material(
 async def get_person_photo(
     person_id: UUID,
     slot: PhotoSlot,
+    request: Request,
     scope: UserScope = Depends(get_media_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     service = PeopleService(container)
     plaintext, content_type = await service.get_photo(scope, person_id, slot)
-
-    def _chunks(buf: bytes) -> Iterator[bytes]:
-        for offset in range(0, len(buf), _STREAM_CHUNK_BYTES):
-            yield buf[offset : offset + _STREAM_CHUNK_BYTES]
-
-    return StreamingResponse(
-        _chunks(plaintext),
-        media_type=content_type,
-        headers={
-            "Cache-Control": "private, no-store",
-            "Content-Length": str(len(plaintext)),
-        },
+    return build_range_media_response(
+        request,
+        data=plaintext,
+        content_type=content_type,
     )

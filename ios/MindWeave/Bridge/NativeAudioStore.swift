@@ -216,7 +216,7 @@ final class NativeAudioStore: @unchecked Sendable {
         }
     }
 
-    /// Sweeps any orphaned `mw-share-*` and `mw-ql-*` temp directories left behind by abrupt kills.
+    /// Sweeps any orphaned `mw-share-*`, `mw-ql-*`, and `mw-upload-*` temp entries left behind by abrupt kills.
     static func cleanupStaleTempDirectories() {
         let tmpDir = FileManager.default.temporaryDirectory
         guard let items = try? FileManager.default.contentsOfDirectory(
@@ -228,7 +228,7 @@ final class NativeAudioStore: @unchecked Sendable {
         }
         for item in items {
             let name = item.lastPathComponent
-            if name.hasPrefix("mw-share-") || name.hasPrefix("mw-ql-") {
+            if name.hasPrefix("mw-share-") || name.hasPrefix("mw-ql-") || name.hasPrefix("mw-upload-") {
                 try? FileManager.default.removeItem(at: item)
             }
         }

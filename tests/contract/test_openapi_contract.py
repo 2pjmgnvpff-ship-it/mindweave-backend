@@ -255,6 +255,7 @@ async def test_full_stack_end_to_end_journey_with_background_worker(
         async def _mint_reauth_token() -> str:
             otp_r = await client.post(
                 "/v1/auth/email/otp:request",
+                headers=auth_headers,
                 json={"email": "linxia@example.com", "purpose": "reauth"},
             )
             assert otp_r.status_code == 200

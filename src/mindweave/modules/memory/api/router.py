@@ -21,6 +21,13 @@ from mindweave.core.dependencies import (
 )
 from mindweave.core.dto import CursorPage
 from mindweave.core.errors import ValidationFailedError
+from mindweave.modules.memory.api.media_http import (
+    MULTIPART_FORM_OVERHEAD_BYTES,
+    build_range_media_response,
+    check_content_length_bounded,
+    read_request_body_bounded,
+    read_upload_bounded,
+)
 from mindweave.modules.memory.application.dto import (
     FactCreateRequest,
     FactDto,
@@ -73,18 +80,29 @@ def _parse_bool_flag(raw: object, *, default: bool = False) -> bool:
 
 async def _parse_material_create_request(
     request: Request,
+    *,
+    max_image_bytes: int,
 ) -> tuple[MaterialCreateRequest, bytes | None]:
     content_type = request.headers.get("content-type", "").lower()
     if content_type.startswith("multipart/form-data") or content_type.startswith(
         "application/x-www-form-urlencoded"
     ):
+        check_content_length_bounded(
+            request,
+            max_bytes=max_image_bytes + MULTIPART_FORM_OVERHEAD_BYTES,
+            label="Material upload",
+        )
         form = await request.form()
         _reject_null_bytes_in_form(form)
         photo_bytes: bytes | None = None
         for field_name in ("photo", "image", "file"):
             upload = form.get(field_name)
             if isinstance(upload, UploadFile):
-                photo_bytes = await upload.read()
+                photo_bytes = await read_upload_bounded(
+                    upload,
+                    max_bytes=max_image_bytes,
+                    label="Uploaded material image",
+                )
                 break
 
         raw_id = form.get("id")
@@ -126,7 +144,12 @@ async def _parse_material_create_request(
             raise ValidationFailedError("Invalid material form parameters") from exc
         return dto, photo_bytes
 
-    json_bytes = await request.body()
+    max_json_bytes = ((max_image_bytes + 2) // 3) * 4 + MULTIPART_FORM_OVERHEAD_BYTES
+    json_bytes = await read_request_body_bounded(
+        request,
+        max_bytes=max_json_bytes,
+        label="Material request body",
+    )
     try:
         dto = MaterialCreateRequest.model_validate_json(json_bytes)
     except ValidationError as exc:
@@ -142,6 +165,7 @@ async def _parse_material_create_request(
 @router.get("/persons/{person_id}/materials", response_model=CursorPage[MaterialDto])
 async def list_person_materials(
     person_id: str,
+    request: Request,
     cursor: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
     include_held: bool = Query(default=False, alias="includeHeld"),
@@ -150,6 +174,7 @@ async def list_person_materials(
     container: AppContainer = Depends(get_container),
 ) -> CursorPage[MaterialDto]:
     pid = parse_uuid_param(person_id, field_name="person_id")
+    query = (request.query_params.get("q") or "").strip() or None
     svc = MemoryService(container)
     return await svc.list_person_materials(
         scope=scope,
@@ -158,6 +183,7 @@ async def list_person_materials(
         limit=limit,
         include_held=include_held,
         kind=kind,
+        query=query,
     )
 
 
@@ -190,7 +216,10 @@ async def create_person_material(
     container: AppContainer = Depends(get_container),
 ) -> Response:
     pid = parse_uuid_param(person_id, field_name="person_id")
-    req_dto, photo_bytes = await _parse_material_create_request(request)
+    req_dto, photo_bytes = await _parse_material_create_request(
+        request,
+        max_image_bytes=container.settings.max_image_bytes,
+    )
     svc = MemoryService(container)
     created, hit = await svc.create_material(
         scope=scope,
@@ -282,19 +311,17 @@ async def delete_material(
 @router.get("/materials/{material_id}/media")
 async def stream_material_media(
     material_id: str,
+    request: Request,
     scope: UserScope = Depends(get_media_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     mid = parse_uuid_param(material_id, field_name="material_id")
     svc = MemoryService(container)
     plaintext, content_type = await svc.get_material_media(scope=scope, material_id=mid)
-    return StreamingResponse(
-        iter([plaintext]),
-        media_type=content_type,
-        headers={
-            "Cache-Control": "private, no-store",
-            "Content-Length": str(len(plaintext)),
-        },
+    return build_range_media_response(
+        request,
+        data=plaintext,
+        content_type=content_type,
     )
 
 
@@ -306,6 +333,7 @@ async def stream_material_media(
 @router.get("/persons/{person_id}/facts", response_model=CursorPage[FactDto])
 async def list_person_facts(
     person_id: str,
+    request: Request,
     status: FactStatus | None = Query(default=None),
     fact_type: FactType | None = Query(default=None, alias="type"),
     include_invalidated: bool = Query(default=False, alias="includeInvalidated"),
@@ -315,6 +343,7 @@ async def list_person_facts(
     container: AppContainer = Depends(get_container),
 ) -> CursorPage[FactDto]:
     pid = parse_uuid_param(person_id, field_name="person_id")
+    query = (request.query_params.get("q") or "").strip() or None
     svc = MemoryService(container)
     return await svc.list_person_facts(
         scope=scope,
@@ -324,6 +353,7 @@ async def list_person_facts(
         include_invalidated=include_invalidated,
         cursor=cursor,
         limit=limit,
+        query=query,
     )
 
 

@@ -19,6 +19,21 @@ class PhotoSlot(StrEnum):
     SUB = "sub"
 
 
+# Portrait/photo-derived metadata keys stored inside `PersonRow.visual_tokens`
+PHOTO_VISUAL_TOKEN_KEYS: frozenset[str] = frozenset(
+    {
+        "realWarm",
+        "realCool",
+        "realLight",
+        "realVivid",
+        "faceZone",
+        "deskFocus",
+        "phoneFocus",
+        "activeHeroMaterialId",
+    }
+)
+
+
 class PersonDomainError(ValueError):
     """Base pure-domain error for People invariant violations."""
 

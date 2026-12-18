@@ -439,6 +439,31 @@ class DataRightsService:
     ) -> DeleteAccountResult:
         """Irreversibly crypto-shred DEK, purge media blobs, cascade-delete all user rows, and write audit tombstone."""
         now = self._container.clock.now()
+        anonymized_target = anonymize_actor_id(
+            scope.user_id,
+            secret=self._container.settings.jwt_secret,
+        )[:32]
+
+        # Step 0: Collect user email blind-index HMACs (including encrypted Apple contact emails)
+        # BEFORE shredding the DEK so every associated `email_otp_challenges` row can be purged (MW-030).
+        email_hmacs: set[bytes] = set()
+        try:
+            async with (
+                self._container.db.user_session(scope) as pre_user_sess,
+                self._container.db.system_session() as pre_sys_sess,
+            ):
+                dek = await self._container.load_user_dek(pre_user_sess, scope)
+                email_hmacs = await self._repo.collect_user_email_hmacs(
+                    pre_sys_sess,
+                    user_id=scope.user_id,
+                    cipher=self._container.cipher,
+                    dek=dek,
+                    jwt_secret=self._container.settings.jwt_secret,
+                )
+        except Exception:
+            # Never block account deletion if DEK was already shredded or absent;
+            # `cancel_queued_jobs_and_delete_user` still purges `auth_identities.subject_hmac` directly.
+            email_hmacs = set()
 
         # Step 1: Evict in-memory DEK & overwrite UserKeyRow(wrapped_dek=None, destroyed_at=now) inside user_session first!
         self._container.cipher.evict_user_dek(scope.user_id)
@@ -453,18 +478,17 @@ class DataRightsService:
         # Step 2: Delete all encrypted media blobs under user prefix
         deleted_blobs = await self._container.storage.delete_user_prefix(user_id=scope.user_id)
 
-        # Step 3: Cancel queued BackgroundJobRows, physically delete UserRow (cascading across all 21 user tables),
+        # Step 3: Delete ALL BackgroundJobRows (queued/running/succeeded/failed), purge EmailOtpChallengeRows,
+        # scrub plaintext user_id in AuditLogRow.target_id, physically delete UserRow (cascading across all 21 user tables),
         # and write zero-PII anonymized compliance tombstone in AuditLogRow.
         async with self._container.db.system_session() as sys_sess:
             cancelled_jobs = await self._repo.cancel_queued_jobs_and_delete_user(
                 sys_sess,
                 user_id=scope.user_id,
                 now=now,
+                anonymized_target_id=anonymized_target,
+                extra_email_hmacs=email_hmacs,
             )
-            anonymized_target = anonymize_actor_id(
-                scope.user_id,
-                secret=self._container.settings.jwt_secret,
-            )[:32]
             audit = AuditService(
                 clock=self._container.clock,
                 secret=self._container.settings.jwt_secret,

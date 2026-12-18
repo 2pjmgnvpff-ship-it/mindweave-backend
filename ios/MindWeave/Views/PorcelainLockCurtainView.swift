@@ -2,6 +2,12 @@ import SwiftUI
 
 /// Luminous Gleb Morning-Light privacy curtain shielding MindWeave's private journals
 /// during App Switcher snapshots (`.inactive`) and Face ID / Touch ID / Passcode lock (`.locked`).
+///
+/// Hardening invariants (`MW-044`):
+/// - Zero entrance animation (`animation(nil)` + disabled transition transaction) so iOS App Switcher
+///   never snapshots unblurred or half-faded journal content.
+/// - Strict VoiceOver modal containment (`.accessibilityAddTraits(.isModal)`) blocking underlying WebView.
+/// - Graceful passcode-unavailable recovery controls preventing permanent lockout if device passcode is removed.
 @MainActor
 struct PorcelainLockCurtainView: View {
     @ObservedObject var lockManager: BiometricLockManager
@@ -15,8 +21,11 @@ struct PorcelainLockCurtainView: View {
     private static let accentEnd = Color(red: 0.204, green: 0.153, blue: 0.129)
 
     var body: some View {
+        let shouldCover = lockManager.shouldCoverContent
         ZStack {
-            Self.porcelainBg.ignoresSafeArea()
+            Self.porcelainBg
+                .ignoresSafeArea()
+                .accessibilityHidden(true)
 
             RadialGradient(
                 colors: [Self.peachGlow, .clear],
@@ -25,6 +34,7 @@ struct PorcelainLockCurtainView: View {
                 endRadius: 340
             )
             .ignoresSafeArea()
+            .accessibilityHidden(true)
 
             RadialGradient(
                 colors: [Self.goldGlow, .clear],
@@ -33,6 +43,7 @@ struct PorcelainLockCurtainView: View {
                 endRadius: 280
             )
             .ignoresSafeArea()
+            .accessibilityHidden(true)
 
             VStack(spacing: 20) {
                 Spacer()
@@ -58,45 +69,102 @@ struct PorcelainLockCurtainView: View {
                         .font(.system(size: 22, weight: .semibold, design: .serif))
                         .foregroundStyle(Self.warmInk)
                 }
+                .accessibilityHidden(true)
 
                 VStack(spacing: 6) {
                     Text(lockManager.isLocked ? "心络已为你收好" : "心络")
                         .font(.system(size: 20, weight: .semibold, design: .serif))
                         .foregroundStyle(Self.warmInk)
+                        .accessibilityAddTraits(.isHeader)
 
                     if lockManager.isLocked {
-                        Text("你的手帐仅限本人翻阅")
+                        Text(lockManager.isPasscodeUnavailable
+                             ? "当前设备未开启系统密码或生物识别"
+                             : "你的手帐仅限本人翻阅")
                             .font(.system(size: 13.5))
                             .foregroundStyle(Self.mutedInk)
                     }
                 }
 
                 if lockManager.isLocked {
-                    Button {
-                        lockManager.triggerUnlock(userInitiated: true)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: iconName(for: lockManager.cachedBiometryKind))
-                                .font(.system(size: 15, weight: .medium))
-                            Text(unlockButtonLabel)
-                                .font(.system(size: 15, weight: .semibold))
-                        }
-                        .foregroundStyle(Color(red: 1.0, green: 0.984, blue: 0.969))
-                        .padding(.horizontal, 26)
-                        .padding(.vertical, 13)
-                        .background(
-                            LinearGradient(colors: [Self.accentStart, Self.accentEnd], startPoint: .topLeading, endPoint: .bottomTrailing)
-                        )
-                        .clipShape(Capsule())
-                        .shadow(color: Self.accentEnd.opacity(0.24), radius: 14, x: 0, y: 6)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(lockManager.isAuthenticating)
-                    .padding(.top, 8)
+                    if lockManager.isPasscodeUnavailable {
+                        VStack(spacing: 12) {
+                            Button {
+                                lockManager.recoverFromUnavailablePasscode()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "person.badge.key.fill")
+                                        .font(.system(size: 15, weight: .medium))
+                                    Text("验证心络账号并解除锁屏")
+                                        .font(.system(size: 15, weight: .semibold))
+                                }
+                                .foregroundStyle(Color(red: 1.0, green: 0.984, blue: 0.969))
+                                .padding(.horizontal, 24)
+                                .padding(.vertical, 13)
+                                .background(
+                                    LinearGradient(colors: [Self.accentStart, Self.accentEnd], startPoint: .topLeading, endPoint: .bottomTrailing)
+                                )
+                                .clipShape(Capsule())
+                                .shadow(color: Self.accentEnd.opacity(0.24), radius: 14, x: 0, y: 6)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("使用心络账号重新验证并关闭应用锁")
+                            .accessibilityHint("轻点后将自动关闭设备应用锁，并引导你重新验证心络账号")
+                            .accessibilityIdentifier("mindweave.lockCurtain.recoverFallback")
 
-                    Text("轻点解锁，或使用设备密码")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Self.mutedInk)
+                            Button {
+                                lockManager.openSystemSettings()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "gearshape.fill")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                    Text("前往系统设置开启密码")
+                                        .font(.system(size: 13.5, weight: .medium))
+                                }
+                                .foregroundStyle(Self.warmInk)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 9)
+                                .background(Color.white.opacity(0.76))
+                                .clipShape(Capsule())
+                                .overlay(
+                                    Capsule().stroke(Self.warmInk.opacity(0.14), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("前往系统设置开启设备密码")
+                            .accessibilityIdentifier("mindweave.lockCurtain.openSettings")
+                        }
+                        .padding(.top, 8)
+                    } else {
+                        Button {
+                            lockManager.triggerUnlock(userInitiated: true)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: iconName(for: lockManager.cachedBiometryKind))
+                                    .font(.system(size: 15, weight: .medium))
+                                Text(unlockButtonLabel)
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            .foregroundStyle(Color(red: 1.0, green: 0.984, blue: 0.969))
+                            .padding(.horizontal, 26)
+                            .padding(.vertical, 13)
+                            .background(
+                                LinearGradient(colors: [Self.accentStart, Self.accentEnd], startPoint: .topLeading, endPoint: .bottomTrailing)
+                            )
+                            .clipShape(Capsule())
+                            .shadow(color: Self.accentEnd.opacity(0.24), radius: 14, x: 0, y: 6)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(lockManager.isAuthenticating)
+                        .padding(.top, 8)
+                        .accessibilityLabel(unlockButtonLabel)
+                        .accessibilityHint("使用系统生物识别或设备密码解锁心络手帐")
+                        .accessibilityIdentifier("mindweave.lockCurtain.unlockButton")
+
+                        Text("轻点解锁，或使用设备密码")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Self.mutedInk)
+                    }
 
                     if let err = lockManager.lastErrorMessage, !err.isEmpty {
                         Text(err)
@@ -105,6 +173,7 @@ struct PorcelainLockCurtainView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 36)
                             .padding(.top, 2)
+                            .accessibilityLabel("锁屏提示：\(err)")
                     }
                 }
 
@@ -113,8 +182,17 @@ struct PorcelainLockCurtainView: View {
             .padding(.horizontal, 24)
         }
         .contentShape(Rectangle())
+        .animation(nil, value: shouldCover)
+        .transaction { tx in
+            if shouldCover {
+                tx.animation = nil
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityIdentifier("mindweave.lockCurtain")
         .onTapGesture {
-            if lockManager.isLocked && !lockManager.isAuthenticating {
+            if lockManager.isLocked && !lockManager.isAuthenticating && !lockManager.isPasscodeUnavailable {
                 lockManager.triggerUnlock(userInitiated: true)
             }
         }

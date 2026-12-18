@@ -219,12 +219,23 @@ class WorkerRunner:
         self,
         poll_interval: float = 1.0,
         *,
+        max_idle_poll_interval: float | None = None,
+        max_error_backoff: float = 30.0,
         stop_event: asyncio.Event | None = None,
         install_signal_handlers: bool = True,
     ) -> None:
-        """Continuously poll & execute jobs until SIGINT/SIGTERM or `request_stop()`."""
+        """Continuously poll & execute jobs with adaptive idle backoff and resilient error recovery."""
         if poll_interval <= 0:
             raise ValueError("poll_interval must be > 0")
+        if max_error_backoff <= 0:
+            raise ValueError("max_error_backoff must be > 0")
+        effective_max_idle = (
+            max(poll_interval, min(15.0, poll_interval * 10.0))
+            if max_idle_poll_interval is None
+            else max_idle_poll_interval
+        )
+        if effective_max_idle < poll_interval:
+            raise ValueError("max_idle_poll_interval must be >= poll_interval")
 
         event = stop_event or asyncio.Event()
         self._stop_event = event
@@ -244,21 +255,58 @@ class WorkerRunner:
             batch_size=self._batch_size,
             lease_seconds=self._lease_seconds,
             poll_interval=poll_interval,
+            max_idle_poll_interval=effective_max_idle,
+            install_signal_handlers=bool(installed_signals),
         )
+        idle_interval = poll_interval
+        consecutive_errors = 0
         try:
             while not event.is_set():
-                if self._scheduler is not None:
-                    await self._scheduler.tick()
+                try:
+                    if self._scheduler is not None:
+                        await self._scheduler.tick()
+                    processed = await self.run_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    consecutive_errors += 1
+                    error_delay = min(
+                        max_error_backoff,
+                        poll_interval * (2 ** min(consecutive_errors - 1, 10)),
+                    )
+                    logger.error(
+                        "worker.tick_failed",
+                        error_type=type(exc).__name__,
+                        error=sanitize_job_error(exc),
+                        consecutive_errors=consecutive_errors,
+                        backoff_seconds=round(error_delay, 3),
+                    )
+                    if event.is_set():
+                        break
+                    try:
+                        await asyncio.wait_for(event.wait(), timeout=error_delay)
+                    except TimeoutError:
+                        continue
+                    continue
 
-                processed = await self.run_once()
+                if consecutive_errors > 0:
+                    logger.info(
+                        "worker.recovered",
+                        previous_consecutive_errors=consecutive_errors,
+                    )
+                    consecutive_errors = 0
+
                 if event.is_set():
                     break
                 if processed > 0:
+                    idle_interval = poll_interval
                     await asyncio.sleep(0)
                     continue
 
+                wait_seconds = idle_interval
+                idle_interval = min(effective_max_idle, idle_interval * 2.0)
                 try:
-                    await asyncio.wait_for(event.wait(), timeout=poll_interval)
+                    await asyncio.wait_for(event.wait(), timeout=wait_seconds)
                 except TimeoutError:
                     continue
         finally:

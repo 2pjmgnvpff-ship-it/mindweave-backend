@@ -300,7 +300,7 @@ async def test_email_otp_login_lockout_expiry_ratelimit_and_dev_otp_hiding(
     assert rate_limited.status_code == 429
     assert rate_limited.json()["code"] == "rate_limited"
 
-    # 5. Re-issuing OTP invalidates older unconsumed OTPs (RT-11) & advisory-locked concurrency
+    # 5. Active OTP protection within 120s window (MW-033) + stale invalidation (RT-11) & advisory lock
     db_container.settings.expose_dev_otp_in_response = True
     r1 = await api_client.post(
         "/v1/auth/email/otp:request",
@@ -312,7 +312,7 @@ async def test_email_otp_login_lockout_expiry_ratelimit_and_dev_otp_hiding(
     )
     assert r1.status_code == 200 and r2.status_code == 200
 
-    # OTP #1 MUST now fail with 401 Unauthorized because OTP #2 invalidated it
+    # Within the 120s protection window, OTP #1 stays usable so unauth spam cannot DoS login (MW-033)
     v1 = await api_client.post(
         "/v1/auth/email/otp:verify",
         json={
@@ -321,10 +321,9 @@ async def test_email_otp_login_lockout_expiry_ratelimit_and_dev_otp_hiding(
             "code": r1.json()["devOtpCode"],
         },
     )
-    assert v1.status_code == 401
-    assert v1.json()["code"] == "otp_already_consumed"
+    assert v1.status_code == 200
 
-    # OTP #2 succeeds!
+    # Once OTP #1 is verified, sibling OTP #2 is immediately invalidated!
     v2 = await api_client.post(
         "/v1/auth/email/otp:verify",
         json={
@@ -333,7 +332,42 @@ async def test_email_otp_login_lockout_expiry_ratelimit_and_dev_otp_hiding(
             "code": r2.json()["devOtpCode"],
         },
     )
-    assert v2.status_code == 200
+    assert v2.status_code == 401
+    assert v2.json()["code"] == "otp_already_consumed"
+
+    # Past the 120s protection window, re-issuing invalidates older stale OTPs (RT-11)
+    r_stale = await api_client.post(
+        "/v1/auth/email/otp:request",
+        json={"email": "stale-reissue@example.com", "purpose": "login"},
+    )
+    assert r_stale.status_code == 200
+    manual_clock.advance(seconds=121)
+    r_fresh = await api_client.post(
+        "/v1/auth/email/otp:request",
+        json={"email": "stale-reissue@example.com", "purpose": "login"},
+    )
+    assert r_fresh.status_code == 200
+
+    v_stale = await api_client.post(
+        "/v1/auth/email/otp:verify",
+        json={
+            "challengeId": r_stale.json()["challengeId"],
+            "email": "stale-reissue@example.com",
+            "code": r_stale.json()["devOtpCode"],
+        },
+    )
+    assert v_stale.status_code == 401
+    assert v_stale.json()["code"] == "otp_already_consumed"
+
+    v_fresh = await api_client.post(
+        "/v1/auth/email/otp:verify",
+        json={
+            "challengeId": r_fresh.json()["challengeId"],
+            "email": "stale-reissue@example.com",
+            "code": r_fresh.json()["devOtpCode"],
+        },
+    )
+    assert v_fresh.status_code == 200
 
     # Concurrent burst of 8 OTP requests for the same email is serialized by pg_advisory_xact_lock:
     # exactly 5 succeed (200) and 3 are rate-limited (429)!
@@ -388,11 +422,27 @@ async def test_step_up_reauth_email_and_apple_end_to_end(
     assert no_reauth.status_code == 403
     assert no_reauth.json()["code"] == "reauth_required"
 
-    # Request email reauth challenge for User A
-    reauth_chal = await api_client.post(
+    # Unauthenticated & cross-user reauth OTP requests MUST be rejected (MW-033)
+    unauth_reauth_req = await api_client.post(
         "/v1/auth/email/otp:request",
         json={"email": "user.a@example.com", "purpose": "reauth"},
     )
+    assert unauth_reauth_req.status_code == 401
+
+    cross_reauth_req = await api_client.post(
+        "/v1/auth/email/otp:request",
+        headers={"Authorization": f"Bearer {token_b}"},
+        json={"email": "user.a@example.com", "purpose": "reauth"},
+    )
+    assert cross_reauth_req.status_code == 403
+
+    # Request email reauth challenge for User A with own Bearer token
+    reauth_chal = await api_client.post(
+        "/v1/auth/email/otp:request",
+        headers={"Authorization": f"Bearer {token_a}"},
+        json={"email": "user.a@example.com", "purpose": "reauth"},
+    )
+    assert reauth_chal.status_code == 200
     chal_id = reauth_chal.json()["challengeId"]
     chal_code = reauth_chal.json()["devOtpCode"]
 

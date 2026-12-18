@@ -7,7 +7,7 @@ import contextlib
 import inspect
 import json
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 from uuid import UUID
 
@@ -59,6 +59,7 @@ from mindweave.modules.companion.domain.tier_policy import (
     default_crisis_card_for,
     derive_stream_supplements,
     evaluate_session_window,
+    has_illegal_intent_pullback,
     is_public_shaming_request,
     should_writeback_chat_message,
 )
@@ -527,19 +528,7 @@ class CompanionService:
                 updated_input = context.chat_input.model_copy(
                     update={"safety_override": safety_decision.category}
                 )
-                context = BuiltCompanionContext(
-                    scope=context.scope,
-                    person_name=context.person_name,
-                    tier=context.tier,
-                    person_state=context.person_state,
-                    role_tag=context.role_tag,
-                    traits=context.traits,
-                    chat_input=updated_input,
-                    allowed_record_ids=context.allowed_record_ids,
-                    record_catalog=context.record_catalog,
-                    timezone=context.timezone,
-                    late_night_care_enabled=context.late_night_care_enabled,
-                )
+                context = replace(context, chat_input=updated_input)
 
             return _PreparedChatTurn(
                 replayed_turn=None,
@@ -968,6 +957,8 @@ class CompanionService:
             citation_proc = StreamingCitationProcessor(ctx.allowed_record_ids)
             sentence_guard = SentenceBufferedStreamGuard(tier=ctx.tier)
             emitted_chunks: list[str] = []
+            buffered_cit_frames: list[str] = []
+            is_illegal_intent = prepared.safety_decision.category is SafetyCategory.ILLEGAL_INTENT
             reply_stream_finalized = False
             stream_completed = False
             stream_released = False
@@ -990,12 +981,6 @@ class CompanionService:
                 )
 
             try:
-                # On SafetyCategory.ILLEGAL_INTENT, immediately emit SOP §1.2 protective pull-back
-                if prepared.safety_decision.category is SafetyCategory.ILLEGAL_INTENT:
-                    pullback_chunk = f"{ILLEGAL_INTENT_ALLY_PULLBACK}\n\n"
-                    emitted_chunks.append(pullback_chunk)
-                    yield format_sse_event("delta", {"text": pullback_chunk})
-
                 stream_exc: Exception | None = None
                 async with self._container.db.user_session(scope.user_scope) as meter_session:
                     try:
@@ -1017,12 +1002,16 @@ class CompanionService:
                                 safe_delta = sentence_guard.feed(step.delta_text)
                                 if safe_delta:
                                     emitted_chunks.append(safe_delta)
-                                    yield format_sse_event("delta", {"text": safe_delta})
+                                    if not is_illegal_intent:
+                                        yield format_sse_event("delta", {"text": safe_delta})
 
                                 for cit in step.new_citations:
                                     cit_frame = _citation_sse(cit)
                                     if cit_frame is not None:
-                                        yield cit_frame
+                                        if is_illegal_intent:
+                                            buffered_cit_frames.append(cit_frame)
+                                        else:
+                                            yield cit_frame
 
                             if reply_extractor.reply_closed and not reply_stream_finalized:
                                 reply_stream_finalized = True
@@ -1033,11 +1022,15 @@ class CompanionService:
                                 )
                                 if tail_safe:
                                     emitted_chunks.append(tail_safe)
-                                    yield format_sse_event("delta", {"text": tail_safe})
+                                    if not is_illegal_intent:
+                                        yield format_sse_event("delta", {"text": tail_safe})
                                 for cit in fin_cit.new_citations:
                                     cit_frame = _citation_sse(cit)
                                     if cit_frame is not None:
-                                        yield cit_frame
+                                        if is_illegal_intent:
+                                            buffered_cit_frames.append(cit_frame)
+                                        else:
+                                            yield cit_frame
 
                         sidecar_output = getattr(stream_iter, "companion_output", None) or getattr(
                             gateway, "last_companion_output", None
@@ -1053,11 +1046,15 @@ class CompanionService:
                         safe_delta = sentence_guard.feed(step.delta_text)
                         if safe_delta:
                             emitted_chunks.append(safe_delta)
-                            yield format_sse_event("delta", {"text": safe_delta})
+                            if not is_illegal_intent:
+                                yield format_sse_event("delta", {"text": safe_delta})
                         for cit in step.new_citations:
                             cit_frame = _citation_sse(cit)
                             if cit_frame is not None:
-                                yield cit_frame
+                                if is_illegal_intent:
+                                    buffered_cit_frames.append(cit_frame)
+                                else:
+                                    yield cit_frame
                     except Exception as exc:
                         stream_exc = exc
 
@@ -1075,15 +1072,28 @@ class CompanionService:
                     )
                     if tail_delta:
                         emitted_chunks.append(tail_delta)
-                        yield format_sse_event("delta", {"text": tail_delta})
+                        if not is_illegal_intent:
+                            yield format_sse_event("delta", {"text": tail_delta})
 
                     for cit in (*step_rem.new_citations, *fin_step.new_citations):
                         cit_frame = _citation_sse(cit)
                         if cit_frame is not None:
-                            yield cit_frame
+                            if is_illegal_intent:
+                                buffered_cit_frames.append(cit_frame)
+                            else:
+                                yield cit_frame
 
                 assembled_reply = "".join(emitted_chunks).strip()
-                if not assembled_reply:
+                if is_illegal_intent:
+                    # Emit exactly ONE calm protective pullback paragraph (never doubled!)
+                    if not assembled_reply:
+                        assembled_reply = ILLEGAL_INTENT_ALLY_PULLBACK
+                    elif not has_illegal_intent_pullback(assembled_reply):
+                        assembled_reply = f"{ILLEGAL_INTENT_ALLY_PULLBACK}\n\n{assembled_reply}"
+                    yield format_sse_event("delta", {"text": assembled_reply})
+                    for cit_frame in buffered_cit_frames:
+                        yield cit_frame
+                elif not assembled_reply:
                     assembled_reply = (
                         SILVER_LOYAL_FALLBACK_REPLY
                         if ctx.tier is Tier.SILVER
@@ -1105,6 +1115,10 @@ class CompanionService:
                                     "has_unrecorded_gap": not bool(
                                         ctx.chat_input.confirmed_facts
                                         or ctx.chat_input.referenced_materials
+                                        or ctx.short_memo
+                                        or ctx.context_sub
+                                        or ctx.active_reminders
+                                        or ctx.chat_input.recent_turns
                                     )
                                 }
                             )

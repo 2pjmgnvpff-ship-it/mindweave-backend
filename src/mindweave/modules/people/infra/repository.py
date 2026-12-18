@@ -23,6 +23,7 @@ from mindweave.core.orm import (
 )
 from mindweave.modules.people.domain.copy_policy import derive_cupid_title
 from mindweave.modules.people.domain.entities import (
+    PHOTO_VISUAL_TOKEN_KEYS,
     PersonAlias,
     PersonProfile,
     PhotoSlot,
@@ -221,6 +222,14 @@ class PeopleRepository:
             scope=scope,
             person_id=row.id,
         )
+        tier_enum = Tier.from_any(row.tier)
+        is_silver = tier_enum is Tier.SILVER
+        raw_tokens = dict(row.visual_tokens or {})
+        visual_tokens = (
+            {k: v for k, v in raw_tokens.items() if k not in PHOTO_VISUAL_TOKEN_KEYS}
+            if is_silver
+            else raw_tokens
+        )
         return PersonProfile(
             id=row.id,
             user_id=row.user_id,
@@ -230,16 +239,16 @@ class PeopleRepository:
             role_tag=role_tag,
             context_sub=context_sub,
             cupid_title=derive_cupid_title(name_cn),
-            tier=Tier(row.tier),
+            tier=tier_enum,
             rank=row.rank,
             state=PersonState(row.state),
-            has_photo=row.has_photo,
+            has_photo=False if is_silver else row.has_photo,
             short_memo=short_memo,
             traits=traits,
-            visual_tokens=dict(row.visual_tokens or {}),
-            avatar_object_key=row.avatar_object_key,
-            main_photo_object_key=row.main_photo_object_key,
-            sub_photo_object_key=row.sub_photo_object_key,
+            visual_tokens=visual_tokens,
+            avatar_object_key=None if is_silver else row.avatar_object_key,
+            main_photo_object_key=None if is_silver else row.main_photo_object_key,
+            sub_photo_object_key=None if is_silver else row.sub_photo_object_key,
             version=row.version,
             archived_at=row.archived_at,
             created_at=row.created_at,

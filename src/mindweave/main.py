@@ -166,14 +166,23 @@ def create_app(
         app_instance.state.container = app_container
         wire_container_services(app_container)
         worker_task: asyncio.Task[None] | None = None
+        worker_stop_event: asyncio.Event | None = None
+        app_instance.state.embedded_worker_task = None
         if resolved_settings.embed_worker_in_api:
             from mindweave.workers.__main__ import build_default_worker_runner
 
             embedded_runner = build_default_worker_runner(app_container)
+            worker_stop_event = asyncio.Event()
             worker_task = asyncio.create_task(
-                embedded_runner.run_forever(poll_interval=0.5),
+                embedded_runner.run_forever(
+                    poll_interval=1.0,
+                    max_idle_poll_interval=15.0,
+                    stop_event=worker_stop_event,
+                    install_signal_handlers=False,
+                ),
                 name="mindweave-embedded-worker",
             )
+            app_instance.state.embedded_worker_task = worker_task
         logger.info(
             "app.startup",
             service=resolved_settings.service_name,
@@ -184,12 +193,20 @@ def create_app(
         try:
             yield
         finally:
+            if worker_stop_event is not None:
+                worker_stop_event.set()
             if worker_task is not None:
-                worker_task.cancel()
                 try:
-                    await worker_task
+                    await asyncio.wait_for(worker_task, timeout=10.0)
+                except TimeoutError:
+                    worker_task.cancel()
+                    try:
+                        await worker_task
+                    except asyncio.CancelledError:
+                        pass
                 except asyncio.CancelledError:
                     pass
+                app_instance.state.embedded_worker_task = None
             if owns_container:
                 await app_container.db.dispose()
             logger.info("app.shutdown", service=resolved_settings.service_name)
@@ -295,6 +312,18 @@ def create_app(
                 error_code="database_unavailable",
                 title="Service Unavailable",
                 detail="Database readiness probe failed.",
+                instance=str(request.url.path),
+                request_id=req_id,
+            )
+        embedded_task = getattr(request.app.state, "embedded_worker_task", None)
+        if embedded_task is not None and embedded_task.done():
+            logger.error("ops.readyz_worker_dead")
+            req_id = getattr(request.state, "request_id", None)
+            return problem_response(
+                status_code=503,
+                error_code="worker_unavailable",
+                title="Service Unavailable",
+                detail="Embedded background worker is not running.",
                 instance=str(request.url.path),
                 request_id=req_id,
             )

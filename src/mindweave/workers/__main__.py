@@ -279,7 +279,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--poll-interval",
         type=float,
         default=1.0,
-        help="Idle poll interval in seconds (default: 1.0)",
+        help="Initial idle poll interval in seconds (default: 1.0)",
+    )
+    parser.add_argument(
+        "--max-idle-poll-interval",
+        type=float,
+        default=15.0,
+        help="Maximum adaptive idle poll interval in seconds (default: 15.0)",
     )
     parser.add_argument(
         "--batch-size",
@@ -322,7 +328,11 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
             logger.info("worker.once_completed", processed_jobs=processed)
             return 0
 
-        await runner.run_forever(poll_interval=args.poll_interval)
+        await runner.run_forever(
+            poll_interval=args.poll_interval,
+            max_idle_poll_interval=max(args.poll_interval, args.max_idle_poll_interval),
+            install_signal_handlers=True,
+        )
         return 0
     finally:
         await container.db.dispose()

@@ -18,6 +18,7 @@ from mindweave.core.errors import (
     BadRequestError,
     ConflictError,
     NotFoundError,
+    PayloadTooLargeError,
     ValidationFailedError,
     VersionMismatchError,
 )
@@ -315,11 +316,13 @@ class MemoryService:
         limit: int = 20,
         include_held: bool = False,
         kind: RecordKind | None = None,
+        query: str | None = None,
     ) -> CursorPage[MaterialDto]:
         async with self.container.db.user_session(scope) as session:
-            await require_person_row(session, scope, person_id)
+            person = await require_person_row(session, scope, person_id)
             dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
+            is_silver = Tier.from_any(person.tier) is Tier.SILVER
 
             stmt = select(RecordRow).where(
                 RecordRow.user_id == scope.user_id,
@@ -332,27 +335,63 @@ class MemoryService:
                 stmt = stmt.where(RecordRow.kind == kind.value)
 
             stmt = apply_created_cursor_filter(stmt, RecordRow, cursor)
-            stmt = stmt.order_by(RecordRow.created_at.desc(), RecordRow.id.desc()).limit(limit + 1)
-            rows = list((await session.scalars(stmt)).all())
+            stmt = stmt.order_by(RecordRow.created_at.desc(), RecordRow.id.desc())
 
-            has_more = len(rows) > limit
-            page_rows = rows[:limit]
-            next_cursor = (
-                build_created_cursor(page_rows[-1].created_at, page_rows[-1].id)
-                if has_more and page_rows
-                else None
-            )
-            items = [
-                record_row_to_dto(
+            cleaned_q = (query or "").strip().lower()
+            if not cleaned_q:
+                rows = list((await session.scalars(stmt.limit(limit + 1))).all())
+                has_more = len(rows) > limit
+                page_rows = rows[:limit]
+                next_cursor = (
+                    build_created_cursor(page_rows[-1].created_at, page_rows[-1].id)
+                    if has_more and page_rows
+                    else None
+                )
+                items = []
+                for r in page_rows:
+                    dto = record_row_to_dto(
+                        self.container.cipher,
+                        dek,
+                        r,
+                        tokens=self.container.tokens,
+                        now=now,
+                    )
+                    if is_silver and dto.kind is RecordKind.PHOTO:
+                        dto = dto.model_copy(update={"has_media": False, "media_url": None})
+                    items.append(dto)
+                return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
+
+            # Decrypted substring filter for Spotlight / history search (MW-078)
+            all_rows = list((await session.scalars(stmt)).all())
+            matched_rows: list[tuple[RecordRow, MaterialDto]] = []
+            for r in all_rows:
+                dto = record_row_to_dto(
                     self.container.cipher,
                     dek,
                     r,
                     tokens=self.container.tokens,
                     now=now,
                 )
-                for r in page_rows
-            ]
-            return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
+                if is_silver and dto.kind is RecordKind.PHOTO:
+                    dto = dto.model_copy(update={"has_media": False, "media_url": None})
+                haystack = f"{dto.title}\n{dto.body}\n{dto.snippet}\n{dto.stamp_code or ''}".lower()
+                if cleaned_q in haystack:
+                    matched_rows.append((r, dto))
+                    if len(matched_rows) > limit:
+                        break
+
+            has_more = len(matched_rows) > limit
+            page_pairs = matched_rows[:limit]
+            next_cursor = (
+                build_created_cursor(page_pairs[-1][0].created_at, page_pairs[-1][0].id)
+                if has_more and page_pairs
+                else None
+            )
+            return CursorPage(
+                items=[dto for _, dto in page_pairs],
+                next_cursor=next_cursor,
+                has_more=has_more,
+            )
 
     async def create_material(
         self,
@@ -364,17 +403,22 @@ class MemoryService:
         idem_key: str,
         route_path: str,
     ) -> tuple[MaterialDto | None, IdempotencyHit | None]:
+        max_img_bytes = self.container.settings.max_image_bytes
         raw_photo = photo_bytes
         if raw_photo is None and req.photo_base64:
+            max_b64_len = ((max_img_bytes + 2) // 3) * 4 + 64
+            if len(req.photo_base64) > max_b64_len:
+                raise PayloadTooLargeError(
+                    f"Image file size exceeds maximum allowed ({max_img_bytes} bytes)."
+                )
             try:
                 raw_photo = base64.b64decode(req.photo_base64, validate=True)
             except Exception as exc:
                 raise ValidationFailedError("Invalid base64 photo payload") from exc
 
-        sanitized = None
-        if raw_photo is not None:
-            sanitized = validate_and_strip_image_exif(
-                raw_photo, max_bytes=self.container.settings.max_image_bytes
+        if raw_photo is not None and len(raw_photo) > max_img_bytes:
+            raise PayloadTooLargeError(
+                f"Image file size ({len(raw_photo)} bytes) exceeds maximum allowed ({max_img_bytes} bytes)."
             )
 
         req_hash = hash_request_payload(
@@ -398,7 +442,20 @@ class MemoryService:
             if hit is not None:
                 return None, hit
 
-            await require_person_row(session, scope, person_id)
+            person = await require_person_row(session, scope, person_id)
+            if Tier.from_any(person.tier) is Tier.SILVER and (
+                req.kind is RecordKind.PHOTO or raw_photo is not None
+            ):
+                raise ValidationFailedError(
+                    "银箭人物遵循零照片隐私护盾，不可上传留影相片或图片附件。",
+                    error_code="silver_tier_photo_forbidden",
+                    extensions={"field": "kind"},
+                )
+
+            sanitized = None
+            if raw_photo is not None:
+                sanitized = validate_and_strip_image_exif(raw_photo, max_bytes=max_img_bytes)
+
             dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
             rec_id = req.id or new_id()
@@ -729,12 +786,14 @@ class MemoryService:
             )
             if row is None or not row.media_object_key:
                 raise NotFoundError("Material media not found")
-            await _load_material_owner_or_404(
+            owner = await _load_material_owner_or_404(
                 session,
                 scope=scope,
                 person_id=row.person_id,
                 not_found_msg="Material media not found",
             )
+            if Tier.from_any(owner.tier) is Tier.SILVER and row.kind == RecordKind.PHOTO.value:
+                raise NotFoundError("Photo media is unavailable for silver-shield persons.")
             dek = await self.container.load_user_dek(session, scope)
             object_key = row.media_object_key
 
@@ -758,6 +817,7 @@ class MemoryService:
         include_invalidated: bool = False,
         cursor: str | None = None,
         limit: int = 50,
+        query: str | None = None,
     ) -> CursorPage[FactDto]:
         async with self.container.db.user_session(scope) as session:
             await require_person_row(session, scope, person_id)
@@ -775,18 +835,41 @@ class MemoryService:
                 stmt = stmt.where(FactRow.invalid_at.is_(None))
 
             stmt = apply_created_cursor_filter(stmt, FactRow, cursor)
-            stmt = stmt.order_by(FactRow.created_at.desc(), FactRow.id.desc()).limit(limit + 1)
-            rows = list((await session.scalars(stmt)).all())
+            stmt = stmt.order_by(FactRow.created_at.desc(), FactRow.id.desc())
 
-            has_more = len(rows) > limit
-            page_rows = rows[:limit]
+            cleaned_q = (query or "").strip().lower()
+            if not cleaned_q:
+                rows = list((await session.scalars(stmt.limit(limit + 1))).all())
+                has_more = len(rows) > limit
+                page_rows = rows[:limit]
+                next_cursor = (
+                    build_created_cursor(page_rows[-1].created_at, page_rows[-1].id)
+                    if has_more and page_rows
+                    else None
+                )
+                items = [fact_row_to_dto(self.container.cipher, dek, r) for r in page_rows]
+                return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
+
+            all_rows = list((await session.scalars(stmt)).all())
+            matched: list[tuple[FactRow, FactDto]] = []
+            for r in all_rows:
+                dto = fact_row_to_dto(self.container.cipher, dek, r)
+                if cleaned_q in dto.content.lower():
+                    matched.append((r, dto))
+                    if len(matched) > limit:
+                        break
+            has_more = len(matched) > limit
+            page_pairs = matched[:limit]
             next_cursor = (
-                build_created_cursor(page_rows[-1].created_at, page_rows[-1].id)
-                if has_more and page_rows
+                build_created_cursor(page_pairs[-1][0].created_at, page_pairs[-1][0].id)
+                if has_more and page_pairs
                 else None
             )
-            items = [fact_row_to_dto(self.container.cipher, dek, r) for r in page_rows]
-            return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
+            return CursorPage(
+                items=[dto for _, dto in page_pairs],
+                next_cursor=next_cursor,
+                has_more=has_more,
+            )
 
     async def create_fact(
         self,

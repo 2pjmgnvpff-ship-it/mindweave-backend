@@ -105,6 +105,15 @@ class IdentityService:
 
     OTP_RATE_LIMIT_CAPACITY: int = 5
     OTP_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    OTP_ACTIVE_PROTECTION_SECONDS: int = 120
+
+    OTP_REQUEST_IP_CAPACITY_PROD: int = 10
+    OTP_REQUEST_IP_CAPACITY_DEV: int = 30
+    OTP_REQUEST_IP_EMAIL_CAPACITY_PROD: int = 2
+    OTP_REQUEST_IP_EMAIL_CAPACITY_DEV: int = 3
+    OTP_REQUEST_IP_EMAIL_CAPACITY_TEST: int = 5
+    OTP_VERIFY_IP_CAPACITY_PROD: int = 20
+    OTP_VERIFY_IP_CAPACITY_DEV: int = 40
 
     def __init__(
         self,
@@ -193,20 +202,96 @@ class IdentityService:
             client_ip=client_ip,
         )
 
+    def _resolve_otp_rate_limits(self) -> tuple[int, int, int]:
+        """Return `(request_ip_cap, request_ip_email_cap, verify_ip_cap)` based on environment."""
+        env = self._container.settings.environment
+        is_deployed = env not in ("dev", "test")
+        req_ip_cap = (
+            self.OTP_REQUEST_IP_CAPACITY_PROD if is_deployed else self.OTP_REQUEST_IP_CAPACITY_DEV
+        )
+        if is_deployed:
+            req_ip_email_cap = self.OTP_REQUEST_IP_EMAIL_CAPACITY_PROD
+        elif env == "dev":
+            req_ip_email_cap = self.OTP_REQUEST_IP_EMAIL_CAPACITY_DEV
+        else:
+            req_ip_email_cap = self.OTP_REQUEST_IP_EMAIL_CAPACITY_TEST
+        verify_ip_cap = (
+            self.OTP_VERIFY_IP_CAPACITY_PROD if is_deployed else self.OTP_VERIFY_IP_CAPACITY_DEV
+        )
+        extras = self._container.extras
+        if "otp_request_ip_capacity" in extras:
+            req_ip_cap = int(extras["otp_request_ip_capacity"])
+        if "otp_request_ip_email_capacity" in extras:
+            req_ip_email_cap = int(extras["otp_request_ip_email_capacity"])
+        if "otp_verify_ip_capacity" in extras:
+            verify_ip_cap = int(extras["otp_verify_ip_capacity"])
+        return req_ip_cap, req_ip_email_cap, verify_ip_cap
+
+    def _enforce_otp_ip_rate_limit(
+        self,
+        *,
+        action: str,
+        client_ip: str | None,
+        capacity: int,
+    ) -> None:
+        ip_key = (client_ip or "").strip() or "unknown"
+        window = float(self.OTP_RATE_LIMIT_WINDOW_SECONDS)
+        self._container.rate_limiter.check(
+            f"otp:{action}:ip:{ip_key}",
+            capacity=max(1, capacity),
+            refill_per_second=max(1, capacity) / window,
+        )
+
+    def _enforce_otp_ip_email_rate_limit(
+        self,
+        *,
+        client_ip: str | None,
+        email_hmac: bytes,
+        capacity: int,
+    ) -> None:
+        ip_key = (client_ip or "").strip() or "unknown"
+        window = float(self.OTP_RATE_LIMIT_WINDOW_SECONDS)
+        self._container.rate_limiter.check(
+            f"otp:request:ip_email:{ip_key}:{email_hmac.hex()}",
+            capacity=max(1, capacity),
+            refill_per_second=max(1, capacity) / window,
+        )
+
     async def request_email_otp(
         self,
         *,
         email: str,
         purpose: OtpPurpose,
+        authenticated_scope: UserScope | None = None,
+        client_ip: str | None = None,
     ) -> OtpChallengeIssuedResult:
+        req_ip_cap, req_ip_email_cap, _ = self._resolve_otp_rate_limits()
+        self._enforce_otp_ip_rate_limit(
+            action="request",
+            client_ip=client_ip,
+            capacity=req_ip_cap,
+        )
+
         try:
             normalized_email = normalize_email(email)
         except InvalidEmailError as exc:
             raise ValidationFailedError("Invalid email address format") from exc
 
+        if purpose is OtpPurpose.REAUTH and authenticated_scope is None:
+            raise UnauthorizedError(
+                "Bearer authentication is required for step-up re-authentication"
+            )
+
         email_hmac = hash_contact_lookup(
             normalized_email, secret=self._container.settings.jwt_secret
         )
+
+        if purpose is OtpPurpose.LOGIN:
+            self._enforce_otp_ip_email_rate_limit(
+                client_ip=client_ip,
+                email_hmac=email_hmac,
+                capacity=req_ip_email_cap,
+            )
 
         ttl_seconds = self._container.settings.otp_ttl_seconds
         challenge_id = new_id()
@@ -218,6 +303,24 @@ class IdentityService:
         )
 
         async with self._container.db.system_session() as sys_sess:
+            if purpose is OtpPurpose.REAUTH:
+                assert authenticated_scope is not None
+                belongs = await self._verify_email_belongs_to_user(
+                    sys_sess_identities=await self._sys_repo.list_user_identities(
+                        sys_sess, user_id=authenticated_scope.user_id
+                    ),
+                    scope=authenticated_scope,
+                    normalized_email=normalized_email,
+                    email_hmac=email_hmac,
+                )
+                if not belongs:
+                    raise ForbiddenError("Email does not match the authenticated account")
+                self._enforce_otp_ip_email_rate_limit(
+                    client_ip=client_ip,
+                    email_hmac=email_hmac,
+                    capacity=req_ip_email_cap,
+                )
+
             await self._sys_repo.acquire_email_otp_advisory_lock(
                 sys_sess,
                 email_hmac=email_hmac,
@@ -235,12 +338,25 @@ class IdentityService:
                     extensions={"retryAfterSeconds": self.OTP_RATE_LIMIT_WINDOW_SECONDS},
                 )
 
-            await self._sys_repo.invalidate_unconsumed_otp_challenges(
-                sys_sess,
-                email_hmac=email_hmac,
-                purpose=purpose,
-                now=now,
-            )
+            if purpose is OtpPurpose.REAUTH:
+                # Reauth is authenticated to the account owner; safe to supersede prior reauth OTPs.
+                await self._sys_repo.invalidate_unconsumed_otp_challenges(
+                    sys_sess,
+                    email_hmac=email_hmac,
+                    purpose=purpose,
+                    now=now,
+                )
+            else:
+                # MW-033: Keep recent unexpired login OTPs usable so unauthenticated spam cannot
+                # invalidate a victim's legitimate in-flight login code; only prune stale ones.
+                await self._sys_repo.invalidate_unconsumed_otp_challenges(
+                    sys_sess,
+                    email_hmac=email_hmac,
+                    purpose=purpose,
+                    now=now,
+                    created_before=now - timedelta(seconds=self.OTP_ACTIVE_PROTECTION_SECONDS),
+                )
+
             await self._sys_repo.create_otp_challenge(
                 sys_sess,
                 challenge_id=challenge_id,
@@ -283,6 +399,13 @@ class IdentityService:
         authenticated_scope: UserScope | None = None,
         client_ip: str | None = None,
     ) -> AuthSessionResult | ReauthIssuedResult:
+        _, _, verify_ip_cap = self._resolve_otp_rate_limits()
+        self._enforce_otp_ip_rate_limit(
+            action="verify",
+            client_ip=client_ip,
+            capacity=verify_ip_cap,
+        )
+
         try:
             normalized_email = normalize_email(email)
         except InvalidEmailError as exc:
@@ -369,6 +492,13 @@ class IdentityService:
                     )
             else:
                 challenge.consumed_at = now
+                await self._sys_repo.invalidate_unconsumed_otp_challenges(
+                    sys_sess,
+                    email_hmac=email_hmac,
+                    purpose=purpose,
+                    now=now,
+                    exclude_challenge_id=challenge.id,
+                )
                 verified_purpose = purpose
                 if purpose is OtpPurpose.REAUTH:
                     assert authenticated_scope is not None

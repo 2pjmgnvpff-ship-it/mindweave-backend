@@ -33,7 +33,7 @@ from mindweave.modules.identity.application.service import (
     AuthSessionResult,
     IdentityService,
 )
-from mindweave.modules.identity.domain.models import ConsentRecord
+from mindweave.modules.identity.domain.models import ConsentRecord, OtpPurpose
 from mindweave.shared.scopes import UserScope
 
 router = APIRouter(tags=["identity"])
@@ -42,6 +42,17 @@ _optional_bearer = HTTPBearer(auto_error=False)
 
 def _client_ip(request: Request) -> str | None:
     return request.client.host if request.client is not None else None
+
+
+def _extract_optional_bearer(request: Request) -> HTTPAuthorizationCredentials | None:
+    authorization = request.headers.get("authorization")
+    if not authorization:
+        return None
+    scheme, _, credentials = authorization.partition(" ")
+    token = credentials.strip()
+    if scheme.lower() != "bearer" or not token:
+        return None
+    return HTTPAuthorizationCredentials(scheme=scheme, credentials=token)
 
 
 @router.post("/auth/apple", response_model=AuthTokensResponse)
@@ -73,12 +84,21 @@ async def auth_apple(
 )
 async def request_email_otp(
     payload: EmailOtpRequest,
+    request: Request,
     container: AppContainer = Depends(get_container),
 ) -> EmailOtpChallengeResponse:
+    authenticated_scope: UserScope | None = None
+    if payload.purpose is OtpPurpose.REAUTH:
+        creds = _extract_optional_bearer(request)
+        if creds is not None:
+            authenticated_scope = await get_current_user_scope(container=container, creds=creds)
+
     service = IdentityService(container)
     result = await service.request_email_otp(
         email=payload.email,
         purpose=payload.purpose,
+        authenticated_scope=authenticated_scope,
+        client_ip=_client_ip(request),
     )
     return EmailOtpChallengeResponse(
         challenge_id=result.challenge_id,

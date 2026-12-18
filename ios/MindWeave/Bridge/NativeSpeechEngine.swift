@@ -391,6 +391,7 @@ final class NativeSpeechEngine {
     private let emitJSON: EventEmitter
     private let pipeline: SpeechAudioPipeline
     private var cancelledBeforeStart: Set<String> = []
+    private var cancelAllEpoch: UInt64 = 0
 
     init(emitJSON: @escaping EventEmitter) {
         self.emitJSON = emitJSON
@@ -418,6 +419,7 @@ final class NativeSpeechEngine {
         case "start":
             let sessionId = (dict["sessionId"] as? String) ?? UUID().uuidString
             cancelledBeforeStart.remove(sessionId)
+            let startEpoch = cancelAllEpoch
             let modeRaw = (dict["mode"] as? String)?.lowercased() ?? "capture"
             let mode = NativeSpeechMode(rawValue: modeRaw) ?? .capture
             let locale = (dict["locale"] as? String) ?? "zh-CN"
@@ -436,12 +438,14 @@ final class NativeSpeechEngine {
                 preferOnDevice: preferOnDevice
             )
             Task { @MainActor [weak self] in
-                await self?.startWithPermissions(cfg)
+                await self?.startWithPermissions(cfg, startEpoch: startEpoch)
             }
         case "stop":
             let sessionId = dict["sessionId"] as? String
             if let sessionId, !sessionId.isEmpty {
                 recordCancelledBeforeStart(sessionId)
+            } else {
+                cancelAllEpoch &+= 1
             }
             Task { @MainActor [weak self] in
                 await self?.pipeline.stop(sessionId: sessionId)
@@ -450,6 +454,8 @@ final class NativeSpeechEngine {
             let sessionId = dict["sessionId"] as? String
             if let sessionId, !sessionId.isEmpty {
                 recordCancelledBeforeStart(sessionId)
+            } else {
+                cancelAllEpoch &+= 1
             }
             pipeline.cancel(sessionId: sessionId)
         case "acknowledgedraftuploaded", "deletedraft", "delete":
@@ -458,6 +464,7 @@ final class NativeSpeechEngine {
             }
         case "purgeall":
             let reqId = (dict["reqId"] as? String) ?? ""
+            cancelAllEpoch &+= 1
             pipeline.cancel(sessionId: nil)
             let deletedCount = NativeAudioStore.shared.purgeAllLocalAudio()
             var payload: [String: Any] = [
@@ -470,18 +477,29 @@ final class NativeSpeechEngine {
             }
             emitDict(payload)
         default:
-            break
+            if let reqId = dict["reqId"] as? String, !reqId.isEmpty {
+                emitDict([
+                    "type": "speech.error",
+                    "reqId": reqId,
+                    "ok": false,
+                    "code": "unsupported_action",
+                    "message": "不支持的语音控制指令",
+                ])
+            }
         }
     }
 
     func cancel(sessionId: String?) {
         if let sessionId, !sessionId.isEmpty {
             recordCancelledBeforeStart(sessionId)
+        } else {
+            cancelAllEpoch &+= 1
         }
         pipeline.cancel(sessionId: sessionId)
     }
 
     func shutdown() {
+        cancelAllEpoch &+= 1
         pipeline.shutdown()
     }
 
@@ -519,10 +537,10 @@ final class NativeSpeechEngine {
         emitDict(payload)
     }
 
-    private func startWithPermissions(_ config: NativeSpeechStartConfig) async {
+    private func startWithPermissions(_ config: NativeSpeechStartConfig, startEpoch: UInt64) async {
         // 1. Microphone permission
         let micGranted = await Self.ensureMicPermission()
-        if cancelledBeforeStart.remove(config.sessionId) != nil {
+        if cancelAllEpoch != startEpoch || cancelledBeforeStart.remove(config.sessionId) != nil {
             return
         }
         guard micGranted else {
@@ -539,7 +557,7 @@ final class NativeSpeechEngine {
 
         // 2. Speech recognition permission (if denied, still allow .m4a audio capture when recordAudio == true!)
         let speechGranted = await Self.ensureSpeechPermission()
-        if cancelledBeforeStart.remove(config.sessionId) != nil {
+        if cancelAllEpoch != startEpoch || cancelledBeforeStart.remove(config.sessionId) != nil {
             return
         }
         if !speechGranted && !config.recordAudio {
@@ -1189,7 +1207,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 self?.closeAudioFileOnFileQueue()
             }
             NativeAudioSession.setSpeechEngineHoldingSession(false)
-            NativeAudioSession.deactivate()
+            NativeAudioSession.restorePlaybackAndDeactivate()
         }
     }
 
@@ -1543,6 +1561,8 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 st.currentSegmentText = ""
             }
             st.segmentCount += 1
+            // Invalidate prior task callbacks immediately before stopping old task (`MW-047`).
+            st.recognitionGeneration &+= 1
             return (st.activeMode, st.localeIdentifier, st.contextualStrings, st.preferOnDevice && !st.retriedCloudFallback)
         }
         guard let info else { return }
@@ -1589,13 +1609,15 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
             let active = self.stateLock.withLock { $0.activeSessionId != nil }
             guard !active else { return }
             NativeAudioSession.setSpeechEngineHoldingSession(false)
-            NativeAudioSession.deactivate()
+            // Restore A2DP `.playback` category & deactivate HFP cleanly (`MW-047`).
+            NativeAudioSession.restorePlaybackAndDeactivate()
         }
         keepAliveTimer = timer
         timer.resume()
     }
 
     private func teardownLegacySpeechOnly() {
+        stateLock.withLock { $0.recognitionGeneration &+= 1 }
         let oldReqBox: SendableBox<SFSpeechAudioBufferRecognitionRequest?> = targetsLock.withLock { targets in
             let prev = targets.recognitionRequest
             targets.recognitionRequest = nil
@@ -1630,7 +1652,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         }
     }
 
-    // MARK: - Interruption, Route Change & Media Services Reset Resilience (F6, F7, LiveKit#886)
+    // MARK: - Interruption, Route Change & Media Services Reset Resilience (MW-047)
 
     private func installAudioSessionObservers() {
         let nc = NotificationCenter.default
@@ -1672,6 +1694,9 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
     private func handleExternalInterruption(reason: String, userMessage: String) {
         controlQueue.async { [weak self] in
             guard let self else { return }
+            self.keepAliveTimer?.cancel()
+            self.keepAliveTimer = nil
+
             let snapshot: (String, String, String, URL?)? = self.stateLock.withLock { st in
                 guard let sid = st.activeSessionId, !st.isStopping else { return nil }
                 st.activeSessionId = nil
@@ -1683,7 +1708,11 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 return (sid, st.activeMode.rawValue, partial, recURL)
             }
-            guard let snapshot else { return }
+            guard let snapshot else {
+                NativeAudioSession.setSpeechEngineHoldingSession(false)
+                NativeAudioSession.restorePlaybackAndDeactivate()
+                return
+            }
 
             self.rolloverTimer?.cancel()
             self.rolloverTimer = nil
@@ -1708,13 +1737,14 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
 
             self.fileWriteQueue.async { [weak self] in
                 self?.closeAudioFileOnFileQueue()
-                // Clean up orphaned interrupted `.m4a` so unuploaded plaintext audio never lingers (`MW-010`).
+                // Clean up orphaned interrupted `.m4a` so unuploaded plaintext audio never lingers (`MW-010`/`MW-047`).
                 NativeAudioStore.shared.discard(sessionId: snapshot.0)
                 if let recURL = snapshot.3 {
                     try? FileManager.default.removeItem(at: recURL)
                 }
             }
             NativeAudioSession.setSpeechEngineHoldingSession(false)
+            NativeAudioSession.restorePlaybackAndDeactivate()
 
             self.emitDict([
                 "type": "speech.error",
@@ -1733,25 +1763,55 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
     }
 
     private func handleRouteOrReset(reallocateEngine: Bool) {
-        let activeSid = stateLock.withLock { $0.activeSessionId }
-        if let activeSid {
-            Task { [weak self] in
-                await self?.stop(sessionId: activeSid)
-            }
-        }
-        controlQueue.async { [weak self] in
-            guard let self else { return }
-            self.targetsLock.withLock { targets in
-                targets.speechConverter = nil
-            }
-            if reallocateEngine {
+        if reallocateEngine {
+            // Media services reset invalidates the active audio graph; tear down cleanly with zero orphan files,
+            // then reallocate AVAudioEngine serialized on `controlQueue` (`MW-047`).
+            handleExternalInterruption(reason: "media_services_reset", userMessage: "音频服务已重置，已保留刚才说的话")
+            controlQueue.async { [weak self] in
+                guard let self else { return }
                 self.clearTapTargets()
                 self.audioEngine.stop()
                 self.audioEngine.reset()
                 self.audioEngine = AVAudioEngine()
+                self.fileWriteQueue.async { [weak self] in
+                    self?.closeAudioFileOnFileQueue()
+                }
             }
-            self.fileWriteQueue.async { [weak self] in
-                self?.fileConverter = nil
+            return
+        }
+
+        // Bluetooth HFP disconnect or route change: serialize `stop()` BEFORE clearing converters & restoring A2DP!
+        let activeSid = stateLock.withLock { $0.activeSessionId }
+        if let activeSid {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.stop(sessionId: activeSid)
+                self.controlQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.targetsLock.withLock { targets in
+                        targets.speechConverter = nil
+                    }
+                    self.fileWriteQueue.async { [weak self] in
+                        self?.fileConverter = nil
+                    }
+                    let stillIdle = self.stateLock.withLock { $0.activeSessionId == nil }
+                    if stillIdle {
+                        NativeAudioSession.setSpeechEngineHoldingSession(false)
+                        NativeAudioSession.restorePlaybackAndDeactivate()
+                    }
+                }
+            }
+        } else {
+            controlQueue.async { [weak self] in
+                guard let self else { return }
+                self.targetsLock.withLock { targets in
+                    targets.speechConverter = nil
+                }
+                self.fileWriteQueue.async { [weak self] in
+                    self?.fileConverter = nil
+                }
+                NativeAudioSession.setSpeechEngineHoldingSession(false)
+                NativeAudioSession.restorePlaybackAndDeactivate()
             }
         }
     }

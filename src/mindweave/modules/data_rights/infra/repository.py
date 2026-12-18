@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -14,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from mindweave.core.crypto import EnvelopeCipher
 from mindweave.core.orm import (
     AiCallRow,
+    AuditLogRow,
     AuthIdentityRow,
     BackgroundJobRow,
     CaptureRow,
@@ -22,6 +25,7 @@ from mindweave.core.orm import (
     ChatThreadRow,
     ConsentRow,
     DeviceRow,
+    EmailOtpChallengeRow,
     ExportJobRow,
     FactRow,
     InboxItemRow,
@@ -35,6 +39,7 @@ from mindweave.core.orm import (
     UserPreferenceRow,
     UserRow,
 )
+from mindweave.core.security import hash_contact_lookup
 from mindweave.shared.enums import (
     UNASSIGNED_PERSON_SLUG,
     CaptureStatus,
@@ -1111,29 +1116,103 @@ class DataRightsRepository:
             key_row.destroyed_at = destroyed_at
             await user_session.flush()
 
+    async def collect_user_email_hmacs(
+        self,
+        system_session: AsyncSession,
+        *,
+        user_id: UUID,
+        cipher: EnvelopeCipher,
+        dek: bytes,
+        jwt_secret: str,
+    ) -> set[bytes]:
+        """Collect all email blind-index HMACs associated with a user before DEK shredding (MW-030)."""
+        hmacs: set[bytes] = set()
+        ident_rows = (
+            await system_session.scalars(
+                select(AuthIdentityRow).where(AuthIdentityRow.user_id == user_id)
+            )
+        ).all()
+        for row in ident_rows:
+            if row.provider == "email" and row.subject_hmac:
+                hmacs.add(row.subject_hmac)
+            if row.contact_enc is not None:
+                try:
+                    contact = _decrypt_opt_str(
+                        cipher,
+                        dek,
+                        row.contact_enc,
+                        user_id=user_id,
+                        table="auth_identities",
+                        column="contact_enc",
+                        row_id=row.id,
+                    )
+                except Exception:
+                    contact = None
+                if contact and "@" in contact:
+                    hmacs.add(hash_contact_lookup(contact, secret=jwt_secret))
+        return hmacs
+
     async def cancel_queued_jobs_and_delete_user(
         self,
         system_session: AsyncSession,
         *,
         user_id: UUID,
         now: datetime,
+        anonymized_target_id: str | None = None,
+        extra_email_hmacs: Iterable[bytes] = (),
     ) -> int:
-        cancelled = await system_session.execute(
-            update(BackgroundJobRow)
-            .where(
-                BackgroundJobRow.user_id == user_id,
-                BackgroundJobRow.status.in_(["queued", "running"]),
+        # 1. Collect all email blind-index HMACs BEFORE cascading UserRow -> AuthIdentityRow deletion
+        email_hmacs: set[bytes] = set(extra_email_hmacs)
+        stored_email_hmacs = (
+            await system_session.scalars(
+                select(AuthIdentityRow.subject_hmac).where(
+                    AuthIdentityRow.user_id == user_id,
+                    AuthIdentityRow.provider == "email",
+                )
             )
-            .values(
-                status="cancelled",
-                payload_json={},
-                locked_until=None,
-                last_error="cancelled_by_account_deletion",
-                updated_at=now,
+        ).all()
+        for h in stored_email_hmacs:
+            if h:
+                email_hmacs.add(h)
+
+        # 2. Purge all EmailOtpChallengeRow records for this user's email blind-index(es) (MW-030)
+        if email_hmacs:
+            await system_session.execute(
+                delete(EmailOtpChallengeRow).where(
+                    EmailOtpChallengeRow.email_hmac.in_(list(email_hmacs))
+                )
             )
-            .returning(BackgroundJobRow.id)
+
+        # 3. Count active (queued/running) jobs for response receipt, then physically delete ALL
+        # BackgroundJobRow rows belonging to this user (including succeeded/failed/cancelled) (MW-030)
+        active_job_ids = (
+            await system_session.scalars(
+                select(BackgroundJobRow.id).where(
+                    BackgroundJobRow.user_id == user_id,
+                    BackgroundJobRow.status.in_(["queued", "running"]),
+                )
+            )
+        ).all()
+        cancelled_count = len(active_job_ids)
+        await system_session.execute(
+            delete(BackgroundJobRow).where(BackgroundJobRow.user_id == user_id)
         )
-        cancelled_count = len(cancelled.scalars().all())
+
+        # 4. Scrub plaintext user_id from historical AuditLogRow.target_id entries (MW-030)
+        raw_uid_str = str(user_id)
+        replacement_target = (
+            anonymized_target_id
+            if anonymized_target_id is not None
+            else hashlib.sha256(f"redacted-user:{raw_uid_str}".encode()).hexdigest()[:32]
+        )
+        await system_session.execute(
+            update(AuditLogRow)
+            .where(AuditLogRow.target_id.contains(raw_uid_str))
+            .values(target_id=replacement_target)
+        )
+
+        # 5. Physically delete UserRow (cascading across auth_identities, refresh_tokens, and all 19 RLS tables)
+        _ = now
         await system_session.execute(delete(UserRow).where(UserRow.id == user_id))
         await system_session.flush()
         return cancelled_count

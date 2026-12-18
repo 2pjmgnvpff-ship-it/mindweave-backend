@@ -347,6 +347,27 @@ enum NativeAudioSession {
         }
     }
 
+    /// Cleanly tears down `.playAndRecord` Bluetooth HFP SCO routing back to `.playback` (A2DP)
+    /// and deactivates the session notifying other apps (`MW-047`).
+    static func restorePlaybackAndDeactivate() {
+        sessionQueue.async {
+            if isSpeechEngineHoldingSession {
+                return
+            }
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .default, options: [])
+            } catch {
+                // Best-effort category restoration before deactivation.
+            }
+            do {
+                try session.setActive(false, options: .notifyOthersOnDeactivation)
+            } catch {
+                // Ignore deactivation errors if another audio graph is still active.
+            }
+        }
+    }
+
     static func handleCommand(_ command: String) {
         switch command.lowercased() {
         case "deactivate", "stop", "idle", "off":
@@ -552,8 +573,9 @@ func presentNativeShare(
                 )
             )
         } catch {
-            if let tempDirURL {
-                try? FileManager.default.removeItem(at: tempDirURL)
+            if let failedDir = tempDirURL {
+                try? FileManager.default.removeItem(at: failedDir)
+                tempDirURL = nil
             }
             completion?(false, nil, "temp_file_write_failed")
             return
@@ -576,8 +598,8 @@ func presentNativeShare(
                 )
             )
         } catch {
-            if let tempDirURL {
-                try? FileManager.default.removeItem(at: tempDirURL)
+            if let failedDir = tempDirURL {
+                try? FileManager.default.removeItem(at: failedDir)
                 tempDirURL = nil
             }
             activityItems.append(
@@ -642,6 +664,14 @@ func presentNativeShare(
         popover.permittedArrowDirections = []
     }
 
-    biometricLock?.suppressNextInactiveLock(forSeconds: 8.0)
+    guard presenter.presentedViewController == nil else {
+        if let cleanupDirURL {
+            try? FileManager.default.removeItem(at: cleanupDirURL)
+        }
+        completion?(false, nil, "modal_busy")
+        return
+    }
+
+    biometricLock?.suppressNextInactiveLock(forSeconds: 2.0)
     presenter.present(activityController, animated: true)
 }

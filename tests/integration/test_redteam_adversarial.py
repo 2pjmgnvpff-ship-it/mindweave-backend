@@ -29,6 +29,7 @@ from mindweave.ai.schemas.contracts import (
     SafetyClassifyOutput,
 )
 from mindweave.ai.validators.citations import validate_citations
+from mindweave.core.clock import ManualClock
 from mindweave.core.dependencies import AppContainer
 from mindweave.core.ids import new_id
 from mindweave.core.orm import FactRow, IdempotencyKeyRow
@@ -78,6 +79,7 @@ async def _step_up_reauth(
 ) -> str:
     otp_req = await client.post(
         "/v1/auth/email/otp:request",
+        headers=headers,
         json={"email": email, "purpose": "reauth"},
     )
     assert otp_req.status_code == 200
@@ -571,16 +573,24 @@ def test_rt10_importlinter_missing_mindweave_ai_in_vendor_sdk_contract() -> None
 @pytest.mark.asyncio
 async def test_rt11_reissued_email_otp_fails_to_invalidate_older_otp(
     db_container: AppContainer,
+    manual_clock: ManualClock,
 ) -> None:
     app = create_app(container=db_container)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Unauthenticated reauth OTP request MUST be blocked with 401 (MW-033)
+        unauth_reauth = await client.post(
+            "/v1/auth/email/otp:request",
+            json={"email": "rt11@example.com", "purpose": "reauth"},
+        )
+        assert unauth_reauth.status_code == 401
+
+        # 2. Within the 120s active protection window, unauthenticated spam does NOT wipe victim OTP
         r1 = (
             await client.post("/v1/auth/email/otp:request", json={"email": "rt11@example.com"})
         ).json()
         r2 = await client.post("/v1/auth/email/otp:request", json={"email": "rt11@example.com"})
         assert r2.status_code == 200
 
-        # Older challenge1 MUST be invalidated once challenge2 was issued for the same email!
         v1 = await client.post(
             "/v1/auth/email/otp:verify",
             json={
@@ -589,7 +599,40 @@ async def test_rt11_reissued_email_otp_fails_to_invalidate_older_otp(
                 "code": r1["devOtpCode"],
             },
         )
-        assert v1.status_code == 401
+        assert v1.status_code == 200
+
+        # Verifying r1 immediately invalidates sibling r2
+        v2 = await client.post(
+            "/v1/auth/email/otp:verify",
+            json={
+                "challengeId": r2.json()["challengeId"],
+                "email": "rt11@example.com",
+                "code": r2.json()["devOtpCode"],
+            },
+        )
+        assert v2.status_code == 401
+
+        # 3. Past the 120s protection window, re-issuing invalidates older stale OTP (RT-11)
+        r_old = (
+            await client.post(
+                "/v1/auth/email/otp:request", json={"email": "rt11-stale@example.com"}
+            )
+        ).json()
+        manual_clock.advance(seconds=121)
+        r_new = await client.post(
+            "/v1/auth/email/otp:request", json={"email": "rt11-stale@example.com"}
+        )
+        assert r_new.status_code == 200
+
+        v_old = await client.post(
+            "/v1/auth/email/otp:verify",
+            json={
+                "challengeId": r_old["challengeId"],
+                "email": "rt11-stale@example.com",
+                "code": r_old["devOtpCode"],
+            },
+        )
+        assert v_old.status_code == 401
 
 
 @pytest.mark.asyncio
