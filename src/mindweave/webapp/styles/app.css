@@ -98,47 +98,74 @@ button > img {
 /* ============================================================================
    ZERO-IFRAME TITANIUM iPHONE 16 PRO SIMULATOR CHASSIS (`html.v15-iphone-sim`)
    ============================================================================ */
+.dev-sim-only[hidden],
+#btnEnterSim[hidden] {
+  display: none !important;
+}
 .v15-sim-topbar {
   display: none;
 }
 html.v15-iphone-sim {
   background: radial-gradient(circle at 50% 18%, #20232B 0%, #0D0E12 72%) !important;
   height: 100vh;
-  overflow: hidden;
+  height: 100dvh;
+  overflow: auto;
 }
 html.v15-iphone-sim body {
   background: transparent !important;
-  height: 100vh;
+  min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
-  padding: 12px;
-  overflow: hidden;
+  gap: 8px;
+  padding: 56px 12px 12px;
+  overflow: auto;
 }
 html.v15-iphone-sim .v15-sim-topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  width: 417px;
-  max-width: 100%;
-  color: rgba(245, 242, 236, 0.86);
+  position: fixed;
+  top: 12px;
+  left: 16px;
+  right: 16px;
+  z-index: 9999;
+  color: rgba(245, 242, 236, 0.90);
   font-size: 12px;
   letter-spacing: 0.04em;
+  pointer-events: none;
 }
-.v15-sim-pill {
-  padding: 5px 12px;
+html.v15-iphone-sim .v15-sim-topbar > span {
+  padding: 6px 12px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.10);
-  border: 0.75px solid rgba(255, 255, 255, 0.18);
-  color: #F7F4EE;
-  font-size: 12px;
+  background: rgba(14, 16, 22, 0.72);
+  border: 0.75px solid rgba(255, 255, 255, 0.16);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
+.v15-sim-pill {
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(24, 28, 36, 0.86);
+  border: 0.75px solid rgba(255, 255, 255, 0.28);
+  color: #F7F4EE;
+  font-size: 12.5px;
+  font-weight: 600;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: auto;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+}
+html.v15-iphone-sim #btnExitSim {
+  position: fixed;
+  top: 12px;
+  right: 16px;
+  z-index: 9999;
+}
 @media (hover: hover) and (pointer: fine) {
-  .v15-sim-pill:hover { background: rgba(255, 255, 255, 0.18); }
+  .v15-sim-pill:hover { background: rgba(255, 255, 255, 0.22); }
 }
 
 .v15-phone-chassis {
@@ -160,13 +187,9 @@ html.v15-iphone-sim .v15-phone-chassis {
     inset 0 -1px 2px rgba(0, 0, 0, 0.65);
   position: relative;
   flex-shrink: 0;
-  transform-origin: center center;
-}
-@media (max-height: 940px) {
-  html.v15-iphone-sim .v15-phone-chassis { transform: scale(0.92); }
-}
-@media (max-height: 850px) {
-  html.v15-iphone-sim .v15-phone-chassis { transform: scale(0.84); }
+  transform-origin: top center;
+  transform: scale(var(--sim-scale, 1));
+  margin-bottom: calc((var(--sim-scale, 1) - 1) * 876px);
 }
 
 .v15-app-screen {
@@ -1351,30 +1374,31 @@ html[data-has-photo="false"] .dock-dir-btn { background: rgba(24, 36, 50, 0.06);
   position: fixed;
   inset: 0;
   z-index: 75;
-  background: rgba(10, 12, 16, 0.80);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
+  background: rgba(10, 12, 16, 0.88);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
   display: none;
   flex-direction: column;
   align-items: center;
   justify-content: flex-end;
   padding: calc(max(16px, env(safe-area-inset-top, 16px)) + 8px) 16px max(calc(96px + env(safe-area-inset-bottom, 0px)), calc(var(--mw-kb-inset, 0px) + 16px));
+  touch-action: pan-y;
 }
 .voice-arc-stage.is-open {
   display: flex;
 }
 .voice-live-card {
-  width: min(344px, calc(100% - 32px));
+  width: min(352px, calc(100% - 24px));
   padding: 16px 18px;
   border-radius: 24px;
-  background: rgba(22, 24, 30, 0.76);
+  background: rgba(20, 23, 30, 0.94);
   border: 0.75px solid rgba(255, 255, 255, 0.24);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.42);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.36);
   color: #FAF6F0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  margin-bottom: 18px;
+  gap: 10px;
+  margin-bottom: 14px;
 }
 .voice-live-text {
   font-family: var(--font-serif);
@@ -1384,12 +1408,61 @@ html[data-has-photo="false"] .dock-dir-btn { background: rgba(24, 36, 50, 0.06);
 .voice-live-wave-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   font-size: 12px;
-  opacity: 0.85;
+  opacity: 0.92;
+  flex-wrap: wrap;
+}
+.voice-arc-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #E86752;
+  box-shadow: 0 0 10px rgba(232, 103, 82, 0.85);
+  transition: transform 120ms ease, background 180ms ease;
+}
+.voice-arc-dot.is-manual {
+  background: #E6BE86;
+  box-shadow: 0 0 8px rgba(230, 190, 134, 0.55);
+}
+.voice-arc-gesture-hint {
+  margin-left: auto;
+  opacity: 0.72;
+  font-size: 11.5px;
+}
+.voice-arc-level-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+.voice-arc-level-fill {
+  width: 8%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--real-warm, #E6BE86), #E86752);
+  transition: width 90ms linear;
+}
+.voice-arc-textarea {
+  min-height: 78px !important;
+  font-size: 16px !important;
+  line-height: 1.55;
+  background: rgba(255, 255, 255, 0.08) !important;
+  color: #FAF6F0 !important;
+  border: 0.75px solid rgba(255, 255, 255, 0.18) !important;
+}
+.voice-arc-textarea::placeholder {
+  color: rgba(250, 246, 240, 0.54);
+}
+.voice-arc-svg {
+  margin-bottom: 10px;
+  overflow: visible;
+  pointer-events: none;
 }
 .voice-arc-routes {
-  width: min(344px, calc(100% - 32px));
+  width: min(352px, calc(100% - 24px));
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
@@ -1397,29 +1470,44 @@ html[data-has-photo="false"] .dock-dir-btn { background: rgba(24, 36, 50, 0.06);
 .voice-route-pill {
   padding: 14px 12px;
   border-radius: 20px;
-  background: rgba(255, 255, 255, 0.14);
-  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(24, 28, 36, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.30);
   color: #FAF6F0;
   text-align: center;
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
-  transition: transform 180ms ease, background 180ms ease;
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+  transition: transform 180ms ease, background 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
 }
 .voice-route-pill.is-primary {
-  background: linear-gradient(135deg, color-mix(in srgb, var(--real-warm, #E6BE86) 86%, #FFFFFF), var(--real-vivid, #C87E56));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--real-warm, #E6BE86) 88%, #FFFFFF), var(--real-vivid, #C87E56));
   color: #1A1512;
   border-color: transparent;
   font-weight: 600;
 }
+.voice-route-pill.is-gesture-hot {
+  transform: scale(1.05) translateY(-3px);
+  border-color: #FFFDF8;
+  box-shadow: 0 14px 34px rgba(230, 190, 134, 0.44), 0 0 0 2px rgba(255, 253, 248, 0.72);
+}
 .voice-route-pill strong { display: block; font-size: 13.5px; }
-.voice-route-pill span { display: block; font-size: 11px; opacity: 0.78; margin-top: 3px; }
+.voice-route-pill span { display: block; font-size: 11px; opacity: 0.84; margin-top: 3px; }
 .voice-cancel-link {
   margin-top: 14px;
-  padding: 6px 16px;
+  min-height: 36px;
+  padding: 6px 18px;
   border-radius: 999px;
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.72);
-  background: rgba(255, 255, 255, 0.08);
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.86);
+  background: rgba(28, 32, 40, 0.86);
+  border: 0.75px solid rgba(255, 255, 255, 0.22);
+  transition: transform 160ms ease, background 160ms ease;
+}
+.voice-cancel-link.is-gesture-hot {
+  background: rgba(184, 53, 46, 0.88);
+  border-color: rgba(255, 200, 194, 0.65);
+  color: #FFFFFF;
+  transform: scale(1.05);
 }
 
 /* 0-5s Multi-Person AI Dispatch Receipt Card */
@@ -2040,21 +2128,109 @@ html[data-has-photo="false"] .dir-person-row {
 }
 .dir-avatar img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 22%; }
 
-/* 3-Column Chinese Lunar/Solar Date Wheel */
+/* 3-Column / 2-Column Chinese Lunar & Solar Date Wheel (MW-027) */
+.wheel-title-input {
+  width: 100%;
+  font-size: 16px !important;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 0.75px solid rgba(255, 255, 255, 0.18);
+  color: inherit;
+}
+html[data-tier="silver"] .wheel-title-input,
+html[data-has-photo="false"] .wheel-title-input {
+  background: rgba(24, 36, 50, 0.05);
+  border-color: rgba(24, 36, 50, 0.16);
+}
+.wheel-controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wheel-seg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(10, 12, 16, 0.24);
+  border: 0.75px solid rgba(255, 255, 255, 0.14);
+}
+html[data-tier="silver"] .wheel-seg-group,
+html[data-has-photo="false"] .wheel-seg-group {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.12);
+}
+.wheel-seg-btn {
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  opacity: 0.76;
+  transition: background 160ms ease, opacity 160ms ease;
+}
+.wheel-seg-btn.is-active {
+  opacity: 1;
+  font-weight: 600;
+  background: var(--lg-lens-bg);
+  box-shadow: var(--lg-lens-shadow);
+}
+.wheel-leap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 0.75px solid rgba(255, 255, 255, 0.12);
+  font-size: 12px;
+}
+.wheel-leap-row[hidden] {
+  display: none !important;
+}
+html[data-tier="silver"] .wheel-leap-row,
+html[data-has-photo="false"] .wheel-leap-row {
+  background: rgba(24, 36, 50, 0.04);
+  border-color: rgba(24, 36, 50, 0.10);
+}
 .wheel-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
 }
+.wheel-grid.is-two-col {
+  grid-template-columns: repeat(2, 1fr);
+}
+.wheel-col-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.wheel-col-head {
+  font-size: 11px;
+  opacity: 0.64;
+  text-align: center;
+}
 .wheel-col {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 8px;
+  gap: 4px;
+  max-height: 184px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scroll-snap-type: y proximity;
+  padding: 6px;
   border-radius: 14px;
   background: rgba(10, 12, 16, 0.24);
   border: 0.75px solid rgba(255, 255, 255, 0.14);
   text-align: center;
+  scrollbar-width: thin;
 }
 html[data-tier="silver"] .wheel-col,
 html[data-has-photo="false"] .wheel-col {
@@ -2062,12 +2238,35 @@ html[data-has-photo="false"] .wheel-col {
   border-color: rgba(24, 36, 50, 0.12);
 }
 .wheel-opt {
-  padding: 6px 4px; border-radius: 9px; font-size: 13px; opacity: 0.55;
+  min-height: 34px;
+  padding: 6px 4px;
+  border-radius: 9px;
+  font-size: 13px;
+  opacity: 0.68;
+  flex-shrink: 0;
+  scroll-snap-align: center;
+}
+@media (hover: hover) and (pointer: fine) {
+  .wheel-opt:hover { opacity: 0.94; background: rgba(255, 255, 255, 0.08); }
 }
 .wheel-opt.is-sel {
-  opacity: 1; font-weight: 600;
+  opacity: 1;
+  font-weight: 600;
   background: var(--lg-lens-bg);
   box-shadow: var(--lg-lens-shadow);
+}
+.wheel-warn-line {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #F2A59B;
+  min-height: 0;
+}
+.wheel-warn-line[hidden] {
+  display: none !important;
+}
+html[data-tier="silver"] .wheel-warn-line,
+html[data-has-photo="false"] .wheel-warn-line {
+  color: #B8352E;
 }
 
 /* Spotlight ⌘K Command Palette */
@@ -2965,3 +3164,473 @@ html[data-has-photo="false"] .cap-photo-drop {
   border-color: rgba(34, 54, 74, 0.24);
   background: rgba(34, 54, 74, 0.04);
 }
+
+/* ============================================================================
+   WAVE 1A P0: CRISIS AID MODAL, STEP-UP OTP MODAL, PIPL CONSENTS & ACCOUNT DELETE
+   (Zero translateX(-50%) on fixed containers; >=16px inputs; Dynamic Island safe!)
+   ============================================================================ */
+
+/* Auth Gate PIPL Consent Checkbox & Policy Brief */
+.auth-consent-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 0.85px solid rgba(255, 250, 242, 0.18);
+  transition: border-color 180ms ease, background 180ms ease;
+}
+.auth-consent-box.is-error {
+  border-color: rgba(255, 134, 124, 0.92);
+  background: rgba(188, 52, 46, 0.22);
+}
+.auth-consent-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: rgba(251, 246, 238, 0.90);
+  cursor: pointer;
+}
+.auth-consent-check {
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: #E6BE86;
+  cursor: pointer;
+}
+.auth-consent-more {
+  align-self: flex-start;
+  padding: 2px 0;
+  font-size: 11.5px;
+  color: #F4D5A6;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.auth-privacy-brief {
+  font-size: 11.5px;
+  line-height: 1.58;
+  color: rgba(251, 246, 238, 0.82);
+  padding-top: 6px;
+  border-top: 0.75px solid rgba(255, 255, 255, 0.14);
+}
+.auth-privacy-brief[hidden] {
+  display: none !important;
+}
+
+/* Persistent Interactive Crisis Aid Modal (#crisisModalOverlay) */
+.crisis-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 320;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: calc(max(18px, env(safe-area-inset-top, 18px)) + 12px) 18px calc(max(24px, env(safe-area-inset-bottom, 24px)) + 12px);
+  overflow-y: auto;
+  background: rgba(18, 10, 12, 0.86);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}
+.crisis-modal-overlay.is-open {
+  display: flex;
+}
+html.v15-iphone-sim .crisis-modal-overlay {
+  position: absolute;
+  border-radius: 50px;
+}
+.crisis-modal-card {
+  width: min(440px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  border-radius: 26px;
+  padding: 22px 20px 20px;
+  background: linear-gradient(165deg, #2D1214 0%, #1E0E11 100%);
+  border: 1.25px solid rgba(255, 168, 160, 0.52);
+  box-shadow: 0 28px 68px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 212, 206, 0.24);
+  color: #FFF7F5;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.crisis-modal-badge {
+  align-self: flex-start;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(232, 86, 76, 0.28);
+  border: 0.75px solid rgba(255, 168, 160, 0.45);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #FFD9D5;
+}
+.crisis-modal-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #FFFFFF;
+}
+.crisis-modal-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: rgba(255, 245, 243, 0.92);
+}
+.crisis-modal-hotlines {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.crisis-hotline-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 46px;
+  padding: 10px 14px;
+  border-radius: 15px;
+  background: #B8352E;
+  border: 1px solid rgba(255, 214, 208, 0.38);
+  color: #FFFFFF;
+  text-decoration: none;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.28);
+}
+@media (hover: hover) and (pointer: fine) {
+  .crisis-hotline-btn:hover { background: #CE3E36; }
+}
+.crisis-hotline-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.crisis-hotline-name {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.crisis-hotline-note {
+  font-size: 11.5px;
+  color: rgba(255, 242, 240, 0.86);
+}
+.crisis-hotline-num {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.24);
+}
+.crisis-modal-sms {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.09);
+  border: 0.75px solid rgba(255, 204, 198, 0.26);
+  font-size: 12px;
+  line-height: 1.55;
+  color: rgba(255, 244, 242, 0.92);
+}
+.crisis-sms-link {
+  color: #FFD2CC;
+  font-weight: 700;
+  text-decoration: underline;
+}
+.crisis-modal-disclaimer {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: rgba(255, 232, 228, 0.78);
+}
+.crisis-ack-btn {
+  width: 100%;
+  min-height: 44px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  color: #FFFFFF;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+@media (hover: hover) and (pointer: fine) {
+  .crisis-ack-btn:hover { background: rgba(255, 255, 255, 0.24); }
+}
+
+/* Cupid inline crisis disclaimer & 12110 SMS guidance */
+.cupid-crisis-sms {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.18);
+  border: 0.75px solid rgba(255, 200, 194, 0.28);
+}
+html[data-tier="silver"] .cupid-crisis-sms,
+html[data-has-photo="false"] .cupid-crisis-sms {
+  background: rgba(168, 50, 44, 0.08);
+  border-color: rgba(168, 50, 44, 0.24);
+  color: #4A1412;
+}
+html[data-tier="silver"] .cupid-crisis-card a.crisis-sms-link,
+html[data-has-photo="false"] .cupid-crisis-card a.crisis-sms-link {
+  color: #8E1C1C;
+  background: rgba(142, 28, 28, 0.12);
+  padding: 1px 6px;
+  border-radius: 6px;
+  text-decoration: underline;
+}
+.cupid-crisis-disclaimer {
+  font-size: 11.5px;
+  line-height: 1.5;
+  opacity: 0.84;
+}
+
+/* Step-Up Email OTP Verification Modal (#stepUpOtpModal) */
+.stepup-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: calc(max(18px, env(safe-area-inset-top, 18px)) + 12px) 18px calc(max(24px, env(safe-area-inset-bottom, 24px)) + var(--mw-kb-inset, 0px));
+  overflow-y: auto;
+  background: rgba(12, 15, 20, 0.76);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}
+.stepup-modal-overlay.is-open {
+  display: flex;
+}
+html.v15-iphone-sim .stepup-modal-overlay {
+  position: absolute;
+  border-radius: 50px;
+}
+.stepup-modal-card {
+  width: min(410px, 100%);
+  border-radius: 26px;
+  padding: 22px 20px 18px;
+  background: rgba(24, 27, 34, 0.96);
+  border: 1px solid rgba(255, 250, 242, 0.22);
+  box-shadow: 0 26px 64px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  color: #FAF6F0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.stepup-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.stepup-modal-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 18px;
+  font-weight: 600;
+}
+.stepup-modal-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: rgba(250, 246, 240, 0.84);
+}
+.stepup-email-pill {
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 0.75px solid rgba(255, 255, 255, 0.16);
+  font-size: 12.5px;
+  color: #F4D5A6;
+  word-break: break-all;
+}
+.stepup-dev-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(230, 190, 134, 0.14);
+  border: 0.75px solid rgba(230, 190, 134, 0.34);
+  font-size: 12px;
+  color: #F7E1BE;
+}
+.stepup-dev-hint[hidden] {
+  display: none !important;
+}
+.stepup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+input.stepup-otp-input,
+#stepUpOtpInput,
+html.is-native-ios #stepUpOtpInput {
+  width: 100%;
+  height: 48px;
+  border-radius: 14px;
+  padding: 0 14px;
+  background: rgba(255, 255, 255, 0.10);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #FFFFFF;
+  font-size: 18px !important;
+  font-family: var(--font-mono);
+  letter-spacing: 0.24em;
+  text-align: center;
+  outline: none;
+}
+input.stepup-otp-input:focus,
+#stepUpOtpInput:focus {
+  border-color: rgba(236, 194, 138, 0.82);
+  background: rgba(255, 255, 255, 0.14);
+}
+.stepup-status {
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #F4D5A6;
+  text-align: center;
+}
+.stepup-actions {
+  display: flex;
+  gap: 8px;
+}
+.stepup-btn-secondary {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0 14px;
+  color: #FAF6F0;
+  border-color: rgba(255, 255, 255, 0.24);
+}
+.stepup-btn-primary {
+  flex: 1;
+  min-height: 44px;
+}
+.stepup-btn-primary.is-danger {
+  background: #C43B33 !important;
+  border-color: rgba(255, 196, 190, 0.45) !important;
+  color: #FFFFFF !important;
+}
+.stepup-cancel-link {
+  align-self: center;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  color: rgba(250, 246, 240, 0.68);
+}
+
+/* Settings PIPL Consent Rows & Account Deletion Danger Zone */
+.consent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-top: 0.75px solid rgba(255, 255, 255, 0.10);
+}
+.consent-row:first-child {
+  border-top: none;
+  padding-top: 2px;
+}
+html[data-tier="silver"] .consent-row,
+html[data-has-photo="false"] .consent-row {
+  border-top-color: rgba(24, 36, 50, 0.10);
+}
+.s-card.is-danger-card {
+  border-color: rgba(214, 72, 64, 0.38);
+  background: rgba(188, 52, 46, 0.10);
+}
+.s-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 12px;
+  background: #B8352E;
+  border: 0.75px solid rgba(255, 200, 194, 0.36);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 600;
+}
+@media (hover: hover) and (pointer: fine) {
+  .s-btn-danger:hover { background: #CF3E36; }
+}
+.delete-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: rgba(188, 52, 46, 0.16);
+  border: 0.75px solid rgba(232, 92, 84, 0.44);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.delete-confirm-box[hidden] {
+  display: none !important;
+}
+
+/* Silver Fluted Veil Compact Mode (for Season tiles, Rings inspector & Dossier) */
+.fluted-veil-box.is-compact {
+  min-height: 64px;
+  display: flex;
+  align-items: center;
+}
+.fluted-veil-box.is-compact .fluted-glass-overlay {
+  padding: 8px 12px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Honest disabled pill state (e.g. Face ID unavailable on Web — MW-008) */
+.s-pill:disabled,
+.s-pill[aria-disabled="true"] {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+/* Voice card in-place playback active state & text-only transcription badge (MW-026) */
+.voice-play-orb.is-playing {
+  box-shadow: 0 0 0 2px var(--real-warm, #E6BE86), 0 4px 12px rgba(0, 0, 0, 0.28);
+}
+.voice-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  opacity: 0.78;
+  background: rgba(255, 255, 255, 0.12);
+  border: 0.75px solid rgba(255, 255, 255, 0.18);
+  white-space: nowrap;
+}
+html[data-tier="silver"] .voice-mode-badge,
+html[data-has-photo="false"] .voice-mode-badge {
+  background: rgba(24, 36, 50, 0.07);
+  border-color: rgba(24, 36, 50, 0.14);
+}
+
+/* iOS Accessibility Traits synced via a11y.change (MW-009) */
+html.mw-reduce-motion *,
+html.mw-reduce-motion *::before,
+html.mw-reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+html.mw-bold-text body {
+  font-weight: 500;
+}
+
+

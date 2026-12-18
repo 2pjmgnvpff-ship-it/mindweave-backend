@@ -44,6 +44,26 @@ mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/webp", ".webp")
 
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"([?&](?:token|sig|signature|access_token|refresh_token|reauth_token|export_token|"
+    r"api_key|secret|code|otp|uid)=)([^&\s\"']+)",
+    re.IGNORECASE,
+)
+
+_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Permissions-Policy", "microphone=(self), camera=(), geolocation=(), payment=(), usb=()"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+)
+_DEFAULT_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' data:; "
+    "connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; "
+    "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+)
+_CSP_EXEMPT_PREFIXES: tuple[str, ...] = ("/docs", "/redoc", "/workbench")
 
 _ALL_MODULE_ROUTERS = (
     identity_router,
@@ -57,6 +77,40 @@ _ALL_MODULE_ROUTERS = (
     data_rights_router,
     telemetry_router,
 )
+
+
+def redact_sensitive_query_params(value: str) -> str:
+    """Redact export tokens, signed media signatures, and sensitive query params from log lines (MW-006)."""
+    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1[REDACTED]", value)
+
+
+class AccessLogQueryRedactionFilter(logging.Filter):
+    """Logging filter for `uvicorn.access` preserving AccessFormatter's 5-tuple args while redacting secrets."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_sensitive_query_params(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                redact_sensitive_query_params(arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        elif isinstance(record.args, dict):
+            record.args = {
+                k: (redact_sensitive_query_params(v) if isinstance(v, str) else v)
+                for k, v in record.args.items()
+            }
+        return True
+
+
+def install_access_log_redaction_filter() -> None:
+    """Attach `AccessLogQueryRedactionFilter` idempotently to `uvicorn.access` logger and handlers."""
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, AccessLogQueryRedactionFilter) for f in access_logger.filters):
+        access_logger.addFilter(AccessLogQueryRedactionFilter())
+    for handler in access_logger.handlers:
+        if not any(isinstance(f, AccessLogQueryRedactionFilter) for f in handler.filters):
+            handler.addFilter(AccessLogQueryRedactionFilter())
 
 
 class HealthStatusResponse(CamelModel):
@@ -78,6 +132,13 @@ def _resolve_request_id(raw_header: str | None) -> str:
     return str(new_id())
 
 
+def _apply_security_headers(response: Response, *, path: str) -> None:
+    for header_name, header_value in _SECURITY_HEADERS:
+        response.headers.setdefault(header_name, header_value)
+    if not any(path == prefix or path.startswith(f"{prefix}/") for prefix in _CSP_EXEMPT_PREFIXES):
+        response.headers.setdefault("Content-Security-Policy", _DEFAULT_CSP)
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -91,6 +152,7 @@ def create_app(
         json_logs=resolved_settings.environment not in ("dev", "test"),
         level=logging.DEBUG if resolved_settings.debug else logging.INFO,
     )
+    install_access_log_redaction_filter()
 
     owns_container = container is None
     app_container = container or AppContainer.build(resolved_settings)
@@ -100,6 +162,7 @@ def create_app(
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         import asyncio
 
+        install_access_log_redaction_filter()
         app_instance.state.container = app_container
         wire_container_services(app_container)
         worker_task: asyncio.Task[None] | None = None
@@ -143,10 +206,11 @@ def create_app(
     )
     app.state.container = app_container
 
+    cors_has_wildcard = any(origin.strip() == "*" for origin in resolved_settings.cors_origins)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_origins,
-        allow_credentials=True,
+        allow_credentials=bool(resolved_settings.cors_allow_credentials and not cors_has_wildcard),
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["X-Request-Id", "ETag"],
@@ -194,6 +258,7 @@ def create_app(
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         response.headers["X-Request-Id"] = req_id
+        _apply_security_headers(response, path=request.url.path)
         logger.info(
             "http.access",
             method=request.method,
@@ -248,7 +313,9 @@ def create_app(
 
         webapp_index_path = webapp_dir / "index.html"
 
-        @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+        @app.api_route(
+            "/", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False
+        )
         async def production_webapp_root() -> HTMLResponse:
             return HTMLResponse(
                 content=webapp_index_path.read_text(encoding="utf-8"),

@@ -73,7 +73,16 @@ async def test_health_readiness_request_id_and_problem_details_envelope(
         health_resp = await client.get("/healthz", headers={"X-Request-Id": "req-smoke-001"})
         assert health_resp.status_code == 200
         assert health_resp.headers["X-Request-Id"] == "req-smoke-001"
+        assert health_resp.headers["X-Content-Type-Options"] == "nosniff"
+        assert health_resp.headers["X-Frame-Options"] == "DENY"
+        assert health_resp.headers["Referrer-Policy"] == "no-referrer"
+        assert "microphone=(self)" in health_resp.headers["Permissions-Policy"]
+        assert health_resp.headers["Cross-Origin-Opener-Policy"] == "same-origin"
         assert health_resp.json()["status"] == "ok"
+
+        head_root = await client.head("/")
+        assert head_root.status_code == 200
+        assert head_root.headers["X-Frame-Options"] == "DENY"
 
         ready_resp = await client.get("/readyz")
         assert ready_resp.status_code == 200
@@ -242,30 +251,33 @@ async def test_full_stack_end_to_end_journey_with_background_worker(
         await runner._scheduler.tick()
         await runner.drain()
 
-        # 9. Step-up reauth -> Async GB 45438-2025 export -> Worker build -> Single-use ZIP download
-        reauth_otp_req = await client.post(
-            "/v1/auth/email/otp:request",
-            json={"email": "linxia@example.com", "purpose": "reauth"},
-        )
-        assert reauth_otp_req.status_code == 200
-        reauth_challenge = reauth_otp_req.json()
-        reauth_verify = await client.post(
-            "/v1/auth/email/otp:verify",
-            headers=auth_headers,
-            json={
-                "email": "linxia@example.com",
-                "challengeId": reauth_challenge["challengeId"],
-                "code": reauth_challenge["devOtpCode"],
-            },
-        )
-        assert reauth_verify.status_code == 200
-        reauth_token = reauth_verify.json()["reauthToken"]
+        # 9. Step-up reauth (strictly single-use!) -> Async GB 45438-2025 export -> Worker build -> Single-use ZIP download
+        async def _mint_reauth_token() -> str:
+            otp_r = await client.post(
+                "/v1/auth/email/otp:request",
+                json={"email": "linxia@example.com", "purpose": "reauth"},
+            )
+            assert otp_r.status_code == 200
+            chal = otp_r.json()
+            ver = await client.post(
+                "/v1/auth/email/otp:verify",
+                headers=auth_headers,
+                json={
+                    "email": "linxia@example.com",
+                    "challengeId": chal["challengeId"],
+                    "code": chal["devOtpCode"],
+                },
+            )
+            assert ver.status_code == 200
+            return str(ver.json()["reauthToken"])
+
+        reauth_export = await _mint_reauth_token()
 
         export_create = await client.post(
             "/v1/me/exports",
             headers={
                 **auth_headers,
-                "X-Reauth-Token": reauth_token,
+                "X-Reauth-Token": reauth_export,
                 "Idempotency-Key": f"idem-{uuid4()}",
             },
             json={"asyncMode": True},
@@ -287,10 +299,19 @@ async def test_full_stack_end_to_end_journey_with_background_worker(
         assert plain_status.json()["status"] == "completed"
         assert plain_status.json()["downloadToken"] is None
 
-        # With X-Reauth-Token, completed async export issues a single-use downloadToken
+        # MW-005: Reusing an already-consumed reauth token MUST fail with 403 reauth_required!
+        reused_status = await client.get(
+            f"/v1/me/exports/{export_id}",
+            headers={**auth_headers, "X-Reauth-Token": reauth_export},
+        )
+        assert reused_status.status_code == 403
+        assert reused_status.json()["code"] == "reauth_required"
+
+        # With a fresh single-use X-Reauth-Token, completed async export issues a one-time downloadToken
+        reauth_status = await _mint_reauth_token()
         export_status = await client.get(
             f"/v1/me/exports/{export_id}",
-            headers={**auth_headers, "X-Reauth-Token": reauth_token},
+            headers={**auth_headers, "X-Reauth-Token": reauth_status},
         )
         assert export_status.status_code == 200
         export_info = export_status.json()
@@ -298,10 +319,10 @@ async def test_full_stack_end_to_end_journey_with_background_worker(
         dl_token = export_info["downloadToken"]
         assert dl_token
 
+        # MW-006: Download using X-Export-Token header (no secret token in URL query string!)
         dl_resp = await client.get(
             f"/v1/me/exports/{export_id}/download",
-            params={"token": dl_token},
-            headers=auth_headers,
+            headers={**auth_headers, "X-Export-Token": dl_token},
         )
         assert dl_resp.status_code == 200
         with zipfile.ZipFile(io.BytesIO(dl_resp.content), "r") as zf:
@@ -313,17 +334,17 @@ async def test_full_stack_end_to_end_journey_with_background_worker(
         # Replay of one-time download token must fail
         dl_replay = await client.get(
             f"/v1/me/exports/{export_id}/download",
-            params={"token": dl_token},
-            headers=auth_headers,
+            headers={**auth_headers, "X-Export-Token": dl_token},
         )
         assert dl_replay.status_code in (403, 410)
 
-        # 10. Irreversible crypto-shredding account deletion (`DELETE /v1/me`)
+        # 10. Irreversible crypto-shredding account deletion (`DELETE /v1/me`) with fresh single-use reauth
+        reauth_delete = await _mint_reauth_token()
         del_resp = await client.delete(
             "/v1/me",
             headers={
                 **auth_headers,
-                "X-Reauth-Token": reauth_token,
+                "X-Reauth-Token": reauth_delete,
                 "Idempotency-Key": f"idem-{uuid4()}",
             },
         )

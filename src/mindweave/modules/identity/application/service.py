@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hmac
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -48,6 +48,7 @@ from mindweave.modules.identity.infra.apple_verifier import (
     AppleJwksTokenVerifier,
     NoopEmailOtpSender,
 )
+from mindweave.modules.identity.infra.email_sender import SmtpEmailOtpSender
 from mindweave.modules.identity.infra.repositories import (
     IdentitySystemRepository,
     IdentityUserRepository,
@@ -56,6 +57,18 @@ from mindweave.shared.enums import ConsentKind
 from mindweave.shared.scopes import UserScope
 
 logger = get_logger(__name__)
+
+
+def _effective_token_time(now: datetime, tokens_valid_after: datetime | None) -> datetime:
+    now_utc = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
+    if tokens_valid_after is None:
+        return now_utc
+    watermark = (
+        tokens_valid_after.replace(tzinfo=UTC)
+        if tokens_valid_after.tzinfo is None
+        else tokens_valid_after.astimezone(UTC)
+    )
+    return max(now_utc, watermark)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +124,8 @@ class IdentityService:
             cached_verifier = container.extras.get("apple_verifier")
             if cached_verifier is None:
                 cached_verifier = AppleJwksTokenVerifier(
-                    allow_dev_mock=container.settings.allow_dev_mock_apple_auth
+                    allow_dev_mock=container.settings.allow_dev_mock_apple_auth,
+                    allowed_audiences=tuple(container.settings.apple_allowed_audiences),
                 )
                 container.extras["apple_verifier"] = cached_verifier
             self._apple_verifier = cached_verifier
@@ -121,9 +135,34 @@ class IdentityService:
         else:
             cached_sender = container.extras.get("otp_sender")
             if cached_sender is None:
-                cached_sender = NoopEmailOtpSender()
+                settings = container.settings
+                if settings.smtp_host.strip():
+                    cached_sender = SmtpEmailOtpSender(
+                        host=settings.smtp_host,
+                        port=settings.smtp_port,
+                        username=settings.smtp_user,
+                        password=settings.smtp_password,
+                        from_addr=settings.smtp_from,
+                        use_tls=settings.smtp_use_tls,
+                        use_ssl=settings.smtp_use_ssl,
+                        timeout_seconds=settings.smtp_timeout_seconds,
+                    )
+                elif settings.environment in ("dev", "test"):
+                    cached_sender = NoopEmailOtpSender()
+                else:
+                    raise RuntimeError(
+                        f"Email OTP sender is not configured for environment={settings.environment!r}; "
+                        "set MINDWEAVE_SMTP_HOST or register container.extras['otp_sender']."
+                    )
                 container.extras["otp_sender"] = cached_sender
             self._otp_sender = cached_sender
+
+        if container.settings.environment not in ("dev", "test") and isinstance(
+            self._otp_sender, NoopEmailOtpSender
+        ):
+            raise RuntimeError(
+                f"NoopEmailOtpSender is forbidden in environment={container.settings.environment!r}"
+            )
 
     async def authenticate_apple(
         self,
@@ -333,8 +372,12 @@ class IdentityService:
                 verified_purpose = purpose
                 if purpose is OtpPurpose.REAUTH:
                     assert authenticated_scope is not None
+                    user_row = await self._sys_repo.get_user(sys_sess, authenticated_scope.user_id)
+                    reauth_now = _effective_token_time(
+                        now, user_row.tokens_valid_after if user_row is not None else None
+                    )
                     reauth_jwt, _ = self._container.tokens.create_reauth_token(
-                        authenticated_scope.user_id, now=now
+                        authenticated_scope.user_id, now=reauth_now
                     )
                     await self._audit.record(
                         sys_sess,
@@ -391,7 +434,13 @@ class IdentityService:
                 raise ForbiddenError("Apple identity does not match the authenticated account")
 
             matched.last_login_at = now
-            reauth_jwt, _ = self._container.tokens.create_reauth_token(scope.user_id, now=now)
+            user_row = await self._sys_repo.get_user(sys_sess, scope.user_id)
+            reauth_now = _effective_token_time(
+                now, user_row.tokens_valid_after if user_row is not None else None
+            )
+            reauth_jwt, _ = self._container.tokens.create_reauth_token(
+                scope.user_id, now=reauth_now
+            )
             await self._audit.record(
                 sys_sess,
                 user_id=scope.user_id,
@@ -490,7 +539,10 @@ class IdentityService:
                 row.revoked_at = now
                 await sys_sess.flush()
 
-                access_jwt, _ = self._container.tokens.create_access_token(row.user_id, now=now)
+                token_now = _effective_token_time(now, user_row.tokens_valid_after)
+                access_jwt, _ = self._container.tokens.create_access_token(
+                    row.user_id, now=token_now
+                )
                 result = RefreshedSessionResult(
                     access_token=access_jwt,
                     refresh_token=new_raw_refresh,
@@ -511,21 +563,39 @@ class IdentityService:
         client_ip: str | None = None,
     ) -> None:
         now = self._container.clock.now()
+        invalid_refresh_error: UnauthorizedError | None = None
         async with self._container.db.system_session() as sys_sess:
-            if refresh_token is not None and refresh_token.strip():
-                token_hash = hash_opaque_token(refresh_token.strip())
-                row = await self._sys_repo.get_user_refresh_token(
-                    sys_sess,
-                    user_id=scope.user_id,
-                    token_hash=token_hash,
+            if refresh_token is not None:
+                cleaned = refresh_token.strip()
+                row = (
+                    await self._sys_repo.get_user_refresh_token(
+                        sys_sess,
+                        user_id=scope.user_id,
+                        token_hash=hash_opaque_token(cleaned),
+                    )
+                    if cleaned
+                    else None
                 )
-                if row is not None:
+                if row is None:
+                    # Never silently return 200 without revoking on bogus refreshToken (MW-005):
+                    # revoke all caller sessions, advance tokens_valid_after, commit, then raise 401.
+                    await self._sys_repo.revoke_all_user_refresh_tokens(
+                        sys_sess,
+                        user_id=scope.user_id,
+                        now=now,
+                    )
+                    revocation_scope = "all_invalid_refresh_token"
+                    invalid_refresh_error = UnauthorizedError(
+                        "Invalid refresh token; active sessions have been revoked",
+                        error_code="invalid_refresh_token",
+                    )
+                else:
                     await self._sys_repo.revoke_refresh_family(
                         sys_sess,
                         family_id=row.family_id,
                         now=now,
                     )
-                revocation_scope = "family"
+                    revocation_scope = "family"
             else:
                 await self._sys_repo.revoke_all_user_refresh_tokens(
                     sys_sess,
@@ -533,6 +603,12 @@ class IdentityService:
                     now=now,
                 )
                 revocation_scope = "all"
+
+            await self._sys_repo.advance_user_tokens_valid_after(
+                sys_sess,
+                user_id=scope.user_id,
+                now=now,
+            )
 
             await self._audit.record(
                 sys_sess,
@@ -543,6 +619,9 @@ class IdentityService:
                 metadata={"revocationScope": revocation_scope},
                 client_ip=client_ip,
             )
+
+        if invalid_refresh_error is not None:
+            raise invalid_refresh_error
 
     async def list_consents(self, scope: UserScope) -> list[ConsentRecord]:
         async with self._container.db.user_session(scope) as session:
@@ -670,7 +749,10 @@ class IdentityService:
                     metadata={"provider": provider.value, "isNewUser": False},
                     client_ip=client_ip,
                 )
-                access_jwt, _ = self._container.tokens.create_access_token(user_row.id, now=now)
+                token_now = _effective_token_time(now, user_row.tokens_valid_after)
+                access_jwt, _ = self._container.tokens.create_access_token(
+                    user_row.id, now=token_now
+                )
                 existing_user_id = user_row.id
                 existing_identity_id = existing.id
                 needs_contact_backfill = existing.contact_enc is None and contact_str is not None

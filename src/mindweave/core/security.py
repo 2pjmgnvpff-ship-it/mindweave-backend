@@ -27,6 +27,9 @@ class TokenClaims:
     expires_at: datetime
 
 
+DEFAULT_MEDIA_URL_TTL_SECONDS = 900
+
+
 class TokenService:
     def __init__(
         self,
@@ -64,12 +67,14 @@ class TokenService:
         iat = (now or datetime.now(UTC)).astimezone(UTC)
         exp = iat + timedelta(seconds=ttl)
         jti = new_id()
+        iat_us = int(iat.timestamp() * 1_000_000)
         payload = {
             "sub": str(user_id),
             "jti": str(jti),
             "iss": self._issuer,
             "typ": purpose,
             "iat": int(iat.timestamp()),
+            "iat_us": iat_us,
             "exp": int(exp.timestamp()),
         }
         encoded = jwt.encode(payload, self._secret, algorithm="HS256")
@@ -77,7 +82,7 @@ class TokenService:
             user_id=user_id,
             jti=jti,
             purpose=purpose,
-            issued_at=iat,
+            issued_at=datetime.fromtimestamp(iat_us / 1_000_000, tz=UTC),
             expires_at=exp,
         )
 
@@ -112,7 +117,16 @@ class TokenService:
                     "verify_iat": verify_exp,
                 },
             )
-            iat = datetime.fromtimestamp(int(data["iat"]), tz=UTC)
+            iat_int = int(data["iat"])
+            raw_iat_us = data.get("iat_us")
+            if (
+                isinstance(raw_iat_us, int)
+                and not isinstance(raw_iat_us, bool)
+                and 0 <= (raw_iat_us - iat_int * 1_000_000) < 1_000_000
+            ):
+                iat = datetime.fromtimestamp(raw_iat_us / 1_000_000, tz=UTC)
+            else:
+                iat = datetime.fromtimestamp(iat_int, tz=UTC)
             exp = datetime.fromtimestamp(int(data["exp"]), tz=UTC)
             if now is not None and now.astimezone(UTC) >= exp:
                 raise UnauthorizedError("Token has expired")
@@ -138,30 +152,34 @@ class TokenService:
         *,
         user_id: UUID,
         now: datetime | None = None,
-        ttl_seconds: int = 900,
+        ttl_seconds: int = DEFAULT_MEDIA_URL_TTL_SECONDS,
     ) -> str:
-        """Append short-lived user-bound HMAC query parameters (`uid`, `exp`, `sig`) for `<img src>`/`<audio src>`."""
+        """Append short-lived user-bound HMAC query parameters (`uid`, `exp`, `iat`, `sig`) for `<img src>`/`<audio src>`."""
         clean_path = path.split("?", 1)[0]
         canonical = "/" + clean_path.lstrip("/").removeprefix("api/")
         iat = (now or datetime.now(UTC)).astimezone(UTC)
+        iat_us = int(iat.timestamp() * 1_000_000)
         exp = int((iat + timedelta(seconds=ttl_seconds)).timestamp())
         sig = hmac.new(
             self._secret.encode("utf-8"),
-            f"media:{user_id}:{canonical}:{exp}".encode(),
+            f"media:{user_id}:{canonical}:{exp}:{iat_us}".encode(),
             hashlib.sha256,
         ).hexdigest()
         sep = "&" if "?" in path else "?"
-        return f"{path}{sep}uid={user_id}&exp={exp}&sig={sig}"
+        return f"{path}{sep}uid={user_id}&exp={exp}&iat={iat_us}&sig={sig}"
 
-    def verify_media_signature(
+    def verify_media_ticket(
         self,
         *,
         path: str,
         uid: str,
         exp: int,
         sig: str,
+        iat: int | None = None,
         now: datetime | None = None,
-    ) -> UUID:
+        default_ttl_seconds: int = DEFAULT_MEDIA_URL_TTL_SECONDS,
+    ) -> tuple[UUID, datetime]:
+        """Verify signed media URL ticket and return `(user_id, issued_at_utc)` for revocation checks."""
         try:
             user_id = UUID(uid)
         except ValueError as exc:
@@ -170,13 +188,41 @@ class TokenService:
         if current_ts >= exp:
             raise UnauthorizedError("Signed media URL has expired")
         canonical = "/" + path.split("?", 1)[0].lstrip("/").removeprefix("api/")
+        if iat is not None:
+            if iat <= 0 or iat > exp * 1_000_000:
+                raise UnauthorizedError("Invalid media URL timestamp")
+            payload = f"media:{user_id}:{canonical}:{exp}:{iat}".encode()
+            issued_at = datetime.fromtimestamp(iat / 1_000_000, tz=UTC)
+        else:
+            payload = f"media:{user_id}:{canonical}:{exp}".encode()
+            issued_at = datetime.fromtimestamp(exp - default_ttl_seconds, tz=UTC)
         expected = hmac.new(
             self._secret.encode("utf-8"),
-            f"media:{user_id}:{canonical}:{exp}".encode(),
+            payload,
             hashlib.sha256,
         ).hexdigest()
         if not hmac.compare_digest(expected, sig.strip().lower()):
             raise UnauthorizedError("Invalid media URL signature")
+        return user_id, issued_at
+
+    def verify_media_signature(
+        self,
+        *,
+        path: str,
+        uid: str,
+        exp: int,
+        sig: str,
+        iat: int | None = None,
+        now: datetime | None = None,
+    ) -> UUID:
+        user_id, _ = self.verify_media_ticket(
+            path=path,
+            uid=uid,
+            exp=exp,
+            sig=sig,
+            iat=iat,
+            now=now,
+        )
         return user_id
 
 

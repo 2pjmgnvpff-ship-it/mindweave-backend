@@ -53,6 +53,7 @@ from mindweave.ai.validators.json_repair import (
     parse_and_validate_json,
 )
 from mindweave.ai.validators.output_guard import enforce_companion_output_guard
+from mindweave.ai.validators.stream_reply import StreamingReplyExtractor
 from mindweave.core.clock import Clock, SystemClock
 from mindweave.core.config import Settings
 from mindweave.core.errors import UpstreamAIError
@@ -63,6 +64,20 @@ from mindweave.shared.scopes import UserScope
 logger = get_logger(__name__)
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+
+class CompanionStreamIterator(AsyncIterator[str]):
+    """AsyncIterator for companion reply chunks carrying parsed structured output on completion."""
+
+    def __init__(self, inner: AsyncIterator[str]) -> None:
+        self._inner = inner
+        self.companion_output: CompanionChatOutput | None = None
+
+    def __aiter__(self) -> CompanionStreamIterator:
+        return self
+
+    async def __anext__(self) -> str:
+        return await self._inner.__anext__()
 
 
 @dataclass
@@ -683,97 +698,121 @@ class ModelGateway(ModelGatewayPort):
         guarded_out = enforce_companion_output_guard(verified_out, tier=masked_payload.tier)
         return guarded_out, prompt_ver, model_profile
 
-    async def stream_companion_reply(
+    def stream_companion_reply(
         self,
         *,
         scope: UserScope,
         payload: CompanionChatInput,
         session: AsyncSession | None = None,
-    ) -> AsyncIterator[str]:
-        masked_payload = _mask_companion_payload(payload)
-        rendered = self._render_companion_prompt(masked_payload)
-        spec = self._routing.tasks["ask_relationship"]
-        timeout_sec = self._resolve_timeout("ask_relationship")
-        allowed_ids = self._allowed_record_ids(masked_payload)
+    ) -> CompanionStreamIterator:
+        holder: list[CompanionStreamIterator] = []
 
-        last_err: Exception | None = None
-        for provider_name in self._provider_chain():
-            self._assert_provider_allowed(provider_name)
-            adapter = self._adapters.get(provider_name)
-            if adapter is None:
-                continue
-            self._assert_provider_allowed(adapter.provider_name)
-            breaker = self._breakers[provider_name]
-            model_name = self._resolve_model("ask_relationship", provider_name)
-            if not breaker.allow_request():
-                continue
+        async def _gen() -> AsyncIterator[str]:
+            masked_payload = _mask_companion_payload(payload)
+            rendered = self._render_companion_prompt(masked_payload)
+            spec = self._routing.tasks["ask_relationship"]
+            timeout_sec = self._resolve_timeout("ask_relationship")
+            allowed_ids = self._allowed_record_ids(masked_payload)
 
-            req = AdapterCallRequest(
-                task="ask_relationship",
-                model=model_name,
-                prompt=rendered.rendered_text,
-                temperature=spec.temperature,
-                timeout_seconds=timeout_sec,
-                structured_context={"payload": masked_payload.model_dump(mode="json")},
-            )
-            processor = StreamingCitationProcessor(allowed_record_ids=allowed_ids)
-            emitted_chars = 0
-            t0 = time.perf_counter()
-            try:
-                async for raw_chunk in adapter.stream(req):
-                    safe_chunk = processor.feed(raw_chunk)
-                    if safe_chunk:
-                        emitted_chars += len(safe_chunk)
-                        yield safe_chunk
-                tail = processor.flush()
-                if tail:
-                    emitted_chars += len(tail)
-                    yield tail
+            last_err: Exception | None = None
+            for provider_name in self._provider_chain():
+                self._assert_provider_allowed(provider_name)
+                adapter = self._adapters.get(provider_name)
+                if adapter is None:
+                    continue
+                self._assert_provider_allowed(adapter.provider_name)
+                breaker = self._breakers[provider_name]
+                model_name = self._resolve_model("ask_relationship", provider_name)
+                if not breaker.allow_request():
+                    continue
 
-                breaker.record_success()
-                lat_ms = int((time.perf_counter() - t0) * 1000)
-                await self._meter.record(
-                    scope=scope,
+                req = AdapterCallRequest(
                     task="ask_relationship",
-                    provider=provider_name,
                     model=model_name,
-                    prompt_id=rendered.prompt_id,
-                    prompt_version=rendered.version,
-                    prompt_hash=rendered.sha256,
-                    input_tokens=estimate_token_count(rendered.rendered_text),
-                    output_tokens=max(1, (emitted_chars + 1) // 2),
-                    latency_ms=lat_ms,
-                    outcome="stream_ok",
-                    session=session,
+                    prompt=rendered.rendered_text,
+                    temperature=spec.temperature,
+                    timeout_seconds=timeout_sec,
+                    response_schema=CompanionChatOutput,
+                    structured_context={"payload": masked_payload.model_dump(mode="json")},
                 )
-                return
-            except UpstreamAIError:
-                raise
-            except Exception as exc:
-                last_err = exc
-                breaker.record_failure()
-                lat_ms = int((time.perf_counter() - t0) * 1000)
-                await self._meter.record(
-                    scope=scope,
-                    task="ask_relationship",
-                    provider=provider_name,
-                    model=model_name,
-                    prompt_id=rendered.prompt_id,
-                    prompt_version=rendered.version,
-                    prompt_hash=rendered.sha256,
-                    input_tokens=estimate_token_count(rendered.rendered_text),
-                    output_tokens=max(0, emitted_chars // 2),
-                    latency_ms=lat_ms,
-                    outcome="stream_error",
-                    session=session,
-                )
-                if emitted_chars > 0:
-                    # Cannot seamlessly restart mid-stream on fallback if bytes already yielded
-                    break
+                extractor = StreamingReplyExtractor()
+                processor = StreamingCitationProcessor(allowed_record_ids=allowed_ids)
+                emitted_chars = 0
+                t0 = time.perf_counter()
+                try:
+                    async for raw_chunk in adapter.stream(req):
+                        body_chunk = extractor.feed(raw_chunk)
+                        if body_chunk:
+                            safe_chunk = processor.feed(body_chunk)
+                            if safe_chunk:
+                                emitted_chars += len(safe_chunk)
+                                yield safe_chunk
+                    rem_body = extractor.finalize()
+                    tail = (processor.feed(rem_body) if rem_body else "") + processor.flush()
+                    if tail:
+                        emitted_chars += len(tail)
+                        yield tail
 
-        raise UpstreamAIError(
-            "Streaming companion reply failed across configured providers"
-        ) from last_err
+                    parsed = extractor.parse_structured_output(
+                        default_safety=masked_payload.safety_override,
+                    )
+                    if parsed is not None:
+                        verified_out = enforce_companion_citations(parsed, allowed_ids)
+                        guarded_out = enforce_companion_output_guard(
+                            verified_out,
+                            tier=masked_payload.tier,
+                        )
+                        if holder:
+                            holder[0].companion_output = guarded_out
+
+                    breaker.record_success()
+                    lat_ms = int((time.perf_counter() - t0) * 1000)
+                    await self._meter.record(
+                        scope=scope,
+                        task="ask_relationship",
+                        provider=provider_name,
+                        model=model_name,
+                        prompt_id=rendered.prompt_id,
+                        prompt_version=rendered.version,
+                        prompt_hash=rendered.sha256,
+                        input_tokens=estimate_token_count(rendered.rendered_text),
+                        output_tokens=max(1, (emitted_chars + 1) // 2),
+                        latency_ms=lat_ms,
+                        outcome="stream_ok",
+                        session=session,
+                    )
+                    return
+                except UpstreamAIError:
+                    raise
+                except Exception as exc:
+                    last_err = exc
+                    breaker.record_failure()
+                    lat_ms = int((time.perf_counter() - t0) * 1000)
+                    await self._meter.record(
+                        scope=scope,
+                        task="ask_relationship",
+                        provider=provider_name,
+                        model=model_name,
+                        prompt_id=rendered.prompt_id,
+                        prompt_version=rendered.version,
+                        prompt_hash=rendered.sha256,
+                        input_tokens=estimate_token_count(rendered.rendered_text),
+                        output_tokens=max(0, emitted_chars // 2),
+                        latency_ms=lat_ms,
+                        outcome="stream_error",
+                        session=session,
+                    )
+                    if emitted_chars > 0:
+                        # Cannot seamlessly restart mid-stream on fallback if bytes already yielded
+                        break
+
+            raise UpstreamAIError(
+                "Streaming companion reply failed across configured providers"
+            ) from last_err
+
+        wrapper = CompanionStreamIterator(_gen())
+        holder.append(wrapper)
+        return wrapper
 
     async def classify_safety(
         self,

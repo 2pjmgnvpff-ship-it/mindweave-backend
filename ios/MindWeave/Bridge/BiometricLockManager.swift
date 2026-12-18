@@ -133,14 +133,13 @@ final class BiometricLockManager: ObservableObject {
         let nowUptime = ProcessInfo.processInfo.systemUptime
         switch phase {
         case .background:
-            // Record monotonic uptime for grace window evaluation; never interrupt active recording.
+            // Always cover content in App Switcher snapshots, even if a modal grace timer was set.
             lastAuthTask?.cancel()
             isAuthenticating = false
             userCancelledCurrentSession = false
             backgroundUptime = nowUptime
             isPrivacyShieldVisible = true
             if graceSeconds == 0
-                && nowUptime > suppressInactiveUntilUptime
                 && !(isVoiceRecordingActive?() ?? false) {
                 isLocked = true
             }
@@ -155,7 +154,6 @@ final class BiometricLockManager: ObservableObject {
                 let elapsed = nowUptime - bgTime
                 backgroundUptime = nil
                 if elapsed >= Double(graceSeconds)
-                    && nowUptime > suppressInactiveUntilUptime
                     && !(isVoiceRecordingActive?() ?? false) {
                     isLocked = true
                 }

@@ -165,8 +165,42 @@ final class ServerConfigStore: ObservableObject {
     #endif
 }
 
+/// Dynamic status bar & color scheme store bridged from `mwNativeUI` (`setStatusBarStyle`),
+/// preventing black-on-black status bars over dark Auth Gate, Evening Mode, Cupid, and dark hero cards (`MW-013`).
+@MainActor
+final class AppAppearanceStore: ObservableObject {
+    /// `nil` follows system appearance; `.dark` renders light (white) status bar text for dark backdrops;
+    /// `.light` renders dark (black) status bar text for porcelain ivory backdrops.
+    @Published private(set) var preferredColorScheme: ColorScheme? = nil
+    @Published private(set) var isDarkBackdrop: Bool = false
+    @Published private(set) var currentStyleName: String = "auto"
+
+    /// Applies a requested status bar style (`"light"` | `"dark"` | `"auto"`) or theme (`"evening"` | `"porcelain"`).
+    @discardableResult
+    func applyStatusBarStyle(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "light", "lightcontent", "white", "evening", "darkbackdrop":
+            preferredColorScheme = .dark
+            isDarkBackdrop = true
+            currentStyleName = "light"
+        case "dark", "darkcontent", "black", "porcelain", "lightbackdrop":
+            preferredColorScheme = .light
+            isDarkBackdrop = false
+            currentStyleName = "dark"
+        default:
+            preferredColorScheme = nil
+            isDarkBackdrop = false
+            currentStyleName = "auto"
+        }
+        return currentStyleName
+    }
+}
+
 extension Notification.Name {
     static let mindWeaveShortcutAction = Notification.Name("app.mindweave.shortcutAction")
+    #if DEBUG
+    static let mindWeaveDebugOpenURL = Notification.Name("app.mindweave.debugOpenURL")
+    #endif
 }
 
 /// Captures Home Screen Quick Action (`UIApplicationShortcutItem`) launches and taps,
@@ -183,6 +217,15 @@ final class MindWeaveAppDelegate: NSObject, UIApplicationDelegate {
         if let shortcut = options.shortcutItem {
             Self.dispatchShortcut(shortcut.type)
         }
+        #if DEBUG
+        if let firstURL = options.urlContexts.first?.url {
+            NotificationCenter.default.post(
+                name: .mindWeaveDebugOpenURL,
+                object: nil,
+                userInfo: ["url": firstURL]
+            )
+        }
+        #endif
         let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
         config.delegateClass = MindWeaveSceneDelegate.self
         return config
@@ -214,6 +257,17 @@ final class MindWeaveSceneDelegate: NSObject, UIWindowSceneDelegate {
         MindWeaveAppDelegate.dispatchShortcut(shortcutItem.type)
         completionHandler(true)
     }
+
+    #if DEBUG
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        guard let url = URLContexts.first?.url else { return }
+        NotificationCenter.default.post(
+            name: .mindWeaveDebugOpenURL,
+            object: nil,
+            userInfo: ["url": url]
+        )
+    }
+    #endif
 }
 
 @main
@@ -221,19 +275,23 @@ struct MindWeaveApp: App {
     @UIApplicationDelegateAdaptor(MindWeaveAppDelegate.self) private var appDelegate
     @StateObject private var config = ServerConfigStore()
     @StateObject private var biometricLock = BiometricLockManager()
+    @StateObject private var appearance = AppAppearanceStore()
     @Environment(\.scenePhase) private var scenePhase
 
     /// Warm Gleb sunrise ivory backdrop (`#FAF6F0`) matching WebContainerView & tokens.css.
     private static let porcelainBackdrop = Color(red: 0.980, green: 0.965, blue: 0.941)
+    /// Dark obsidian backdrop (`#0F1114`) matching Auth Gate, Evening Mode, and Darkroom Lightbox.
+    private static let obsidianBackdrop = Color(red: 0.059, green: 0.067, blue: 0.078)
 
     var body: some Scene {
         WindowGroup {
             ZStack {
-                Self.porcelainBackdrop
+                (appearance.isDarkBackdrop ? Self.obsidianBackdrop : Self.porcelainBackdrop)
                     .ignoresSafeArea()
 
-                WebContainerView(config: config, biometricLock: biometricLock)
+                WebContainerView(config: config, biometricLock: biometricLock, appearance: appearance)
                     .ignoresSafeArea()
+                    .accessibilityHidden(biometricLock.shouldCoverContent)
 
                 if biometricLock.shouldCoverContent {
                     PorcelainLockCurtainView(lockManager: biometricLock)
@@ -242,13 +300,18 @@ struct MindWeaveApp: App {
                         .zIndex(100)
                 }
             }
-            .preferredColorScheme(.light)
-            .animation(.easeInOut(duration: 0.16), value: biometricLock.shouldCoverContent)
+            .preferredColorScheme(biometricLock.shouldCoverContent ? .light : appearance.preferredColorScheme)
+            // Instant (0ms) veil insertion prevents App Switcher snapshot leakage; animate unlock dismissal only.
+            .animation(
+                biometricLock.shouldCoverContent ? nil : .easeOut(duration: 0.16),
+                value: biometricLock.shouldCoverContent
+            )
             // Single-parameter `.onChange` keeps 100% iOS 16.0 deployment-target compatibility!
             .onChange(of: scenePhase) { newPhase in
                 biometricLock.handleScenePhaseChange(newPhase)
             }
             .task {
+                NativeAudioStore.cleanupStaleTempDirectories()
                 if biometricLock.isLocked {
                     biometricLock.triggerUnlock(userInitiated: false)
                 }
@@ -259,6 +322,11 @@ struct MindWeaveApp: App {
             }
             .onOpenURL { url in
                 config.handleIncomingURL(url)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mindWeaveDebugOpenURL)) { note in
+                if let url = note.userInfo?["url"] as? URL {
+                    config.handleIncomingURL(url)
+                }
             }
             #endif
         }

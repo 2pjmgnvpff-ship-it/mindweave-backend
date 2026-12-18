@@ -1324,6 +1324,7 @@ class MemoryService:
             # Check if item.person_id is the internal __unassigned__ placeholder
             current_person_row: PersonRow | None = None
             effective_current_person_id = item.person_id
+            current_person_state: PersonState | None = None
             if item.person_id is not None:
                 current_person_row = await session.scalar(
                     select(PersonRow).where(
@@ -1336,6 +1337,24 @@ class MemoryService:
                     and current_person_row.slug == UNASSIGNED_PERSON_SLUG
                 ):
                     effective_current_person_id = None
+                elif current_person_row is not None and current_person_row.deleted_at is None:
+                    current_person_state = PersonState(current_person_row.state)
+
+            if item.status != InboxItemStatus.OPEN.value:
+                raise ConflictError(
+                    f"Inbox item is already {item.status} and cannot be resolved again.",
+                    error_code="inbox_not_open",
+                )
+
+            # Validate any supplied target_person_id belongs to scope.user_id,
+            # has deleted_at IS NULL, and slug != UNASSIGNED_PERSON_SLUG!
+            validated_target_person: PersonRow | None = None
+            target_person_state: PersonState | None = None
+            if req.target_person_id is not None:
+                validated_target_person = await require_person_row(
+                    session, scope, req.target_person_id
+                )
+                target_person_state = PersonState(validated_target_person.state)
 
             try:
                 validate_inbox_resolution(
@@ -1347,20 +1366,19 @@ class MemoryService:
                         target_person_id=req.target_person_id,
                         display_name=req.display_name,
                         fallback_mention=fallback_mention,
+                        current_person_state=current_person_state,
+                        target_person_state=target_person_state,
                     )
                 )
             except InboxDomainError as exc:
-                if exc.code == "inbox_not_open":
+                if exc.code in (
+                    "inbox_not_open",
+                    "active_person_create_conflict",
+                    "create_person_conflict",
+                    "merge_source_not_provisional",
+                ):
                     raise ConflictError(str(exc), error_code=exc.code) from exc
                 raise BadRequestError(str(exc), error_code=exc.code) from exc
-
-            # Validate any supplied target_person_id belongs to scope.user_id,
-            # has deleted_at IS NULL, and slug != UNASSIGNED_PERSON_SLUG!
-            validated_target_person: PersonRow | None = None
-            if req.target_person_id is not None:
-                validated_target_person = await require_person_row(
-                    session, scope, req.target_person_id
-                )
 
             now = self.container.clock.now()
             tz_name = await get_user_timezone(session, scope)
@@ -1557,27 +1575,45 @@ class MemoryService:
 
             elif req.action is InboxResolutionAction.CREATE_PERSON:
                 desired_tier = req.tier or Tier.CRYSTAL
+                provisional_person: PersonRow | None = None
                 if (
                     current_person_row is not None
                     and current_person_row.slug != UNASSIGNED_PERSON_SLUG
                     and current_person_row.deleted_at is None
                 ):
-                    # Promote existing provisional person to active
-                    current_person_row.state = PersonState.ACTIVE.value
-                    if req.tier is not None and current_person_row.tier != req.tier.value:
-                        current_person_row.tier = req.tier.value
-                        current_person_row.rank = await next_rank_for_tier(session, scope, req.tier)
+                    if current_person_row.state != PersonState.PROVISIONAL.value:
+                        raise ConflictError(
+                            "Cannot execute create_person on an already active or archived person; "
+                            "use 'confirm' to confirm facts without altering their tier.",
+                            error_code="active_person_create_conflict",
+                        )
+                    provisional_person = current_person_row
+                elif validated_target_person is not None:
+                    if validated_target_person.state != PersonState.PROVISIONAL.value:
+                        raise ConflictError(
+                            "Cannot execute create_person targeting an already active or existing "
+                            "person; use 'confirm' or 'assign_person' instead.",
+                            error_code="active_person_create_conflict",
+                        )
+                    provisional_person = validated_target_person
+
+                if provisional_person is not None:
+                    # Promote existing PROVISIONAL person to ACTIVE (never mutates ACTIVE persons)
+                    provisional_person.state = PersonState.ACTIVE.value
+                    if req.tier is not None and provisional_person.tier != req.tier.value:
+                        provisional_person.tier = req.tier.value
+                        provisional_person.rank = await next_rank_for_tier(session, scope, req.tier)
                     if req.display_name and req.display_name.strip():
                         clean_name = strip_forbidden_dev_jargon(req.display_name.strip())
-                        current_person_row.display_name_enc = self.container.cipher.encrypt_str(
+                        provisional_person.display_name_enc = self.container.cipher.encrypt_str(
                             dek,
                             clean_name,
                             user_id=scope.user_id,
                             table="persons",
                             column="display_name_enc",
-                            row_id=current_person_row.id,
+                            row_id=provisional_person.id,
                         )
-                        current_person_row.monogram = derive_monogram(clean_name)
+                        provisional_person.monogram = derive_monogram(clean_name)
                         norm = normalize_alias_for_index(clean_name)
                         if norm:
                             hmac_val = self.container.cipher.compute_blind_index(
@@ -1589,7 +1625,7 @@ class MemoryService:
                             existing_alias = await session.scalar(
                                 select(PersonAliasRow).where(
                                     PersonAliasRow.user_id == scope.user_id,
-                                    PersonAliasRow.person_id == current_person_row.id,
+                                    PersonAliasRow.person_id == provisional_person.id,
                                     PersonAliasRow.alias_hmac == hmac_val,
                                 )
                             )
@@ -1599,7 +1635,7 @@ class MemoryService:
                                     PersonAliasRow(
                                         id=aid,
                                         user_id=scope.user_id,
-                                        person_id=current_person_row.id,
+                                        person_id=provisional_person.id,
                                         alias_hmac=hmac_val,
                                         alias_enc=self.container.cipher.encrypt_str(
                                             dek,
@@ -1614,9 +1650,9 @@ class MemoryService:
                                         created_at=now,
                                     )
                                 )
-                    current_person_row.updated_at = now
-                    current_person_row.version += 1
-                    promoted_person = current_person_row
+                    provisional_person.updated_at = now
+                    provisional_person.version += 1
+                    promoted_person = provisional_person
                 else:
                     name_to_create = (req.display_name or fallback_mention or "").strip()
                     promoted_person = await create_person_with_primary_alias(
@@ -1665,6 +1701,11 @@ class MemoryService:
                 assert validated_target_person is not None
                 if current_person_row is None or current_person_row.deleted_at is not None:
                     raise NotFoundError("Provisional source person not found for merge")
+                if current_person_row.state != PersonState.PROVISIONAL.value:
+                    raise ConflictError(
+                        "merge_person can only merge a provisional source person.",
+                        error_code="merge_source_not_provisional",
+                    )
                 target_person = validated_target_person
                 if target_person.state == PersonState.PROVISIONAL.value:
                     target_person.state = PersonState.ACTIVE.value

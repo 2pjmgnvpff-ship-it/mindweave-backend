@@ -1068,6 +1068,16 @@
             "title": "Createdat",
             "type": "string"
           },
+          "crisisCard": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CrisisCardDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "hasUnrecordedGap": {
             "default": false,
             "title": "Hasunrecordedgap",
@@ -1104,6 +1114,16 @@
           "safetyCategory": {
             "$ref": "#/components/schemas/SafetyCategory",
             "default": "normal"
+          },
+          "safetyLevel": {
+            "default": "normal",
+            "enum": [
+              "normal",
+              "boundary",
+              "crisis"
+            ],
+            "title": "Safetylevel",
+            "type": "string"
           },
           "suggestions": {
             "items": {
@@ -6245,22 +6265,6 @@
         "parameters": [
           {
             "in": "header",
-            "name": "X-Reauth-Token",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Reauth-Token"
-            }
-          },
-          {
-            "in": "header",
             "name": "Idempotency-Key",
             "required": false,
             "schema": {
@@ -6273,6 +6277,22 @@
                 }
               ],
               "title": "Idempotency-Key"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Reauth-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Reauth-Token"
             }
           }
         ],
@@ -6427,22 +6447,6 @@
         "parameters": [
           {
             "in": "header",
-            "name": "X-Reauth-Token",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Reauth-Token"
-            }
-          },
-          {
-            "in": "header",
             "name": "Idempotency-Key",
             "required": false,
             "schema": {
@@ -6455,6 +6459,22 @@
                 }
               ],
               "title": "Idempotency-Key"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Reauth-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Reauth-Token"
             }
           }
         ],
@@ -6598,6 +6618,22 @@
                 }
               ],
               "title": "Token"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Export-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Export-Token"
             }
           }
         ],

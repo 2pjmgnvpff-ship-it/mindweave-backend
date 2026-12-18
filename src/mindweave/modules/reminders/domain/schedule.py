@@ -356,3 +356,262 @@ def compute_next_fire_slot(
         lead_day=best_lead,
         occurrence_date=best_occ,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class YearlyDoneEvaluation:
+    """Result of evaluating `:done` on a yearly recurring reminder at `now_utc`."""
+
+    already_done_for_cycle: bool
+    next_slot: NextFireSlot
+
+
+def _collect_yearly_occurrences(
+    *,
+    ref_dates: Sequence[date],
+    is_lunar: bool,
+    target_month: int,
+    target_day: int,
+    is_leap_month: bool,
+) -> list[date]:
+    """Collect sorted unique annual Gregorian occurrence dates around `ref_dates`."""
+    found: set[date] = set()
+    if not is_lunar:
+        resolve_solar_yearly_date(2024, target_month, target_day)
+        for ref_d in ref_dates:
+            for year_offset in (-2, -1, 0, 1, 2, 3):
+                cand_year = ref_d.year + year_offset
+                if not (MIN_SUPPORTED_YEAR <= cand_year <= MAX_SUPPORTED_YEAR):
+                    continue
+                found.add(resolve_solar_yearly_date(cand_year, target_month, target_day))
+    else:
+        resolve_lunar_yearly_date(2024, target_month, target_day, is_leap_month=is_leap_month)
+        for ref_d in ref_dates:
+            base_lunar_year = int(
+                Solar.fromYmd(ref_d.year, ref_d.month, ref_d.day).getLunar().getYear()
+            )
+            for year_offset in (-2, -1, 0, 1, 2, 3):
+                cand_lunar_year = base_lunar_year + year_offset
+                if not (MIN_SUPPORTED_YEAR <= cand_lunar_year <= MAX_SUPPORTED_YEAR):
+                    continue
+                found.add(
+                    resolve_lunar_yearly_date(
+                        cand_lunar_year,
+                        target_month,
+                        target_day,
+                        is_leap_month=is_leap_month,
+                    )
+                )
+    return sorted(found)
+
+
+def compute_yearly_slot_for_occurrence(
+    *,
+    occurrence_date: date,
+    timezone: str,
+    fire_hour: int,
+    fire_minute: int,
+    lead_days: Sequence[int],
+    reference_utc: datetime,
+) -> NextFireSlot | None:
+    """Compute earliest fire slot `>= reference_utc` for a specific annual `occurrence_date`."""
+    if isinstance(fire_hour, bool) or not (0 <= fire_hour <= 23):
+        raise ReminderScheduleError(f"fire_hour {fire_hour} must be in 0..23")
+    if isinstance(fire_minute, bool) or not (0 <= fire_minute <= 59):
+        raise ReminderScheduleError(f"fire_minute {fire_minute} must be in 0..59")
+
+    tz = validate_timezone_name(timezone)
+    normalized_leads = normalize_lead_days(lead_days)
+    ref_norm = _ensure_utc(reference_utc)
+
+    for lead_day in normalized_leads:
+        slot_utc = _local_slot_to_utc(
+            occurrence_date,
+            lead_day=lead_day,
+            fire_hour=fire_hour,
+            fire_minute=fire_minute,
+            tz=tz,
+        )
+        if slot_utc >= ref_norm:
+            return NextFireSlot(
+                scheduled_for_utc=slot_utc,
+                lead_day=lead_day,
+                occurrence_date=occurrence_date,
+            )
+    return None
+
+
+def evaluate_yearly_done_transition(
+    *,
+    timezone: str,
+    fire_hour: int,
+    fire_minute: int,
+    lead_days: Sequence[int],
+    is_lunar: bool,
+    target_month: int | None,
+    target_day: int | None,
+    is_leap_month: bool = False,
+    current_next_fire_at: datetime | None,
+    current_next_lead_day: int | None,
+    last_fired_at: datetime | None,
+    action_done_at: datetime | None,
+    now_utc: datetime,
+) -> YearlyDoneEvaluation:
+    """Evaluate cycle completion & idempotency for a yearly solar/lunar reminder.
+
+    Guarantees:
+    1. Completing an upcoming/in-window cycle skips all remaining lead slots for that year
+       and advances `next_slot` strictly to the next future annual occurrence (respecting
+       solar Feb 29 fallbacks, lunar leap months, 29/30-day lunar months, lead days, and TZ).
+    2. Repeating `:done` within the same completed cycle returns `already_done_for_cycle=True`
+       with the existing `next_slot`, preventing double-advancing two years or duplicate telemetry.
+    3. If the worker already fired the final (`min(lead_days)`) slot of the just-passed occurrence
+       and rolled `next_fire_at` to next year before the user tapped `:done`, records completion
+       without skipping an extra year.
+    """
+    if target_month is None or target_day is None:
+        raise ReminderScheduleError(
+            "target_month and target_day are required when rule is 'yearly'"
+        )
+    if isinstance(fire_hour, bool) or not (0 <= fire_hour <= 23):
+        raise ReminderScheduleError(f"fire_hour {fire_hour} must be in 0..23")
+    if isinstance(fire_minute, bool) or not (0 <= fire_minute <= 59):
+        raise ReminderScheduleError(f"fire_minute {fire_minute} must be in 0..59")
+
+    tz = validate_timezone_name(timezone)
+    normalized_leads = normalize_lead_days(lead_days)
+    max_lead = normalized_leads[0]
+    min_lead = normalized_leads[-1]
+    now_norm = _ensure_utc(now_utc)
+
+    baseline_slot = compute_next_fire_slot(
+        rule=ReminderRule.YEARLY,
+        timezone=timezone,
+        fire_hour=fire_hour,
+        fire_minute=fire_minute,
+        lead_days=normalized_leads,
+        is_lunar=is_lunar,
+        target_month=target_month,
+        target_day=target_day,
+        is_leap_month=is_leap_month,
+        reference_utc=now_norm,
+    )
+    if baseline_slot is None:
+        raise ReminderScheduleError(
+            f"Unable to compute next yearly occurrence for month={target_month}, day={target_day}"
+        )
+    baseline_occ = baseline_slot.occurrence_date
+
+    scheduled_occ: date | None = None
+    scheduled_slot: NextFireSlot | None = None
+    if current_next_fire_at is not None:
+        fire_utc = _ensure_utc(current_next_fire_at)
+        eff_lead = current_next_lead_day if current_next_lead_day is not None else 0
+        scheduled_occ = fire_utc.astimezone(tz).date() + timedelta(days=eff_lead)
+        scheduled_slot = NextFireSlot(
+            scheduled_for_utc=fire_utc,
+            lead_day=eff_lead,
+            occurrence_date=scheduled_occ,
+        )
+
+    ref_dates: list[date] = [baseline_occ]
+    if scheduled_occ is not None:
+        ref_dates.append(scheduled_occ)
+    occurrences = _collect_yearly_occurrences(
+        ref_dates=ref_dates,
+        is_lunar=is_lunar,
+        target_month=target_month,
+        target_day=target_day,
+        is_leap_month=is_leap_month,
+    )
+
+    prev_candidates = [occ for occ in occurrences if occ < baseline_occ]
+    prev_occ: date | None = prev_candidates[-1] if prev_candidates else None
+    prev_first_slot_utc = (
+        _local_slot_to_utc(
+            prev_occ,
+            lead_day=max_lead,
+            fire_hour=fire_hour,
+            fire_minute=fire_minute,
+            tz=tz,
+        )
+        if prev_occ is not None
+        else None
+    )
+    prev_final_slot_utc = (
+        _local_slot_to_utc(
+            prev_occ,
+            lead_day=min_lead,
+            fire_hour=fire_hour,
+            fire_minute=fire_minute,
+            tz=tz,
+        )
+        if prev_occ is not None
+        else None
+    )
+
+    if action_done_at is not None and scheduled_slot is not None and scheduled_occ is not None:
+        done_utc = _ensure_utc(action_done_at)
+        scheduled_first_slot_utc = _local_slot_to_utc(
+            scheduled_occ,
+            lead_day=max_lead,
+            fire_hour=fire_hour,
+            fire_minute=fire_minute,
+            tz=tz,
+        )
+        if scheduled_occ > baseline_occ:
+            return YearlyDoneEvaluation(already_done_for_cycle=True, next_slot=scheduled_slot)
+        if (
+            scheduled_occ == baseline_occ
+            and prev_first_slot_utc is not None
+            and done_utc >= prev_first_slot_utc
+            and now_norm < scheduled_first_slot_utc
+        ):
+            return YearlyDoneEvaluation(already_done_for_cycle=True, next_slot=scheduled_slot)
+
+    if (
+        scheduled_slot is not None
+        and scheduled_occ == baseline_occ
+        and last_fired_at is not None
+        and prev_final_slot_utc is not None
+    ):
+        fired_utc = _ensure_utc(last_fired_at)
+        scheduled_first_slot_utc = _local_slot_to_utc(
+            scheduled_occ,
+            lead_day=max_lead,
+            fire_hour=fire_hour,
+            fire_minute=fire_minute,
+            tz=tz,
+        )
+        if (
+            fired_utc >= prev_final_slot_utc
+            and (action_done_at is None or _ensure_utc(action_done_at) < fired_utc)
+            and now_norm < scheduled_first_slot_utc
+        ):
+            return YearlyDoneEvaluation(already_done_for_cycle=False, next_slot=scheduled_slot)
+
+    completed_occ = scheduled_occ if scheduled_occ is not None else baseline_occ
+    for cand_occ in occurrences:
+        if cand_occ <= completed_occ:
+            continue
+        for lead_day in normalized_leads:
+            slot_utc = _local_slot_to_utc(
+                cand_occ,
+                lead_day=lead_day,
+                fire_hour=fire_hour,
+                fire_minute=fire_minute,
+                tz=tz,
+            )
+            if slot_utc > now_norm:
+                return YearlyDoneEvaluation(
+                    already_done_for_cycle=False,
+                    next_slot=NextFireSlot(
+                        scheduled_for_utc=slot_utc,
+                        lead_day=lead_day,
+                        occurrence_date=cand_occ,
+                    ),
+                )
+
+    raise ReminderScheduleError(
+        f"Unable to advance yearly reminder beyond {completed_occ.isoformat()}"
+    )

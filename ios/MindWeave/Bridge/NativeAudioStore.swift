@@ -1,12 +1,18 @@
 import Foundation
 import os
+import Security
 
 /// Thread-safe, disk-backed `.m4a` + sidecar metadata store for native iOS voice recordings.
 ///
-/// Recordings are stored inside `Application Support/PendingVoiceCaptures/` with
-/// `FileProtectionType.completeUntilFirstUserAuthentication` (and excluded from iCloud backup)
-/// so unuploaded elevator/subway voice slips survive WKWebView jetsam and WebKit 7-day
-/// script-storage eviction until JS confirms HTTP 2xx via `mwSpeech.acknowledgeDraftUploaded`.
+/// Security & privacy invariants (`MW-010`):
+/// - All `.m4a` recordings and `.json` sidecars are stored inside
+///   `Application Support/PendingVoiceCaptures/` with strict Class A
+///   `FileProtectionType.complete` (`NSFileProtectionComplete`) and `isExcludedFromBackup = true`.
+/// - Maximum retention TTL is strictly capped at 24 hours (`ttlSeconds = 86_400`), with
+///   immediate deletion upon confirmed server upload (`acknowledgeUploaded` / `discard`) and
+///   complete wipe on logout/account deletion via `purgeAllLocalAudio()`.
+/// - Access via `mindweave://app/__native_audio/<id>.m4a` requires a per-launch
+///   cryptographically random 256-bit `sessionToken` (`X-MW-Audio-Token` header or `?token=` query).
 final class NativeAudioStore: @unchecked Sendable {
     static let shared = NativeAudioStore()
 
@@ -16,11 +22,15 @@ final class NativeAudioStore: @unchecked Sendable {
         let createdAt: Date
     }
 
+    /// Per-launch cryptographically random 256-bit hex token authenticating `/__native_audio/` requests.
+    let sessionToken: String
+
     private let lock = OSAllocatedUnfairLock<[String: Entry]>(initialState: [:])
     private let storeDirectory: URL
-    private let ttlSeconds: TimeInterval = 7 * 24 * 60 * 60 // 7 days max retention
+    private let ttlSeconds: TimeInterval = 24 * 60 * 60 // 24 hours max retention
 
     private init() {
+        self.sessionToken = Self.generateSessionToken()
         let appSupport = FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -32,27 +42,48 @@ final class NativeAudioStore: @unchecked Sendable {
         pruneExpired()
     }
 
-    /// Allocates a protected file URL for writing a new `.m4a` recording.
+    /// Constant-time verification of the per-launch native audio session token.
+    func isValidSessionToken(_ candidate: String?) -> Bool {
+        guard let candidate, !candidate.isEmpty else { return false }
+        let expectedBytes = Array(sessionToken.utf8)
+        let candidateBytes = Array(candidate.utf8)
+        guard expectedBytes.count == candidateBytes.count else { return false }
+        var diff: UInt8 = 0
+        for idx in 0..<expectedBytes.count {
+            diff |= expectedBytes[idx] ^ candidateBytes[idx]
+        }
+        return diff == 0
+    }
+
+    /// Allocates a Class A protected file URL for writing a new `.m4a` recording.
     func makeRecordingURL(sessionId: String) -> URL {
+        pruneExpired()
         let safeID = Self.sanitizeID(sessionId)
         Self.ensureProtectedDirectory(storeDirectory)
         return storeDirectory.appendingPathComponent("\(safeID).m4a")
     }
 
+    /// Immediately enforces Class A `FileProtectionType.complete` + backup exclusion on an active
+    /// recording file right after creation so interrupted/crashed captures never remain unprotected.
+    func protectRecordingFile(at fileURL: URL) {
+        Self.applyFileProtection(fileURL)
+    }
+
     /// Registers a finalized `.m4a` recording (and optional sidecar metadata JSON) and returns
-    /// its same-origin `mindweave://app/__native_audio/<id>.m4a` fetch URL.
+    /// its authenticated same-origin `mindweave://app/__native_audio/<id>.m4a?token=...` URL.
     func register(
         sessionId: String,
         fileURL: URL,
         metadata: [String: Any]? = nil
     ) -> String {
+        pruneExpired()
         let safeID = Self.sanitizeID(sessionId)
         let sidecarURL = storeDirectory.appendingPathComponent("\(safeID).json")
 
         Self.applyFileProtection(fileURL)
         if let metadata,
            let jsonData = try? JSONSerialization.data(withJSONObject: metadata, options: []) {
-            try? jsonData.write(to: sidecarURL, options: [.atomic])
+            try? jsonData.write(to: sidecarURL, options: [.atomic, .completeFileProtection])
             Self.applyFileProtection(sidecarURL)
         }
 
@@ -60,21 +91,47 @@ final class NativeAudioStore: @unchecked Sendable {
         lock.withLock { entries in
             entries[safeID] = entry
         }
-        return "mindweave://app/__native_audio/\(safeID).m4a"
+        return "mindweave://app/__native_audio/\(safeID).m4a?token=\(sessionToken)"
     }
 
-    /// Reads the `.m4a` bytes for `MindWeaveSchemeHandler` WITHOUT deleting the backstop file.
-    /// Deletion happens strictly via `acknowledgeUploaded(sessionId:)` or `discard(sessionId:)`.
+    /// Reads the full `.m4a` bytes for `MindWeaveSchemeHandler` WITHOUT deleting the backstop file.
+    /// Deletion happens strictly via `acknowledgeUploaded(sessionId:)`, `discard(sessionId:)`, or `purgeAllLocalAudio()`.
     func read(sessionId: String) -> Data? {
-        let safeID = Self.sanitizeID(sessionId)
-        guard !safeID.isEmpty else { return nil }
-        let fileURL: URL = lock.withLock { entries in
-            entries[safeID]?.fileURL ?? storeDirectory.appendingPathComponent("\(safeID).m4a")
-        }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        guard let fileURL = resolvedFileURL(for: sessionId) else {
             return nil
         }
         return try? Data(contentsOf: fileURL, options: [.mappedIfSafe])
+    }
+
+    /// Returns total byte size of a stored `.m4a` file without loading it into memory.
+    func fileSize(sessionId: String) -> Int? {
+        guard let fileURL = resolvedFileURL(for: sessionId),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let size = attrs[.size] as? NSNumber else {
+            return nil
+        }
+        return size.intValue
+    }
+
+    /// Reads an exact byte slice `[offset ..< offset + length]` via `FileHandle` so CoreMedia
+    /// `Range: bytes=0-1` probes never pull the entire `.m4a` into RAM.
+    func readSlice(sessionId: String, offset: Int, length: Int) -> Data? {
+        guard offset >= 0, length >= 0, let fileURL = resolvedFileURL(for: sessionId) else {
+            return nil
+        }
+        if length == 0 {
+            return Data()
+        }
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: UInt64(offset))
+            return try handle.read(upToCount: length) ?? Data()
+        } catch {
+            return nil
+        }
     }
 
     /// Permanently removes the backstop `.m4a` and sidecar JSON after JS confirms HTTP 2xx receipt.
@@ -95,7 +152,54 @@ final class NativeAudioStore: @unchecked Sendable {
         try? FileManager.default.removeItem(at: sidecarURL)
     }
 
-    /// Purges expired recordings older than `ttlSeconds` (called at boot and periodically).
+    /// Permanently wipes EVERY local voice capture `.m4a`, `.json` sidecar (including orphaned
+    /// crash files), and temporary share/preview directories. Invoked on logout and account deletion.
+    @discardableResult
+    func purgeAllLocalAudio() -> Int {
+        let trackedURLs: [URL] = lock.withLock { entries in
+            var urls: [URL] = []
+            for entry in entries.values {
+                urls.append(entry.fileURL)
+                urls.append(entry.sidecarURL)
+            }
+            entries.removeAll()
+            return urls
+        }
+
+        var deletedCount = 0
+        var seenPaths: Set<String> = []
+        for url in trackedURLs {
+            seenPaths.insert(url.path)
+            if FileManager.default.fileExists(atPath: url.path) {
+                if (try? FileManager.default.removeItem(at: url)) != nil {
+                    deletedCount += 1
+                }
+            }
+        }
+
+        if let dirContents = try? FileManager.default.contentsOfDirectory(
+            at: storeDirectory,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) {
+            for url in dirContents where !seenPaths.contains(url.path) {
+                if (try? FileManager.default.removeItem(at: url)) != nil {
+                    deletedCount += 1
+                }
+            }
+        }
+
+        Self.cleanupStaleTempDirectories()
+        return deletedCount
+    }
+
+    /// Convenience alias for `purgeAllLocalAudio()`.
+    @discardableResult
+    func purgeAll() -> Int {
+        purgeAllLocalAudio()
+    }
+
+    /// Purges expired recordings older than `ttlSeconds` (24h).
     func pruneExpired() {
         let cutoff = Date().addingTimeInterval(-ttlSeconds)
         let staleURLs: [URL] = lock.withLock { entries in
@@ -112,7 +216,37 @@ final class NativeAudioStore: @unchecked Sendable {
         }
     }
 
+    /// Sweeps any orphaned `mw-share-*` and `mw-ql-*` temp directories left behind by abrupt kills.
+    static func cleanupStaleTempDirectories() {
+        let tmpDir = FileManager.default.temporaryDirectory
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: tmpDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for item in items {
+            let name = item.lastPathComponent
+            if name.hasPrefix("mw-share-") || name.hasPrefix("mw-ql-") {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+    }
+
     // MARK: - Helpers
+
+    private func resolvedFileURL(for sessionId: String) -> URL? {
+        let safeID = Self.sanitizeID(sessionId)
+        guard !safeID.isEmpty else { return nil }
+        let fileURL: URL = lock.withLock { entries in
+            entries[safeID]?.fileURL ?? storeDirectory.appendingPathComponent("\(safeID).m4a")
+        }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return nil
+        }
+        return fileURL
+    }
 
     private func bootstrapExistingEntries() {
         guard let urls = try? FileManager.default.contentsOfDirectory(
@@ -123,7 +257,9 @@ final class NativeAudioStore: @unchecked Sendable {
             return
         }
         var loaded: [String: Entry] = [:]
-        for url in urls where url.pathExtension.lowercased() == "m4a" {
+        for url in urls {
+            Self.applyFileProtection(url)
+            guard url.pathExtension.lowercased() == "m4a" else { continue }
             let safeID = Self.sanitizeID(url.deletingPathExtension().lastPathComponent)
             guard !safeID.isEmpty else { continue }
             let created = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? Date()
@@ -142,12 +278,26 @@ final class NativeAudioStore: @unchecked Sendable {
         return String(String.UnicodeScalarView(cleaned).prefix(64))
     }
 
+    private static func generateSessionToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        return (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
     private static func ensureProtectedDirectory(_ dir: URL) {
         if !FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.createDirectory(
                 at: dir,
                 withIntermediateDirectories: true,
-                attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+                attributes: [.protectionKey: FileProtectionType.complete]
+            )
+        } else {
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.complete],
+                ofItemAtPath: dir.path
             )
         }
         var mutableDir = dir
@@ -158,7 +308,7 @@ final class NativeAudioStore: @unchecked Sendable {
 
     private static func applyFileProtection(_ url: URL) {
         try? FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            [.protectionKey: FileProtectionType.complete],
             ofItemAtPath: url.path
         )
         var mutableURL = url

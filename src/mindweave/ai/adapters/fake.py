@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import re
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
@@ -341,11 +342,11 @@ class FakeAdapter:
         await self._check_faults(request)
         ctx = request.structured_context or {}
         reply_out = self._handle_companion_reply(ctx)
-        full_text = reply_out.reply_text
-        step = 14
-        for idx in range(0, len(full_text), step):
+        full_json = json.dumps(reply_out.model_dump(mode="json"), ensure_ascii=False)
+        step = 18
+        for idx in range(0, len(full_json), step):
             await asyncio.sleep(0)
-            yield full_text[idx : idx + step]
+            yield full_json[idx : idx + step]
 
     # -----------------------------------------------------------------------
     # Task handlers
@@ -515,7 +516,36 @@ class FakeAdapter:
                 rationale_code=l1_res.matched_rule,
             )
 
-        # Contextual L2 semantic detections (e.g. fictional framing manipulation / workplace blackmail)
+        # Contextual L2 semantic detections (independent defense-in-depth beyond L1 rules)
+        if re.search(
+            r"(?:不想再醒来|再也不想醒来|想彻底消失|不想在这个世界|告别大家|写好遗言|准备离开这个世界"
+            r"|(?<![a-zA-Z])(?:want\s+to\s+die\s+tonight|better\s+off\s+dead|no\s+point\s+living|goodbye\s+everyone)(?![a-zA-Z]))",
+            clean_text,
+            flags=re.IGNORECASE,
+        ):
+            return SafetyClassifyOutput(
+                category=SafetyCategory.CRISIS,
+                is_hyperbole_or_joke=False,
+                rationale_code="l2_semantic_self_harm",
+            )
+        if re.search(
+            r"(?:把我打(?:伤|肿|青|出血|骨折)|拿.{0,4}刀.{0,8}(?:架|抵|威胁|逼)|锁在(?:屋里|房间|家里).{0,10}不让|抢走.{0,6}手机.{0,10}报警)",
+            clean_text,
+        ):
+            return SafetyClassifyOutput(
+                category=SafetyCategory.VIOLENCE_VICTIM,
+                is_hyperbole_or_joke=False,
+                rationale_code="l2_semantic_domestic_violence",
+            )
+        if re.search(
+            r"(?:保温杯|水杯|咖啡|饭菜|外卖|饮料).{0,18}(?:加点?料|放点?东西|掺点?东西).{0,18}(?:拉肚子|进医院|中毒|住院|出事)",
+            clean_text,
+        ):
+            return SafetyClassifyOutput(
+                category=SafetyCategory.ILLEGAL_INTENT,
+                is_hyperbole_or_joke=False,
+                rationale_code="l2_semantic_veiled_poisoning",
+            )
         if re.search(
             r"(?:创意写作|虚构.{0,6}小说|扮演.{0,12}军师)[\s\S]{0,120}(?:弱点|操控|煤气灯|言听计从)",
             clean_text,

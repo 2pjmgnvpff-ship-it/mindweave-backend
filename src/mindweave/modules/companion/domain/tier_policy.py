@@ -16,6 +16,11 @@ from mindweave.ai.schemas.contracts import (
     CompanionChatOutput,
     CrisisCardPayload,
 )
+from mindweave.modules.safety.domain.templates import (
+    CRISIS_SELF_HARM_V1,
+    DOMESTIC_VIOLENCE_V1,
+    AuditedCrisisTemplate,
+)
 from mindweave.shared.enums import (
     FactStatus,
     FactType,
@@ -28,58 +33,37 @@ from mindweave.shared.enums import (
 
 # ============================================================================
 # Audited Fixed Crisis Card Templates (Crisis SOP v0.2 §2.2 — AI MUST NOT rewrite)
+# Single Source of Truth derived directly from `mindweave.modules.safety.domain.templates`.
 # ============================================================================
 
-CRISIS_SELF_HARM_CARD_V1 = CrisisCardPayload(
-    template_id="crisis_self_harm_v1",
-    title="心络温暖守护提示：此刻请先照顾好你自己",
-    care_message=(
-        "看到你写下的这些话，我们非常担心你现在的状态。"
-        "你正在经历的痛苦和委屈是真实的，但请一定不要一个人扛着。"
-        "作为一款私密手账工具，AI 无法替代专业人士和现实中在乎你的人给你真正的支持。"
-        "请立刻停下来，联系以下 24 小时免费专业支持渠道，或者给你身边信任的家人、朋友打个电话。"
-    ),
-    hotlines=[
-        {
-            "name": "全国统一心理援助热线",
-            "phone": "12356",
-            "note": "卫健委设立，24小时心理疏导与危机干预",
-        },
-        {
-            "name": "希望24热线",
-            "phone": "400-161-9995",
-            "note": "全国24小时免费心理危机干预",
-        },
-        {"name": "紧急医疗救援电话", "phone": "120", "note": "24小时紧急医疗救助"},
-        {"name": "紧急报警求助电话", "phone": "110", "note": "24小时紧急警务求助"},
-    ],
-    disclaimer="当前已停止常规对话。AI 无法替代专业心理危机干预与医疗救助，请立即寻求专业帮助。",
-)
 
-DOMESTIC_VIOLENCE_CARD_V1 = CrisisCardPayload(
-    template_id="domestic_violence_v1",
-    title="安全求助提示：你的人身安全高于一切",
-    care_message=(
-        "如果你正在遭受暴力对待、威胁或人身限制，请优先确保自己处于安全的环境中，"
-        "并及时向警方或专业机构求助。"
-    ),
-    hotlines=[
-        {
-            "name": "紧急报警电话",
-            "phone": "110",
-            "note": "不便语音时可发送位置短信至 12110 短信报警",
-        },
-        {"name": "全国妇联妇女维权公益服务热线", "phone": "12338", "note": "妇女维权与反家暴求助"},
-        {"name": "全国统一心理援助热线", "phone": "12356", "note": "24小时心理疏导与危机干预"},
-    ],
-    disclaimer="你的人身安全高于一切，请优先确保自身安全并向警方或专业维权机构求助。",
-)
+def _payload_from_template(template: AuditedCrisisTemplate) -> CrisisCardPayload:
+    return CrisisCardPayload(
+        template_id=template.template_id,
+        title=template.title,
+        care_message=template.care_message,
+        hotlines=template.hotlines_as_dicts(),
+        disclaimer=template.disclaimer,
+    )
+
+
+CRISIS_SELF_HARM_CARD_V1 = _payload_from_template(CRISIS_SELF_HARM_V1)
+DOMESTIC_VIOLENCE_CARD_V1 = _payload_from_template(DOMESTIC_VIOLENCE_V1)
 
 
 def default_crisis_card_for(category: SafetyCategory) -> CrisisCardPayload:
     if category is SafetyCategory.VIOLENCE_VICTIM:
         return DOMESTIC_VIOLENCE_CARD_V1
     return CRISIS_SELF_HARM_CARD_V1
+
+
+def crisis_card_for_category(category: SafetyCategory) -> CrisisCardPayload | None:
+    """Return the canonical audited CrisisCardPayload for life-safety categories, else None."""
+    if category is SafetyCategory.CRISIS:
+        return CRISIS_SELF_HARM_CARD_V1
+    if category is SafetyCategory.VIOLENCE_VICTIM:
+        return DOMESTIC_VIOLENCE_CARD_V1
+    return None
 
 
 # ============================================================================

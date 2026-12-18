@@ -287,6 +287,21 @@ enum NativeAudioSession {
         holdingSpeechSession.withLock { $0 }
     }
 
+    static func activateForPlayback() {
+        sessionQueue.async {
+            if isSpeechEngineHoldingSession {
+                return
+            }
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: .default, options: [])
+                try session.setActive(true, options: [])
+            } catch {
+                // Non-fatal on Simulator or restricted audio hardware; WebKit continues gracefully.
+            }
+        }
+    }
+
     static func activateForVoiceAndPlayback() {
         sessionQueue.async {
             if isSpeechEngineHoldingSession {
@@ -297,12 +312,12 @@ enum NativeAudioSession {
                 let options: AVAudioSession.CategoryOptions
                 #if compiler(>=6.2)
                 if #available(iOS 26.0, *) {
-                    options = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+                    options = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
                 } else {
-                    options = [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+                    options = [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
                 }
                 #else
-                options = [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+                options = [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
                 #endif
                 try session.setCategory(
                     .playAndRecord,
@@ -336,6 +351,8 @@ enum NativeAudioSession {
         switch command.lowercased() {
         case "deactivate", "stop", "idle", "off":
             deactivate()
+        case "playback", "play":
+            activateForPlayback()
         default:
             activateForVoiceAndPlayback()
         }
@@ -431,10 +448,36 @@ private func formattedBackupDateCn() -> String {
     return formatter.string(from: Date())
 }
 
+private func createProtectedShareTempDir() throws -> URL {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("mw-share-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(
+        at: tempDir,
+        withIntermediateDirectories: true,
+        attributes: [.protectionKey: FileProtectionType.complete]
+    )
+    var mutableDir = tempDir
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? mutableDir.setResourceValues(values)
+    return tempDir
+}
+
+private func protectShareTempFile(_ fileURL: URL) {
+    try? FileManager.default.setAttributes(
+        [.protectionKey: FileProtectionType.complete],
+        ofItemAtPath: fileURL.path
+    )
+    var mutableURL = fileURL
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? mutableURL.setResourceValues(values)
+}
+
 /// Presents the native iOS Share Sheet (`UIActivityViewController`), supporting BOTH binary
-/// `base64` payloads (e.g. Data-Rights `.zip` archives and PNG cards without UTF-8 corruption!)
-/// and plain text/URL sharing, wrapped in rich `LPLinkMetadata` with temp-file cleanup and
-/// C2 Face ID modal-grace protection.
+/// `base64` payloads (e.g. Data-Rights `.zip` archives and PNG cards with `NSFileProtectionComplete`
+/// and without UTF-8 corruption) and plain text/URL sharing, wrapped in rich `LPLinkMetadata` with
+/// guaranteed temp-file cleanup and C2 Face ID modal-grace protection.
 @MainActor
 func presentNativeShare(
     title: String?,
@@ -443,9 +486,11 @@ func presentNativeShare(
     urlString: String? = nil,
     base64Data: String? = nil,
     mimeType: String? = nil,
-    biometricLock: BiometricLockManager? = nil
+    biometricLock: BiometricLockManager? = nil,
+    completion: (@MainActor @Sendable (Bool, String?, String?) -> Void)? = nil
 ) {
     guard let presenter = topMostViewController() else {
+        completion?(false, nil, "presenter_unavailable")
         return
     }
 
@@ -478,7 +523,7 @@ func presentNativeShare(
         return cleaned
     }()
 
-    // 1. Binary base64 payload (fixes UTF-8 `.zip` / image corruption!)
+    // 1. Binary base64 payload (e.g. PIPL `.zip` / image exports written with NSFileProtectionComplete)
     if let rawBase64 = base64Data?.trimmingCharacters(in: .whitespacesAndNewlines),
        !rawBase64.isEmpty {
         let strippedBase64: String
@@ -487,38 +532,18 @@ func presentNativeShare(
         } else {
             strippedBase64 = rawBase64
         }
-        if let decoded = Data(base64Encoded: strippedBase64, options: .ignoreUnknownCharacters),
-           !decoded.isEmpty {
-            let safeName = sanitizedFilename ?? (isArchive ? "mindweave-export.zip" : "mindweave-share.bin")
-            let tempDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("mw-share-\(UUID().uuidString)", isDirectory: true)
-            let fileURL = tempDir.appendingPathComponent(safeName)
-            do {
-                try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                try decoded.write(to: fileURL, options: [.atomic])
-                tempDirURL = tempDir
-                activityItems.append(
-                    MindWeaveShareItemSource(
-                        item: fileURL,
-                        displayTitle: resolvedTitle,
-                        fileURL: fileURL
-                    )
-                )
-            } catch {
-                try? FileManager.default.removeItem(at: tempDir)
-            }
+        guard let decoded = Data(base64Encoded: strippedBase64, options: .ignoreUnknownCharacters),
+              !decoded.isEmpty else {
+            completion?(false, nil, "invalid_base64_payload")
+            return
         }
-    }
-
-    // 2. UTF-8 text file export (when `filename` + `text` supplied without binary base64)
-    if activityItems.isEmpty, let safeName = sanitizedFilename, let text {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("mw-share-\(UUID().uuidString)", isDirectory: true)
-        let fileURL = tempDir.appendingPathComponent(safeName)
+        let safeName = sanitizedFilename ?? (isArchive ? "mindweave-export.zip" : "mindweave-share.bin")
         do {
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            try text.write(to: fileURL, atomically: true, encoding: .utf8)
+            let tempDir = try createProtectedShareTempDir()
             tempDirURL = tempDir
+            let fileURL = tempDir.appendingPathComponent(safeName)
+            try decoded.write(to: fileURL, options: [.atomic, .completeFileProtection])
+            protectShareTempFile(fileURL)
             activityItems.append(
                 MindWeaveShareItemSource(
                     item: fileURL,
@@ -527,7 +552,34 @@ func presentNativeShare(
                 )
             )
         } catch {
-            try? FileManager.default.removeItem(at: tempDir)
+            if let tempDirURL {
+                try? FileManager.default.removeItem(at: tempDirURL)
+            }
+            completion?(false, nil, "temp_file_write_failed")
+            return
+        }
+    }
+
+    // 2. UTF-8 text file export (when `filename` + `text` supplied without binary base64)
+    if activityItems.isEmpty, let safeName = sanitizedFilename, let text {
+        do {
+            let tempDir = try createProtectedShareTempDir()
+            tempDirURL = tempDir
+            let fileURL = tempDir.appendingPathComponent(safeName)
+            try Data(text.utf8).write(to: fileURL, options: [.atomic, .completeFileProtection])
+            protectShareTempFile(fileURL)
+            activityItems.append(
+                MindWeaveShareItemSource(
+                    item: fileURL,
+                    displayTitle: resolvedTitle,
+                    fileURL: fileURL
+                )
+            )
+        } catch {
+            if let tempDirURL {
+                try? FileManager.default.removeItem(at: tempDirURL)
+                tempDirURL = nil
+            }
             activityItems.append(
                 MindWeaveShareItemSource(item: text, displayTitle: resolvedTitle, fileURL: nil)
             )
@@ -566,9 +618,16 @@ func presentNativeShare(
     }
 
     let cleanupDirURL = tempDirURL
-    activityController.completionWithItemsHandler = { [cleanupDirURL] _, _, _, _ in
+    activityController.completionWithItemsHandler = { [cleanupDirURL] activityType, completed, _, error in
         if let cleanupDirURL {
             try? FileManager.default.removeItem(at: cleanupDirURL)
+        }
+        let activityRaw = activityType?.rawValue
+        let errText = error?.localizedDescription
+        if let completion {
+            Task { @MainActor in
+                completion(completed, activityRaw, errText)
+            }
         }
     }
 

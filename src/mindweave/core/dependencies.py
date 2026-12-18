@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 from fastapi import Depends, Header, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mindweave.core.clock import Clock, SystemClock
@@ -22,14 +26,87 @@ from mindweave.core.errors import (
     ValidationFailedError,
 )
 from mindweave.core.idempotency import IdempotencyService
-from mindweave.core.orm import UserKeyRow, UserRow
+from mindweave.core.orm import ConsumedReauthJtiRow, UserKeyRow, UserRow
 from mindweave.core.ratelimit import QuotaService, TokenBucketRateLimiter
-from mindweave.core.security import TokenService
+from mindweave.core.security import TokenClaims, TokenService
 from mindweave.core.storage import LocalEncryptedBlobStore, ObjectStoragePort
 from mindweave.shared.events import EventBus
 from mindweave.shared.scopes import UserScope
 
 _bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+async def _assert_user_active_and_not_revoked(
+    sys_sess: AsyncSession,
+    *,
+    user_id: UUID,
+    issued_at: datetime,
+    revoked_message: str,
+) -> None:
+    row = (
+        await sys_sess.execute(
+            select(UserRow.status, UserRow.tokens_valid_after).where(
+                UserRow.id == user_id,
+                UserRow.deleted_at.is_(None),
+            )
+        )
+    ).one_or_none()
+    if row is None or row[0] != "active":
+        raise UnauthorizedError("Account is inactive or has been deleted")
+    tokens_valid_after: datetime | None = row[1]
+    if tokens_valid_after is not None and _normalize_utc(issued_at) < _normalize_utc(
+        tokens_valid_after
+    ):
+        raise UnauthorizedError(revoked_message, error_code="token_revoked")
+
+
+async def _claim_reauth_jti_once(
+    sys_sess: AsyncSession,
+    *,
+    jti: UUID,
+    user_id: UUID,
+    consumed_at: datetime,
+    expires_at: datetime,
+) -> bool:
+    """Atomically record a step-up reauth JTI as consumed; returns False if already used."""
+    conn = await sys_sess.connection()
+    dialect_name = conn.dialect.name
+    values = {
+        "jti": jti,
+        "user_id": user_id,
+        "consumed_at": consumed_at,
+        "expires_at": expires_at,
+    }
+    if dialect_name == "postgresql":
+        pg_stmt = (
+            pg_insert(ConsumedReauthJtiRow)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=[ConsumedReauthJtiRow.jti])
+            .returning(ConsumedReauthJtiRow.jti)
+        )
+        return (await sys_sess.scalar(pg_stmt)) is not None
+    if dialect_name == "sqlite":
+        sqlite_stmt = (
+            sqlite_insert(ConsumedReauthJtiRow)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=[ConsumedReauthJtiRow.jti])
+            .returning(ConsumedReauthJtiRow.jti)
+        )
+        return (await sys_sess.scalar(sqlite_stmt)) is not None
+
+    try:
+        async with sys_sess.begin_nested():
+            sys_sess.add(ConsumedReauthJtiRow(**values))
+            await sys_sess.flush()
+        return True
+    except IntegrityError:
+        return False
 
 
 @dataclass
@@ -118,14 +195,12 @@ async def get_current_user_scope(
         raise UnauthorizedError("Missing Bearer authentication token")
     claims = container.tokens.verify_access_token(creds.credentials, now=container.clock.now())
     async with container.db.system_session() as sys_sess:
-        status = await sys_sess.scalar(
-            select(UserRow.status).where(
-                UserRow.id == claims.user_id,
-                UserRow.deleted_at.is_(None),
-            )
+        await _assert_user_active_and_not_revoked(
+            sys_sess,
+            user_id=claims.user_id,
+            issued_at=claims.issued_at,
+            revoked_message="Authentication token has been revoked",
         )
-        if status != "active":
-            raise UnauthorizedError("Account is inactive or has been deleted")
     return UserScope(user_id=claims.user_id)
 
 
@@ -141,24 +216,64 @@ async def get_media_user_scope(
     if creds is not None and creds.scheme.lower() == "bearer" and creds.credentials:
         return await get_current_user_scope(container=container, creds=creds)
     if uid is not None and exp is not None and sig is not None:
-        user_id = container.tokens.verify_media_signature(
+        raw_iat = request.query_params.get("iat")
+        iat_val: int | None = None
+        if raw_iat is not None:
+            try:
+                iat_val = int(raw_iat)
+            except ValueError as exc:
+                raise UnauthorizedError("Invalid media URL timestamp") from exc
+        user_id, issued_at = container.tokens.verify_media_ticket(
             path=request.url.path,
             uid=uid,
             exp=exp,
             sig=sig,
+            iat=iat_val,
             now=container.clock.now(),
         )
         async with container.db.system_session() as sys_sess:
-            status = await sys_sess.scalar(
-                select(UserRow.status).where(
-                    UserRow.id == user_id,
-                    UserRow.deleted_at.is_(None),
-                )
+            await _assert_user_active_and_not_revoked(
+                sys_sess,
+                user_id=user_id,
+                issued_at=issued_at,
+                revoked_message="Signed media URL has been revoked",
             )
-            if status != "active":
-                raise UnauthorizedError("Account is inactive or has been deleted")
         return UserScope(user_id=user_id)
     raise UnauthorizedError("Missing Bearer authentication token or signed media ticket")
+
+
+async def consume_step_up_reauth_token(
+    container: AppContainer,
+    *,
+    scope: UserScope,
+    reauth_token: str,
+) -> TokenClaims:
+    """Verify a step-up reauth JWT against revocation watermark and atomically consume its JTI."""
+    now = container.clock.now()
+    claims = container.tokens.verify_reauth_token(
+        reauth_token,
+        expected_user_id=scope.user_id,
+        now=now,
+    )
+    async with container.db.system_session() as sys_sess:
+        await _assert_user_active_and_not_revoked(
+            sys_sess,
+            user_id=scope.user_id,
+            issued_at=claims.issued_at,
+            revoked_message="Step-up re-authentication token has been revoked",
+        )
+        claimed = await _claim_reauth_jti_once(
+            sys_sess,
+            jti=claims.jti,
+            user_id=scope.user_id,
+            consumed_at=now,
+            expires_at=claims.expires_at,
+        )
+        if not claimed:
+            raise ReauthRequiredError(
+                "Step-up re-authentication token has already been used; please re-authenticate"
+            )
+    return claims
 
 
 async def require_step_up_reauth(
@@ -168,10 +283,10 @@ async def require_step_up_reauth(
 ) -> UserScope:
     if not x_reauth_token:
         raise ReauthRequiredError("X-Reauth-Token header is required for this sensitive operation")
-    container.tokens.verify_reauth_token(
-        x_reauth_token,
-        expected_user_id=scope.user_id,
-        now=container.clock.now(),
+    await consume_step_up_reauth_token(
+        container,
+        scope=scope,
+        reauth_token=x_reauth_token,
     )
     return scope
 

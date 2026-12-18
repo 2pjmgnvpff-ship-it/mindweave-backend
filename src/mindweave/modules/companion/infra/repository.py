@@ -13,6 +13,7 @@ from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mindweave.ai.schemas.contracts import CrisisCardPayload
 from mindweave.core.crypto import EnvelopeCipher
 from mindweave.core.dto import decode_cursor, encode_cursor
 from mindweave.core.errors import NotFoundError, ValidationFailedError
@@ -26,6 +27,7 @@ from mindweave.core.orm import (
 )
 from mindweave.modules.companion.domain.citation_processor import VerifiedCitation
 from mindweave.modules.companion.domain.output_guard import sanitize_text
+from mindweave.modules.companion.domain.tier_policy import crisis_card_for_category
 from mindweave.shared.enums import (
     UNASSIGNED_PERSON_SLUG,
     ChatRole,
@@ -62,6 +64,7 @@ class HydratedChatMessage:
     has_unrecorded_gap: bool
     client_message_id: str | None
     created_at: datetime
+    crisis_card: CrisisCardPayload | None = None
 
 
 class CompanionRepository:
@@ -289,11 +292,21 @@ class CompanionRepository:
             if isinstance(raw_s, list):
                 suggestions = [str(x) for x in raw_s if isinstance(x, str)]
 
+        role_enum = ChatRole(row.role)
+        safety_cat = SafetyCategory(row.safety_category)
+        crisis_card = (
+            crisis_card_for_category(safety_cat) if role_enum is ChatRole.ASSISTANT else None
+        )
+        if crisis_card is not None:
+            whisper = None
+            perspectives = []
+            suggestions = []
+
         return HydratedChatMessage(
             id=row.id,
             person_id=row.person_id,
             thread_id=row.thread_id,
-            role=ChatRole(row.role),
+            role=role_enum,
             content=content,
             whisper_note=whisper,
             perspectives=perspectives,
@@ -301,10 +314,11 @@ class CompanionRepository:
             citations=citations,
             referenced_material_ids=list(row.referenced_record_ids or ()),
             tier_snapshot=tier_snap,
-            safety_category=SafetyCategory(row.safety_category),
+            safety_category=safety_cat,
             has_unrecorded_gap=row.has_unrecorded_gap,
             client_message_id=row.client_message_id,
             created_at=row.created_at,
+            crisis_card=crisis_card,
         )
 
     async def list_messages(

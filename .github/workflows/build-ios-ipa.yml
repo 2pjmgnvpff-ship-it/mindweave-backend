@@ -146,6 +146,7 @@ jobs:
           test -d "${APP_DIR}"
           test -f "${APP_DIR}/MindWeave"
           test -f "${APP_DIR}/Info.plist"
+          test -f "${APP_DIR}/PrivacyInfo.xcprivacy"
           test -f "${APP_DIR}/Assets.car"
           test -f "${APP_DIR}/WebBundle/index.html"
           test -f "${APP_DIR}/WebBundle/styles/app.css"
@@ -159,6 +160,11 @@ jobs:
           echo "${BINARY_INFO}" | grep -q "Mach-O 64-bit executable arm64"
 
           plutil -lint "${APP_DIR}/Info.plist"
+          plutil -lint "${APP_DIR}/PrivacyInfo.xcprivacy"
+          plutil -lint "ios/MindWeave/MindWeave.entitlements"
+          plutil -lint "ios/MindWeave/Resources/Info-Debug.plist"
+          ! /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSAllowsLocalNetworking" "${APP_DIR}/Info.plist" 2>/dev/null | grep -qi true
+          ! /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "${APP_DIR}/Info.plist" >/dev/null 2>&1
           ! strings "${APP_DIR}/MindWeave" | grep -qE "ServerConfigSheet|mwConfig|openServerConfig|127\.0\.0\.1"
 
           if command -v node >/dev/null 2>&1; then

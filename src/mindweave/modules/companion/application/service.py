@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import inspect
 import json
-import re
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -86,20 +85,31 @@ def format_sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {payload}\n\n"
 
 
-_TAGGED_WHISPER_RE = re.compile(r"<whisper>(.*?)</whisper>", re.DOTALL | re.IGNORECASE)
-_TAGGED_PERSPECTIVES_RE = re.compile(
-    r"<perspectives>(.*?)</perspectives>", re.DOTALL | re.IGNORECASE
-)
-_TAGGED_SUGGESTIONS_RE = re.compile(r"<suggestions>(.*?)</suggestions>", re.DOTALL | re.IGNORECASE)
-
-
-def _split_tag_items(raw_block: str) -> list[str]:
-    lines = [
-        line.strip().lstrip("-•*0123456789.、 ")
-        for line in raw_block.strip().splitlines()
-        if line.strip()
-    ]
-    return [item for item in lines if item]
+def _build_sse_done_payload(turn: ChatTurnResponse) -> dict[str, Any]:
+    asst = turn.assistant_message
+    if turn.crisis_card is not None:
+        return {
+            "messageId": str(turn.message_id),
+            "tierSnapshot": turn.tier_snapshot.value,
+            "hasUnrecordedGap": False,
+            "citedMaterialIds": [],
+            "safetyCategory": asst.safety_category.value,
+            "safetyLevel": asst.safety_level,
+            "crisisCard": turn.crisis_card.model_dump(mode="json", by_alias=True),
+        }
+    return {
+        "messageId": str(turn.message_id),
+        "tierSnapshot": turn.tier_snapshot.value,
+        "hasUnrecordedGap": turn.has_unrecorded_gap,
+        "citedMaterialIds": [str(mid) for mid in turn.cited_material_ids],
+        "safetyCategory": asst.safety_category.value,
+        "safetyLevel": asst.safety_level,
+        "whisperNote": asst.whisper_note,
+        "perspectives": asst.perspectives if turn.tier_snapshot is Tier.GOLD else [],
+        "suggestions": asst.suggestions,
+        "citations": [c.model_dump(mode="json", by_alias=True) for c in asst.citations],
+        "crisisCard": None,
+    }
 
 
 @dataclass(slots=True)
@@ -480,7 +490,10 @@ class CompanionService:
                 asst_hydrated = self._repo.decrypt_message_row(
                     assistant_row, scope=scope, dek=dek, citations=[]
                 )
-                asst_dto = ChatMessageDto.from_hydrated(asst_hydrated)
+                crisis_dto = CrisisCardDto.from_payload(card_payload)
+                asst_dto = ChatMessageDto.from_hydrated(asst_hydrated).model_copy(
+                    update={"crisis_card": crisis_dto}
+                )
                 crisis_turn = ChatTurnResponse(
                     message_id=asst_dto.id,
                     user_message=user_msg_dto,
@@ -488,7 +501,7 @@ class CompanionService:
                     tier_snapshot=context.tier,
                     has_unrecorded_gap=False,
                     cited_material_ids=[],
-                    crisis_card=CrisisCardDto.from_payload(card_payload),
+                    crisis_card=crisis_dto,
                 )
                 if idem_row is not None:
                     await self._container.idempotency.complete(
@@ -870,15 +883,7 @@ class CompanionService:
                     "crisis",
                     turn.crisis_card.model_dump(mode="json", by_alias=True),
                 )
-                yield format_sse_event(
-                    "done",
-                    {
-                        "messageId": str(turn.message_id),
-                        "tierSnapshot": turn.tier_snapshot.value,
-                        "hasUnrecordedGap": False,
-                        "citedMaterialIds": [],
-                    },
-                )
+                yield format_sse_event("done", _build_sse_done_payload(turn))
                 return
 
             asst = turn.assistant_message
@@ -901,15 +906,7 @@ class CompanionService:
                 yield format_sse_event("perspective", {"items": asst.perspectives})
             if asst.suggestions:
                 yield format_sse_event("suggestion", {"items": asst.suggestions})
-            yield format_sse_event(
-                "done",
-                {
-                    "messageId": str(turn.message_id),
-                    "tierSnapshot": turn.tier_snapshot.value,
-                    "hasUnrecordedGap": turn.has_unrecorded_gap,
-                    "citedMaterialIds": [str(mid) for mid in turn.cited_material_ids],
-                },
-            )
+            yield format_sse_event("done", _build_sse_done_payload(turn))
 
         return _gen()
 
@@ -1094,28 +1091,24 @@ class CompanionService:
                     )
                     yield format_sse_event("delta", {"text": assembled_reply})
 
-                if reply_extractor.used_xml_tags and sidecar_output is None:
-                    tail_tags = reply_extractor.tail_text
-                    w_match = _TAGGED_WHISPER_RE.search(tail_tags)
-                    p_match = _TAGGED_PERSPECTIVES_RE.search(tail_tags)
-                    s_match = _TAGGED_SUGGESTIONS_RE.search(tail_tags)
-                    if w_match or p_match or s_match:
-                        sidecar_output = CompanionChatOutput(
-                            safety_flag=prepared.safety_decision.category,
-                            reply_text=assembled_reply,
-                            whisper_note=w_match.group(1).strip() if w_match else None,
-                            cited_record_ids=citation_proc.verified_record_ids,
-                            has_unrecorded_gap=not bool(
-                                ctx.chat_input.confirmed_facts
-                                or ctx.chat_input.referenced_materials
-                            ),
-                            alternative_perspectives=(
-                                _split_tag_items(p_match.group(1)) if p_match else []
-                            ),
-                            actionable_suggestions=(
-                                _split_tag_items(s_match.group(1)) if s_match else []
-                            ),
-                        )
+                if sidecar_output is None and (
+                    reply_extractor.used_json or reply_extractor.used_xml_tags
+                ):
+                    parsed_sidecar = reply_extractor.parse_structured_output(
+                        default_safety=prepared.safety_decision.category,
+                        fallback_reply=assembled_reply,
+                    )
+                    if parsed_sidecar is not None:
+                        if reply_extractor.used_xml_tags and not parsed_sidecar.has_unrecorded_gap:
+                            parsed_sidecar = parsed_sidecar.model_copy(
+                                update={
+                                    "has_unrecorded_gap": not bool(
+                                        ctx.chat_input.confirmed_facts
+                                        or ctx.chat_input.referenced_materials
+                                    )
+                                }
+                            )
+                        sidecar_output = parsed_sidecar
 
                 if isinstance(sidecar_output, CompanionChatOutput):
                     extra_cits = citation_proc.merge_declared_citations(
@@ -1159,15 +1152,7 @@ class CompanionService:
                 if asst.suggestions:
                     yield format_sse_event("suggestion", {"items": asst.suggestions})
 
-                yield format_sse_event(
-                    "done",
-                    {
-                        "messageId": str(persisted_turn.message_id),
-                        "tierSnapshot": persisted_turn.tier_snapshot.value,
-                        "hasUnrecordedGap": persisted_turn.has_unrecorded_gap,
-                        "citedMaterialIds": [str(mid) for mid in persisted_turn.cited_material_ids],
-                    },
-                )
+                yield format_sse_event("done", _build_sse_done_payload(persisted_turn))
             except AppError as exc:
                 await self._release_failed_idempotency(
                     scope,

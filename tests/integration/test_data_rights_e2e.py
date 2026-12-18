@@ -787,11 +787,25 @@ async def test_export_e2e_step_up_reauth_aad_decryption_gb45438_and_one_time_tok
                 assert idem_row.response_body["downloadToken"] is None
                 assert idem_row.response_body["downloadPath"] is None
 
-        replay_resp = await client.post(
+        # MW-005: Replaying the already-consumed reauth_a token MUST fail with 403 reauth_required!
+        reused_reauth_resp = await client.post(
             "/v1/me/exports",
             headers={
                 "Authorization": f"Bearer {access_a}",
                 "X-Reauth-Token": reauth_a,
+                "Idempotency-Key": "exp-create-1",
+            },
+        )
+        assert reused_reauth_resp.status_code == 403
+        assert reused_reauth_resp.json()["code"] == "reauth_required"
+
+        # With a fresh single-use step-up reauth token, idempotent replay returns the same export with a rotated downloadToken
+        reauth_a_replay, _ = db_container.tokens.create_reauth_token(user_a, now=manual_clock.now())
+        replay_resp = await client.post(
+            "/v1/me/exports",
+            headers={
+                "Authorization": f"Bearer {access_a}",
+                "X-Reauth-Token": reauth_a_replay,
                 "Idempotency-Key": "exp-create-1",
             },
         )
@@ -938,12 +952,13 @@ async def test_export_e2e_step_up_reauth_aad_decryption_gb45438_and_one_time_tok
         assert second_dl_resp.status_code == 403
 
         # 5. Queued async export + direct `build_export_archive(...)` + 24h expiry enforcement
+        reauth_a_queued, _ = db_container.tokens.create_reauth_token(user_a, now=manual_clock.now())
         queued_resp = await client.post(
             "/v1/me/exports",
             json={"asyncMode": True},
             headers={
                 "Authorization": f"Bearer {access_a}",
-                "X-Reauth-Token": reauth_a,
+                "X-Reauth-Token": reauth_a_queued,
                 "Idempotency-Key": "exp-queued-2",
             },
         )

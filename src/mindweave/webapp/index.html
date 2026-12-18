@@ -47,7 +47,7 @@
       </div>
 
       <div class="top-bar-group">
-        <button class="top-brand-pill desktop-only" id="btnEnterSim" type="button" title="切换 iPhone 16 Pro 实机框">
+        <button class="top-brand-pill desktop-only dev-sim-only" id="btnEnterSim" type="button" title="切换 iPhone 16 Pro 实机框" hidden>
           <span>实机</span>
         </button>
         <button class="lg-orb-btn" id="btnOpenSpotlight" type="button" aria-label="寻句检索" title="寻句检索（⌘K）">
@@ -161,16 +161,19 @@
     <section class="voice-arc-stage" id="voiceArcStage" role="dialog" aria-modal="true" aria-label="断弧语音输入">
       <div class="voice-live-card">
         <div class="voice-live-wave-row">
-          <span style="width:8px;height:8px;border-radius:50%;background:#E86752;box-shadow:0 0 10px #E86752;"></span>
-          <span id="voiceArcTimer">正在聆听 0:04</span>
-          <span style="margin-left:auto;opacity:0.62;">上滑自动拆入 · 右滑默认此人</span>
+          <span class="voice-arc-dot" id="voiceArcDot" aria-hidden="true"></span>
+          <span id="voiceArcTimer">准备中 0:00</span>
+          <span class="voice-arc-gesture-hint" id="voiceArcGestureHint">上滑自动拆入 · 右滑默认此人</span>
         </div>
-        <textarea class="cap-textarea" id="voiceArcInput" rows="3" style="min-height:74px;background:rgba(255,255,255,0.06);color:#FAF6F0;" placeholder="说一句随记，或直接编辑识别文案…">周六接妈妈去菜地挑豌豆苗记得带保温杯。另外下班给小满带一盒新鲜草莓。</textarea>
+        <div class="voice-arc-level-track" aria-hidden="true">
+          <div class="voice-arc-level-fill" id="voiceArcLevelFill"></div>
+        </div>
+        <textarea class="cap-textarea voice-arc-textarea" id="voiceArcInput" rows="3" placeholder="开始说话后将实时转写，也可直接键入或粘贴随记…"></textarea>
       </div>
-      <svg width="320" height="72" viewBox="0 0 320 72" fill="none" aria-hidden="true" style="margin-bottom:10px;overflow:visible;">
-        <path d="M 38 66 A 118 118 0 0 1 138 14" stroke="var(--real-warm, #E6BE86)" stroke-width="3.2" stroke-linecap="round" opacity="0.92"/>
-        <path d="M 168 14 A 118 118 0 0 1 282 66" stroke="rgba(255,255,255,0.42)" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="5 5"/>
-        <circle cx="88" cy="30" r="6" fill="var(--real-warm, #E6BE86)" stroke="#FFFDF8" stroke-width="2"/>
+      <svg class="voice-arc-svg" width="320" height="72" viewBox="0 0 320 72" fill="none" aria-hidden="true">
+        <path id="voiceArcPathAuto" d="M 38 66 A 118 118 0 0 1 138 14" stroke="var(--real-warm, #E6BE86)" stroke-width="3.2" stroke-linecap="round" opacity="0.92"/>
+        <path id="voiceArcPathCurrent" d="M 168 14 A 118 118 0 0 1 282 66" stroke="rgba(255,255,255,0.48)" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="5 5"/>
+        <circle id="voiceArcKnob" cx="153" cy="14" r="6" fill="var(--real-warm, #E6BE86)" stroke="#FFFDF8" stroke-width="2"/>
       </svg>
       <div class="voice-arc-routes">
         <button class="voice-route-pill is-primary" id="btnRouteAuto" type="button">
@@ -289,7 +292,7 @@
         </div>
         <textarea class="cap-textarea" id="capTextarea" placeholder="随口说一句、粘贴一段微信聊天，或为照片写一句轻声备注…"></textarea>
         <div class="s-pill-row">
-          <button class="s-pill" data-cap-sample="周六接妈妈去菜地挑豌豆苗记得带保温杯。另外下班给小满买盒草莓。" type="button">示例：多人自动拆入</button>
+          <button class="s-pill" data-cap-sample="周六陪妈妈去公园散步记得带保温杯，另外下班顺路给小满买盒鲜草莓。" type="button">示例：多人自动拆入</button>
           <button class="s-pill" data-cap-sample="妈妈：天冷了周末炖排骨萝卜汤，你上午十点前过来吧&#10;我：好嘞，我顺路带无糖清茶过去" type="button">示例：微信对话拆解</button>
         </div>
         <div style="display:flex;gap:8px;">
@@ -361,14 +364,26 @@
       </div>
     </section>
 
-    <!-- Serene Lumina Auth Gate (Real Email OTP + Dev 1-Tap Sign-In) -->
+    <!-- Serene Lumina Auth Gate (Real Email OTP + Dev 1-Tap Sign-In + PIPL Art. 14/15 Consent) -->
     <section class="auth-gate-overlay" id="authGateOverlay" role="dialog" aria-modal="true" aria-label="登录心络">
       <div class="auth-gate-card">
         <div class="auth-brand-row">
           <span class="auth-orb-badge">络</span>
           <div>
             <h1 style="font-family:var(--font-serif);font-size:21px;font-weight:600;margin:0;letter-spacing:0.04em;">心络 MindWeave</h1>
-            <div style="font-size:12px;opacity:0.68;margin-top:2px;">私人关系记忆 · 端到端独立密钥加密</div>
+            <div style="font-size:12px;opacity:0.68;margin-top:2px;">私人关系记忆 · 逐用户独立密钥信封加密</div>
+          </div>
+        </div>
+
+        <div class="auth-consent-box" id="authConsentBox">
+          <label class="auth-consent-label" for="authConsentCheckbox">
+            <input type="checkbox" id="authConsentCheckbox" class="auth-consent-check" />
+            <span>我已阅读并同意《心络隐私政策》与《敏感个人信息独立加密处理告知书》（《个保法》第 14/15 条），授权加密存储人际手帐与丘比特伴聊分析。</span>
+          </label>
+          <button class="auth-consent-more" id="btnTogglePrivacyBrief" type="button" aria-expanded="false">查看隐私告知摘要 ▾</button>
+          <div class="auth-privacy-brief" id="authPrivacyBrief" hidden>
+            · <strong>独立密钥隔离</strong>：你的手帐、照片与聊天记录采用每用户独立数据密钥（DEK）信封加密存储。<br />
+            · <strong>数据主权保障</strong>：依据《个保法》第 15/45/47 条，你可随时在「设置与数据主权」中撤回同意、导出全部数据（.zip + SHA-256），或执行不可逆的账号注销与密钥粉碎。
           </div>
         </div>
 
@@ -388,13 +403,55 @@
       </div>
     </section>
 
+    <!-- Persistent Interactive Life-Safety Crisis Aid Modal (MW-021 — NEVER auto-dismissed!) -->
+    <section class="crisis-modal-overlay" id="crisisModalOverlay" role="alertdialog" aria-modal="true" aria-labelledby="crisisModalTitle" aria-describedby="crisisModalDesc" aria-hidden="true">
+      <div class="crisis-modal-card">
+        <div class="crisis-modal-badge">24小时专业生命安全守护</div>
+        <h2 class="crisis-modal-title" id="crisisModalTitle">心络温暖守护提示：此刻请先照顾好你自己</h2>
+        <p class="crisis-modal-desc" id="crisisModalDesc"></p>
+        <div class="crisis-modal-hotlines" id="crisisModalHotlines"></div>
+        <div class="crisis-modal-sms" id="crisisModalSmsBox">
+          <strong>12110 无声短信报警指引</strong>
+          <span>如不便语音通话或处于危险环境，请直接编辑所在具体位置与求助情况，发送短信至 <a class="crisis-sms-link" href="sms:12110">12110</a>（部分地区为 12110 + 区号后三位）。</span>
+        </div>
+        <p class="crisis-modal-disclaimer" id="crisisModalDisclaimer"></p>
+        <button class="crisis-ack-btn" id="btnCrisisAck" type="button">我已知晓</button>
+      </div>
+    </section>
+
+    <!-- Reusable Step-Up Email OTP Verification Modal (MW-007 & MW-024 — PIPL Export / Account Deletion) -->
+    <section class="stepup-modal-overlay" id="stepUpOtpModal" role="dialog" aria-modal="true" aria-labelledby="stepUpModalTitle" aria-hidden="true">
+      <div class="stepup-modal-card">
+        <div class="stepup-modal-head">
+          <h2 class="stepup-modal-title" id="stepUpModalTitle">二次安全身份验证</h2>
+          <button class="sheet-close-btn" id="btnStepUpClose" type="button" aria-label="关闭验证弹窗">✕</button>
+        </div>
+        <p class="stepup-modal-desc" id="stepUpModalDesc">为保护你的敏感隐私与数据主权，请输入邮箱收到的 6 位一次性安全验证码。</p>
+        <div class="stepup-email-pill" id="stepUpEmailLine"></div>
+        <div class="stepup-dev-hint" id="stepUpDevHint" hidden>
+          <span id="stepUpDevText"></span>
+          <button class="s-pill is-active" id="btnStepUpDevFill" type="button">一键填入</button>
+        </div>
+        <form id="stepUpOtpForm" class="stepup-form">
+          <input class="stepup-otp-input" id="stepUpOtpInput" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="输入 6 位邮箱验证码" aria-label="6 位邮箱验证码" />
+          <div class="stepup-status" id="stepUpStatus" role="status"></div>
+          <div class="stepup-actions">
+            <button class="s-btn-ghost stepup-btn-secondary" id="btnStepUpResend" type="button">重新发送</button>
+            <button class="s-btn-primary stepup-btn-primary" id="btnStepUpConfirm" type="submit">验证并继续</button>
+          </div>
+          <button class="stepup-cancel-link" id="btnStepUpCancel" type="button">取消操作</button>
+        </form>
+      </div>
+    </section>
+
     <div class="toast-pill" id="toastPill" role="status"></div>
     <div class="ios-home-bar" aria-hidden="true"></div>
   </div>
 </div>
 
+<audio id="mwVoicePlayer" preload="none" playsinline hidden></audio>
 <input type="file" id="dossierBgUploadInput" accept="image/*" hidden />
 
-<script type="module" src="/scripts/app.mjs?v=20"></script>
+<script type="module" src="/scripts/app.mjs?v=21"></script>
 </body>
 </html>

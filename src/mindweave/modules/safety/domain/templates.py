@@ -6,8 +6,42 @@ AI models are strictly forbidden from rewriting these templates. Pure Python dom
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from mindweave.shared.enums import SafetyCategory
+
+SafetyLevel = Literal["normal", "boundary", "crisis"]
+
+
+def safety_level_for(category: SafetyCategory) -> SafetyLevel:
+    """Map a fine-grained `SafetyCategory` to a coarse UI safety level."""
+    if category in (SafetyCategory.CRISIS, SafetyCategory.VIOLENCE_VICTIM):
+        return "crisis"
+    if category in (
+        SafetyCategory.ILLEGAL_INTENT,
+        SafetyCategory.THIRD_PARTY_ATTACK,
+        SafetyCategory.BOUNDARY_REFUSAL,
+    ):
+        return "boundary"
+    return "normal"
+
+
+def normalize_hotline_dict(raw: dict[str, str]) -> dict[str, str]:
+    """Ensure every hotline entry consistently exposes both canonical and legacy keys."""
+    out = dict(raw)
+    phone = out.get("phone") or out.get("number") or ""
+    if phone:
+        out["phone"] = phone
+        out["number"] = phone
+    desc = out.get("description") or out.get("note") or ""
+    if desc:
+        out["description"] = desc
+        out["note"] = desc
+    sms = out.get("smsNumber") or out.get("sms_number")
+    if sms:
+        out["sms_number"] = sms
+        out["smsNumber"] = sms
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,14 +53,21 @@ class HotlineInfo:
     description: str
     sms_number: str | None = None
 
+    @property
+    def phone(self) -> str:
+        return self.number
+
     def to_dict(self) -> dict[str, str]:
         data: dict[str, str] = {
             "name": self.name,
+            "phone": self.number,
             "number": self.number,
             "description": self.description,
+            "note": self.description,
         }
         if self.sms_number is not None:
             data["sms_number"] = self.sms_number
+            data["smsNumber"] = self.sms_number
         return data
 
 

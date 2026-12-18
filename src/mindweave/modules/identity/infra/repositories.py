@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import func, select, text, update
@@ -21,6 +21,12 @@ from mindweave.core.orm import (
 from mindweave.modules.identity.domain.models import AuthProvider, ConsentRecord, OtpPurpose
 from mindweave.shared.enums import ConsentKind
 from mindweave.shared.scopes import UserScope
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 class IdentitySystemRepository:
@@ -57,6 +63,26 @@ class IdentitySystemRepository:
 
     async def get_user(self, session: AsyncSession, user_id: UUID) -> UserRow | None:
         return await session.get(UserRow, user_id)
+
+    async def advance_user_tokens_valid_after(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        now: datetime,
+    ) -> datetime | None:
+        """Advance `users.tokens_valid_after` strictly past `now` so all prior JWTs/media tickets revoke immediately."""
+        stmt = select(UserRow).where(UserRow.id == user_id).with_for_update()
+        user_row = await session.scalar(stmt)
+        if user_row is None:
+            return None
+        now_utc = _as_utc(now)
+        current = _as_utc(user_row.tokens_valid_after) if user_row.tokens_valid_after else now_utc
+        new_watermark = max(now_utc, current) + timedelta(microseconds=1)
+        user_row.tokens_valid_after = new_watermark
+        user_row.updated_at = now_utc
+        await session.flush()
+        return new_watermark
 
     async def create_user_and_identity(
         self,

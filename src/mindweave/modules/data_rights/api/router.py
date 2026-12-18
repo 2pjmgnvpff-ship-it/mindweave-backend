@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 
 from mindweave.core.dependencies import (
     AppContainer,
+    consume_step_up_reauth_token,
     get_container,
     get_current_user_scope,
     parse_uuid_param,
@@ -67,10 +68,12 @@ def _row_to_response(
 async def create_data_export(
     request: Request,
     payload: CreateExportRequest | None = Body(default=None),
-    scope: UserScope = Depends(require_step_up_reauth),
+    _auth_scope: UserScope = Depends(get_current_user_scope),
     idem_key: str = Depends(require_idempotency_key),
+    scope: UserScope = Depends(require_step_up_reauth),
     container: AppContainer = Depends(get_container),
 ) -> ExportJobResponse | JSONResponse:
+    del _auth_scope
     effective_payload = payload or CreateExportRequest()
     req_hash = hash_request_payload(effective_payload.model_dump(mode="json", by_alias=True))
     service = DataRightsService(container)
@@ -174,10 +177,10 @@ async def get_data_export(
     export_uuid = parse_uuid_param(export_id, field_name="export_id")
     has_valid_reauth = False
     if x_reauth_token:
-        container.tokens.verify_reauth_token(
-            x_reauth_token,
-            expected_user_id=scope.user_id,
-            now=container.clock.now(),
+        await consume_step_up_reauth_token(
+            container,
+            scope=scope,
+            reauth_token=x_reauth_token,
         )
         has_valid_reauth = True
     service = DataRightsService(container)
@@ -202,13 +205,17 @@ async def download_data_export(
     export_id: str,
     request: Request,
     token: str | None = Query(default=None),
+    x_export_token: str | None = Header(default=None, alias="X-Export-Token"),
     scope: UserScope = Depends(get_current_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> Response:
     export_uuid = parse_uuid_param(export_id, field_name="export_id")
-    if not token or not token.strip():
+    header_token = (x_export_token or request.headers.get("X-Export-Token") or "").strip()
+    query_token = (token or "").strip()
+    resolved_token = header_token or query_token
+    if not resolved_token:
         raise ForbiddenError(
-            "One-time download token query parameter is required.",
+            "One-time download token (X-Export-Token header or token query parameter) is required.",
             error_code="export_missing_token",
         )
 
@@ -216,7 +223,7 @@ async def download_data_export(
     zip_bytes, filename = await service.download_export(
         scope=scope,
         export_id=export_uuid,
-        token=token,
+        token=resolved_token,
         client_ip=_client_ip(request),
     )
     return Response(
@@ -236,10 +243,12 @@ async def download_data_export(
 )
 async def delete_my_account(
     request: Request,
-    scope: UserScope = Depends(require_step_up_reauth),
+    _auth_scope: UserScope = Depends(get_current_user_scope),
     idem_key: str = Depends(require_idempotency_key),
+    scope: UserScope = Depends(require_step_up_reauth),
     container: AppContainer = Depends(get_container),
 ) -> DeleteAccountResponse | JSONResponse:
+    del _auth_scope
     req_hash = hash_request_payload({"action": "delete_account", "user_id": str(scope.user_id)})
     async with container.db.user_session(scope) as session:
         _, hit = await container.idempotency.claim_or_replay(

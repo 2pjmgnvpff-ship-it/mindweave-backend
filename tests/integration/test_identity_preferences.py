@@ -563,6 +563,120 @@ async def test_refresh_token_family_rotation_replay_detection_and_logout(
 
 
 @pytest.mark.asyncio
+async def test_mw005_logout_revocation_bogus_refresh_and_single_use_reauth_postgres(
+    api_client: httpx.AsyncClient,
+    db_container: AppContainer,
+    manual_clock: ManualClock,
+) -> None:
+    # 1. Login, upload custom wallpaper (signed media URL), and obtain step-up reauth token
+    login1 = await api_client.post(
+        "/v1/auth/apple",
+        json={"identityToken": "dev_apple:pg-mw005-user"},
+    )
+    assert login1.status_code == 200
+    access1 = login1.json()["accessToken"]
+    rt1 = login1.json()["refreshToken"]
+    h1 = {"Authorization": f"Bearer {access1}"}
+
+    wp_up = await api_client.post(
+        "/v1/me/wallpaper",
+        headers={**h1, "Idempotency-Key": "mw005-wp-1"},
+        files={"file": ("bg.png", _make_png(), "image/png")},
+    )
+    assert wp_up.status_code == 200
+    signed_wp_1 = wp_up.json()["wallpaperUrl"]
+    assert isinstance(signed_wp_1, str)
+    assert (await api_client.get(signed_wp_1)).status_code == 200
+
+    reauth_1 = (
+        await api_client.post(
+            "/v1/auth/reauth/apple",
+            headers=h1,
+            json={"identityToken": "dev_apple:pg-mw005-user"},
+        )
+    ).json()["reauthToken"]
+
+    # 2. Bogus refreshToken on logout MUST return 401 AND revoke real refresh/access/reauth/media!
+    bogus_logout = await api_client.post(
+        "/v1/auth/logout",
+        headers=h1,
+        json={"refreshToken": "bogus-nonexistent-refresh-token"},
+    )
+    assert bogus_logout.status_code == 401
+    assert bogus_logout.json()["code"] == "invalid_refresh_token"
+    assert (
+        await api_client.post("/v1/auth/refresh", json={"refreshToken": rt1})
+    ).status_code == 401
+    assert (await api_client.get("/v1/me/preferences", headers=h1)).status_code == 401
+    assert (await api_client.get(signed_wp_1)).status_code == 401
+
+    # 3. Re-login immediately -> fresh access2 works, but pre-logout reauth_1 stays 401 revoked!
+    login2 = await api_client.post(
+        "/v1/auth/apple",
+        json={"identityToken": "dev_apple:pg-mw005-user"},
+    )
+    assert login2.status_code == 200
+    access2 = login2.json()["accessToken"]
+    rt2 = login2.json()["refreshToken"]
+    h2 = {"Authorization": f"Bearer {access2}"}
+    assert (await api_client.get("/v1/me/preferences", headers=h2)).status_code == 200
+
+    stale_reauth = await api_client.post(
+        "/v1/_test/sensitive-op",
+        headers={**h2, "X-Reauth-Token": reauth_1},
+    )
+    assert stale_reauth.status_code == 401
+    assert stale_reauth.json()["code"] == "token_revoked"
+
+    # 4. Step-up reauth JWT is strictly single-use on PostgreSQL (replay rejected with 403!)
+    reauth_2 = (
+        await api_client.post(
+            "/v1/auth/reauth/apple",
+            headers=h2,
+            json={"identityToken": "dev_apple:pg-mw005-user"},
+        )
+    ).json()["reauthToken"]
+    first_sensitive = await api_client.post(
+        "/v1/_test/sensitive-op",
+        headers={**h2, "X-Reauth-Token": reauth_2},
+    )
+    assert first_sensitive.status_code == 200
+    replay_sensitive = await api_client.post(
+        "/v1/_test/sensitive-op",
+        headers={**h2, "X-Reauth-Token": reauth_2},
+    )
+    assert replay_sensitive.status_code == 403
+    assert replay_sensitive.json()["code"] == "reauth_required"
+
+    # 5. Normal logout with valid refreshToken returns 200 and revokes access2 + newly signed wallpaper URL!
+    manual_clock.advance(seconds=1)
+    prefs2 = (await api_client.get("/v1/me/preferences", headers=h2)).json()
+    signed_wp_2 = prefs2["wallpaperUrl"]
+    assert isinstance(signed_wp_2, str)
+    assert (await api_client.get(signed_wp_2)).status_code == 200
+
+    ok_logout = await api_client.post(
+        "/v1/auth/logout",
+        headers=h2,
+        json={"refreshToken": rt2},
+    )
+    assert ok_logout.status_code == 200
+    assert ok_logout.json() == {"ok": True}
+    assert (await api_client.get("/v1/me/preferences", headers=h2)).status_code == 401
+    assert (await api_client.get(signed_wp_2)).status_code == 401
+    assert (
+        await api_client.post("/v1/auth/refresh", json={"refreshToken": rt2})
+    ).status_code == 401
+
+    # Verify users.tokens_valid_after was persisted in PostgreSQL
+    user_id = UUID(login2.json()["userId"])
+    async with db_container.db.system_session() as sys_sess:
+        user_row = await sys_sess.get(UserRow, user_id)
+        assert user_row is not None
+        assert user_row.tokens_valid_after is not None
+
+
+@pytest.mark.asyncio
 async def test_pipl_consents_idempotency_revocation_and_rls_isolation(
     api_client: httpx.AsyncClient,
 ) -> None:
