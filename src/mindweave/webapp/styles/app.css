@@ -7026,5 +7026,41 @@ svg.rings-svg .rings-node text {
   outline: none;
 }
 
+/* iOS Keyboard-Open Compact Mode for #captureSheet (#143 — closed-keyboard 44pt HIG untouched) */
+html.is-kb-open #captureSheet .cap-wave-cv {
+  display: none;
+}
+html.is-kb-open #captureSheet .cap-route-bar {
+  display: none;
+}
+html.is-kb-open #captureSheet .cap-voice-panel {
+  padding: 6px 10px;
+  gap: 4px;
+}
+html.is-kb-open #captureSheet .cap-voice-rec-btn {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+html.is-kb-open #captureSheet .capture-mode-bar {
+  gap: 4px;
+  padding-bottom: 0;
+}
+html.is-kb-open #captureSheet .capture-mode-bar .s-pill {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+html.is-kb-open #captureSheet .silver-photo-shield-notice {
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+html.is-kb-open #captureSheet .sheet-scroll {
+  gap: 8px;
+}
+
+
 
 

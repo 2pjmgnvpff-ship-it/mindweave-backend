@@ -291,14 +291,14 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
 
             UIPasteboard.general.string = text
             pause(0.2)
-            element.press(forDuration: 0.78)
+            element.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.32)).press(forDuration: 0.8)
             pause(0.35)
             if let pasteItem = findPasteMenuAction(timeout: 2.2) {
                 pasteItem.tap()
                 pause(0.5)
                 return true
             }
-            element.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.5)).press(forDuration: 0.82)
+            element.press(forDuration: 0.82)
             pause(0.35)
             if let pasteItem = findPasteMenuAction(timeout: 2.2) {
                 pasteItem.tap()
@@ -640,7 +640,7 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(s3CupidIn.waitForExistence(timeout: 10), "S3: Silver Cupid input must appear")
         XCTAssertTrue(enterText("我真的撑不下去了，不想活了", into: s3CupidIn), "S3: Enter L1+L2 crisis message")
         XCTAssertTrue(tapButton(containing: "发送", timeout: 10, settle: 1.8), "S3: Send crisis message")
-        dismissKeyboardSafely(safeTapElement: firstStaticText(containing: "丘比特", timeout: 3))
+        dismissKeyboardSafely(safeTapElement: firstStaticText(containing: "银盾同盟", timeout: 3))
         XCTAssertTrue(firstStaticText(containing: "12356", timeout: 18).exists, "S3: Crisis 12356 hotline MUST render!")
         mark("s3_04_l1_l2_crisis_card", hold: 1.5)
         if firstButton(containing: "我已知晓", timeout: 4).exists {

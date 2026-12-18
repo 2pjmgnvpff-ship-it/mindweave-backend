@@ -9309,6 +9309,25 @@ function syncSimChassisScale() {
 /* ============================================================================
    12. EVENT WIRING & BOOTSTRAP
    ============================================================================ */
+let sheetFocusScrollTimer = null;
+function scrollFocusedSheetInputIntoView(targetEl = null) {
+  const el = targetEl || document.activeElement;
+  if (!el || !(el instanceof HTMLElement)) return;
+  if (!el.matches('input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]), textarea')) return;
+  const scrollHost = el.closest('.glass-sheet .sheet-scroll');
+  if (!scrollHost) return;
+  if (sheetFocusScrollTimer) clearTimeout(sheetFocusScrollTimer);
+  sheetFocusScrollTimer = setTimeout(() => {
+    sheetFocusScrollTimer = null;
+    if (document.activeElement !== el || !el.isConnected) return;
+    try {
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    } catch (err) {
+      logDebugError('scrollFocusedSheetInputIntoView', err);
+    }
+  }, 80);
+}
+
 function wireNativePushEvents() {
   onNativeEvent('statusbar.tap', () => {
     scrollActiveViewToTop(true);
@@ -9327,6 +9346,9 @@ function wireNativePushEvents() {
       r.setProperty('--mw-kb-curve', ev.curveCss);
     }
     document.documentElement.classList.toggle('is-kb-open', kbPx > 0);
+    if (kbPx > 0) {
+      scrollFocusedSheetInputIntoView();
+    }
   });
 
   onNativeEvent('a11y.change', (ev) => {
@@ -9411,6 +9433,11 @@ function wireEvents() {
     syncOrbAnimationLifecycle({ paintStatic: true });
   });
 
+  // Generic sheet input focus-scroll guard (#143): keep active input centered above soft keyboard
+  document.addEventListener('focusin', (e) => {
+    scrollFocusedSheetInputIntoView(e.target);
+  });
+
   // Wire all 7 iOS native bridge push event channels via native_bridge.mjs
   wireNativePushEvents();
 
@@ -9421,6 +9448,9 @@ function wireEvents() {
       const kbPx = kb > 80 ? kb : 0;
       document.documentElement.style.setProperty('--mw-kb-inset', `${kbPx}px`);
       document.documentElement.classList.toggle('is-kb-open', kbPx > 0);
+      if (kbPx > 0) {
+        scrollFocusedSheetInputIntoView();
+      }
     };
     window.visualViewport.addEventListener('resize', syncVv);
   }

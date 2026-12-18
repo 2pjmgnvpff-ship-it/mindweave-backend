@@ -576,3 +576,20 @@ def test_capture_mode_bar_never_clips_split_arc_horizontally() -> None:
     assert "let screenW = max(app.frame.width, 375)" in xcui_src
     assert "frame.midX >= 4" in xcui_src
     assert "frame.midX <= (screenW - 4)" in xcui_src
+
+
+def test_capture_sheet_keyboard_open_compacts_chrome_and_scrolls_focused_input() -> None:
+    """Prevent Silver #captureSheet keyboard-open chrome from squeezing #capTextarea behind iOS keyboard."""
+    app_css = _read(WEBAPP_SRC_DIR / "styles" / "app.css")
+    assert "html.is-kb-open #captureSheet" in app_css
+    assert "html.is-kb-open #captureSheet .cap-wave-cv" in app_css
+    assert "html.is-kb-open #captureSheet .cap-route-bar" in app_css
+
+    app_mjs = _read(WEBAPP_SRC_DIR / "scripts" / "app.mjs")
+    assert "focusin" in app_mjs
+    assert ".glass-sheet" in app_mjs
+    assert "scrollIntoView" in app_mjs
+
+    xcui_src = _read(REPO_ROOT / "ios" / "MindWeaveUITests" / "MindWeaveSimulatorEvalTests.swift")
+    assert "CGVector(dx: 0.28, dy: 0.32)" in xcui_src
+    assert 'firstStaticText(containing: "银盾同盟", timeout: 3)' in xcui_src
