@@ -7746,6 +7746,39 @@ function openSettingsSheet() {
     </div>
 
     <div class="s-card">
+      <div class="s-label"><span>隐私与账户密钥</span><span>逐用户独立密钥信封加密</span></div>
+      <div style="font-size:12.5px;opacity:0.82;">已登录：${escapeHtml(email)}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div>
+          <div id="faceIdTitle" style="font-size:13.5px;font-weight:600;">${escapeHtml(nativeBio ? `${state.biometrics.labelCn || '面容 ID'} 锁屏保护` : '面容 ID 锁屏保护')}</div>
+          <div id="faceIdDesc" style="font-size:11.5px;opacity:0.78;margin-top:2px;">${nativeBio ? '正在读取系统锁屏状态…' : '浏览器端暂不支持系统面容 ID 锁屏，请在心络 iOS 客户端中开启'}</div>
+        </div>
+        <button class="s-pill" id="btnToggleFaceId" type="button" ${nativeBio ? '' : 'disabled aria-disabled="true"'}>${nativeBio ? (state.biometrics.enabled ? '已开启' : '已关闭') : '仅 iOS 客户端可用'}</button>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:4px;">
+        <button class="s-pill" id="btnSettingsLogout" type="button">退出当前账号</button>
+      </div>
+    </div>
+
+    <div class="s-card">
+      <div class="s-label"><span>数据主权（《个保法》第 45/47 条）</span><span>GB 45438-2025</span></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div>
+          <div style="font-size:13px;font-weight:600;">导出全部加密手帐（.zip + SHA-256）</div>
+          <div style="font-size:11.5px;opacity:0.78;">需通过邮箱二次验证，含原文、照片、玉签与同意记录</div>
+        </div>
+        <button class="s-pill is-active" id="btnExportData" type="button">实时导出</button>
+      </div>
+      <div id="exportResultLine" style="font-size:11.5px;opacity:0.82;word-break:break-all;"></div>
+      <div class="settings-export-history">
+        <div class="s-label" style="margin-bottom:2px;"><span>近期导出历史</span><span>自动留档</span></div>
+        <div id="settingsExportHistory" style="display:flex;flex-direction:column;gap:5px;">
+          <div style="font-size:11.5px;opacity:0.78;">正在读取近期导出记录…</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="s-card">
       <div class="s-label"><span>关怀偏好与时区</span><span>云端实时同步</span></div>
       <div class="settings-pref-row">
         <div style="min-width:0;flex:1;">
@@ -7766,42 +7799,9 @@ function openSettingsSheet() {
     </div>
 
     <div class="s-card">
-      <div class="s-label"><span>隐私与账户密钥</span><span>逐用户独立密钥信封加密</span></div>
-      <div style="font-size:12.5px;opacity:0.82;">已登录：${escapeHtml(email)}</div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-        <div>
-          <div id="faceIdTitle" style="font-size:13.5px;font-weight:600;">${escapeHtml(nativeBio ? `${state.biometrics.labelCn || '面容 ID'} 锁屏保护` : '面容 ID 锁屏保护')}</div>
-          <div id="faceIdDesc" style="font-size:11.5px;opacity:0.78;margin-top:2px;">${nativeBio ? '正在读取系统锁屏状态…' : '浏览器端暂不支持系统面容 ID 锁屏，请在心络 iOS 客户端中开启'}</div>
-        </div>
-        <button class="s-pill" id="btnToggleFaceId" type="button" ${nativeBio ? '' : 'disabled aria-disabled="true"'}>${nativeBio ? (state.biometrics.enabled ? '已开启' : '已关闭') : '仅 iOS 客户端可用'}</button>
-      </div>
-      <div style="display:flex;gap:8px;margin-top:4px;">
-        <button class="s-pill" id="btnSettingsLogout" type="button">退出当前账号</button>
-      </div>
-    </div>
-
-    <div class="s-card">
       <div class="s-label"><span>隐私同意管理（《个保法》第 14/15 条）</span><span>可随时撤回</span></div>
       <div id="settingsConsentsList" style="display:flex;flex-direction:column;gap:4px;">
         <div style="font-size:12px;opacity:0.78;">正在读取你的隐私同意记录…</div>
-      </div>
-    </div>
-
-    <div class="s-card">
-      <div class="s-label"><span>数据主权（《个保法》第 45/47 条）</span><span>GB 45438-2025</span></div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-        <div>
-          <div style="font-size:13px;font-weight:600;">导出全部加密手帐（.zip + SHA-256）</div>
-          <div style="font-size:11.5px;opacity:0.78;">需通过邮箱二次验证，含原文、照片、玉签与同意记录</div>
-        </div>
-        <button class="s-pill is-active" id="btnExportData" type="button">实时导出</button>
-      </div>
-      <div id="exportResultLine" style="font-size:11.5px;opacity:0.82;word-break:break-all;"></div>
-      <div class="settings-export-history">
-        <div class="s-label" style="margin-bottom:2px;"><span>近期导出历史</span><span>自动留档</span></div>
-        <div id="settingsExportHistory" style="display:flex;flex-direction:column;gap:5px;">
-          <div style="font-size:11.5px;opacity:0.78;">正在读取近期导出记录…</div>
-        </div>
       </div>
     </div>
 

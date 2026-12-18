@@ -547,3 +547,29 @@ def test_date_wheel_scroll_centering_is_offset_parent_safe() -> None:
         "updateDateWheelPickerDom() MUST compute relative wheel scroll via getBoundingClientRect()"
     )
     assert "col.scrollTop" in wheel_body
+
+
+def test_capture_mode_bar_never_clips_split_arc_horizontally() -> None:
+    """Prevent .capture-mode-bar nowrap overflow from pushing #btnLaunchSplitArc off-screen."""
+    app_css = _read(WEBAPP_SRC_DIR / "styles" / "app.css")
+
+    capture_rule_blocks = re.findall(
+        r"([^{}\n]*(?:\.capture-mode-bar|\.cap-modes|#captureSheet\s+\.sheet-scroll\s*>\s*div:first-child)[^{}]*)\{([^}]*)\}",
+        app_css,
+        re.DOTALL,
+    )
+    assert capture_rule_blocks, ".capture-mode-bar CSS rule not found in app.css"
+    for selector, body in capture_rule_blocks:
+        assert not re.search(r"flex-wrap\s*:\s*nowrap", body), (
+            f"Capture mode bar rule ({selector.strip()!r}) MUST NOT use `flex-wrap: nowrap` "
+            f"(clips #btnLaunchSplitArc past 402pt iPhone right edge)"
+        )
+    assert any(re.search(r"flex-wrap\s*:\s*wrap", body) for _, body in capture_rule_blocks), (
+        ".capture-mode-bar in app.css MUST wrap onto multiple rows cleanly (`flex-wrap: wrap`)"
+    )
+
+    # XCUITest `isOnScreen` must also enforce horizontal bounds (never silently tap off-right)
+    xcui_src = _read(REPO_ROOT / "ios" / "MindWeaveUITests" / "MindWeaveSimulatorEvalTests.swift")
+    assert "let screenW = max(app.frame.width, 375)" in xcui_src
+    assert "frame.midX >= 4" in xcui_src
+    assert "frame.midX <= (screenW - 4)" in xcui_src

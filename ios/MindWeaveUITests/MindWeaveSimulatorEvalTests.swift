@@ -39,8 +39,14 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         }
 
         func isOnScreen(_ frame: CGRect) -> Bool {
+            let screenW = max(app.frame.width, 375)
             let screenH = max(app.frame.height, 800)
-            return frame.width > 1 && frame.height > 1 && frame.midY >= 16 && frame.midY <= (screenH - 16)
+            return frame.width > 1
+                && frame.height > 1
+                && frame.midX >= 4
+                && frame.midX <= (screenW - 4)
+                && frame.midY >= 16
+                && frame.midY <= (screenH - 16)
         }
 
         func firstButton(containing text: String, timeout: TimeInterval = 18) -> XCUIElement {
