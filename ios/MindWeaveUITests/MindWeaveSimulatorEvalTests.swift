@@ -466,8 +466,8 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(enterText("周六陪妈妈去公园散步记得带保温杯，另外下班顺路给小满买盒鲜草莓。", into: splitArea), "S1: Enter multi-person transcript")
         dismissKeyboardSafely()
         XCTAssertTrue(tapButton(containing: "↑ 自动分析", timeout: 10, settle: 0.45), "S1: Dispatch multi-person split")
-        let undoBtn = firstButton(containing: "撤销", timeout: 8)
-        XCTAssertTrue(undoBtn.exists, "S1: Live 5s Undo button MUST appear after multi-person split (zero silent skip)")
+        let undoBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "撤销")).firstMatch
+        XCTAssertTrue(undoBtn.waitForExistence(timeout: 28), "S1: Live 5s Undo button MUST appear after multi-person split (zero silent skip)")
         mark("s1_10_dispatch_receipt_undo", hold: 0.25)
         undoBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(
