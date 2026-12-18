@@ -8209,15 +8209,19 @@ function updateDateWheelPickerDom(body) {
     }));
   }
 
-  // Keep selected option scrolled into view within each scrollable wheel column
-  requestAnimationFrame(() => {
+  // Keep selected option scrolled into view within each scrollable wheel column (offsetParent-safe)
+  const centerWheelCols = () => {
     gridHost.querySelectorAll('.wheel-col').forEach((col) => {
       const sel = col.querySelector('.wheel-opt.is-sel');
-      if (sel) {
-        col.scrollTop = Math.max(0, sel.offsetTop - col.clientHeight / 2 + sel.clientHeight / 2);
-      }
+      if (!sel || col.clientHeight <= 0) return;
+      const colRect = col.getBoundingClientRect();
+      const selRect = sel.getBoundingClientRect();
+      const relTop = selRect.top - colRect.top + col.scrollTop;
+      col.scrollTop = Math.max(0, relTop - col.clientHeight / 2 + selRect.height / 2);
     });
-  });
+  };
+  centerWheelCols();
+  requestAnimationFrame(centerWheelCols);
 }
 
 function openDateWheelSheet(draftRecId, editReminder = null) {
@@ -8414,8 +8418,9 @@ function openDateWheelSheet(draftRecId, editReminder = null) {
     }
   });
 
-  updateDateWheelPickerDom(body);
   openSheet('dateWheelSheet');
+  body.scrollTop = 0;
+  updateDateWheelPickerDom(body);
   state.wheelEditReminderId = editingReminder ? editingReminder.id : null;
 }
 

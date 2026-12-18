@@ -2710,10 +2710,11 @@ html[data-has-photo="false"] .wheel-leap-row {
   text-align: center;
 }
 .wheel-col {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 184px;
+  max-height: 204px;
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;

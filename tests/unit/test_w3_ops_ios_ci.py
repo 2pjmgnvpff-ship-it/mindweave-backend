@@ -521,3 +521,29 @@ def test_modal_focus_trap_never_auto_focuses_generic_inputs_on_ios() -> None:
     assert "inp.focus(" not in dev_fill_body, (
         "btnStepUpDevFill MUST NOT call inp.focus() (pops iOS keyboard over '验证并导出')"
     )
+
+
+def test_date_wheel_scroll_centering_is_offset_parent_safe() -> None:
+    """Prevent .wheel-col scroll centering from overshooting via non-positioned offsetParent."""
+    app_css = _read(WEBAPP_SRC_DIR / "styles" / "app.css")
+    wheel_col_blocks = re.findall(r"(?:^|\n)\.wheel-col\s*\{([^}]*)\}", app_css, re.DOTALL)
+    assert wheel_col_blocks, ".wheel-col CSS rule not found in app.css"
+    assert any(re.search(r"position\s*:\s*relative\s*;", block) for block in wheel_col_blocks), (
+        ".wheel-col in app.css MUST declare `position: relative;` for offsetParent safety"
+    )
+
+    app_mjs = _read(WEBAPP_SRC_DIR / "scripts" / "app.mjs")
+    wheel_fn_match = re.search(
+        r"function updateDateWheelPickerDom\([^)]*\)\s*\{(?P<body>.*?)\n\}",
+        app_mjs,
+        re.DOTALL,
+    )
+    assert wheel_fn_match is not None, "updateDateWheelPickerDom() not found in app.mjs"
+    wheel_body = wheel_fn_match.group("body")
+    assert "sel.offsetTop" not in wheel_body, (
+        "updateDateWheelPickerDom() MUST NOT use raw sel.offsetTop to compute col.scrollTop"
+    )
+    assert "getBoundingClientRect()" in wheel_body, (
+        "updateDateWheelPickerDom() MUST compute relative wheel scroll via getBoundingClientRect()"
+    )
+    assert "col.scrollTop" in wheel_body
