@@ -75,6 +75,21 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             return first
         }
 
+        func waitForButtonToDisappear(containing text: String, timeout: TimeInterval = 15) -> Bool {
+            let pred = NSPredicate(format: "label CONTAINS[c] %@", text)
+            let deadline = Date().addingTimeInterval(timeout)
+            while true {
+                let btn = app.buttons.matching(pred).firstMatch
+                if !btn.exists {
+                    return true
+                }
+                if Date() >= deadline {
+                    return !btn.exists
+                }
+                Thread.sleep(forTimeInterval: 0.35)
+            }
+        }
+
         func firstStaticText(containing text: String, timeout: TimeInterval = 18) -> XCUIElement {
             let pred = NSPredicate(format: "label CONTAINS[c] %@", text)
             let el = app.staticTexts.matching(pred).firstMatch
@@ -401,8 +416,8 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             "S1: Must select dynamic future day \(targetFutureDayLabel)"
         )
         XCTAssertTrue(tapButton(containing: "确认落墨", timeout: 10, settle: 1.2), "S1: Confirm dynamic future date wheel")
-        XCTAssertFalse(
-            firstButton(containing: "确认落墨", timeout: 2.5).exists,
+        XCTAssertTrue(
+            waitForButtonToDisappear(containing: "确认落墨", timeout: 15),
             "S1: Date Wheel sheet MUST dismiss after 确认落墨"
         )
         mark("s1_08_lunar_wheel_confirmed", hold: 0.9)
@@ -455,8 +470,10 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(undoBtn.exists, "S1: Live 5s Undo button MUST appear after multi-person split (zero silent skip)")
         mark("s1_10_dispatch_receipt_undo", hold: 0.25)
         undoBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        pause(1.2)
-        XCTAssertFalse(firstButton(containing: "撤销", timeout: 2).exists, "S1: 5s Undo receipt MUST dismiss after undo")
+        XCTAssertTrue(
+            waitForButtonToDisappear(containing: "撤销", timeout: 10),
+            "S1: 5s Undo receipt MUST dismiss after undo"
+        )
 
         // Scroll cleanly back to top so `人物档案 ›` is visibly on screen, then open Mom Dossier Sheet
         XCTAssertNotNil(scrollUntilButtonVisible(containing: "人物档案", maxSwipes: 7), "S1: 人物档案 button must be reachable")

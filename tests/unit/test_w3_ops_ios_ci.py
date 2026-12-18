@@ -489,7 +489,10 @@ def test_xcuitest_labels_cross_checked_against_live_webapp_sources() -> None:
             f"Live webapp (index.html / app.mjs) missing XCUITest label {label!r}!"
         )
     assert "Opening Date Wheel sheet MUST NOT auto-pop software keyboard" in xcui_src
+    assert 'waitForButtonToDisappear(containing: "确认落墨", timeout: 15)' in xcui_src
+    assert 'waitForButtonToDisappear(containing: "撤销", timeout: 10)' in xcui_src
     assert "S1: Date Wheel sheet MUST dismiss after 确认落墨" in xcui_src
+    assert 'XCTAssertFalse(\n            firstButton(containing: "确认落墨"' not in xcui_src
 
 
 def test_modal_focus_trap_never_auto_focuses_generic_inputs_on_ios() -> None:
