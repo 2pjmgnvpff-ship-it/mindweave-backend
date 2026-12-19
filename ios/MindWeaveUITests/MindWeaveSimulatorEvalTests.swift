@@ -66,8 +66,12 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
                 return first
             }
             let otherMatch = app.otherElements.matching(pred).firstMatch
-            if otherMatch.waitForExistence(timeout: max(1.0, min(4.0, timeout - 3.5))) {
+            if otherMatch.waitForExistence(timeout: max(1.0, min(3.0, timeout - 3.5))) {
                 return otherMatch
+            }
+            let menuItemMatch = app.menuItems.matching(pred).firstMatch
+            if menuItemMatch.waitForExistence(timeout: 1.0) {
+                return menuItemMatch
             }
             if timeout > 7.5, first.waitForExistence(timeout: timeout - 7.5) {
                 return first
@@ -653,10 +657,10 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         mark("s3_02_silver_unveiled", hold: 1.0)
 
         // Live 3D Arrow Pin tier transition Silver -> Gold -> Silver
-        XCTAssertTrue(tapButtonExpecting("银盾", expectButton: "金箭 · 记爱", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Open Arrow Pin popover")
+        XCTAssertTrue(tapButtonExpecting("当前关系级别：银盾", expectButton: "金箭 · 记爱", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Open Arrow Pin popover")
         XCTAssertTrue(tapButton(containing: "金箭 · 记爱", timeout: 10, settle: 1.2), "S3: Switch 陆主管 to Gold")
         mark("s3_03_arrow_switched_gold", hold: 0.95)
-        XCTAssertTrue(tapButtonExpecting("金箭", expectButton: "银盾 · 边界", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Reopen Arrow Pin popover")
+        XCTAssertTrue(tapButtonExpecting("当前关系级别：金箭", expectButton: "银盾 · 边界", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Reopen Arrow Pin popover")
         XCTAssertTrue(tapButton(containing: "银盾 · 边界", timeout: 10, settle: 1.15), "S3: Restore 陆主管 to Silver")
 
         // Cupid L1+L2 Life-Safety Crisis Card (`12356` / `110` / `12110`) + Reload Persistence across App Relaunch!
@@ -693,8 +697,11 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(tapButton(containing: "验证并导出", timeout: 10, settle: 2.2), "S3: Confirm Step-Up OTP & export ZIP")
         let exportConfirmed = firstStaticText(containing: "归档已就绪", timeout: 14).exists
             || firstStaticText(containing: "导出包就绪", timeout: 2).exists
-            || app.buttons["Close"].waitForExistence(timeout: 3)
+            || firstStaticText(containing: "心络 MindWeave 数据主权归档包", timeout: 2).exists
+            || app.buttons["Close"].waitForExistence(timeout: 2)
+            || app.buttons["关闭"].waitForExistence(timeout: 2)
             || app.buttons["取消"].waitForExistence(timeout: 2)
+            || firstButton(containing: "存储到", timeout: 2).exists
         XCTAssertTrue(exportConfirmed, "S3: PIPL export package or native Share Sheet MUST confirm ready")
         mark("s3_05_pipl_export_ready", hold: 1.5)
     }
