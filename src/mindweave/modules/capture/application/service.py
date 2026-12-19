@@ -60,6 +60,7 @@ from mindweave.modules.capture.domain.media_sniffer import (
     MediaTooLargeError,
     validate_and_sniff_audio,
 )
+from mindweave.modules.capture.domain.photo_ticket import build_photo_ticket_metadata
 from mindweave.modules.capture.domain.routing import (
     CandidateHint,
     KnownPersonProfile,
@@ -1047,12 +1048,26 @@ class CapturePipelineService:
                     segs = split_voice_segments(slip_body)
                     if segs:
                         person_card_meta = {"segments": segs}
-                elif person_record_kind is RecordKind.PHOTO and parsed_chat_messages:
-                    person_card_meta = {
-                        "sourceApp": "wechat",
-                        "summary": slip_body[:160],
-                        "messages": parsed_chat_messages,
-                    }
+                elif person_record_kind is RecordKind.PHOTO:
+                    if parsed_chat_messages:
+                        person_card_meta = {
+                            "sourceApp": "wechat",
+                            "summary": slip_body[:160],
+                            "messages": parsed_chat_messages,
+                        }
+                    else:
+                        ticket_meta = build_photo_ticket_metadata(
+                            tier=p_prof.tier,
+                            captured_at=now.astimezone(ZoneInfo(tz_name)),
+                            media_type="photo",
+                            paired_back_text=strip_forbidden_dev_jargon(
+                                effective_text.strip() or slip_body
+                            ),
+                            source_capture_id=str(capture.id),
+                            input_modality="photo_upload",
+                        )
+                        if ticket_meta is not None:
+                            person_card_meta = ticket_meta.to_card_meta_dict()
 
                 card_meta_enc = (
                     self.container.cipher.encrypt_json(

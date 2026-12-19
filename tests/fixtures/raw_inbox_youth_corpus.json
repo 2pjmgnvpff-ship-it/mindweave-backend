@@ -1,0 +1,1740 @@
+{
+  "schema_version": "mindweave.raw_inbox_corpus.v2",
+  "generated_at": "2026-12-19T21:45:00Z",
+  "target_cohort": "22-27岁一线/新一线城市年轻人真实朋友社交原始输入流（2026-03 至 2026-11，未经预设结构化答案）",
+  "empirical_calibration": {
+    "wechat_corpus_reference": [
+      "Humbleguava/Personal_Wechat_Msg (n=1055: median 15.0 chars, 96.2% no trailing period)",
+      "Sanbei101/wechat-zl (n=519: median 21.0 chars, 99.0% no trailing period)",
+      "scutcyr/CPED (valid_split: 11,137 colloquial Chinese emotional utterances)",
+      "PaddlePaddle/ACL2022-DuLeMon (multi-session Chinese long-term persona memory)",
+      "THUIR/Qilin & everyinfra/xiaohongshu-notes-comments-sample-2026 (2025-2026 youth topics)"
+    ],
+    "design_invariants": [
+      "Strictly chronological raw user captures (2026-03 to 2026-11) with zero pre-baked AI summaries",
+      "5 modalities: voice_recording, quick_text, wechat_chat_paste, photo_upload, video_clip_upload",
+      "Genuine multi-person single captures (KTV 3-person voice, Mom oranges 3-person photo, 302 group chat, Hotpot photo, Moving note)",
+      "Every photo/video capture pairs corresponding text in paired_back_text for archiving onto the BACK of the photo ticket",
+      "Strict Silver Shield zero-photo invariant on 室友赵凯; no-hero gold edge on 阿K; sparse ultra-short edge on 阿哲"
+    ]
+  },
+  "contacts_directory": [
+    {
+      "contact_id": "manzi",
+      "nickname": "满子",
+      "full_name": "林小满",
+      "aliases": [
+        "满子",
+        "林小满",
+        "小满"
+      ],
+      "initial": "满",
+      "age": 24,
+      "initial_tier_hint": "gold",
+      "is_boundary_contact": false,
+      "is_stress_edge": false,
+      "stress_note": null,
+      "relationship_hint": "金箭 · 大学上下铺 · 异地闺蜜",
+      "cover_slug": "yf_manzi_hero",
+      "cover_asset_path": "assets/v16/yf_manzi_hero.webp",
+      "cover_photo_style": "candid_profile"
+    },
+    {
+      "contact_id": "laozhou",
+      "nickname": "老周",
+      "full_name": "周野",
+      "aliases": [
+        "老周",
+        "周野"
+      ],
+      "initial": "周",
+      "age": 25,
+      "initial_tier_hint": "gold",
+      "is_boundary_contact": false,
+      "is_stress_edge": false,
+      "stress_note": null,
+      "relationship_hint": "金箭 · 铁杆饭搭子 · 深夜烧烤战友",
+      "cover_slug": "yf_laozhou_hero",
+      "cover_asset_path": "assets/v16/yf_laozhou_hero.webp",
+      "cover_photo_style": "dark_night_candid"
+    },
+    {
+      "contact_id": "aning",
+      "nickname": "阿宁",
+      "full_name": "许嘉宁",
+      "aliases": [
+        "阿宁",
+        "许嘉宁"
+      ],
+      "initial": "宁",
+      "age": 23,
+      "initial_tier_hint": "gold",
+      "is_boundary_contact": false,
+      "is_stress_edge": false,
+      "stress_note": null,
+      "relationship_hint": "金箭 · 新熟朋友 · Livehouse/胶片搭子",
+      "cover_slug": "yf_aning_hero",
+      "cover_asset_path": "assets/v16/yf_aning_hero.webp",
+      "cover_photo_style": "candid_portrait"
+    },
+    {
+      "contact_id": "chenyu",
+      "nickname": "陈屿",
+      "full_name": "陈屿",
+      "aliases": [
+        "陈屿"
+      ],
+      "initial": "屿",
+      "age": 25,
+      "initial_tier_hint": "gold",
+      "is_boundary_contact": false,
+      "is_stress_edge": false,
+      "stress_note": null,
+      "relationship_hint": "金箭 · 暧昧观察 · 心动拉扯期",
+      "cover_slug": "yf_chenyu_hero",
+      "cover_asset_path": "assets/v16/yf_chenyu_hero.webp",
+      "cover_photo_style": "candid_distance"
+    },
+    {
+      "contact_id": "dazhuang",
+      "nickname": "大壮",
+      "full_name": "张大壮 · 302群像",
+      "aliases": [
+        "大壮",
+        "张大壮",
+        "302群",
+        "302"
+      ],
+      "initial": "壮",
+      "age": 25,
+      "initial_tier_hint": "gold",
+      "is_boundary_contact": false,
+      "is_stress_edge": false,
+      "stress_note": null,
+      "relationship_hint": "金箭 · 损友 · 302小圈子气氛组",
+      "cover_slug": "yf_dazhuang_hero",
+      "cover_asset_path": "assets/v16/yf_dazhuang_hero.webp",
+      "cover_photo_style": "group_diner"
+    },
+    {
+      "contact_id": "susu",
+      "nickname": "苏苏",
+      "full_name": "苏苏",
+      "aliases": [
+        "苏苏"
+      ],
+      "initial": "苏",
+      "age": 24,
+      "initial_tier_hint": "crystal",
+      "is_boundary_contact": false,
+      "is_stress_edge": false,
+      "stress_note": null,
+      "relationship_hint": "水晶箭 · 高中旧友 · 渐行渐远观察",
+      "cover_slug": "yf_susu_hero",
+      "cover_asset_path": "assets/v16/yf_susu_hero.webp",
+      "cover_photo_style": "window_atmosphere"
+    },
+    {
+      "contact_id": "zhaokai",
+      "nickname": "室友赵凯",
+      "full_name": "赵凯 · 合租边界",
+      "aliases": [
+        "室友赵凯",
+        "赵凯"
+      ],
+      "initial": "赵",
+      "age": 25,
+      "initial_tier_hint": "silver",
+      "is_boundary_contact": true,
+      "is_stress_edge": false,
+      "stress_note": null,
+      "relationship_hint": "银盾 · 合租扯皮与借钱留痕",
+      "cover_slug": null,
+      "cover_asset_path": null,
+      "cover_photo_style": "none"
+    },
+    {
+      "contact_id": "mom",
+      "nickname": "妈妈",
+      "full_name": "妈妈",
+      "aliases": [
+        "妈妈",
+        "我妈",
+        "老妈"
+      ],
+      "initial": "妈",
+      "age": 52,
+      "initial_tier_hint": "gold",
+      "is_boundary_contact": false,
+      "is_stress_edge": false,
+      "stress_note": null,
+      "relationship_hint": "金箭 · 家人对照（去备忘化）",
+      "cover_slug": "yf_mom_hero",
+      "cover_asset_path": "assets/v16/yf_mom_hero.webp",
+      "cover_photo_style": "candid_portrait"
+    },
+    {
+      "contact_id": "ak_nohero",
+      "nickname": "阿K",
+      "full_name": "阿K · 羽毛球搭子",
+      "aliases": [
+        "阿K",
+        "阿k"
+      ],
+      "initial": "K",
+      "age": 24,
+      "initial_tier_hint": "gold",
+      "is_boundary_contact": false,
+      "is_stress_edge": true,
+      "stress_note": "边缘压测 A：无主图金箭新朋友 — 必须呈现暖晨光象牙金底色，严禁变黑屏或串用银盾冷蓝！",
+      "relationship_hint": "金箭 · 羽毛球搭子（无主图态）",
+      "cover_slug": null,
+      "cover_asset_path": null,
+      "cover_photo_style": "none"
+    },
+    {
+      "contact_id": "azhe_sparse",
+      "nickname": "阿哲",
+      "full_name": "阿哲 · 极简碎念压测",
+      "aliases": [
+        "阿哲"
+      ],
+      "initial": "哲",
+      "age": 23,
+      "initial_tier_hint": "gold",
+      "is_boundary_contact": false,
+      "is_stress_edge": true,
+      "stress_note": "边缘压测 B：懒人极短记录流 — 全部卡片仅 6–18 字，检验卡片版式不塌陷、不显得空洞！",
+      "relationship_hint": "金箭 · 极简碎念压测 · 散步好友",
+      "cover_slug": "yf_azhe_hero",
+      "cover_asset_path": "assets/v16/yf_azhe_hero.webp",
+      "cover_photo_style": "dark_night_candid"
+    }
+  ],
+  "media_credits": {
+    "yf_manzi_hero": {
+      "slug": "yf_manzi_hero",
+      "asset_path": "assets/v16/yf_manzi_hero.webp",
+      "width": 1200,
+      "height": 800,
+      "bytes": 21468,
+      "source_library": "Pexels",
+      "title": "Young woman holding film camera at sunset (Pexels #19280594)",
+      "author": "Pexels Contributor (#19280594)",
+      "license": "Pexels License",
+      "source_page": "https://www.pexels.com/photo/19280594/"
+    },
+    "yf_manzi_beach": {
+      "slug": "yf_manzi_beach",
+      "asset_path": "assets/v16/yf_manzi_beach.webp",
+      "width": 960,
+      "height": 540,
+      "bytes": 77982,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Bright white sunset at Butterfly Beach (Montecito, California) - Feb 2013.jpg",
+      "author": "Damian Gadal",
+      "license": "CC BY 2.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Bright_white_sunset_at_Butterfly_Beach_(Montecito,_California)_-_Feb_2013.jpg"
+    },
+    "yf_manzi_milktea": {
+      "slug": "yf_manzi_milktea",
+      "asset_path": "assets/v16/yf_manzi_milktea.webp",
+      "width": 960,
+      "height": 720,
+      "bytes": 106610,
+      "source_library": "Wikimedia Commons",
+      "title": "File:2009-12-30 cups of bubble tea at a Chunshuitang in Taipei.jpg",
+      "author": "takuma mori",
+      "license": "CC BY 2.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:2009-12-30_cups_of_bubble_tea_at_a_Chunshuitang_in_Taipei.jpg"
+    },
+    "yf_manzi_cat": {
+      "slug": "yf_manzi_cat",
+      "asset_path": "assets/v16/yf_manzi_cat.webp",
+      "width": 1200,
+      "height": 750,
+      "bytes": 61650,
+      "source_library": "Unsplash Lite 25K",
+      "title": "Tabby cat tucked under cozy blanket (NodtnCsLdTE)",
+      "author": "Mikhail Vasilyev",
+      "license": "Unsplash License",
+      "source_page": "https://unsplash.com/photos/NodtnCsLdTE"
+    },
+    "yf_laozhou_hero": {
+      "slug": "yf_laozhou_hero",
+      "asset_path": "assets/v16/yf_laozhou_hero.webp",
+      "width": 960,
+      "height": 640,
+      "bytes": 92542,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Lamb kebabs on grill at Ancient City of Kashi (20230923224509).jpg",
+      "author": "N509FZ",
+      "license": "CC BY-SA 4.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Lamb_kebabs_on_grill_at_Ancient_City_of_Kashi_(20230923224509).jpg"
+    },
+    "yf_laozhou_bbq_clip": {
+      "slug": "yf_laozhou_bbq_clip",
+      "asset_path": "assets/v16/yf_laozhou_bbq_clip.webp",
+      "width": 960,
+      "height": 640,
+      "bytes": 92542,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Lamb kebabs on grill at Ancient City of Kashi (20230923224509).jpg (Video Clip Poster)",
+      "author": "N509FZ",
+      "license": "CC BY-SA 4.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Lamb_kebabs_on_grill_at_Ancient_City_of_Kashi_(20230923224509).jpg"
+    },
+    "yf_laozhou_noodle": {
+      "slug": "yf_laozhou_noodle",
+      "asset_path": "assets/v16/yf_laozhou_noodle.webp",
+      "width": 960,
+      "height": 1142,
+      "bytes": 103122,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Lanzhou Beef Noodle Restaurant, Baku (78075).jpg",
+      "author": "Aykhan Zayedzadeh",
+      "license": "CC BY 4.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Lanzhou_Beef_Noodle_Restaurant,_Baku_(78075).jpg"
+    },
+    "yf_laozhou_hotpot": {
+      "slug": "yf_laozhou_hotpot",
+      "asset_path": "assets/v16/yf_laozhou_hotpot.webp",
+      "width": 960,
+      "height": 720,
+      "bytes": 113978,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Chengdu Hot Pot Yuanyangguo style 2019.jpg",
+      "author": "Breaknet2025",
+      "license": "CC BY 4.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Chengdu_Hot_Pot_Yuanyangguo_style_2019.jpg"
+    },
+    "yf_aning_hero": {
+      "slug": "yf_aning_hero",
+      "asset_path": "assets/v16/yf_aning_hero.webp",
+      "width": 1200,
+      "height": 801,
+      "bytes": 63234,
+      "source_library": "Pexels",
+      "title": "Young woman glancing back at autumn dusk (Pexels #5288824)",
+      "author": "Pexels Contributor (#5288824)",
+      "license": "Pexels License",
+      "source_page": "https://www.pexels.com/photo/5288824/"
+    },
+    "yf_aning_concert": {
+      "slug": "yf_aning_concert",
+      "asset_path": "assets/v16/yf_aning_concert.webp",
+      "width": 960,
+      "height": 640,
+      "bytes": 98686,
+      "source_library": "Wikimedia Commons",
+      "title": "File:A large crowd enjoys a music concert illuminated by colorful lights and a stunning stage display.jpg",
+      "author": "Shixart1985",
+      "license": "CC BY 2.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:A_large_crowd_enjoys_a_music_concert_illuminated_by_colorful_lights_and_a_stunning_stage_display.jpg"
+    },
+    "yf_aning_rain": {
+      "slug": "yf_aning_rain",
+      "asset_path": "assets/v16/yf_aning_rain.webp",
+      "width": 1200,
+      "height": 711,
+      "bytes": 109844,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Umbrella California St rain (Unsplash).jpg",
+      "author": "Todd Diemer",
+      "license": "CC0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Umbrella_California_St_rain_(Unsplash).jpg"
+    },
+    "yf_chenyu_hero": {
+      "slug": "yf_chenyu_hero",
+      "asset_path": "assets/v16/yf_chenyu_hero.webp",
+      "width": 1200,
+      "height": 801,
+      "bytes": 76444,
+      "source_library": "Pexels",
+      "title": "Young man sitting outside cafe window candid distance (Pexels #5835056)",
+      "author": "Pexels Contributor (#5835056)",
+      "license": "Pexels License",
+      "source_page": "https://www.pexels.com/photo/5835056/"
+    },
+    "yf_chenyu_book": {
+      "slug": "yf_chenyu_book",
+      "asset_path": "assets/v16/yf_chenyu_book.webp",
+      "width": 960,
+      "height": 720,
+      "bytes": 114128,
+      "source_library": "Wikimedia Commons",
+      "title": "File:A Yanjiyou Bookstore at Raffles City Chengdu 20 30 47 114000.jpeg",
+      "author": "来斤小仓鼠吧",
+      "license": "CC BY-SA 4.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:A_Yanjiyou_Bookstore_at_Raffles_City_Chengdu_20_30_47_114000.jpeg"
+    },
+    "yf_chenyu_tram": {
+      "slug": "yf_chenyu_tram",
+      "asset_path": "assets/v16/yf_chenyu_tram.webp",
+      "width": 960,
+      "height": 640,
+      "bytes": 71948,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Sosnowiec, Ulica Małachowskiego na złączeniu z ulica 3 Maja i Aleją Zwycięstwa, 10.11.2024, KsP 051.jpg",
+      "author": "Krzysztof Popławski",
+      "license": "CC BY-SA 4.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Sosnowiec,_Ulica_Ma%C5%82achowskiego_na_z%C5%82%C4%85czeniu_z_ulica_3_Maja_i_Alej%C4%85_Zwyci%C4%99stwa,_10.11.2024,_KsP_051.jpg"
+    },
+    "yf_dazhuang_hero": {
+      "slug": "yf_dazhuang_hero",
+      "asset_path": "assets/v16/yf_dazhuang_hero.webp",
+      "width": 960,
+      "height": 720,
+      "bytes": 112328,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Chengdu hot pot restaurant.jpg",
+      "author": "Wimwamble",
+      "license": "CC BY-SA 4.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Chengdu_hot_pot_restaurant.jpg"
+    },
+    "yf_dazhuang_dinner": {
+      "slug": "yf_dazhuang_dinner",
+      "asset_path": "assets/v16/yf_dazhuang_dinner.webp",
+      "width": 900,
+      "height": 1200,
+      "bytes": 107386,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Dinner at Good Friends Chinese Restaurant, Brighton 2023-06-16.jpg",
+      "author": "Andy Li",
+      "license": "CC0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Dinner_at_Good_Friends_Chinese_Restaurant,_Brighton_2023-06-16.jpg"
+    },
+    "yf_dazhuang_ktv": {
+      "slug": "yf_dazhuang_ktv",
+      "asset_path": "assets/v16/yf_dazhuang_ktv.webp",
+      "width": 960,
+      "height": 641,
+      "bytes": 113304,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Beach-Please-2022-crowd-stage-lights-night-performance.jpg",
+      "author": "PinkBeachPlanet",
+      "license": "CC BY-SA 4.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Beach-Please-2022-crowd-stage-lights-night-performance.jpg"
+    },
+    "yf_susu_hero": {
+      "slug": "yf_susu_hero",
+      "asset_path": "assets/v16/yf_susu_hero.webp",
+      "width": 1200,
+      "height": 800,
+      "bytes": 84860,
+      "source_library": "Unsplash Lite 25K",
+      "title": "Raindrops on window pane looking onto city (x7qj_D4dOzM)",
+      "author": "Priscilla Du Preez",
+      "license": "Unsplash License",
+      "source_page": "https://unsplash.com/photos/x7qj_D4dOzM"
+    },
+    "yf_susu_cafe": {
+      "slug": "yf_susu_cafe",
+      "asset_path": "assets/v16/yf_susu_cafe.webp",
+      "width": 1000,
+      "height": 667,
+      "bytes": 42370,
+      "source_library": "Unsplash",
+      "title": "Overhead two latte cups clinking at wooden cafe table (cinema_cafe_film)",
+      "author": "Nathan Dumlao (Unsplash curated)",
+      "license": "Unsplash License",
+      "source_page": "https://unsplash.com/"
+    },
+    "yf_mom_hero": {
+      "slug": "yf_mom_hero",
+      "asset_path": "assets/v16/yf_mom_hero.webp",
+      "width": 1200,
+      "height": 800,
+      "bytes": 71452,
+      "source_library": "Pexels",
+      "title": "Smiling woman holding warm orange teacup (Pexels #5709522)",
+      "author": "Pexels Contributor (#5709522)",
+      "license": "Pexels License",
+      "source_page": "https://www.pexels.com/photo/5709522/"
+    },
+    "yf_mom_oranges": {
+      "slug": "yf_mom_oranges",
+      "asset_path": "assets/v16/yf_mom_oranges.webp",
+      "width": 1200,
+      "height": 800,
+      "bytes": 64288,
+      "source_library": "Unsplash Lite 25K",
+      "title": "Fresh oranges hanging on leafy branch (N6nnIx4C-Fo)",
+      "author": "Victoria Chen",
+      "license": "Unsplash License",
+      "source_page": "https://unsplash.com/photos/N6nnIx4C-Fo"
+    },
+    "yf_azhe_hero": {
+      "slug": "yf_azhe_hero",
+      "asset_path": "assets/v16/yf_azhe_hero.webp",
+      "width": 960,
+      "height": 639,
+      "bytes": 65786,
+      "source_library": "Wikimedia Commons",
+      "title": "File:Rainy night in Tallinn.jpg",
+      "author": "Marrik",
+      "license": "CC BY-SA 4.0",
+      "source_page": "https://commons.wikimedia.org/wiki/File:Rainy_night_in_Tallinn.jpg"
+    }
+  },
+  "captures": [
+    {
+      "capture_id": "cap_001",
+      "captured_at": "2026-03-14T19:05:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "19:05\n老周: 从今天起戒碳水戒夜宵\n老周: 谁再叫我吃烧烤我跟谁急\n19:06\n我: 截图立证了哈",
+      "raw_chat_lines": [
+        {
+          "ts": "19:05",
+          "sender": "老周",
+          "side": "them",
+          "text": "从今天起戒碳水戒夜宵"
+        },
+        {
+          "ts": "19:05",
+          "sender": "老周",
+          "side": "them",
+          "text": "谁再叫我吃烧烤我跟谁急"
+        },
+        {
+          "ts": "19:06",
+          "sender": "我",
+          "side": "me",
+          "text": "截图立证了哈"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "老周"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_002",
+      "captured_at": "2026-04-18T23:12:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "满子极度怕深圳回南天，沉迷云贵酸汤和手打柠茶，嘴上说早睡其实熬到两点，别催她回微信看到就秒回长语音；随口约好谁先攒够三天年假就飞去对方出租屋躺平",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "沪深连麦",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_003",
+      "captured_at": "2026-05-12T21:40:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_susu_cafe",
+      "media_asset_path": "assets/v16/yf_susu_cafe.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "整理相册翻到2023年大三暑假和苏苏在旧咖啡馆最后一次聊得很开心，想起高三一起吃过很多次学校门口煎饼。留着这张是记着曾经确实真心好过，但人会变，允许关系慢慢降档",
+      "paired_back_source": "随手拍配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2023-07-16",
+      "location_hint": "旧咖啡馆",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_004",
+      "captured_at": "2026-06-18T19:20:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_manzi_beach",
+      "media_asset_path": "assets/v16/yf_manzi_beach.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "跟满子大四散伙前跑去海边吹到头发糊脸，那天风大到连手机都举不稳，背影糊成一团但每次翻到还是觉得二十二岁真好",
+      "paired_back_source": "随手拍配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2024-06-18",
+      "location_hint": "毕业海边",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_005",
+      "captured_at": "2026-08-19T20:15:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "室友赵凯借钱留痕：2026-08-19 微信转账借出 ¥1,800（备注：垫付急用，约定 9 月发薪归还），已存微信转账电子回单。以后和他一切沟通仅在微信文字留痕",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "合租客厅",
+      "is_boundary_evidence": true
+    },
+    {
+      "capture_id": "cap_006",
+      "captured_at": "2026-08-22T21:30:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_laozhou_hotpot",
+      "media_asset_path": "assets/v16/yf_laozhou_hotpot.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "吃鸳鸯锅，老周明明不能吃辣还硬要跟大壮点九宫格，最后全靠清汤那边救命，擦了半包抽纸还嘴硬说「微辣而已」",
+      "paired_back_source": "随手拍配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2026-08-22",
+      "location_hint": "鸳鸯锅",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_007",
+      "captured_at": "2026-09-04T16:45:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_manzi_milktea",
+      "media_asset_path": "assets/v16/yf_manzi_milktea.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "满子来上海拉着我一口气打卡南京西路两家店，三杯冰珍珠奶茶拍完照全喝完了，她点奶茶永远去冰三分糖多加珍珠",
+      "paired_back_source": "随手拍配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2026-09-04",
+      "location_hint": "南京西路",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_008",
+      "captured_at": "2026-09-28T23:30:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "拼车看乐队认识的阿宁，拍完一卷胶片总拖两个月才拿去冲扫，一直在找那家能手冲 ECN-2 电影卷的小店；她怕欠人情，帮她小忙一定会塞回咖啡",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "演出散场",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_009",
+      "captured_at": "2026-10-04T14:35:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_laozhou_noodle",
+      "media_asset_path": "assets/v16/yf_laozhou_noodle.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "国庆和老周自驾开错出口，导航把我们导进修路小县城，俩饿死鬼随便钻进一家破面馆撞见神级牛肉面，辣子香到老周连汤喝干还打包两份萝卜",
+      "paired_back_source": "随手拍配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2026-10-04",
+      "location_hint": "迷路县城",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_010",
+      "captured_at": "2026-10-06T18:10:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_mom_oranges",
+      "media_asset_path": "assets/v16/yf_mom_oranges.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "国庆返程前妈妈把亲戚家现摘的橘子硬塞了我半箱带回出租屋，还像每次返程一样偷偷往行李箱塞自炒牛肉酱；在高铁站提得手酸，回上海分了一半给老周和阿宁居然都说特别甜",
+      "paired_back_source": "随手拍配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2026-10-06",
+      "location_hint": "返程前",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_011",
+      "captured_at": "2026-10-12T21:05:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "室友赵凯 9 月、10 月各问过一次 ¥1,800 借款均回复「下周转」；水电公摊多次装傻拖延，8 到 10 月累计少转水电差额 ¥312，已截存账单与转账原图，退租清算前核对不接受口头抵扣",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "合租账单",
+      "is_boundary_evidence": true
+    },
+    {
+      "capture_id": "cap_012",
+      "captured_at": "2026-10-21T23:50:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "老周真是嘴硬王者，说没事其实很在意；对了之前还欠老周两顿烤肉一直没还上",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "滨江",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_013",
+      "captured_at": "2026-10-29T19:40:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_manzi_cat",
+      "media_asset_path": "assets/v16/yf_manzi_cat.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "前几天随口提了一句外卖难吃，满子也没吭声，直接从深圳闪送寄了两罐她妈晒的老家牛肉辣酱过来，里面塞了张便利贴写着「拌面吃别饿死在上海」，顺手发来张她猫钻被窝",
+      "paired_back_source": "微信配图",
+      "linked_capture_id": null,
+      "photo_taken_date": "2026-10-29",
+      "location_hint": "深圳快递",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_014",
+      "captured_at": "2026-11-02T16:30:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "妈妈农历冬月十四（12 月 22 日）生日，上次逛街她盯了两次那件墨绿针织衫，到时候挑一件说打折内购价免得她念叨太贵",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "随手记",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_015",
+      "captured_at": "2026-11-05T18:20:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "大壮 12 月 14 日要搬家去浦东新租房，到时候和老周过去帮他搬箱子顺便暖房；大壮热衷攒 6 人以上热闹火锅局，就是发定位永远发错隔壁商场",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "302群动态",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_016",
+      "captured_at": "2026-11-08T02:25:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "室友赵凯凌晨两点客厅外放开麦打游戏：01:40 先微信发文字请他戴耳机，无回复；02:15 敲门口头告知后对方称「周末打会游戏至于吗」并重摔卧室门。已同步发消息至合租三人小群明确 23:30 后静音约定。下月租约到期确定不续租，提前与房东单独书面确认各自押金退还路径",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "合租客厅",
+      "is_boundary_evidence": true
+    },
+    {
+      "capture_id": "cap_017",
+      "captured_at": "2026-11-09T21:40:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_chenyu_tram",
+      "media_asset_path": "assets/v16/yf_chenyu_tram.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "和陈屿第二次见面吃完晚饭沿着电车轨走了两站路，过马路他很自然换到靠车流那一侧，他说刚工作那年最解压的事就是晚上坐末班车看街灯",
+      "paired_back_source": "随手拍配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2026-11-09",
+      "location_hint": "晚间电车",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_018",
+      "captured_at": "2026-11-10T21:30:00+08:00",
+      "input_modality": "voice_recording",
+      "route_hint": "global",
+      "raw_text": "刚听完苏苏连发的四条五十九秒语音，说实话听完头有点胀。以前高中多好啊，可这大半年她基本只有两件事会找我：要么发语音骂她同事骂一小时，我顺口提一句我最近也在换工作她根本没接；要么晚上十点问我能不能顺手帮她把明早汇报的 PPT 排一下版，平时还老借视频会员。也不是坏人吧，就是感觉这段友谊只剩我在单向耗电了",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "audio",
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": 31,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "回家路上",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_019",
+      "captured_at": "2026-11-10T22:08:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "22:08\n苏苏: 宝在吗\n苏苏: 你平时做图快不快\n苏苏: 能顺手帮我把这 18 页 PPT 美化一下不 明早九点要讲\n22:09\n我: 我今晚刚加完班 实在弄不动了\n苏苏: 哎呀随便调调字体就行 十分钟的事\n22:10\n我: 真不行 明天我也早会 你用个现成模板套一下吧",
+      "raw_chat_lines": [
+        {
+          "ts": "22:08",
+          "sender": "苏苏",
+          "side": "them",
+          "text": "宝在吗"
+        },
+        {
+          "ts": "22:08",
+          "sender": "苏苏",
+          "side": "them",
+          "text": "你平时做图快不快"
+        },
+        {
+          "ts": "22:08",
+          "sender": "苏苏",
+          "side": "them",
+          "text": "能顺手帮我把这 18 页 PPT 美化一下不 明早九点要讲"
+        },
+        {
+          "ts": "22:09",
+          "sender": "我",
+          "side": "me",
+          "text": "我今晚刚加完班 实在弄不动了"
+        },
+        {
+          "ts": "22:09",
+          "sender": "苏苏",
+          "side": "them",
+          "text": "哎呀随便调调字体就行 十分钟的事"
+        },
+        {
+          "ts": "22:10",
+          "sender": "我",
+          "side": "me",
+          "text": "真不行 明天我也早会 你用个现成模板套一下吧"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "苏苏"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_020",
+      "captured_at": "2026-11-11T22:10:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "刚约打过两次球的新搭子阿K，左手持拍网前搓球很稳，周三晚常抢静安体育馆 8 号场",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "静安体育馆",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_021",
+      "captured_at": "2026-11-11T22:25:00+08:00",
+      "input_modality": "video_clip_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "video_clip",
+      "media_slug": "yf_aning_concert",
+      "media_asset_path": "assets/v16/yf_aning_concert.webp",
+      "media_duration_sec": 8,
+      "paired_back_text": "和阿宁在育音堂挤在调音台左边看安可，前排高个子一让开刚好拍到这束蓝紫光，全场手机举起来大合唱",
+      "paired_back_source": "短视频配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2026-11-11",
+      "location_hint": "育音堂",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_022",
+      "captured_at": "2026-11-11T22:58:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_aning_rain",
+      "media_asset_path": "assets/v16/yf_aning_rain.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "散场暴雨和阿宁挤一把小折叠伞走过三个红绿灯，鞋子进水但那二十分钟聊得比之前两个月加起来都深",
+      "paired_back_source": "语音+照片归档",
+      "linked_capture_id": "cap_023",
+      "photo_taken_date": "2026-11-11",
+      "location_hint": "散场雨夜",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_023",
+      "captured_at": "2026-11-11T23:15:00+08:00",
+      "input_modality": "voice_recording",
+      "route_hint": "global",
+      "raw_text": "今天看完乐队散场下暴雨，跟阿宁挤一把小折叠伞走到地铁口，半边肩膀全淋透了。就本来觉得我们只是看演出凑局的搭子嘛，结果等车的时候她聊起刚来这城市第一年独自搬家哭了一晚上，突然觉得这人其实特别细心又很怕麻烦别人——哦对了，走之前买糖水她把杨枝甘露让给我，后来我才反应过来她上次提过一嘴吃芒果喉咙会痒",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "audio",
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": 26,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "地铁站口",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_024",
+      "captured_at": "2026-11-12T13:20:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "13:20\n阿宁: 昨晚那卷 400D 我终于拿去冲了\n阿宁: 感觉有一半都要糊掉哈哈\n13:21\n我: 糊了更有现场感 出了发我看看\n13:22\n阿宁: 对了刚把你推的那张冷门专辑循环了一上午\n阿宁: 下月底他们巡演来这边要不要一起蹲个早鸟\n13:23\n我: 冲啊 还是老位置调音台左边？\n阿宁: 懂我 那里鼓点听得最清楚",
+      "raw_chat_lines": [
+        {
+          "ts": "13:20",
+          "sender": "阿宁",
+          "side": "them",
+          "text": "昨晚那卷 400D 我终于拿去冲了"
+        },
+        {
+          "ts": "13:20",
+          "sender": "阿宁",
+          "side": "them",
+          "text": "感觉有一半都要糊掉哈哈"
+        },
+        {
+          "ts": "13:21",
+          "sender": "我",
+          "side": "me",
+          "text": "糊了更有现场感 出了发我看看"
+        },
+        {
+          "ts": "13:22",
+          "sender": "阿宁",
+          "side": "them",
+          "text": "对了刚把你推的那张冷门专辑循环了一上午"
+        },
+        {
+          "ts": "13:22",
+          "sender": "阿宁",
+          "side": "them",
+          "text": "下月底他们巡演来这边要不要一起蹲个早鸟"
+        },
+        {
+          "ts": "13:23",
+          "sender": "我",
+          "side": "me",
+          "text": "冲啊 还是老位置调音台左边？"
+        },
+        {
+          "ts": "13:23",
+          "sender": "阿宁",
+          "side": "them",
+          "text": "懂我 那里鼓点听得最清楚"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "阿宁"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_025",
+      "captured_at": "2026-11-12T15:10:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "陈屿喜欢逛带旧书架的小咖啡馆，回微信有时候隔三小时但一回复全是认真分段",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "随手记",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_026",
+      "captured_at": "2026-11-13T18:12:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "18:12\n大壮: 明晚七点 老地方火锅 谁放鸽子谁买单\n大壮: 定位发你们了\n18:13\n我: 大哥你发的这是去年倒闭那家分店\n大壮: 卧槽手滑 往南走两百米那个二楼\n18:14\n大壮: 对了老周说他明晚喝可乐 你们谁也别灌他",
+      "raw_chat_lines": [
+        {
+          "ts": "18:12",
+          "sender": "大壮",
+          "side": "them",
+          "text": "明晚七点 老地方火锅 谁放鸽子谁买单"
+        },
+        {
+          "ts": "18:12",
+          "sender": "大壮",
+          "side": "them",
+          "text": "定位发你们了"
+        },
+        {
+          "ts": "18:13",
+          "sender": "我",
+          "side": "me",
+          "text": "大哥你发的这是去年倒闭那家分店"
+        },
+        {
+          "ts": "18:13",
+          "sender": "大壮",
+          "side": "them",
+          "text": "卧槽手滑 往南走两百米那个二楼"
+        },
+        {
+          "ts": "18:14",
+          "sender": "大壮",
+          "side": "them",
+          "text": "对了老周说他明晚喝可乐 你们谁也别灌他"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": true,
+        "chat_title": "302小圈子"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_027",
+      "captured_at": "2026-11-13T20:15:00+08:00",
+      "input_modality": "voice_recording",
+      "route_hint": "global",
+      "raw_text": "哈哈刚才跟妈妈打视频，前两分钟例行查岗问我晚饭是不是又点外卖，后面直接火力全开吐槽小区物业把花坛树修秃了。然后突然很得意地把手机怼镜头让我看她刚学会用剪映做的秋游和广场舞视频，配了个巨大发光字幕和 DJ 音乐，我忍住没笑夸了三分钟，她开心得不行",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "audio",
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": 22,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "出租屋",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_028",
+      "captured_at": "2026-11-14T12:11:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "12:11\n妈妈: 你寄那个耳环到了\n妈妈: 怎么这么贵 下次别瞎买\n12:12\n我: 不贵 打折买的 戴上拍张照看看\n12:13\n妈妈: [图片]\n妈妈: 我发朋友圈王阿姨问我在哪买的哈哈\n12:14\n妈妈: 对了你回上海箱子夹层那罐酱记得放冰箱别忘了",
+      "raw_chat_lines": [
+        {
+          "ts": "12:11",
+          "sender": "妈妈",
+          "side": "them",
+          "text": "你寄那个耳环到了"
+        },
+        {
+          "ts": "12:11",
+          "sender": "妈妈",
+          "side": "them",
+          "text": "怎么这么贵 下次别瞎买"
+        },
+        {
+          "ts": "12:12",
+          "sender": "我",
+          "side": "me",
+          "text": "不贵 打折买的 戴上拍张照看看"
+        },
+        {
+          "ts": "12:13",
+          "sender": "妈妈",
+          "side": "them",
+          "text": "[图片]"
+        },
+        {
+          "ts": "12:13",
+          "sender": "妈妈",
+          "side": "them",
+          "text": "我发朋友圈王阿姨问我在哪买的哈哈"
+        },
+        {
+          "ts": "12:14",
+          "sender": "妈妈",
+          "side": "them",
+          "text": "对了你回上海箱子夹层那罐酱记得放冰箱别忘了"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "妈妈"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_029",
+      "captured_at": "2026-11-14T19:25:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_dazhuang_dinner",
+      "media_asset_path": "assets/v16/yf_dazhuang_dinner.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "302 群聚餐开筷前最后一秒抢拍的一桌硬菜，大壮永远负责抢点最辣的那盆干锅，结果最后全是他在狂炫米饭",
+      "paired_back_source": "随手拍配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2026-11-14",
+      "location_hint": "聚餐桌面",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_030",
+      "captured_at": "2026-11-14T23:32:00+08:00",
+      "input_modality": "video_clip_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "video_clip",
+      "media_slug": "yf_dazhuang_ktv",
+      "media_asset_path": "assets/v16/yf_dazhuang_ktv.webp",
+      "media_duration_sec": 6,
+      "paired_back_text": "302 群午夜唱 K 灯球一开瞬间变演唱会现场，大壮唱《富士山下》副歌必破音但坚持点，吼完两小时真的一点班味都没了",
+      "paired_back_source": "短视频配文",
+      "linked_capture_id": "cap_031",
+      "photo_taken_date": "2026-11-14",
+      "location_hint": "午夜唱K",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_031",
+      "captured_at": "2026-11-14T23:48:00+08:00",
+      "input_modality": "voice_recording",
+      "route_hint": "global",
+      "raw_text": "笑死今晚局太炸裂了，大壮攒了个火锅加 KTV 局，老周也来了但破天荒一滴酒没碰，悄悄跟我说上周体检转氨酶偏高医生让戒三个月。大壮唱《富士山下》高音直接劈叉全屋笑疯，顺便把阿宁也拉进来了，她居然拿胶片机把大壮跪地飙高音那张抓拍下来了，求她冲出来千万发群里当表情包哈哈",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "audio",
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": 24,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "KTV 散场",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_032",
+      "captured_at": "2026-11-15T16:05:00+08:00",
+      "input_modality": "quick_text",
+      "route_hint": "global",
+      "raw_text": "阿哲爱喝冰美式，雨夜散步搭子",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "街角",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_033",
+      "captured_at": "2026-11-15T23:18:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "23:18\n老周: 在没\n老周: 楼下东北烧烤差个人\n老周: 来不来 我请\n23:19\n我: 哥们你三月不是说彻底戒碳水吗\n老周: 那是我上辈子的事\n老周: 别废话了穿拖鞋下来 烤茄子刚上\n23:20\n我: 行行行 你没事吧今晚\n老周: 真没事哈哈 哥们早就翻篇了\n老周: 就是今晚不喝酒 带两罐冰可乐就行",
+      "raw_chat_lines": [
+        {
+          "ts": "23:18",
+          "sender": "老周",
+          "side": "them",
+          "text": "在没"
+        },
+        {
+          "ts": "23:18",
+          "sender": "老周",
+          "side": "them",
+          "text": "楼下东北烧烤差个人"
+        },
+        {
+          "ts": "23:18",
+          "sender": "老周",
+          "side": "them",
+          "text": "来不来 我请"
+        },
+        {
+          "ts": "23:19",
+          "sender": "我",
+          "side": "me",
+          "text": "哥们你三月不是说彻底戒碳水吗"
+        },
+        {
+          "ts": "23:19",
+          "sender": "老周",
+          "side": "them",
+          "text": "那是我上辈子的事"
+        },
+        {
+          "ts": "23:19",
+          "sender": "老周",
+          "side": "them",
+          "text": "别废话了穿拖鞋下来 烤茄子刚上"
+        },
+        {
+          "ts": "23:20",
+          "sender": "我",
+          "side": "me",
+          "text": "行行行 你没事吧今晚"
+        },
+        {
+          "ts": "23:20",
+          "sender": "老周",
+          "side": "them",
+          "text": "真没事哈哈 哥们早就翻篇了"
+        },
+        {
+          "ts": "23:20",
+          "sender": "老周",
+          "side": "them",
+          "text": "就是今晚不喝酒 带两罐冰可乐就行"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "老周"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_034",
+      "captured_at": "2026-11-15T23:47:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "23:47\n满子: 救命\n满子: 我卫生间天花板在滴水\n满子: 刚洗完头滴滴答答滴我脖子上\n23:48\n我: ？？你楼上又忘关水龙头了\n满子: 房东说明天找师傅看 我今晚先拿洗脚盆接着笑死\n23:49\n满子: 突然好想吃学校后门那个烤冷面\n我: 别说了我也饿了\n我: 下个月要不你来上海躺三天\n23:50\n满子: 等我把这波双十一复盘熬过去 立马买晚班机",
+      "raw_chat_lines": [
+        {
+          "ts": "23:47",
+          "sender": "满子",
+          "side": "them",
+          "text": "救命"
+        },
+        {
+          "ts": "23:47",
+          "sender": "满子",
+          "side": "them",
+          "text": "我卫生间天花板在滴水"
+        },
+        {
+          "ts": "23:47",
+          "sender": "满子",
+          "side": "them",
+          "text": "刚洗完头滴滴答答滴我脖子上"
+        },
+        {
+          "ts": "23:48",
+          "sender": "我",
+          "side": "me",
+          "text": "？？你楼上又忘关水龙头了"
+        },
+        {
+          "ts": "23:48",
+          "sender": "满子",
+          "side": "them",
+          "text": "房东说明天找师傅看 我今晚先拿洗脚盆接着笑死"
+        },
+        {
+          "ts": "23:49",
+          "sender": "满子",
+          "side": "them",
+          "text": "突然好想吃学校后门那个烤冷面"
+        },
+        {
+          "ts": "23:49",
+          "sender": "我",
+          "side": "me",
+          "text": "别说了我也饿了"
+        },
+        {
+          "ts": "23:49",
+          "sender": "我",
+          "side": "me",
+          "text": "下个月要不你来上海躺三天"
+        },
+        {
+          "ts": "23:50",
+          "sender": "满子",
+          "side": "them",
+          "text": "等我把这波双十一复盘熬过去 立马买晚班机"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "满子"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_035",
+      "captured_at": "2026-11-15T23:55:00+08:00",
+      "input_modality": "video_clip_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "video_clip",
+      "media_slug": "yf_laozhou_bbq_clip",
+      "media_asset_path": "assets/v16/yf_laozhou_bbq_clip.webp",
+      "media_duration_sec": 8,
+      "paired_back_text": "深夜十一点半穿拖鞋下楼陪老周炫东北炭火烧烤，牛板筋滋滋冒烟，今晚配两罐冰可乐没碰酒，下次还他那两顿烤肉换无酒精姜啤",
+      "paired_back_source": "短视频配文",
+      "linked_capture_id": "cap_036",
+      "photo_taken_date": "2026-11-15",
+      "location_hint": "东北烧烤摊",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_036",
+      "captured_at": "2026-11-16T00:26:00+08:00",
+      "input_modality": "voice_recording",
+      "route_hint": "global",
+      "raw_text": "不是老周这人真的离谱，今年三月还在朋友圈立 flag 说彻底戒碳水健身，结果今晚十一点半直接发语音喊我下楼吃东北烧烤，自己一口气点二十串牛板筋外加烤冷面哈哈。不过说实话他上个月失恋那晚在江边喝了两瓶乌苏哭成狗，第二天醒了死活不认说风沙迷眼，今晚看他能抢最后一口烤茄子感觉总算缓过来一点了",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "audio",
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": 29,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "楼下烧烤摊",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_037",
+      "captured_at": "2026-11-16T23:40:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "21:32\n我: 8月19号借的1800什么时候转\n我: 加上水电差额312一共2112\n23:38\n室友赵凯: 最近手头紧别催\n室友赵凯: 过两天转你\n23:40\n我: 已存电子回单和聊天记录导出包\n我: 月底退租前按书面清单统一核算 只认实时到账",
+      "raw_chat_lines": [
+        {
+          "ts": "21:32",
+          "sender": "我",
+          "side": "me",
+          "text": "8月19号借的1800什么时候转"
+        },
+        {
+          "ts": "21:32",
+          "sender": "我",
+          "side": "me",
+          "text": "加上水电差额312一共2112"
+        },
+        {
+          "ts": "23:38",
+          "sender": "室友赵凯",
+          "side": "them",
+          "text": "最近手头紧别催"
+        },
+        {
+          "ts": "23:38",
+          "sender": "室友赵凯",
+          "side": "them",
+          "text": "过两天转你"
+        },
+        {
+          "ts": "23:40",
+          "sender": "我",
+          "side": "me",
+          "text": "已存电子回单和聊天记录导出包"
+        },
+        {
+          "ts": "23:40",
+          "sender": "我",
+          "side": "me",
+          "text": "月底退租前按书面清单统一核算 只认实时到账"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "室友赵凯"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": true
+    },
+    {
+      "capture_id": "cap_038",
+      "captured_at": "2026-11-17T01:12:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "01:12\n阿哲: 睡了没\n01:13\n我: 没 下雨睡不着\n阿哲: 一样 听雨挺爽",
+      "raw_chat_lines": [
+        {
+          "ts": "01:12",
+          "sender": "阿哲",
+          "side": "them",
+          "text": "睡了没"
+        },
+        {
+          "ts": "01:13",
+          "sender": "我",
+          "side": "me",
+          "text": "没 下雨睡不着"
+        },
+        {
+          "ts": "01:13",
+          "sender": "阿哲",
+          "side": "them",
+          "text": "一样 听雨挺爽"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "阿哲"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_039",
+      "captured_at": "2026-11-17T19:30:00+08:00",
+      "input_modality": "photo_upload",
+      "route_hint": "global",
+      "raw_text": null,
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "photo",
+      "media_slug": "yf_chenyu_book",
+      "media_asset_path": "assets/v16/yf_chenyu_book.webp",
+      "media_duration_sec": null,
+      "paired_back_text": "和陈屿在旧书店二楼靠窗翻了快一小时绝版建筑画册，俩人居然安安静静没说话也不觉得尴尬，这点挺难得的",
+      "paired_back_source": "随手拍配文",
+      "linked_capture_id": null,
+      "photo_taken_date": "2026-11-17",
+      "location_hint": "旧书店",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_040",
+      "captured_at": "2026-11-17T22:38:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "22:38\n陈屿: 到家了吗\n22:39\n我: 刚进门 还在换鞋\n陈屿: 那就好 外面风挺大的\n22:40\n陈屿: 刚翻到你今天在书店拍的那本建筑画册 我书架上居然有一本同系列的\n我: 真的假的 我找那本好久了\n22:41\n陈屿: 下周顺路带给你翻翻 不用买新的",
+      "raw_chat_lines": [
+        {
+          "ts": "22:38",
+          "sender": "陈屿",
+          "side": "them",
+          "text": "到家了吗"
+        },
+        {
+          "ts": "22:39",
+          "sender": "我",
+          "side": "me",
+          "text": "刚进门 还在换鞋"
+        },
+        {
+          "ts": "22:39",
+          "sender": "陈屿",
+          "side": "them",
+          "text": "那就好 外面风挺大的"
+        },
+        {
+          "ts": "22:40",
+          "sender": "陈屿",
+          "side": "them",
+          "text": "刚翻到你今天在书店拍的那本建筑画册 我书架上居然有一本同系列的"
+        },
+        {
+          "ts": "22:40",
+          "sender": "我",
+          "side": "me",
+          "text": "真的假的 我找那本好久了"
+        },
+        {
+          "ts": "22:41",
+          "sender": "陈屿",
+          "side": "them",
+          "text": "下周顺路带给你翻翻 不用买新的"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "陈屿"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_041",
+      "captured_at": "2026-11-17T23:54:00+08:00",
+      "input_modality": "voice_recording",
+      "route_hint": "global",
+      "raw_text": "说实话今晚和陈屿从旧书店走回地铁站那半小时我心跳有点快，算下来吃过三次饭散过两次步，就他讲话慢吞吞的但每次我说什么小细节他都接得住，过天桥还顺手帮我拎了袋书。但回来对着手机又有点冷静下来，他白天上班回消息其实挺慢的，而且上次无意提了一句前任养的狗，他明显愣了一下很快岔开了——反正先别自己内耗猜来猜去，稳住节奏顺其自然再见两次看看吧",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "audio",
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": 41,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "地铁回程",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_042",
+      "captured_at": "2026-11-18T01:42:00+08:00",
+      "input_modality": "voice_recording",
+      "route_hint": "global",
+      "raw_text": "笑死我了刚跟满子挂电话，本来就想问她租房押金退了没，结果聊着聊着歪到她周末那个相亲男——呃居然第一次见面问她以后生几个、还自己打包了半盘剩菜说不能浪费哈哈哈哈。她讲到一半自己笑到打嗝，顺便把我们大三在宿舍偷煮螺蛳粉被宿管敲门那事又翻出来讲了一遍，反正跟她聊完一下子就不觉得加班烦了",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "audio",
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": 34,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "出租屋床上",
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_043",
+      "captured_at": "2026-11-18T21:40:00+08:00",
+      "input_modality": "wechat_chat_paste",
+      "route_hint": "global",
+      "raw_text": "21:40\n阿K: 今天双打配合挺爽\n阿K: 下周三我还订八点那个场 来不\n21:41\n我: 来 球筒我带",
+      "raw_chat_lines": [
+        {
+          "ts": "21:40",
+          "sender": "阿K",
+          "side": "them",
+          "text": "今天双打配合挺爽"
+        },
+        {
+          "ts": "21:40",
+          "sender": "阿K",
+          "side": "them",
+          "text": "下周三我还订八点那个场 来不"
+        },
+        {
+          "ts": "21:41",
+          "sender": "我",
+          "side": "me",
+          "text": "来 球筒我带"
+        }
+      ],
+      "chat_context": {
+        "is_group_chat": false,
+        "chat_title": "阿K"
+      },
+      "media_type": null,
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": null,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": null,
+      "is_boundary_evidence": false
+    },
+    {
+      "capture_id": "cap_044",
+      "captured_at": "2026-11-18T22:04:00+08:00",
+      "input_modality": "voice_recording",
+      "route_hint": "global",
+      "raw_text": "笑死刚在便利店撞见阿哲穿睡衣买关东煮哈哈",
+      "raw_chat_lines": null,
+      "chat_context": null,
+      "media_type": "audio",
+      "media_slug": null,
+      "media_asset_path": null,
+      "media_duration_sec": 5,
+      "paired_back_text": null,
+      "paired_back_source": null,
+      "linked_capture_id": null,
+      "photo_taken_date": null,
+      "location_hint": "楼下便利店",
+      "is_boundary_evidence": false
+    }
+  ]
+}

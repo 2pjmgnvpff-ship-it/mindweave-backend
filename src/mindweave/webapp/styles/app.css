@@ -7053,6 +7053,1112 @@ html.is-kb-open #captureSheet .sheet-scroll {
   gap: 8px;
 }
 
+/* ============================================================================
+   FRAME-INSPIRED PHOTO TICKET-STUB CARDS & 3D FLIP DETAIL MODAL (`在目 / Frame`)
+   - Authentic inward semicircular die-cut notches via dual-half radial mask
+     (zero mask-composite divergence across WebKit/Chromium, zero center seam)
+   - Two-layer progressive bottom blur + live OKLab dominant-color matte wash
+   - True 3D Y-axis flip (`rotateY(180deg)`) with zero preserve-3d flattening
+   - 100% iOS WebKit redline compliant: zero fixed horizontal-offset transforms,
+     safe-area aware, touch-safe hover media queries, strict Silver Shield isolation
+   ============================================================================ */
 
+/* 1. Strict Silver Shield Photo Isolation (Belt-and-Suspenders CSS Guard) */
+html[data-tier="silver"] .mw-photo-ticket,
+html[data-tier="silver"] .slip-shell.kind-photo-ticket,
+html[data-tier="silver"] .season-tile-shell.kind-photo-ticket {
+  display: none !important;
+}
 
+/* 2. Feed (`纸页`) & Album (`月册`) Transparent Ticket-Stub Shell Wrappers */
+.slip-shell.kind-photo-ticket,
+.season-tile-shell.kind-photo-ticket {
+  padding: 0 !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  overflow: visible !important;
+  filter: drop-shadow(0 16px 32px rgba(6, 8, 12, 0.34));
+  transition: transform 240ms var(--ease-spring), filter 240ms ease;
+}
+@supports (corner-shape: squircle) {
+  .slip-shell.kind-photo-ticket,
+  .season-tile-shell.kind-photo-ticket {
+    border-radius: 0 !important;
+    corner-shape: round !important;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .slip-shell.kind-photo-ticket:hover,
+  .season-tile-shell.kind-photo-ticket:hover {
+    transform: translateY(-3px);
+    filter: drop-shadow(0 22px 40px rgba(6, 8, 12, 0.44));
+  }
+}
+.slip-shell.kind-photo-ticket.is-flash,
+.slip-shell.kind-photo-ticket.is-jump-flash {
+  box-shadow: none !important;
+  filter:
+    drop-shadow(0 0 14px var(--real-warm, #EAC696))
+    drop-shadow(0 18px 36px rgba(6, 8, 12, 0.46));
+}
+.feed-viewport > .slip-shell.kind-photo-ticket {
+  width: 78%;
+}
+html.v15-iphone-sim .feed-viewport > .slip-shell.kind-photo-ticket {
+  width: 78% !important;
+}
+html[data-has-photo="false"] .feed-viewport > .slip-shell.kind-photo-ticket {
+  width: min(316px, 100%) !important;
+  align-self: center !important;
+}
+.season-tile-shell.kind-photo-ticket {
+  filter: drop-shadow(0 12px 24px rgba(6, 8, 12, 0.30));
+}
 
+/* 3. Compact Feed / Album Ticket Card (`.mw-photo-ticket`) */
+.mw-photo-ticket {
+  --ticket-wash-mid: rgba(143, 100, 72, 0.74);
+  --ticket-wash-solid: #8f6448;
+  --ticket-back-bg: #8f6448;
+  --ticket-ink: #f9f4eb;
+  --ticket-ink-muted: rgba(249, 244, 235, 0.68);
+  --ticket-notch-y: 74%;
+  --ticket-notch-r: 8px;
+
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 3 / 4.25;
+  max-height: 448px;
+  border-radius: 22px;
+  overflow: hidden;
+  background-color: var(--ticket-wash-solid);
+  color: var(--ticket-ink);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  isolation: isolate;
+
+  /* Dual-half radial cutout mask: exact circular left & right die-cut notches */
+  -webkit-mask-image:
+    radial-gradient(circle at 0% var(--ticket-notch-y), transparent calc(var(--ticket-notch-r) - 0.5px), #000 calc(var(--ticket-notch-r) + 0.5px)),
+    radial-gradient(circle at 100% var(--ticket-notch-y), transparent calc(var(--ticket-notch-r) - 0.5px), #000 calc(var(--ticket-notch-r) + 0.5px));
+  -webkit-mask-position: left top, right top;
+  -webkit-mask-size: 51% 100%, 51% 100%;
+  -webkit-mask-repeat: no-repeat, no-repeat;
+  mask-image:
+    radial-gradient(circle at 0% var(--ticket-notch-y), transparent calc(var(--ticket-notch-r) - 0.5px), #000 calc(var(--ticket-notch-r) + 0.5px)),
+    radial-gradient(circle at 100% var(--ticket-notch-y), transparent calc(var(--ticket-notch-r) - 0.5px), #000 calc(var(--ticket-notch-r) + 0.5px));
+  mask-position: left top, right top;
+  mask-size: 51% 100%, 51% 100%;
+  mask-repeat: no-repeat, no-repeat;
+}
+.mw-photo-ticket::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 0.75px rgba(255, 255, 255, 0.18);
+  pointer-events: none;
+  z-index: 6;
+}
+.mw-photo-ticket-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 36%;
+  display: block;
+  z-index: 0;
+  pointer-events: none;
+  transition: transform 520ms var(--ease-spring);
+}
+@media (hover: hover) and (pointer: fine) {
+  .mw-photo-ticket:hover .mw-photo-ticket-img {
+    transform: scale(1.028);
+  }
+}
+/* Layer 1 of bottom melt: blurred image clone masked progressively over bottom half */
+.mw-photo-ticket-blur,
+.mw-ticket-blur-img {
+  position: absolute;
+  inset: -18px;
+  width: calc(100% + 36px);
+  height: calc(100% + 36px);
+  object-fit: cover;
+  object-position: center 36%;
+  display: block;
+  z-index: 1;
+  pointer-events: none;
+  filter: blur(18px) saturate(1.16);
+  -webkit-filter: blur(18px) saturate(1.16);
+  transform: scale(1.04);
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    transparent 44%,
+    rgba(0, 0, 0, 0.36) 56%,
+    rgba(0, 0, 0, 0.86) 67%,
+    #000 75%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    transparent 44%,
+    rgba(0, 0, 0, 0.36) 56%,
+    rgba(0, 0, 0, 0.86) 67%,
+    #000 75%
+  );
+}
+/* Layer 2 of bottom melt: OKLab dominant-color matte gradient into solid ticket stub */
+.mw-photo-ticket-wash,
+.mw-ticket-wash {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgba(5, 5, 7, 0.22) 0%,
+    rgba(5, 5, 7, 0.00) 20%,
+    rgba(0, 0, 0, 0.00) 44%,
+    var(--ticket-wash-mid, rgba(143, 100, 72, 0.74)) 64%,
+    var(--ticket-wash-solid, #8f6448) 76%,
+    var(--ticket-wash-solid, #8f6448) 100%
+  );
+}
+
+/* Shared Floating Top Badges (`▶ 00:08` + `背面有字 ↻`) */
+.mw-ticket-top-row {
+  position: absolute;
+  top: 11px;
+  left: 11px;
+  right: 11px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  pointer-events: none;
+}
+.mw-ticket-video-pill,
+.mw-ticket-back-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(8, 8, 12, 0.44);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  border: 0.75px solid rgba(255, 255, 255, 0.24);
+  color: #FAF6F0;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+}
+.mw-ticket-video-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+}
+.mw-ticket-back-pill {
+  margin-left: auto;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+}
+.mw-photo-ticket[data-has-back="false"] .mw-ticket-back-pill,
+.mw-ticket-card-3d[data-has-back="false"] .mw-ticket-back-pill,
+.mw-ticket-video-pill[hidden],
+.mw-ticket-back-pill[hidden],
+.mw-ticket-source-chip[hidden],
+.mw-ticket-edit-btn[hidden],
+.mw-ticket-back-loc[hidden],
+.mw-ticket-back-text[hidden],
+.mw-ticket-persona-tag[hidden],
+.mw-ticket-source-chip:empty,
+.mw-ticket-persona-tag:empty {
+  display: none !important;
+}
+
+/* Shared Front Title (just above semicircular notch line) */
+.mw-ticket-front-head {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  bottom: calc(100% - var(--ticket-notch-y, 74%) + 12px);
+  z-index: 4;
+  pointer-events: none;
+  min-width: 0;
+}
+.mw-ticket-front-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 19px;
+  font-weight: 500;
+  line-height: 1.26;
+  letter-spacing: 0.04em;
+  color: var(--ticket-ink, #f9f4eb);
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.24);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Shared Dashed Perforation Connecting Left & Right Semicircular Notches */
+.mw-ticket-perf {
+  position: absolute;
+  left: calc(var(--ticket-notch-r, 8px) + 8px);
+  right: calc(var(--ticket-notch-r, 8px) + 8px);
+  top: var(--ticket-notch-y, 74%);
+  height: 0;
+  border-top: 1px dashed rgba(249, 244, 235, 0.24);
+  z-index: 4;
+  pointer-events: none;
+}
+
+/* Shared 3-Column Date Ticket Stub Below the Notch Line */
+.mw-ticket-stub {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  top: calc(var(--ticket-notch-y, 74%) + 7px);
+  bottom: 12px;
+  z-index: 4;
+  display: grid;
+  grid-template-columns: 1.25fr 1fr 1fr;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+.mw-ticket-stub-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.mw-ticket-stub-label {
+  font-family: var(--font-serif);
+  font-size: 9.5px;
+  font-weight: 400;
+  letter-spacing: 0.06em;
+  color: var(--ticket-ink-muted, rgba(249, 244, 235, 0.68));
+  line-height: 1.15;
+  text-transform: lowercase;
+}
+.mw-ticket-stub-val {
+  font-family: var(--font-serif);
+  font-size: 16.5px;
+  font-weight: 400;
+  line-height: 1.1;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ticket-ink, #f9f4eb);
+  white-space: nowrap;
+}
+
+/* Album (`月册`) Compact 2-Column Ticket Sizing vs Featured Ticket Sizing */
+.mw-photo-ticket.is-compact,
+.season-tile-shell.kind-photo-ticket:not(.is-featured) .mw-photo-ticket {
+  --ticket-notch-y: 72%;
+  --ticket-notch-r: 6px;
+  aspect-ratio: 3 / 4.35;
+  min-height: 224px;
+  max-height: 310px;
+  border-radius: 18px;
+}
+.mw-photo-ticket.is-compact .mw-ticket-top-row,
+.season-tile-shell.kind-photo-ticket:not(.is-featured) .mw-ticket-top-row {
+  top: 8px;
+  left: 8px;
+  right: 8px;
+}
+.mw-photo-ticket.is-compact .mw-ticket-back-pill,
+.mw-photo-ticket.is-compact .mw-ticket-video-pill,
+.season-tile-shell.kind-photo-ticket:not(.is-featured) .mw-ticket-back-pill,
+.season-tile-shell.kind-photo-ticket:not(.is-featured) .mw-ticket-video-pill {
+  padding: 3px 7px;
+  font-size: 9.5px;
+}
+.mw-photo-ticket.is-compact .mw-ticket-front-head,
+.season-tile-shell.kind-photo-ticket:not(.is-featured) .mw-ticket-front-head {
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% - var(--ticket-notch-y) + 9px);
+}
+.mw-photo-ticket.is-compact .mw-ticket-front-title,
+.season-tile-shell.kind-photo-ticket:not(.is-featured) .mw-ticket-front-title {
+  font-size: 14px;
+  line-height: 1.24;
+}
+.mw-photo-ticket.is-compact .mw-ticket-stub,
+.season-tile-shell.kind-photo-ticket:not(.is-featured) .mw-ticket-stub {
+  left: 12px;
+  right: 12px;
+  top: calc(var(--ticket-notch-y) + 5px);
+  bottom: 9px;
+  gap: 4px;
+}
+.mw-photo-ticket.is-compact .mw-ticket-stub-label,
+.season-tile-shell.kind-photo-ticket:not(.is-featured) .mw-ticket-stub-label {
+  font-size: 8.5px;
+}
+.mw-photo-ticket.is-compact .mw-ticket-stub-val,
+.season-tile-shell.kind-photo-ticket:not(.is-featured) .mw-ticket-stub-val {
+  font-size: 13px;
+}
+.season-tile-shell.kind-photo-ticket.is-featured .mw-photo-ticket {
+  --ticket-notch-y: 74%;
+  --ticket-notch-r: 8.5px;
+  aspect-ratio: 4 / 4.4;
+  min-height: 292px;
+  max-height: 400px;
+  border-radius: 22px;
+}
+
+/* ============================================================================
+   4. FULL-SCREEN 3D FLIP TICKET-STUB DETAIL MODAL (`.mw-ticket-modal`)
+   ============================================================================ */
+.mw-ticket-modal {
+  --ticket-wash-mid: rgba(143, 100, 72, 0.78);
+  --ticket-wash-solid: #8f6448;
+  --ticket-back-bg: #8f6448;
+  --ticket-ink: #f9f4eb;
+  --ticket-ink-muted: rgba(249, 244, 235, 0.68);
+  --ticket-notch-y: 76%;
+  --ticket-notch-r: 11px;
+
+  position: fixed;
+  inset: 0;
+  z-index: 89;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding:
+    calc(max(16px, env(safe-area-inset-top, 16px)) + 8px)
+    16px
+    calc(max(18px, env(safe-area-inset-bottom, 18px)) + 10px);
+  background: #050507;
+  color: #F9F4EB;
+  isolation: isolate;
+  overscroll-behavior: contain;
+
+  /* Strictly hidden from hit-testing & VoiceOver/XCUITest when closed */
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1), visibility 240ms ease;
+}
+/* Quiet photo-tinted ambient glow behind obsidian darkroom canvas */
+.mw-ticket-modal::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    circle at 50% 48%,
+    color-mix(in srgb, var(--ticket-wash-solid, #8f6448) 12%, transparent) 0%,
+    rgba(5, 5, 7, 0) 62%
+  );
+  opacity: 1;
+}
+.mw-ticket-modal.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+.mw-ticket-modal:not(.is-open) .mw-ticket-face,
+.mw-ticket-modal:not(.is-open) * {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+/* Titanium iPhone 16 Pro Simulator frame safe-area parity */
+html.v15-iphone-sim .mw-ticket-modal {
+  padding: 58px 14px 28px;
+}
+/* Keep simulated iPhone status bar & home bar crisp white on obsidian darkroom */
+html.mw-ticket-open .ios-status-bar,
+html:has(.mw-ticket-modal.is-open) .ios-status-bar {
+  color: #FFFFFF !important;
+}
+html.mw-ticket-open .ios-home-bar,
+html:has(.mw-ticket-modal.is-open) .ios-home-bar {
+  background: rgba(255, 255, 255, 0.52) !important;
+}
+
+/* Modal Top Controls Bar */
+.mw-ticket-modal-top {
+  position: relative;
+  z-index: 5;
+  width: min(560px, 100%);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.mw-ticket-counter {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 0.75px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+  color: rgba(249, 244, 235, 0.86);
+}
+.mw-ticket-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.mw-ticket-icon-btn,
+.mw-ticket-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 38px;
+  height: 38px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  border: 0.75px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  color: #FAF6F0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  transition: background 160ms ease, transform 160ms ease, border-color 160ms ease;
+}
+.mw-ticket-close {
+  width: 38px;
+  padding: 0;
+  font-size: 15px;
+}
+.mw-ticket-icon-btn.is-active,
+.mw-ticket-icon-btn.is-fav {
+  color: #F2C98A;
+  border-color: rgba(242, 201, 138, 0.44);
+  background: rgba(242, 201, 138, 0.14);
+}
+.mw-ticket-icon-btn.is-danger {
+  color: #F4A29E;
+}
+@media (hover: hover) and (pointer: fine) {
+  .mw-ticket-icon-btn:hover,
+  .mw-ticket-close:hover {
+    background: rgba(255, 255, 255, 0.20);
+    border-color: rgba(255, 255, 255, 0.32);
+  }
+}
+.mw-ticket-icon-btn:active,
+.mw-ticket-close:active {
+  transform: scale(0.94);
+}
+
+/* 3D Perspective Stage + Flanking Nav Controls */
+.mw-ticket-stage-wrap {
+  position: relative;
+  z-index: 4;
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  transform: scale(0.96);
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.mw-ticket-modal.is-open .mw-ticket-stage-wrap {
+  transform: scale(1);
+}
+.mw-ticket-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  perspective: 1400px;
+  -webkit-perspective: 1400px;
+}
+
+/* 3D Flip Card Container — ZERO overflow:hidden / filter / mask here so WebKit preserves 3D! */
+.mw-ticket-card-3d {
+  position: relative;
+  width: min(318px, calc(100vw - 74px), calc((100dvh - 196px) * 9 / 15.8));
+  aspect-ratio: 9 / 15.8;
+  max-height: calc(100dvh - 196px);
+  transform-style: preserve-3d;
+  -webkit-transform-style: preserve-3d;
+  transform: rotateY(0deg);
+  transition: transform 0.62s cubic-bezier(0.22, 1, 0.36, 1);
+  cursor: pointer;
+  touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.mw-ticket-card-3d.is-flipped {
+  transform: rotateY(180deg);
+}
+.mw-ticket-card-3d.is-switching,
+.mw-ticket-card-3d.is-switching .mw-ticket-face {
+  transition: none !important;
+}
+@media (min-width: 900px) {
+  html:not(.v15-iphone-sim) .mw-ticket-card-3d {
+    width: min(344px, calc((100dvh - 188px) * 9 / 15.8));
+    max-height: calc(100dvh - 188px);
+  }
+}
+html.v15-iphone-sim .mw-ticket-card-3d {
+  width: 314px;
+  max-height: 554px;
+}
+
+/* Shared Ticket Face Silhouette (Exact Same 28px Radius + Left/Right Semicircular Notches at 76%) */
+.mw-ticket-face {
+  position: absolute;
+  inset: 0;
+  border-radius: 28px;
+  overflow: hidden;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  /* Exact 90deg edge-on crossing for 0.62s cubic-bezier(0.22, 1, 0.36, 1) is 81ms:
+     guarantees 0 backface bleed even on software WebKitGTK compositors while preserving full 3D flip! */
+  transition:
+    opacity 0s linear 0.081s,
+    visibility 0s linear 0.081s,
+    z-index 0s linear 0.081s;
+
+  -webkit-mask-image:
+    radial-gradient(circle at 0% var(--ticket-notch-y, 76%), transparent calc(var(--ticket-notch-r, 11px) - 0.5px), #000 calc(var(--ticket-notch-r, 11px) + 0.5px)),
+    radial-gradient(circle at 100% var(--ticket-notch-y, 76%), transparent calc(var(--ticket-notch-r, 11px) - 0.5px), #000 calc(var(--ticket-notch-r, 11px) + 0.5px));
+  -webkit-mask-position: left top, right top;
+  -webkit-mask-size: 51% 100%, 51% 100%;
+  -webkit-mask-repeat: no-repeat, no-repeat;
+  mask-image:
+    radial-gradient(circle at 0% var(--ticket-notch-y, 76%), transparent calc(var(--ticket-notch-r, 11px) - 0.5px), #000 calc(var(--ticket-notch-r, 11px) + 0.5px)),
+    radial-gradient(circle at 100% var(--ticket-notch-y, 76%), transparent calc(var(--ticket-notch-r, 11px) - 0.5px), #000 calc(var(--ticket-notch-r, 11px) + 0.5px));
+  mask-position: left top, right top;
+  mask-size: 51% 100%, 51% 100%;
+  mask-repeat: no-repeat, no-repeat;
+}
+.mw-ticket-face::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 0.75px rgba(255, 255, 255, 0.16);
+  pointer-events: none;
+  z-index: 6;
+}
+
+/* Front Face */
+.mw-ticket-face-front {
+  transform: rotateY(0deg) translateZ(1px);
+  -webkit-transform: rotateY(0deg) translateZ(1px);
+  background-color: var(--ticket-wash-solid, #8f6448);
+  color: var(--ticket-ink, #f9f4eb);
+  opacity: 1;
+  visibility: visible;
+  z-index: 2;
+  pointer-events: auto;
+}
+.mw-ticket-card-3d.is-flipped .mw-ticket-face-front {
+  opacity: 0;
+  visibility: hidden;
+  z-index: 1;
+  pointer-events: none;
+}
+.mw-ticket-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 36%;
+  display: block;
+  z-index: 0;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+/* Modal Front Typography (elevated editorial scale matching 「在目 / Frame」) */
+.mw-ticket-face-front .mw-ticket-top-row {
+  top: 14px;
+  left: 14px;
+  right: 14px;
+}
+.mw-ticket-face-front .mw-ticket-front-head {
+  left: 26px;
+  right: 26px;
+  bottom: calc(100% - var(--ticket-notch-y, 76%) + 16px);
+}
+.mw-ticket-face-front .mw-ticket-front-title {
+  font-size: 27px;
+  font-weight: 500;
+  line-height: 1.24;
+  letter-spacing: 0.04em;
+}
+.mw-ticket-face-front .mw-ticket-perf {
+  left: calc(var(--ticket-notch-r, 11px) + 10px);
+  right: calc(var(--ticket-notch-r, 11px) + 10px);
+  top: var(--ticket-notch-y, 76%);
+  border-top: 1px dashed rgba(249, 244, 235, 0.22);
+}
+.mw-ticket-face-front .mw-ticket-stub {
+  left: 26px;
+  right: 26px;
+  top: calc(var(--ticket-notch-y, 76%) + 10px);
+  bottom: 18px;
+  gap: 10px;
+}
+.mw-ticket-face-front .mw-ticket-stub-label {
+  font-size: 11px;
+  letter-spacing: 0.07em;
+}
+.mw-ticket-face-front .mw-ticket-stub-val {
+  font-size: 23px;
+  letter-spacing: 0.04em;
+}
+
+/* Back Face — Solid Matte OKLab Cardstock with Exact Matching Notch Silhouette */
+.mw-ticket-face-back {
+  transform: rotateY(180deg) translateZ(1px);
+  -webkit-transform: rotateY(180deg) translateZ(1px);
+  background-color: var(--ticket-back-bg, #8f6448);
+  background-image:
+    radial-gradient(circle at 18% 12%, rgba(255, 255, 255, 0.09) 0%, transparent 56%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.03) 0%, rgba(0, 0, 0, 0.08) 100%);
+  color: var(--ticket-ink, #f9f4eb);
+  opacity: 0;
+  visibility: hidden;
+  z-index: 1;
+  pointer-events: none;
+}
+.mw-ticket-card-3d.is-flipped .mw-ticket-face-back {
+  opacity: 1;
+  visibility: visible;
+  z-index: 2;
+  pointer-events: auto;
+}
+.mw-ticket-back-main {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--ticket-notch-y, 76%);
+  padding: 32px 26px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  z-index: 4;
+}
+.mw-ticket-back-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.mw-ticket-back-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.24;
+  letter-spacing: 0.04em;
+  color: var(--ticket-ink, #f9f4eb);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.mw-ticket-back-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-serif);
+  font-size: 13px;
+  letter-spacing: 0.05em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ticket-ink-muted, rgba(249, 244, 235, 0.70));
+}
+.mw-ticket-back-date,
+.mw-ticket-back-loc {
+  line-height: 1.3;
+}
+.mw-ticket-back-provenance {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.mw-ticket-source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(249, 244, 235, 0.14);
+  border: 0.75px solid rgba(249, 244, 235, 0.24);
+  color: var(--ticket-ink, #f9f4eb);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  line-height: 1.25;
+}
+.mw-ticket-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: rgba(249, 244, 235, 0.16);
+  border: 0.75px solid rgba(249, 244, 235, 0.28);
+  color: var(--ticket-ink, #f9f4eb);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  transition: background 160ms ease, transform 160ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .mw-ticket-edit-btn:hover {
+    background: rgba(249, 244, 235, 0.26);
+  }
+}
+.mw-ticket-edit-btn:active {
+  transform: scale(0.95);
+}
+
+/* Scrollable Story Body Above Notch Line */
+.mw-ticket-back-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  margin-top: 4px;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(249, 244, 235, 0.28) transparent;
+}
+.mw-ticket-back-body::-webkit-scrollbar {
+  width: 3px;
+}
+.mw-ticket-back-body::-webkit-scrollbar-thumb {
+  background: rgba(249, 244, 235, 0.28);
+  border-radius: 999px;
+}
+.mw-ticket-back-text {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 16.5px;
+  font-weight: 400;
+  line-height: 1.82;
+  letter-spacing: 0.03em;
+  color: var(--ticket-ink, #f9f4eb);
+  opacity: 0.94;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.mw-ticket-back-empty {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 14.5px;
+  line-height: 1.75;
+  color: var(--ticket-ink-muted, rgba(249, 244, 235, 0.66));
+}
+
+/* Inline Back-Note Editor (16px font prevents iOS Safari input auto-zoom) */
+.mw-ticket-back-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.mw-ticket-back-editor[hidden] {
+  display: none !important;
+}
+.mw-ticket-edit-textarea {
+  width: 100%;
+  min-height: 118px;
+  padding: 11px 12px;
+  border-radius: 14px;
+  background: rgba(10, 8, 7, 0.26);
+  border: 1px solid rgba(249, 244, 235, 0.34);
+  color: var(--ticket-ink, #f9f4eb);
+  font-family: var(--font-serif);
+  font-size: 16px;
+  line-height: 1.66;
+  resize: none;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.mw-ticket-edit-textarea::placeholder {
+  color: rgba(249, 244, 235, 0.52);
+}
+.mw-ticket-edit-textarea:focus:not(:focus-visible) {
+  outline: none;
+}
+.mw-ticket-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.mw-ticket-edit-cancel,
+.mw-ticket-edit-save {
+  min-height: 32px;
+  padding: 5px 13px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+.mw-ticket-edit-cancel {
+  background: rgba(249, 244, 235, 0.14);
+  border: 0.75px solid rgba(249, 244, 235, 0.26);
+  color: var(--ticket-ink, #f9f4eb);
+}
+.mw-ticket-edit-save {
+  background: #F9F4EB;
+  color: #2A1E16;
+}
+.mw-ticket-edit-cancel:active,
+.mw-ticket-edit-save:active {
+  transform: scale(0.96);
+}
+
+/* Back Dashed Perforation Line Aligned Between Left & Right Notches */
+.mw-ticket-perf-back {
+  left: calc(var(--ticket-notch-r, 11px) + 10px);
+  right: calc(var(--ticket-notch-r, 11px) + 10px);
+  top: var(--ticket-notch-y, 76%);
+  border-top: 1px dashed rgba(249, 244, 235, 0.36);
+}
+
+/* Back Bottom Stub Footer: Muted Serif Watermark + Persona Tag */
+.mw-ticket-back-footer {
+  position: absolute;
+  left: 26px;
+  right: 26px;
+  top: calc(var(--ticket-notch-y, 76%) + 6px);
+  bottom: 16px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  pointer-events: none;
+}
+.mw-ticket-watermark {
+  font-family: var(--font-serif);
+  font-size: 17px;
+  font-weight: 400;
+  letter-spacing: 0.06em;
+  color: var(--ticket-ink, #f9f4eb);
+  opacity: 0.50;
+  white-space: nowrap;
+}
+.mw-ticket-persona-tag {
+  font-family: var(--font-serif);
+  font-size: 12px;
+  letter-spacing: 0.05em;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(249, 244, 235, 0.13);
+  border: 0.75px solid rgba(249, 244, 235, 0.20);
+  color: var(--ticket-ink, #f9f4eb);
+  opacity: 0.76;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Prev / Next Navigation Chevrons */
+.mw-ticket-nav {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.09);
+  border: 0.75px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #FAF6F0;
+  font-size: 22px;
+  line-height: 1;
+  transition: background 160ms ease, opacity 160ms ease, transform 160ms ease;
+}
+.mw-ticket-nav[hidden],
+.mw-ticket-nav:disabled {
+  opacity: 0;
+  pointer-events: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .mw-ticket-nav:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.20);
+  }
+}
+.mw-ticket-nav:active:not(:disabled) {
+  transform: scale(0.92);
+}
+@media (max-width: 560px) {
+  .mw-ticket-stage-wrap {
+    gap: 0;
+  }
+  .mw-ticket-nav {
+    position: absolute;
+    top: 50%;
+    margin-top: -21px;
+    width: 26px;
+    height: 42px;
+    border-radius: 13px;
+    font-size: 19px;
+    background: rgba(255, 255, 255, 0.08);
+    z-index: 7;
+  }
+  .mw-ticket-nav-prev { left: -10px; }
+  .mw-ticket-nav-next { right: -10px; }
+}
+html.v15-iphone-sim .mw-ticket-stage-wrap {
+  gap: 0;
+}
+html.v15-iphone-sim .mw-ticket-nav {
+  position: absolute;
+  top: 50%;
+  margin-top: -21px;
+  width: 26px;
+  height: 42px;
+  border-radius: 13px;
+  font-size: 19px;
+  background: rgba(255, 255, 255, 0.08);
+  z-index: 7;
+}
+html.v15-iphone-sim .mw-ticket-nav-prev { left: -8px; }
+html.v15-iphone-sim .mw-ticket-nav-next { right: -8px; }
+
+/* Below-Card Hint (`轻触卡片翻转，查看背面文字`) & Pager Dots */
+.mw-ticket-modal-foot {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  padding-bottom: 4px;
+}
+.mw-ticket-hint {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0.04em;
+  color: rgba(249, 244, 235, 0.50);
+  text-align: center;
+  line-height: 1.35;
+}
+.mw-ticket-dots {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 12px;
+}
+.mw-ticket-dots:empty {
+  display: none;
+}
+.mw-ticket-dot {
+  width: 6px;
+  height: 6px;
+  padding: 0;
+  border-radius: 999px;
+  background: rgba(249, 244, 235, 0.26);
+  transition: width 220ms var(--ease-spring), background 220ms ease;
+}
+.mw-ticket-dot.is-active {
+  width: 18px;
+  background: rgba(249, 244, 235, 0.86);
+}
+
+/* Compact Viewport Adaptation (iPhone SE / Short Landscape) */
+@media (max-height: 700px) {
+  .mw-ticket-face-front .mw-ticket-front-title,
+  .mw-ticket-back-title {
+    font-size: 22px;
+  }
+  .mw-ticket-face-front .mw-ticket-stub-val {
+    font-size: 19px;
+  }
+  .mw-ticket-back-main {
+    padding: 24px 22px 12px;
+    gap: 8px;
+  }
+  .mw-ticket-back-text {
+    font-size: 15px;
+    line-height: 1.72;
+  }
+  .mw-ticket-watermark {
+    font-size: 15px;
+  }
+}
+
+/* Accessible Keyboard Focus Rings */
+.mw-photo-ticket:focus-visible,
+.mw-ticket-card-3d:focus-visible,
+.mw-ticket-close:focus-visible,
+.mw-ticket-icon-btn:focus-visible,
+.mw-ticket-nav:focus-visible,
+.mw-ticket-edit-btn:focus-visible,
+.mw-ticket-edit-textarea:focus-visible,
+.mw-ticket-edit-cancel:focus-visible,
+.mw-ticket-edit-save:focus-visible,
+.mw-ticket-dot:focus-visible {
+  outline: 2px solid var(--focus-ring, #D4A359);
+  outline-offset: 3px;
+}
+.mw-photo-ticket:focus:not(:focus-visible),
+.mw-ticket-card-3d:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* Reduced Motion Respect (Instant Crossfade Instead of 3D Spin) */
+@media (prefers-reduced-motion: reduce) {
+  .mw-ticket-modal,
+  .mw-ticket-stage-wrap,
+  .mw-ticket-card-3d,
+  .mw-ticket-face,
+  .mw-photo-ticket-img,
+  .mw-ticket-dot {
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+  }
+}

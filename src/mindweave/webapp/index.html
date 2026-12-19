@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>心络 MindWeave · Lumina 关系手帐</title>
-  <link rel="stylesheet" href="/styles/app.css?v=22" />
+  <link rel="stylesheet" href="/styles/app.css?v=23" />
 </head>
 <body>
 
@@ -95,14 +95,14 @@
             </div>
             <h2 class="empty-welcome-title">你的私人关系手帐已就绪</h2>
             <p class="empty-welcome-desc">
-              专属密钥加密存放，可一键载入 8 位示范人物体验，或直接写下第一页。
+              专属密钥加密存放，可一键载入真实日常示范集体验，或直接写下第一页。
             </p>
             <div class="seed-progress-track" id="seedProgressTrack">
               <div class="seed-progress-fill" id="seedProgressFill"></div>
             </div>
             <div id="seedProgressLabel" class="seed-progress-label"></div>
             <div class="empty-welcome-actions">
-              <button class="s-btn-primary empty-welcome-btn-primary" id="btnLoadDemoPack" type="button">✦ 载入心络手帐示范集（真实日常 8 人）</button>
+              <button class="s-btn-primary empty-welcome-btn-primary" id="btnLoadDemoPack" type="button">✦ 载入心络手帐示范集（真实日常）</button>
               <button class="s-btn-ghost empty-welcome-btn-ghost" id="btnWelcomeCreateFirst" type="button">＋ 新添我的第一页人物</button>
             </div>
           </div>
@@ -414,6 +414,91 @@
       </div>
     </section>
 
+    <!-- 「在目 / Frame」-Inspired Ticket-Stub Photo 3D Flip Detail Modal -->
+    <section class="mw-ticket-modal" id="mwTicketModal" role="dialog" aria-modal="true" aria-label="相片票根详情" aria-hidden="true">
+      <div class="mw-ticket-modal-top">
+        <span class="mw-ticket-counter" id="mwTicketCounter">01 / 01</span>
+        <div class="mw-ticket-top-actions">
+          <button class="mw-ticket-icon-btn" id="btnTicketFav" type="button" aria-label="珍藏此相片" aria-pressed="false" title="珍藏">☆</button>
+          <button class="mw-ticket-icon-btn" id="btnTicketSetBg" type="button" aria-label="设为人物背景" title="映作背景">✦</button>
+          <button class="mw-ticket-icon-btn is-danger" id="btnTicketDelete" type="button" aria-label="删除此相片" title="删除">⌫</button>
+          <button class="mw-ticket-close" id="btnTicketClose" type="button" aria-label="关闭相片详情">✕</button>
+        </div>
+      </div>
+
+      <div class="mw-ticket-stage-wrap">
+        <button class="mw-ticket-nav mw-ticket-nav-prev" id="btnTicketPrev" type="button" aria-label="上一张相片">‹</button>
+        <div class="mw-ticket-stage">
+          <div class="mw-ticket-card-3d" id="mwTicketCard3d" role="button" tabindex="0" aria-pressed="false" aria-label="轻触卡片翻转，查看背面文字">
+            <div class="mw-ticket-face mw-ticket-face-front">
+              <img class="mw-ticket-img" id="mwTicketImg" src="" alt="" crossorigin="anonymous" />
+              <img class="mw-ticket-blur-img" id="mwTicketBlurImg" src="" alt="" aria-hidden="true" crossorigin="anonymous" />
+              <div class="mw-ticket-wash" aria-hidden="true"></div>
+              <div class="mw-ticket-top-row">
+                <span class="mw-ticket-video-pill" id="mwTicketVideoPill" hidden>▶ 00:08</span>
+                <span class="mw-ticket-back-pill" id="mwTicketBackPill" hidden>背面有字 ↻</span>
+              </div>
+              <div class="mw-ticket-front-head">
+                <h2 class="mw-ticket-front-title" id="mwTicketFrontTitle"></h2>
+              </div>
+              <div class="mw-ticket-perf" aria-hidden="true"></div>
+              <div class="mw-ticket-stub" id="mwTicketFrontStub">
+                <div class="mw-ticket-stub-col">
+                  <span class="mw-ticket-stub-label">YEAR</span>
+                  <span class="mw-ticket-stub-val" id="mwTicketStubYear">2026</span>
+                </div>
+                <div class="mw-ticket-stub-col">
+                  <span class="mw-ticket-stub-label">MONTH</span>
+                  <span class="mw-ticket-stub-val" id="mwTicketStubMonth">11</span>
+                </div>
+                <div class="mw-ticket-stub-col">
+                  <span class="mw-ticket-stub-label">DAY</span>
+                  <span class="mw-ticket-stub-val" id="mwTicketStubDay">14</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="mw-ticket-face mw-ticket-face-back">
+              <div class="mw-ticket-back-main">
+                <div class="mw-ticket-back-head">
+                  <h2 class="mw-ticket-back-title" id="mwTicketBackTitle"></h2>
+                  <div class="mw-ticket-back-meta">
+                    <span class="mw-ticket-back-date" id="mwTicketBackDate"></span>
+                    <span class="mw-ticket-back-loc" id="mwTicketBackLoc"></span>
+                  </div>
+                </div>
+                <div class="mw-ticket-back-provenance">
+                  <span class="mw-ticket-source-chip" id="mwTicketSourceChip">随手拍配文</span>
+                  <button class="mw-ticket-edit-btn" id="btnTicketEditBack" type="button" aria-label="补记背面文字">✎ 补记背面</button>
+                </div>
+                <div class="mw-ticket-back-body" id="mwTicketBackBody">
+                  <div class="mw-ticket-back-text" id="mwTicketBackText"></div>
+                  <div class="mw-ticket-back-editor" id="mwTicketBackEditor" hidden>
+                    <textarea class="mw-ticket-edit-textarea" id="mwTicketEditTextarea" rows="5" aria-label="编辑照片背面文字" placeholder="写下这张照片背后的故事、当时聊的话，或一点心情…"></textarea>
+                    <div class="mw-ticket-edit-actions">
+                      <button class="mw-ticket-edit-cancel" id="btnTicketEditCancel" type="button">取消</button>
+                      <button class="mw-ticket-edit-save" id="btnTicketEditSave" type="button">保存背面</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="mw-ticket-perf mw-ticket-perf-back" aria-hidden="true"></div>
+              <div class="mw-ticket-back-footer">
+                <span class="mw-ticket-watermark">心络 · MindWeave</span>
+                <span class="mw-ticket-persona-tag" id="mwTicketPersonaTag"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <button class="mw-ticket-nav mw-ticket-nav-next" id="btnTicketNext" type="button" aria-label="下一张相片">›</button>
+      </div>
+
+      <div class="mw-ticket-modal-foot">
+        <div class="mw-ticket-hint" id="mwTicketHint">轻触卡片翻转，查看背面文字</div>
+        <div class="mw-ticket-dots" id="mwTicketDots" role="tablist" aria-label="切换相片"></div>
+      </div>
+    </section>
+
     <!-- Serene Lumina Auth Gate (Real Email OTP + Dev 1-Tap Sign-In + PIPL Art. 14/15 Consent) -->
     <section class="auth-gate-overlay" id="authGateOverlay" role="dialog" aria-modal="true" aria-labelledby="authGateTitle" aria-hidden="true">
       <div class="auth-gate-card">
@@ -515,6 +600,6 @@
 <audio id="mwVoicePlayer" preload="none" playsinline hidden></audio>
 <input type="file" id="dossierBgUploadInput" accept="image/*" aria-label="上传人物背景照片" hidden />
 
-<script type="module" src="/scripts/app.mjs?v=22"></script>
+<script type="module" src="/scripts/app.mjs?v=23"></script>
 </body>
 </html>

@@ -432,6 +432,11 @@ const state = {
   lbPhotos: [],
   lbIndex: 0,
   lbZoom: 1,
+  ticketPhotos: [],
+  ticketIndex: 0,
+  ticketFlipped: false,
+  ticketEditing: false,
+  ticketSaving: false,
   faceIdLock: loadSavedFaceIdLock(),
   biometrics: {
     available: false,
@@ -812,21 +817,32 @@ function parseChineseReminderDate(text) {
  */
 function parseRecordIsoDate(rec) {
   if (!rec) return null;
+  const tm = rec.ticketMeta || rec.cardMeta?.ticketMeta || rec.cardMeta?.ticket_meta || null;
+  if (tm && tm.year && tm.month && tm.day) {
+    const yr = Number(tm.year);
+    const mo = Number(tm.month);
+    const dy = Number(tm.day);
+    if (yr >= 1970 && yr <= 2100 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+      return `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+    }
+  }
   if (rec.happenedOn && /^\d{4}-\d{2}-\d{2}/.test(String(rec.happenedOn))) {
     return String(rec.happenedOn).slice(0, 10);
   }
-  if (rec.createdAt && /^\d{4}-\d{2}-\d{2}/.test(String(rec.createdAt))) {
-    return String(rec.createdAt).slice(0, 10);
-  }
   const d = String(rec.date || '').trim();
   if (/^\d{4}-\d{2}-\d{2}/.test(d)) return d.slice(0, 10);
-  const mmdd = d.match(/^(\d{2})[·\-.\/](\d{2})$/);
+  const mmdd = d.match(/^(\d{1,2})[·\-.\/](\d{1,2})(?:\b|[\s·]|$)/);
   if (mmdd) {
     const now = new Date();
     const mo = Number(mmdd[1]);
     const dy = Number(mmdd[2]);
-    const yr = mo > now.getMonth() + 2 ? now.getFullYear() - 1 : now.getFullYear();
-    return `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+      const yr = mo > now.getMonth() + 2 ? now.getFullYear() - 1 : now.getFullYear();
+      return `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+    }
+  }
+  if (rec.createdAt && /^\d{4}-\d{2}-\d{2}/.test(String(rec.createdAt))) {
+    return String(rec.createdAt).slice(0, 10);
   }
   return null;
 }
@@ -1420,6 +1436,25 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
         : (meta.duration || Math.max(8, Math.min(45, Math.round(rawBody.length / 3)))),
     );
 
+    const rawTicketMeta = meta.ticketMeta || meta.ticket_meta || null;
+    const mediaType = !isSilver && kind === 'photo'
+      ? ((meta.mediaType || meta.media_type || rawTicketMeta?.media_type || rawTicketMeta?.mediaType) === 'video_clip' ? 'video_clip' : 'photo')
+      : 'photo';
+    const mediaDuration = !isSilver && kind === 'photo'
+      ? String(meta.mediaDuration || meta.durationLabel || (typeof meta.duration === 'string' ? meta.duration : '') || rawTicketMeta?.duration || '')
+      : '';
+    const explicitBackText = typeof meta.backText === 'string'
+      ? meta.backText
+      : (typeof meta.back_text === 'string' ? meta.back_text : null);
+    const resolvedBackText = !isSilver && kind === 'photo'
+      ? (explicitBackText !== null
+        ? explicitBackText.trim()
+        : String(meta.storyText || meta.story_text || rawBody || '').trim())
+      : '';
+    const backSource = !isSilver && kind === 'photo'
+      ? String(meta.backSource || meta.back_source || (mediaType === 'video_clip' ? '短视频配文' : '随手拍配文')).trim()
+      : '';
+
     return {
       id: m.id,
       originalIndex: idx,
@@ -1430,9 +1465,16 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
       ring: meta.ring || ((idx % 3) + 1),
       angle: typeof meta.angle === 'number' ? meta.angle : ((idx * 58 + 38) % 340),
       tag: meta.tag || (kind === 'voice' ? '语音声囊' : kind === 'chat' ? '微信归档' : kind === 'photo' ? (m.title || '相片') : kind === 'draft' ? '待核对日期' : '手帐'),
-      card_title: m.title || '',
+      card_title: m.title || meta.title || '',
       scene_label: meta.sceneLabel || m.title || '',
       caption: rawBody,
+      backText: resolvedBackText,
+      backSource,
+      mediaType,
+      mediaDuration,
+      ticketMeta: rawTicketMeta,
+      sourceCaptureId: meta.sourceCaptureId || meta.source_capture_id || null,
+      ingestionTrace: meta.ingestionTrace || meta.ingestion_trace || null,
       text: rawBody,
       summary: meta.summary || m.snippet || '',
       segments: segments.length ? segments : [rawBody],
@@ -1556,7 +1598,10 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
 function syncNativeStatusBar() {
   if (!isNativeIos()) return;
   const authOpen = Boolean(document.getElementById('authGateOverlay')?.classList.contains('is-open'));
-  const lbOpen = Boolean(document.getElementById('lightboxOverlay')?.classList.contains('is-open'));
+  const lbOpen = Boolean(
+    document.getElementById('lightboxOverlay')?.classList.contains('is-open')
+    || document.getElementById('mwTicketModal')?.classList.contains('is-open'),
+  );
   const voiceOpen = Boolean(document.getElementById('voiceArcStage')?.classList.contains('is-open'));
   const crisisOpen = Boolean(document.getElementById('crisisModalOverlay')?.classList.contains('is-open'));
   const stepUpOpen = Boolean(document.getElementById('stepUpOtpModal')?.classList.contains('is-open'));
@@ -1887,6 +1932,367 @@ function analyzeRealPhotoZones(img) {
     realVivid: liftRealHex(vividTile, 68, 24),
     deepHex: hslToHex(deepTile.h, Math.min(36, deepTile.s * 0.75), 11),
   };
+}
+
+/* ============================================================================
+   3B. 「在目 / Frame」 LIVE OKLAB TICKET-STUB COLOR SAMPLER & WCAG >= 5.5:1 GUARD
+   ============================================================================ */
+const ticketOklabCache = new Map();
+const TICKET_INK_HEX = '#F9F4EB';
+const TICKET_INK_RGB = [249, 244, 235];
+const TICKET_INK_MUTED = 'rgba(249, 244, 235, 0.72)';
+
+function srgbChannelToLinear(c255) {
+  const c = Math.max(0, Math.min(1, Number(c255 || 0) / 255));
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+function linearChannelToSrgb(lin) {
+  const c = Math.max(0, Math.min(1, lin));
+  const s = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+  return Math.max(0, Math.min(255, Math.round(s * 255)));
+}
+
+function rgbToOklab(r, g, b) {
+  const lr = srgbChannelToLinear(r);
+  const lg = srgbChannelToLinear(g);
+  const lb = srgbChannelToLinear(b);
+  const l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+  const m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+  const s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+  const l_ = Math.cbrt(Math.max(0, l));
+  const m_ = Math.cbrt(Math.max(0, m));
+  const s_ = Math.cbrt(Math.max(0, s));
+  return [
+    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+  ];
+}
+
+function oklabToLinearRgbRaw(L, a, b) {
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  return [
+    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+  ];
+}
+
+function oklabToRgb(L, a, b) {
+  let lin = oklabToLinearRgbRaw(L, a, b);
+  const inGamut = (v) => v[0] >= 0 && v[0] <= 1 && v[1] >= 0 && v[1] <= 1 && v[2] >= 0 && v[2] <= 1;
+  if (!inGamut(lin)) {
+    let lo = 0;
+    let hi = 1;
+    for (let i = 0; i < 12; i += 1) {
+      const mid = (lo + hi) * 0.5;
+      const cand = oklabToLinearRgbRaw(L, a * mid, b * mid);
+      if (inGamut(cand)) lo = mid;
+      else hi = mid;
+    }
+    lin = oklabToLinearRgbRaw(L, a * lo, b * lo);
+  }
+  return [
+    linearChannelToSrgb(lin[0]),
+    linearChannelToSrgb(lin[1]),
+    linearChannelToSrgb(lin[2]),
+  ];
+}
+
+function rgbToHex(r, g, b) {
+  return `#${[r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`;
+}
+
+function hexToRgb(hex) {
+  const s = String(hex || '').trim().replace(/^#/, '');
+  if (s.length === 3) {
+    return [
+      parseInt(s[0] + s[0], 16),
+      parseInt(s[1] + s[1], 16),
+      parseInt(s[2] + s[2], 16),
+    ];
+  }
+  if (s.length >= 6) {
+    const r = parseInt(s.slice(0, 2), 16);
+    const g = parseInt(s.slice(2, 4), 16);
+    const b = parseInt(s.slice(4, 6), 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
+  }
+  return [143, 100, 72];
+}
+
+function wcagRelativeLuminance(r, g, b) {
+  return (
+    0.2126 * srgbChannelToLinear(r)
+    + 0.7152 * srgbChannelToLinear(g)
+    + 0.0722 * srgbChannelToLinear(b)
+  );
+}
+
+function wcagContrastRatio(rgbA, rgbB) {
+  const l1 = wcagRelativeLuminance(rgbA[0], rgbA[1], rgbA[2]);
+  const l2 = wcagRelativeLuminance(rgbB[0], rgbB[1], rgbB[2]);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function shapeTicketOklabTheme(meanL, meanA, meanB) {
+  const hue = Math.atan2(meanB, meanA);
+  const rawC = Math.hypot(meanA, meanB);
+  let curC = Math.min(0.108, Math.max(rawC * 0.88, rawC > 0.008 ? 0.022 : 0.012));
+  let curL = Math.max(0.27, Math.min(0.52, meanL * 0.76 + 0.08));
+  let rgb = oklabToRgb(curL, curC * Math.cos(hue), curC * Math.sin(hue));
+  let cr = wcagContrastRatio(rgb, TICKET_INK_RGB);
+
+  // Strictly enforce WCAG >= 5.5:1 against warm cream #F9F4EB (targeting >= 5.7 for crisp legibility)
+  let guard = 0;
+  while (cr < 5.7 && curL > 0.14 && guard < 48) {
+    curL = Math.max(0.14, curL - 0.012);
+    curC = Math.min(curC, curL * 0.28);
+    rgb = oklabToRgb(curL, curC * Math.cos(hue), curC * Math.sin(hue));
+    cr = wcagContrastRatio(rgb, TICKET_INK_RGB);
+    guard += 1;
+  }
+
+  const solidHex = rgbToHex(rgb[0], rgb[1], rgb[2]);
+  return {
+    washMid: `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.78)`,
+    washSolid: solidHex,
+    backBg: solidHex,
+    ink: TICKET_INK_HEX,
+    inkMuted: TICKET_INK_MUTED,
+    contrastRatio: Number(cr.toFixed(2)),
+  };
+}
+
+function ticketThemeFromPalette(palette) {
+  const firstHex = Array.isArray(palette) && palette.length
+    ? sanitizeCssColor(palette[0], '#8f6448')
+    : '#8f6448';
+  const [r, g, b] = hexToRgb(firstHex);
+  const [L, a, bCh] = rgbToOklab(r, g, b);
+  return shapeTicketOklabTheme(L, a, bCh);
+}
+
+function sampleImageOklabTheme(imgEl, cacheKey) {
+  if (cacheKey && ticketOklabCache.has(cacheKey)) {
+    return ticketOklabCache.get(cacheKey);
+  }
+  if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight) return null;
+  try {
+    const S = 48;
+    const cv = document.createElement('canvas');
+    cv.width = S;
+    cv.height = S;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(imgEl, 0, 0, S, S);
+    const data = ctx.getImageData(0, 0, S, S).data;
+
+    let wSum = 0;
+    let lSum = 0;
+    let aSum = 0;
+    let bSum = 0;
+    let fallbackW = 0;
+    let fallbackL = 0;
+    let fallbackA = 0;
+    let fallbackB = 0;
+
+    for (let y = 0; y < S; y += 1) {
+      // Weight lower half heavier so progressive blur melts seamlessly into ticket stub wash
+      const spatialW = y >= Math.floor(S * 0.52) ? 1.65 : 0.55;
+      for (let x = 0; x < S; x += 1) {
+        const idx = (y * S + x) * 4;
+        if (data[idx + 3] < 128) continue;
+        const [L, a, b] = rgbToOklab(data[idx], data[idx + 1], data[idx + 2]);
+        const chroma = Math.hypot(a, b);
+        fallbackW += spatialW;
+        fallbackL += L * spatialW;
+        fallbackA += a * spatialW;
+        fallbackB += b * spatialW;
+        if (L > 0.95 || L < 0.07) continue;
+        const midToneW = 0.5 + 0.5 * (1 - Math.abs(L - 0.52));
+        const w = spatialW * (0.45 + 3.2 * chroma) * midToneW;
+        wSum += w;
+        lSum += L * w;
+        aSum += a * w;
+        bSum += b * w;
+      }
+    }
+
+    const useMain = wSum > 0.01;
+    const denom = useMain ? wSum : Math.max(1, fallbackW);
+    const meanL = (useMain ? lSum : fallbackL) / denom;
+    const meanA = (useMain ? aSum : fallbackA) / denom;
+    const meanB = (useMain ? bSum : fallbackB) / denom;
+    const theme = shapeTicketOklabTheme(meanL, meanA, meanB);
+    if (cacheKey) ticketOklabCache.set(cacheKey, theme);
+    return theme;
+  } catch (err) {
+    logDebugError('sampleImageOklabTheme', err);
+    return null;
+  }
+}
+
+function applyTicketThemeVars(el, theme) {
+  if (!el || !theme) return;
+  el.style.setProperty('--ticket-wash-mid', theme.washMid);
+  el.style.setProperty('--ticket-wash-solid', theme.washSolid);
+  el.style.setProperty('--ticket-back-bg', theme.backBg);
+  el.style.setProperty('--ticket-ink', theme.ink);
+  el.style.setProperty('--ticket-ink-muted', theme.inkMuted);
+  if (el.dataset) el.dataset.ticketContrast = String(theme.contrastRatio);
+}
+
+function ticketThemeInlineStyle(theme) {
+  if (!theme) return '';
+  return `--ticket-wash-mid:${theme.washMid};--ticket-wash-solid:${theme.washSolid};--ticket-back-bg:${theme.backBg};--ticket-ink:${theme.ink};--ticket-ink-muted:${theme.inkMuted};`;
+}
+
+function normalizeTicketCacheKey(url) {
+  return String(url || '').split('?')[0];
+}
+
+function hydrateTicketElementOklab(targetEls, imgEl, fallbackPalette) {
+  const targets = Array.isArray(targetEls) ? targetEls.filter(Boolean) : [targetEls].filter(Boolean);
+  if (!targets.length) return;
+  const cacheKey = normalizeTicketCacheKey(imgEl?.getAttribute('src') || imgEl?.src || '');
+  const initialTheme = (cacheKey && ticketOklabCache.get(cacheKey)) || ticketThemeFromPalette(fallbackPalette);
+  targets.forEach((el) => applyTicketThemeVars(el, initialTheme));
+  if (!imgEl || !cacheKey) return;
+  if (ticketOklabCache.has(cacheKey)) return;
+
+  const runSample = () => {
+    const liveTheme = sampleImageOklabTheme(imgEl, cacheKey);
+    if (liveTheme) targets.forEach((el) => applyTicketThemeVars(el, liveTheme));
+  };
+  if (imgEl.complete && imgEl.naturalWidth > 0) {
+    runSample();
+  } else {
+    imgEl.addEventListener('load', runSample, { once: true });
+  }
+}
+
+function formatVideoClipDuration(raw) {
+  if (!raw) return '00:08';
+  const s = String(raw).trim();
+  if (/^\d{1,2}:\d{2}$/.test(s)) return s.length === 4 ? `0${s}` : s;
+  const num = Number(s);
+  if (Number.isFinite(num) && num > 0) {
+    const mm = String(Math.floor(num / 60)).padStart(2, '0');
+    const ss = String(Math.round(num % 60)).padStart(2, '0');
+    return `${mm}:${ss}`;
+  }
+  return '00:08';
+}
+
+function getPhotoTicketData(rec) {
+  const meta = rec?.cardMeta || {};
+  const tm = rec?.ticketMeta || meta.ticketMeta || meta.ticket_meta || {};
+  const iso = parseRecordIsoDate(rec);
+  const now = new Date();
+  const year = String(tm.year || (iso ? iso.slice(0, 4) : now.getFullYear())).padStart(4, '20');
+  const month = String(tm.month || (iso ? iso.slice(5, 7) : now.getMonth() + 1)).padStart(2, '0');
+  const day = String(tm.day || (iso ? iso.slice(8, 10) : now.getDate())).padStart(2, '0');
+  const dotDate = `${year}.${month}.${day}`;
+
+  const rawTitle = String(rec?.card_title || meta.title || rec?.tag || rec?.scene_label || '生活留影').trim();
+  const title = rawTitle || '生活留影';
+
+  let location = String(tm.location || meta.location || '').trim();
+  if (!location && rec?.date && String(rec.date).includes('·')) {
+    const parts = String(rec.date).split('·').map((s) => s.trim()).filter(Boolean);
+    if (parts.length >= 3) {
+      const tail = parts.slice(2).join(' · ');
+      if (!/^\d{1,2}:\d{2}$/.test(tail)) location = tail;
+    }
+  }
+  if (!location && rec?.scene_label) {
+    const sl = String(rec.scene_label).trim();
+    if (normalizeDedupText(sl) !== normalizeDedupText(title) && !sl.includes('留影相纸')) {
+      location = sl;
+    }
+  }
+
+  const mediaType = (rec?.mediaType || tm.media_type || tm.mediaType || meta.mediaType || meta.media_type) === 'video_clip'
+    ? 'video_clip'
+    : 'photo';
+  const duration = mediaType === 'video_clip'
+    ? formatVideoClipDuration(rec?.mediaDuration || tm.duration || meta.mediaDuration || meta.duration || '00:08')
+    : '';
+  const backText = String(rec?.backText || '').trim();
+  const hasBack = backText.length > 0;
+  const backSource = String(
+    rec?.backSource || meta.backSource || meta.back_source || (mediaType === 'video_clip' ? '短视频配文' : '随手拍配文'),
+  ).trim();
+
+  return {
+    title,
+    year,
+    month,
+    day,
+    dotDate,
+    location,
+    mediaType,
+    duration,
+    backText,
+    hasBack,
+    backSource,
+  };
+}
+
+function buildPhotoTicketInnerHtml(rec, { compact = false } = {}) {
+  const td = getPhotoTicketData(rec);
+  const safeImg = sanitizeImageUrl(rec.img);
+  const cacheKey = normalizeTicketCacheKey(safeImg);
+  const initTheme = (cacheKey && ticketOklabCache.get(cacheKey)) || ticketThemeFromPalette(rec.palette);
+  const ariaLbl = `${td.dotDate} ${td.title}${td.hasBack ? '（背面有字，轻触查看并翻转）' : '（轻触查看相片票根）'}`;
+
+  return `
+    <div class="mw-photo-ticket ${compact ? 'is-compact' : ''}" data-open-ticket="${escapeHtml(rec.id)}" data-open-lb="${escapeHtml(rec.id)}" data-has-back="${td.hasBack ? 'true' : 'false'}" data-media-type="${escapeHtml(td.mediaType)}" data-ticket-contrast="${escapeHtml(String(initTheme.contrastRatio))}" style="${ticketThemeInlineStyle(initTheme)}" tabindex="0" role="button" aria-label="${escapeHtml(ariaLbl)}">
+      <img class="mw-photo-ticket-img" src="${escapeHtml(safeImg)}" alt="${escapeHtml(td.title)}" crossorigin="anonymous" />
+      <img class="mw-photo-ticket-blur" src="${escapeHtml(safeImg)}" alt="" aria-hidden="true" crossorigin="anonymous" />
+      <div class="mw-photo-ticket-wash" aria-hidden="true"></div>
+      <div class="mw-ticket-top-row">
+        ${td.mediaType === 'video_clip' ? `<span class="mw-ticket-video-pill">▶ ${escapeHtml(td.duration)}</span>` : ''}
+        ${td.hasBack ? '<span class="mw-ticket-back-pill">背面有字 ↻</span>' : ''}
+      </div>
+      <div class="mw-ticket-front-head">
+        <div class="mw-ticket-front-title">${escapeHtml(td.title)}</div>
+      </div>
+      <div class="mw-ticket-perf" aria-hidden="true"></div>
+      <div class="mw-ticket-stub">
+        <div class="mw-ticket-stub-col">
+          <span class="mw-ticket-stub-label">YEAR</span>
+          <span class="mw-ticket-stub-val">${escapeHtml(td.year)}</span>
+        </div>
+        <div class="mw-ticket-stub-col">
+          <span class="mw-ticket-stub-label">MONTH</span>
+          <span class="mw-ticket-stub-val">${escapeHtml(td.month)}</span>
+        </div>
+        <div class="mw-ticket-stub-col">
+          <span class="mw-ticket-stub-label">DAY</span>
+          <span class="mw-ticket-stub-val">${escapeHtml(td.day)}</span>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function hydrateTicketCardsInContainer(container, p) {
+  if (!container || !p || isSilverPerson(p)) return;
+  const recById = new Map((p.records || []).map((r) => [r.id, r]));
+  container.querySelectorAll('.mw-photo-ticket[data-open-ticket]').forEach((cardEl) => {
+    const rec = recById.get(cardEl.dataset.openTicket);
+    const imgEl = cardEl.querySelector('.mw-photo-ticket-img');
+    hydrateTicketElementOklab(cardEl, imgEl, rec?.palette);
+  });
 }
 
 /**
@@ -2328,7 +2734,10 @@ function getVisibleOrbTarget() {
   if (typeof document === 'undefined' || document.hidden) return null;
   if (!currentPerson()) return null;
   const authOpen = Boolean(document.getElementById('authGateOverlay')?.classList.contains('is-open'));
-  const lbOpen = Boolean(document.getElementById('lightboxOverlay')?.classList.contains('is-open'));
+  const lbOpen = Boolean(
+    document.getElementById('lightboxOverlay')?.classList.contains('is-open')
+    || document.getElementById('mwTicketModal')?.classList.contains('is-open'),
+  );
   const voiceOpen = Boolean(document.getElementById('voiceArcStage')?.classList.contains('is-open'));
   const crisisOpen = Boolean(document.getElementById('crisisModalOverlay')?.classList.contains('is-open'));
   const stepUpOpen = Boolean(document.getElementById('stepUpOtpModal')?.classList.contains('is-open'));
@@ -2526,8 +2935,9 @@ function renderTopAndMasthead() {
     ribEta.textContent = state.careRibbonExpanded
       ? '档案 ›'
       : (firstCare.done ? '✓ 已记完' : `${firstCare.days_left} ›`);
-  } else if (p.shortMemo) {
-    ribTxt.textContent = state.careRibbonExpanded ? p.shortMemo : p.shortMemo.slice(0, 42);
+  } else if (p.contextSub || p.shortMemo) {
+    const ribbonCopy = p.contextSub || p.shortMemo;
+    ribTxt.textContent = state.careRibbonExpanded ? (p.shortMemo || ribbonCopy) : ribbonCopy.slice(0, 42);
     ribEta.textContent = '档案 ›';
   } else {
     ribTxt.textContent = `查看「${p.name}」人物档案与记挂`;
@@ -2686,38 +3096,9 @@ function renderFolioFeed(vp, p) {
     }
 
     if (rec.type === 'photo' && rec.img) {
-      const rawPal = Array.isArray(rec.palette) ? rec.palette.slice(0, 3) : [];
-      const distinctPal = [...new Set(rawPal.map((c) => sanitizeCssColor(c).toLowerCase()))];
-      const showPigments = distinctPal.length >= 2;
-      const safeImg = sanitizeImageUrl(rec.img);
-      const isCurrentBg = p.activeHeroMaterialId === rec.id;
-      const capTxt = String(rec.caption || '').trim();
-      const rawTopLabel = String(rec.scene_label || rec.tag || '').trim();
-      const normCap = normalizeDedupText(capTxt);
-      const normTop = normalizeDedupText(rawTopLabel);
-      const isDuplicateTop = Boolean(normCap && normTop && (normCap === normTop || (normTop.length >= 4 && normCap.startsWith(normTop))));
-      const topChipText = isDuplicateTop ? `${rec.date || '今日'} · 留影相纸` : (rawTopLabel || '留影相纸');
       return `
-        <article class="slip-shell kind-photo ${staggerCls}" data-rec-id="${escapeHtml(rec.id)}">
-          <div class="slip-inner">
-            <div class="photo-slip-stage" data-open-lb="${escapeHtml(rec.id)}" tabindex="0" role="button" aria-label="暗房查看相片：${escapeHtml((capTxt || topChipText || '留影相片').slice(0, 40))}">
-              <img src="${escapeHtml(safeImg)}" alt="${escapeHtml(capTxt || topChipText || '相片')}" />
-              <div class="photo-slip-scrim"></div>
-              <div class="photo-top-bar">
-                <span class="photo-date-chip">${escapeHtml(topChipText)}</span>
-                ${showPigments ? `<span class="photo-pigments" style="position:static;" aria-hidden="true">${rawPal.map((c) => `<i style="background:${sanitizeCssColor(c)}"></i>`).join('')}</span>` : ''}
-              </div>
-              <div class="photo-slip-caption-wrap">
-                ${capTxt ? `<div class="photo-slip-caption">${escapeHtml(capTxt)}</div>` : ''}
-                <div class="photo-foot-actions">
-                  <button class="photo-hero-pill" data-quick-bg-mat="${escapeHtml(rec.id)}" type="button" aria-label="${isCurrentBg ? '已是当前背景' : '将此相片映作人物背景'}">${isCurrentBg ? '✓ 当前背景' : '✦ 映作背景'}</button>
-                  <button class="slip-fav-btn ${rec.fav ? 'is-fav' : ''}" data-fav-id="${escapeHtml(rec.id)}" type="button" aria-label="${rec.fav ? '取消珍藏此相片' : '珍藏此相片'}" aria-pressed="${rec.fav ? 'true' : 'false'}" style="color:#FAF6F0;">${rec.fav ? '★' : '☆'}</button>
-                  <button class="slip-del-btn" data-del-mat="${escapeHtml(rec.id)}" type="button" style="color:#FAF6F0;border-color:rgba(255,255,255,0.28);background:rgba(14,16,20,0.38);" aria-label="删除此相片">删除</button>
-                  <span style="font-family:var(--font-mono);font-size:11px;opacity:0.84;">${escapeHtml(rec.date)}</span>
-                </div>
-              </div>
-            </div>
-          </div>
+        <article class="slip-shell kind-photo-ticket ${staggerCls}" data-rec-id="${escapeHtml(rec.id)}">
+          ${buildPhotoTicketInnerHtml(rec)}
         </article>
       `;
     }
@@ -2765,7 +3146,7 @@ function renderFolioFeed(vp, p) {
     }
 
     if (rec.type === 'chat') {
-      const msgs = (rec.messages || []).slice(0, 4);
+      const msgs = (rec.messages || []).slice(0, 6);
       return `
         <article class="slip-shell kind-chat ${staggerCls}" data-rec-id="${escapeHtml(rec.id)}">
           <div class="slip-inner">
@@ -2783,7 +3164,7 @@ function renderFolioFeed(vp, p) {
               ${msgs.length ? `
                 <div class="chat-exchange">
                   ${msgs.map((m) => {
-                    const isMe = m.from === '我' || m.sender === 'me' || m.is_target === false;
+                    const isMe = m.from === '我' || m.sender === 'me' || m.sender === '我' || m.side === 'me' || m.is_target === false;
                     const spk = isMe ? '我' : (m.from || m.sender || p.name);
                     return `<div class="chat-msg-row ${isMe ? 'is-me' : ''}"><span class="chat-speaker">${escapeHtml(spk)}</span><span>${escapeHtml(m.text)}</span></div>`;
                   }).join('')}
@@ -2898,13 +3279,16 @@ function renderFolioFeed(vp, p) {
     vp.innerHTML = items.map((it, i) => renderItemCard(it, i)).join('') + factsToggleHtml + whisperHtml;
   }
 
-  vp.querySelectorAll('[data-open-lb]').forEach((el) => {
-    const activateLb = (e) => {
+  hydrateTicketCardsInContainer(vp, p);
+
+  vp.querySelectorAll('[data-open-ticket], [data-open-lb]').forEach((el) => {
+    const recId = el.dataset.openTicket || el.dataset.openLb;
+    const activateTicket = (e) => {
       if (e?.target?.closest?.('[data-quick-bg-mat]') || e?.target?.closest?.('[data-fav-id]') || e?.target?.closest?.('[data-del-mat]')) return;
-      openLightboxById(el.dataset.openLb);
+      openTicketModalById(recId);
     };
-    el.addEventListener('click', activateLb);
-    makeKeyboardActivatable(el, activateLb);
+    el.addEventListener('click', activateTicket);
+    makeKeyboardActivatable(el, activateTicket);
   });
   vp.querySelectorAll('[data-quick-bg-mat]').forEach((el) => el.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -3016,20 +3400,9 @@ function renderSeasonFeed(vp, p) {
       if (isFeat) featDone = true;
       const txt = rec.caption || (rec.segments && rec.segments.join('')) || rec.summary || rec.text || '';
       if (isPhoto) {
-        const rawPal = Array.isArray(rec.palette) ? rec.palette.slice(0, 3) : [];
-        const showPigments = new Set(rawPal.map((c) => sanitizeCssColor(c).toLowerCase())).size >= 2;
-        const safeImg = sanitizeImageUrl(rec.img);
         return `
-          <div class="slip-shell season-tile-shell ${isFeat ? 'is-featured' : ''}" data-s-open="${escapeHtml(rec.id)}" data-s-photo="1" tabindex="0" role="button" aria-label="${escapeHtml(rec.date)} 相片：${escapeHtml(txt.slice(0, 36))}">
-            <div class="slip-inner season-tile" style="position:relative;">
-              <img src="${escapeHtml(safeImg)}" alt="${escapeHtml(txt.slice(0, 36) || '留影相片')}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;" />
-              <div class="photo-slip-scrim"></div>
-              <div style="position:relative;z-index:2;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;">
-                <span style="font-size:11px;padding:3px 8px;border-radius:999px;background:rgba(14,15,18,0.42);color:#FAF6F0;">${escapeHtml(rec.date)}</span>
-                ${showPigments ? `<span style="display:inline-flex;gap:4px;padding:3px 6px;border-radius:999px;background:rgba(14,15,18,0.38);" aria-hidden="true">${rawPal.map((c) => `<i style="width:6px;height:6px;border-radius:50%;background:${sanitizeCssColor(c)};display:block;"></i>`).join('')}</span>` : ''}
-              </div>
-              <div style="position:relative;z-index:2;padding:10px 12px;color:#FAF6F0;font-family:var(--font-serif);font-size:13px;line-height:1.45;">${escapeHtml(txt.slice(0, 40))}</div>
-            </div>
+          <div class="slip-shell season-tile-shell kind-photo-ticket ${isFeat ? 'is-featured' : ''}" data-s-open="${escapeHtml(rec.id)}" data-s-photo="1">
+            ${buildPhotoTicketInnerHtml(rec, { compact: !isFeat })}
           </div>
         `;
       }
@@ -3091,6 +3464,8 @@ function renderSeasonFeed(vp, p) {
     `;
   }).join('');
 
+  hydrateTicketCardsInContainer(vp, p);
+
   vp.querySelectorAll('[data-unveil-season]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -3105,10 +3480,16 @@ function renderSeasonFeed(vp, p) {
     });
   });
   vp.querySelectorAll('[data-s-open]').forEach((el) => {
+    if (el.dataset.sPhoto) {
+      const ticketEl = el.querySelector('[data-open-ticket]') || el;
+      const openTicket = () => openTicketModalById(el.dataset.sOpen);
+      ticketEl.addEventListener('click', openTicket);
+      makeKeyboardActivatable(ticketEl, openTicket);
+      return;
+    }
     const activateTile = (e) => {
       if (e?.target?.closest?.('[data-unveil-season]') || e?.target?.closest?.('[data-reveil-season]')) return;
-      if (el.dataset.sPhoto) openLightboxById(el.dataset.sOpen);
-      else jumpToRecord(el.dataset.sOpen);
+      jumpToRecord(el.dataset.sOpen);
     };
     el.addEventListener('click', activateTile);
     makeKeyboardActivatable(el, activateTile);
@@ -3230,7 +3611,7 @@ function renderRingsFeed(vp, p) {
               ${isSilver ? `<button class="s-pill" data-reveil-ring="${escapeHtml(sel.id)}" type="button" style="width:fit-content;height:26px;font-size:11px;">收起本条留痕</button>` : ''}
             `}
             <div style="display:flex;gap:8px;margin-top:4px;">
-              <button class="s-btn-primary" id="btnRingOpen" type="button" style="height:34px;font-size:12px;">${safeSelImg ? '暗房观片 ↗' : '定位原件 ↗'}</button>
+              <button class="s-btn-primary" id="btnRingOpen" type="button" style="height:34px;font-size:12px;">${safeSelImg ? '翻转票根 ↗' : '定位原件 ↗'}</button>
               <button class="s-btn-ghost" id="btnRingPrev" type="button" style="height:34px;font-size:12px;">← 上一刻</button>
               <button class="s-btn-ghost" id="btnRingNext" type="button" style="height:34px;font-size:12px;">下一刻 →</button>
             </div>
@@ -3611,6 +3992,7 @@ function selectPerson(pid) {
   stopVoicePlayback({ resetProgress: true });
   abortCupidStream('person_switch');
   closeArrowPopover();
+  if (document.getElementById('mwTicketModal')?.classList.contains('is-open')) closeTicketModal();
   state.personId = pid;
   state.scale = 'folio';
   state.selectedRingId = null;
@@ -3665,7 +4047,8 @@ async function toggleMaterialFavorite(p, recId) {
   const nextFav = !rec.fav;
   rec.fav = nextFav;
   renderFeed();
-  if (document.getElementById('lightboxOverlay').classList.contains('is-open')) renderLightbox();
+  if (document.getElementById('mwTicketModal')?.classList.contains('is-open')) renderTicketModal();
+  if (document.getElementById('lightboxOverlay')?.classList.contains('is-open')) renderLightbox();
 
   try {
     const updated = await apiJson(`/materials/${recId}`, {
@@ -3681,6 +4064,7 @@ async function toggleMaterialFavorite(p, recId) {
   } catch (err) {
     rec.fav = !nextFav;
     renderFeed();
+    if (document.getElementById('mwTicketModal')?.classList.contains('is-open')) renderTicketModal();
     showToast(err.message || '同步珍藏状态失败');
   }
 }
@@ -3750,8 +4134,9 @@ async function promoteMaterialToBackground(p, materialId) {
       syncChromaForPerson(p);
       renderTriDockSeals();
       renderFeed();
-      if (document.getElementById('lightboxOverlay').classList.contains('is-open')) renderLightbox();
-      if (document.getElementById('dossierSheet').classList.contains('is-open')) openDossierSheet();
+      if (document.getElementById('mwTicketModal')?.classList.contains('is-open')) renderTicketModal();
+      if (document.getElementById('lightboxOverlay')?.classList.contains('is-open')) renderLightbox();
+      if (document.getElementById('dossierSheet')?.classList.contains('is-open')) openDossierSheet();
       showToast('✦ 已映作背景并实时提取真原图琉璃色域');
     }
   } catch (err) {
@@ -4729,6 +5114,7 @@ const MODAL_STACK_ORDER = [
   'stepUpOtpModal',
   'crisisModalOverlay',
   'authGateOverlay',
+  'mwTicketModal',
   'lightboxOverlay',
   'spotlightOverlay',
   'voiceArcStage',
@@ -6289,7 +6675,14 @@ function updateCapturePreview() {
     syncCaptureVoiceUi();
   }
 
-  const txt = (document.getElementById('capTextarea')?.value || '').trim();
+  const capTa = document.getElementById('capTextarea');
+  if (capTa) {
+    capTa.placeholder = state.capMode === 'photo'
+      ? '为这张照片写一段背面文字（正面留白，翻转照片即可阅读）…'
+      : '随口说一句、粘贴一段微信聊天，或为照片写一句轻声备注…';
+  }
+
+  const txt = (capTa?.value || '').trim();
   if (state.capMode === 'care') {
     syncCaptureCareDateFromText(txt);
   }
@@ -6303,7 +6696,7 @@ function updateCapturePreview() {
   const modeLbl =
     state.capMode === 'voice' ? (hasRealVoice ? '语音声囊' : '文字速记卡')
       : state.capMode === 'wechat' ? (hasWechatShot ? '微信截图 OCR 拆解卡' : '微信对话拆解卡')
-        : state.capMode === 'photo' ? '相片留影卡'
+        : state.capMode === 'photo' ? '相片票根卡（文字存背面）'
           : `记挂提醒（${document.getElementById('capReminderDate')?.value || formatLocalIsoDate(getDefaultFutureSolarDate(1))}）`;
 
   if (state.capMode !== 'photo' && hits.length >= 2) {
@@ -6371,13 +6764,41 @@ async function commitSmartCapture(text, autoMulti, options = {}) {
     }
     setCaptureSubmittingUi(true);
     try {
+      const now = new Date();
+      const nowIso = formatLocalIsoDate(now);
+      const yr = String(now.getFullYear());
+      const mo = String(now.getMonth() + 1).padStart(2, '0');
+      const dy = String(now.getDate()).padStart(2, '0');
+      const shortDate = `${mo}·${dy}`;
+      const firstClause = raw
+        ? raw.split(/[，。！？!?\n]/)[0].trim().slice(0, 14)
+        : '';
+      const photoTitle = firstClause || '生活留影';
       const fd = new FormData();
       fd.append('photo', chosenFile);
       fd.append('kind', 'photo');
-      fd.append('title', '生活留影');
-      fd.append('body', raw || '随手拍下的一帧生活瞬间。');
-      // MW-111: Never duplicate caption text into top sceneLabel badge
-      fd.append('cardMeta', JSON.stringify({ sceneLabel: `${formatShortDate(new Date().toISOString())} · 留影相纸` }));
+      fd.append('title', photoTitle);
+      fd.append('body', raw || '生活留影');
+      fd.append('happenedOn', nowIso);
+      // Store corresponding user text cleanly on the BACK of the photo card (never dumped below the photo front!)
+      fd.append('cardMeta', JSON.stringify({
+        dateLabel: shortDate,
+        title: photoTitle,
+        sceneLabel: `${shortDate} · 留影相纸`,
+        backText: raw,
+        back_text: raw,
+        backSource: '随手拍配文',
+        mediaType: 'photo',
+        mediaDuration: '',
+        ticketMeta: {
+          year: yr,
+          month: mo,
+          day: dy,
+          location: '',
+          media_type: 'photo',
+          duration: null,
+        },
+      }));
       await apiJson(`/persons/${p.id}/materials`, { method: 'POST', body: fd });
       state.capNativePhotoFile = null;
       if (fileInput) fileInput.value = '';
@@ -6385,7 +6806,7 @@ async function commitSmartCapture(text, autoMulti, options = {}) {
       document.getElementById('capTextarea').value = '';
       closeAllSheets();
       await refreshBootstrap({ keepPersonId: true });
-      showToast('✦ 已剥离 EXIF 并加密归档相片卡');
+      showToast(raw ? '✦ 相片已归档，配文已落墨于照片背面' : '✦ 已剥离 EXIF 并加密归档相片卡');
       return true;
     } catch (err) {
       showToast(err.message || '相片上传失败');
@@ -8595,7 +9016,7 @@ function renderSpotlight() {
       (person.records || []).forEach((r) => {
         const cat = r.type === 'shield-log' ? 'shield' : r.type;
         if (state.spotFilter !== 'all' && state.spotFilter !== cat) return;
-        const body = r.caption || (r.segments && r.segments.join('')) || r.summary || r.text || '';
+        const body = r.backText || r.caption || (r.segments && r.segments.join('')) || r.summary || r.text || '';
         const hay = `${person.name || ''} ${r.card_title || ''} ${r.tag || ''} ${r.date || ''} ${body}`.toLowerCase();
         if (!ql || hay.includes(ql)) {
           const veiled = isSilverRecordVeiled(person, r.id);
@@ -8660,22 +9081,360 @@ function setLightboxZoom(nextScale = 1) {
   }
 }
 
-function openLightboxById(recId) {
+function setTicketFlipped(nextFlipped) {
+  const card = document.getElementById('mwTicketCard3d');
+  const hint = document.getElementById('mwTicketHint');
+  const flipped = Boolean(nextFlipped);
+  state.ticketFlipped = flipped;
+  if (card) {
+    card.classList.toggle('is-flipped', flipped);
+    card.setAttribute('aria-pressed', flipped ? 'true' : 'false');
+    card.setAttribute('aria-label', flipped ? '轻触翻转回照片正面' : '轻触卡片翻转，查看背面文字');
+  }
+  if (hint) {
+    hint.textContent = flipped ? '轻触翻转回照片正面' : '轻触卡片翻转，查看背面文字';
+  }
+  triggerHaptic('selection');
+}
+
+function openTicketBackEditor() {
+  const rec = state.ticketPhotos[state.ticketIndex];
+  if (!rec) return;
+  const td = getPhotoTicketData(rec);
+  const textEl = document.getElementById('mwTicketBackText');
+  const editorEl = document.getElementById('mwTicketBackEditor');
+  const taEl = document.getElementById('mwTicketEditTextarea');
+  const editBtn = document.getElementById('btnTicketEditBack');
+  state.ticketEditing = true;
+  if (!state.ticketFlipped) setTicketFlipped(true);
+  if (textEl) textEl.hidden = true;
+  if (editorEl) editorEl.hidden = false;
+  if (editBtn) editBtn.hidden = true;
+  if (taEl) {
+    taEl.value = td.backText || '';
+    try { taEl.focus({ preventScroll: true }); } catch (err) { logDebugError('openTicketBackEditor.focus', err); }
+  }
+}
+
+function closeTicketBackEditor() {
+  state.ticketEditing = false;
+  const textEl = document.getElementById('mwTicketBackText');
+  const editorEl = document.getElementById('mwTicketBackEditor');
+  const editBtn = document.getElementById('btnTicketEditBack');
+  if (textEl) textEl.hidden = false;
+  if (editorEl) editorEl.hidden = true;
+  if (editBtn) editBtn.hidden = false;
+}
+
+async function saveTicketBackNote() {
+  if (state.ticketSaving) return;
+  const p = currentPerson();
+  const rec = state.ticketPhotos[state.ticketIndex];
+  const taEl = document.getElementById('mwTicketEditTextarea');
+  const saveBtn = document.getElementById('btnTicketEditSave');
+  if (!p || !rec || !taEl) return;
+
+  const nextText = taEl.value.trim();
+  const prevBack = rec.backText;
+  const prevCaption = rec.caption;
+  const prevCardMeta = { ...(rec.cardMeta || {}) };
+  const nextSource = rec.backSource || (rec.mediaType === 'video_clip' ? '短视频配文' : '随手拍配文');
+  const nextCardMeta = {
+    ...prevCardMeta,
+    backText: nextText,
+    back_text: nextText,
+    backSource: nextSource,
+  };
+
+  state.ticketSaving = true;
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = '保存中…';
+  }
+
+  rec.backText = nextText;
+  rec.backSource = nextSource;
+  rec.cardMeta = nextCardMeta;
+  if (nextText) {
+    rec.caption = nextText;
+    rec.text = nextText;
+  }
+
+  try {
+    if (state.session?.accessToken && UUID_RE.test(String(rec.id || ''))) {
+      const patchBody = { cardMeta: nextCardMeta };
+      if (nextText) patchBody.body = nextText;
+      let updated = null;
+      try {
+        updated = await apiJson(`/materials/${rec.id}`, {
+          method: 'PATCH',
+          headers: rec.version ? { 'If-Match': `"${rec.version}"` } : {},
+          body: patchBody,
+        });
+      } catch (err) {
+        if (err && (err.status === 409 || err.status === 412)) {
+          updated = await apiJson(`/materials/${rec.id}`, {
+            method: 'PATCH',
+            body: patchBody,
+          });
+        } else {
+          throw err;
+        }
+      }
+      if (updated) {
+        rec.version = updated.version || rec.version;
+        if (updated.cardMeta) rec.cardMeta = updated.cardMeta;
+      }
+    }
+    closeTicketBackEditor();
+    renderTicketModal();
+    renderFeed();
+    showToast(nextText ? '✓ 已将文字落墨于照片背面' : '✓ 已清空照片背面文字');
+  } catch (err) {
+    rec.backText = prevBack;
+    rec.caption = prevCaption;
+    rec.cardMeta = prevCardMeta;
+    showToast(err.message || '保存照片背面文字失败');
+  } finally {
+    state.ticketSaving = false;
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存背面';
+    }
+  }
+}
+
+function withInstantTicketSwitch(fn) {
+  const card = document.getElementById('mwTicketCard3d');
+  if (card) card.classList.add('is-switching');
+  fn();
+  if (card) {
+    // Force layout flush so instant unflip commits before re-enabling 3D flip transition
+    void card.offsetWidth;
+    requestAnimationFrame(() => card.classList.remove('is-switching'));
+  }
+}
+
+function stepTicketModal(delta) {
+  if (!state.ticketPhotos.length) return;
+  withInstantTicketSwitch(() => {
+    state.ticketEditing = false;
+    state.ticketFlipped = false;
+    state.ticketIndex = (state.ticketIndex + delta + state.ticketPhotos.length) % state.ticketPhotos.length;
+    renderTicketModal();
+  });
+}
+
+function openTicketModalById(recId) {
   const p = currentPerson();
   if (!p || isSilverPerson(p)) return;
-  const photos = p.records.filter((r) => r.type === 'photo' && r.img);
+  const photos = sortRecordsChronologically(p.records || []).filter((r) => r.type === 'photo' && r.img);
   if (!photos.length) return;
   closeArrowPopover();
-  state.lbPhotos = photos;
-  state.lbIndex = Math.max(0, photos.findIndex((x) => x.id === recId));
-  setLightboxZoom(1);
-  renderLightbox();
-  document.getElementById('lightboxOverlay').classList.add('is-open');
+  state.ticketPhotos = photos;
+  state.ticketIndex = Math.max(0, photos.findIndex((x) => x.id === recId));
+  state.ticketFlipped = false;
+  state.ticketEditing = false;
+  state.ticketSaving = false;
+
+  const modal = document.getElementById('mwTicketModal');
+  if (!modal) return;
+  withInstantTicketSwitch(() => {
+    const card = document.getElementById('mwTicketCard3d');
+    if (card) card.classList.remove('is-flipped');
+    renderTicketModal();
+  });
+  modal.classList.add('is-open');
+  document.documentElement.classList.add('mw-ticket-open');
   syncModalAriaState();
   syncNativeStatusBar();
 }
 
+function closeTicketModal() {
+  const modal = document.getElementById('mwTicketModal');
+  const card = document.getElementById('mwTicketCard3d');
+  state.ticketFlipped = false;
+  state.ticketEditing = false;
+  state.ticketSaving = false;
+  if (card) {
+    card.classList.remove('is-flipped');
+    card.setAttribute('aria-pressed', 'false');
+  }
+  closeTicketBackEditor();
+  if (modal) modal.classList.remove('is-open');
+  document.documentElement.classList.remove('mw-ticket-open');
+  syncModalAriaState();
+  syncNativeStatusBar();
+}
+
+function renderTicketModal() {
+  const p = currentPerson();
+  if (!p || isSilverPerson(p)) {
+    closeTicketModal();
+    return;
+  }
+  // Keep ticket list in sync with live person records (e.g. after favorite/bg/delete)
+  const livePhotos = sortRecordsChronologically(p.records || []).filter((r) => r.type === 'photo' && r.img);
+  if (!livePhotos.length) {
+    closeTicketModal();
+    return;
+  }
+  const curId = state.ticketPhotos[state.ticketIndex]?.id;
+  state.ticketPhotos = livePhotos;
+  const foundIdx = curId ? livePhotos.findIndex((x) => x.id === curId) : state.ticketIndex;
+  state.ticketIndex = foundIdx >= 0 ? foundIdx : Math.min(state.ticketIndex, livePhotos.length - 1);
+
+  const rec = state.ticketPhotos[state.ticketIndex];
+  if (!rec) return;
+  const td = getPhotoTicketData(rec);
+  const safeImg = sanitizeImageUrl(rec.img);
+  const total = state.ticketPhotos.length;
+
+  const modal = document.getElementById('mwTicketModal');
+  const card = document.getElementById('mwTicketCard3d');
+  const counterEl = document.getElementById('mwTicketCounter');
+  if (counterEl) {
+    counterEl.textContent = `${String(state.ticketIndex + 1).padStart(2, '0')} / ${String(total).padStart(2, '0')}`;
+  }
+
+  const favBtn = document.getElementById('btnTicketFav');
+  if (favBtn) {
+    favBtn.textContent = rec.fav ? '★' : '☆';
+    favBtn.classList.toggle('is-active', Boolean(rec.fav));
+    favBtn.classList.toggle('is-fav', Boolean(rec.fav));
+    favBtn.setAttribute('aria-pressed', rec.fav ? 'true' : 'false');
+    favBtn.setAttribute('aria-label', rec.fav ? '取消珍藏此相片' : '珍藏此相片');
+    favBtn.title = rec.fav ? '已珍藏' : '珍藏';
+  }
+  const bgBtn = document.getElementById('btnTicketSetBg');
+  if (bgBtn) {
+    const isBg = p.activeHeroMaterialId === rec.id;
+    bgBtn.textContent = isBg ? '✓' : '✦';
+    bgBtn.classList.toggle('is-active', isBg);
+    bgBtn.setAttribute('aria-label', isBg ? '此相片已是当前背景' : '将此相片设为人物背景');
+    bgBtn.title = isBg ? '已是当前背景' : '映作背景';
+  }
+
+  const imgEl = document.getElementById('mwTicketImg');
+  const blurEl = document.getElementById('mwTicketBlurImg');
+  if (imgEl) {
+    imgEl.src = safeImg;
+    imgEl.alt = td.title;
+  }
+  if (blurEl) {
+    blurEl.src = safeImg;
+  }
+
+  // Hydrate live OKLab dominant color wash + WCAG >= 5.5:1 matte back on BOTH modal and 3D card
+  hydrateTicketElementOklab([modal, card], imgEl, rec.palette);
+
+  const vidPill = document.getElementById('mwTicketVideoPill');
+  if (vidPill) {
+    vidPill.hidden = td.mediaType !== 'video_clip';
+    if (td.mediaType === 'video_clip') vidPill.textContent = `▶ ${td.duration}`;
+  }
+  const backPill = document.getElementById('mwTicketBackPill');
+  if (backPill) {
+    backPill.hidden = !td.hasBack;
+  }
+
+  const frontTitle = document.getElementById('mwTicketFrontTitle');
+  if (frontTitle) frontTitle.textContent = td.title;
+  const stubY = document.getElementById('mwTicketStubYear');
+  const stubM = document.getElementById('mwTicketStubMonth');
+  const stubD = document.getElementById('mwTicketStubDay');
+  if (stubY) stubY.textContent = td.year;
+  if (stubM) stubM.textContent = td.month;
+  if (stubD) stubD.textContent = td.day;
+
+  const backTitle = document.getElementById('mwTicketBackTitle');
+  if (backTitle) backTitle.textContent = td.title;
+  const backDate = document.getElementById('mwTicketBackDate');
+  if (backDate) backDate.textContent = td.dotDate;
+  const backLoc = document.getElementById('mwTicketBackLoc');
+  if (backLoc) {
+    backLoc.textContent = td.location ? `· ${td.location}` : '';
+    backLoc.hidden = !td.location;
+  }
+
+  const sourceChip = document.getElementById('mwTicketSourceChip');
+  if (sourceChip) {
+    sourceChip.textContent = td.backSource || '随手拍配文';
+  }
+  const editBtn = document.getElementById('btnTicketEditBack');
+  if (editBtn) {
+    editBtn.textContent = td.hasBack ? '✎ 编辑背面' : '✎ 补记背面';
+    editBtn.hidden = Boolean(state.ticketEditing);
+  }
+
+  const backTextEl = document.getElementById('mwTicketBackText');
+  const backEditorEl = document.getElementById('mwTicketBackEditor');
+  if (backTextEl) {
+    backTextEl.hidden = Boolean(state.ticketEditing);
+    backTextEl.classList.toggle('mw-ticket-back-empty', !td.hasBack);
+    backTextEl.textContent = td.hasBack
+      ? td.backText
+      : '照片背面暂未落字，轻触右上角「补记背面」即可写下这一刻的故事。';
+  }
+  if (backEditorEl) {
+    backEditorEl.hidden = !state.ticketEditing;
+  }
+
+  const personaTag = document.getElementById('mwTicketPersonaTag');
+  if (personaTag) {
+    personaTag.textContent = `致 · ${p.name}`;
+  }
+
+  if (card) {
+    card.dataset.hasBack = td.hasBack ? 'true' : 'false';
+    card.dataset.mediaType = td.mediaType;
+    card.classList.toggle('is-flipped', Boolean(state.ticketFlipped));
+    card.setAttribute('aria-pressed', state.ticketFlipped ? 'true' : 'false');
+    card.setAttribute('aria-label', state.ticketFlipped ? '轻触翻转回照片正面' : '轻触卡片翻转，查看背面文字');
+  }
+  const hintEl = document.getElementById('mwTicketHint');
+  if (hintEl) {
+    hintEl.textContent = state.ticketFlipped ? '轻触翻转回照片正面' : '轻触卡片翻转，查看背面文字';
+  }
+
+  const prevBtn = document.getElementById('btnTicketPrev');
+  const nextBtn = document.getElementById('btnTicketNext');
+  if (prevBtn) prevBtn.hidden = total <= 1;
+  if (nextBtn) nextBtn.hidden = total <= 1;
+
+  const dotsEl = document.getElementById('mwTicketDots');
+  if (dotsEl) {
+    if (total <= 1) {
+      dotsEl.innerHTML = '';
+    } else {
+      dotsEl.innerHTML = state.ticketPhotos.map((ph, i) => {
+        const phData = getPhotoTicketData(ph);
+        return `<button class="mw-ticket-dot ${i === state.ticketIndex ? 'is-active' : ''}" data-ticket-dot="${i}" type="button" role="tab" aria-selected="${i === state.ticketIndex ? 'true' : 'false'}" aria-label="查看第 ${i + 1} 张相片：${escapeHtml(phData.title)}"></button>`;
+      }).join('');
+      dotsEl.querySelectorAll('[data-ticket-dot]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const idx = Number(btn.dataset.ticketDot);
+          if (Number.isFinite(idx) && idx !== state.ticketIndex) {
+            withInstantTicketSwitch(() => {
+              state.ticketEditing = false;
+              state.ticketFlipped = false;
+              state.ticketIndex = idx;
+              renderTicketModal();
+            });
+          }
+        });
+      });
+    }
+  }
+}
+
+function openLightboxById(recId) {
+  openTicketModalById(recId);
+}
+
 function closeLightbox() {
+  closeTicketModal();
   const lb = document.getElementById('lightboxOverlay');
   if (lb) lb.classList.remove('is-open');
   setLightboxZoom(1);
@@ -8684,40 +9443,18 @@ function closeLightbox() {
 }
 
 function renderLightbox() {
+  if (document.getElementById('mwTicketModal')?.classList.contains('is-open')) {
+    renderTicketModal();
+    return;
+  }
   const rec = state.lbPhotos[state.lbIndex];
   const p = currentPerson();
   if (!rec || !p) return;
   setLightboxZoom(1);
   document.getElementById('lbCounter').textContent = `${String(state.lbIndex + 1).padStart(2, '0')} / ${String(state.lbPhotos.length).padStart(2, '0')} · ${rec.date} · ${rec.tag}`;
-  const pal = (rec.palette || ['#D8C2A0', '#8B7D6B', '#463D34']).slice(0, 3);
-  const pigEl = document.getElementById('lbPigments');
-  if (pigEl) {
-    pigEl.textContent = '';
-    pal.forEach((c) => {
-      const dot = document.createElement('i');
-      dot.style.width = '7px';
-      dot.style.height = '7px';
-      dot.style.borderRadius = '50%';
-      dot.style.display = 'block';
-      dot.style.backgroundColor = sanitizeCssColor(c);
-      pigEl.appendChild(dot);
-    });
-  }
   const mainImg = document.getElementById('lbMainImg');
   mainImg.src = sanitizeImageUrl(rec.img);
   mainImg.alt = rec.caption || rec.scene_label || '暗房相片';
-  document.getElementById('lbCaption').textContent = rec.caption || '';
-  const favBtn = document.getElementById('btnLbFav');
-  favBtn.textContent = rec.fav ? '★ 已珍藏' : '☆ 珍藏';
-  favBtn.setAttribute('aria-label', rec.fav ? '取消珍藏此相片' : '珍藏此相片');
-  favBtn.setAttribute('aria-pressed', rec.fav ? 'true' : 'false');
-  const bgBtn = document.getElementById('btnLbSetBg');
-  const isBg = p.activeHeroMaterialId === rec.id;
-  bgBtn.textContent = isBg ? '✓ 已作背景' : '✦ 映作背景';
-  bgBtn.setAttribute('aria-label', isBg ? '此相片已是当前背景' : '将此相片设为人物背景');
-  const th = document.getElementById('lbThumbs');
-  th.innerHTML = state.lbPhotos.map((ph, i) => `<button class="lb-thumb-btn ${i === state.lbIndex ? 'is-active' : ''}" data-lbi="${i}" type="button" aria-label="查看第 ${i + 1} 张相片：${escapeHtml((ph.caption || ph.tag || '相片').slice(0, 20))}"><img src="${escapeHtml(sanitizeImageUrl(ph.img))}" alt="" /></button>`).join('');
-  th.querySelectorAll('[data-lbi]').forEach((b) => b.addEventListener('click', () => { state.lbIndex = Number(b.dataset.lbi); renderLightbox(); }));
 }
 
 /* ============================================================================
@@ -8736,6 +9473,35 @@ async function runWithConcurrency(tasks, concurrency = 5) {
   await Promise.all(workers);
 }
 
+function resolveSeedAssetUrl(explicitUrl, slugKey) {
+  if (explicitUrl && typeof explicitUrl === 'string') {
+    const clean = sanitizeImageUrl(explicitUrl);
+    if (clean) return clean;
+  }
+  if (!slugKey || typeof slugKey !== 'string') return '';
+  const cleanKey = slugKey.trim().replace(/^\/+/, '').replace(/\.webp$/i, '');
+  if (!cleanKey) return '';
+  if (cleanKey.startsWith('assets/')) return `/${cleanKey}.webp`;
+  return `/assets/v16/${cleanKey}.webp`;
+}
+
+function parseSeedDurationSeconds(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.round(raw);
+  const s = String(raw || '').trim();
+  const mmss = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (mmss) return Number(mmss[1]) * 60 + Number(mmss[2]);
+  const n = Number(s);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : 18;
+}
+
+const TRAIT_KIND_TO_FACT_TYPE = {
+  like: { type: 'preference', polarity: 'positive' },
+  avoid: { type: 'taboo', polarity: 'negative' },
+  banter: { type: 'preference', polarity: 'neutral' },
+  clue: { type: 'note', polarity: 'positive' },
+  boundary: { type: 'taboo', polarity: 'negative' },
+};
+
 async function seedDemoPackIntoBackend() {
   if (state.seeding) return;
   state.seeding = true;
@@ -8753,46 +9519,62 @@ async function seedDemoPackIntoBackend() {
     const bundle = await bundleResp.json();
     const personas = bundle.personas || [];
 
-    // Phase 1: Create persons in deterministic order so 妈妈 is guaranteed slot #0 (fast JSON POSTs)
+    // Phase 1: Create persons in deterministic order (fast JSON POSTs)
     const seededEntries = [];
     for (let i = 0; i < personas.length; i += 1) {
       const src = personas[i];
+      const isSrcSilver = src.tier === 'silver' || Boolean(src.shield);
       fill.style.width = `${Math.round(8 + ((i + 1) / Math.max(1, personas.length)) * 16)}%`;
       lbl.textContent = `正在建立人物页「${src.name}」(${i + 1}/${personas.length})…`;
-      const heroPrint = (src.stage_prints || []).find((pr) => pr.slug === src.hero_key) || (src.stage_prints && src.stage_prints[0]) || null;
+      const heroPrint = !isSrcSilver
+        ? ((src.stage_prints || []).find((pr) => pr.slug === src.hero_key) || (src.stage_prints && src.stage_prints[0]) || null)
+        : null;
+      const rawFacts = Array.isArray(src.persona_description?.facts) && src.persona_description.facts.length
+        ? src.persona_description.facts
+        : (src.traits || []).map((t) => ({ kind: t.kind || 'clue', text: t.label || t.text || '' }));
+      const prompts = (src.cupid?.prompts && src.cupid.prompts.length)
+        ? src.cupid.prompts
+        : (src.cupid_context?.prompts || []);
+      const shortMemo = src.persona_description?.summary || src.cupid_context?.summary || src.vibe_line || '';
+      const contextSub = src.stage_cue || src.vibe_line || '';
+
       const personDto = await apiJson('/persons', {
         method: 'POST',
         body: {
           nameCn: src.name,
           roleTag: (src.role || '').split('·').pop().trim() || '手帐人物',
-          contextSub: (src.stage_cue || '').slice(0, 120),
-          shortMemo: (src.persona_description?.summary || '').slice(0, 240),
-          traits: (src.persona_description?.facts || []).slice(0, 4).map((f) => String(f.text || '').slice(0, 180)),
-          tier: src.tier || 'gold',
-          visualTokens: {
-            faceZone: heroPrint?.faceZone || 'center',
-            deskFocus: heroPrint?.deskFocus || '54% 24%',
-            phoneFocus: heroPrint?.phoneFocus || '54% 24%',
-            cupidPromptsCsv: (src.cupid?.prompts || []).join('|').slice(0, 240),
-          },
+          contextSub: String(contextSub).slice(0, 120),
+          shortMemo: String(shortMemo).slice(0, 240),
+          traits: rawFacts.slice(0, 4).map((f) => String(f.text || '').slice(0, 180)).filter(Boolean),
+          tier: isSrcSilver ? 'silver' : (src.tier || 'gold'),
+          visualTokens: isSrcSilver
+            ? { cupidPromptsCsv: prompts.join('|').slice(0, 240) }
+            : {
+                faceZone: heroPrint?.faceZone || 'center',
+                deskFocus: heroPrint?.deskFocus || '54% 24%',
+                phoneFocus: heroPrint?.phoneFocus || '54% 24%',
+                cupidPromptsCsv: prompts.join('|').slice(0, 240),
+              },
         },
       });
-      seededEntries.push({ idx: i, src, pid: personDto.id, heroPrint });
+      seededEntries.push({ idx: i, src, isSrcSilver, rawFacts, pid: personDto.id, heroPrint });
     }
 
-    // Phase 2: Build parallel task queue across all 8 personas (concurrency = 5 -> <2s total!)
+    // Phase 2: Build parallel task queue across all personas (concurrency = 5 -> <2s total!)
     const childTasks = [];
     for (const entry of seededEntries) {
-      const { idx: i, src, pid, heroPrint } = entry;
+      const { idx: i, src, isSrcSilver, rawFacts, pid, heroPrint } = entry;
 
-      // Hero portrait upload + versioned token PATCH chained cleanly inside 1 task
-      if (src.tier !== 'silver' && src.hero_key) {
+      // Hero portrait upload + versioned token PATCH (strictly skipped on Silver Shield & no-hero personas!)
+      const heroUrl = !isSrcSilver ? resolveSeedAssetUrl(src.hero_url, src.hero_key) : '';
+      if (!isSrcSilver && heroUrl) {
         childTasks.push(async () => {
-          const imgResp = await fetch(`/assets/v16/${src.hero_key}.webp`);
+          const imgResp = await fetch(heroUrl);
           if (!imgResp.ok) return;
           const blob = await imgResp.blob();
+          const fname = heroUrl.split('/').pop() || 'hero.webp';
           const fd = new FormData();
-          fd.append('file', blob, `${src.hero_key}.webp`);
+          fd.append('file', blob, fname);
           const afterUpload = await apiJson(`/persons/${pid}/photos/main`, { method: 'POST', body: fd });
           if (heroPrint && afterUpload) {
             const mergedTokens = {
@@ -8815,31 +9597,40 @@ async function seedDemoPackIntoBackend() {
       }
 
       // Facts
-      for (const f of (src.persona_description?.facts || []).slice(0, 4)) {
-        const mapped = LABEL_TO_FACT_TYPE[f.kind] || { type: 'preference', polarity: 'positive' };
+      for (const f of rawFacts.slice(0, 4)) {
+        const text = String(f.text || f.label || '').trim();
+        if (!text) continue;
+        const mapped = LABEL_TO_FACT_TYPE[f.kind]
+          || TRAIT_KIND_TO_FACT_TYPE[String(f.kind || '').toLowerCase()]
+          || { type: isSrcSilver ? 'taboo' : 'preference', polarity: isSrcSilver ? 'negative' : 'positive' };
         childTasks.push(() => apiJson(`/persons/${pid}/facts`, {
           method: 'POST',
-          body: { type: mapped.type, polarity: mapped.polarity, content: f.text },
+          body: { type: mapped.type, polarity: mapped.polarity, content: text },
         }));
       }
 
       // Voice memos
       for (const v of (src.voice_memos || [])) {
+        const segs = Array.isArray(v.segments) && v.segments.length
+          ? v.segments
+          : String(v.transcript || '').split(/(?<=[。！？!?])\s*/).map((s) => s.trim()).filter(Boolean);
+        const bodyTxt = String(v.transcript || segs.join('') || v.title || '语音速记').trim();
         childTasks.push(() => apiJson(`/persons/${pid}/materials`, {
           method: 'POST',
           body: {
             kind: 'voice',
-            title: v.card_title || v.tag || '语音速记',
-            body: (v.segments || []).join(''),
+            title: v.card_title || v.title || v.tag || '语音速记',
+            body: bodyTxt,
             isFavorite: Boolean(v.fav),
             cardMeta: {
               dateLabel: v.date,
               timeLabel: v.time || '',
               tag: v.tag || '语音速记',
-              duration: v.duration || 16,
-              segments: v.segments || [],
+              duration: parseSeedDurationSeconds(v.duration),
+              segments: segs.length ? segs : [bodyTxt],
               ring: v.ring || 1,
               angle: v.angle || 54,
+              sourceCaptureId: v.source_capture_id || null,
             },
           },
         }));
@@ -8847,17 +9638,20 @@ async function seedDemoPackIntoBackend() {
 
       // Decomposed WeChat chats
       for (const c of (src.chat_records || [])) {
-        const msgs = (c.messages || []).slice(0, 4).map((m) => ({
-          from: m.sender || m.from || src.name,
-          sender: m.is_target === false || m.sender === '我' ? 'me' : 'them',
-          text: m.text,
-        }));
+        const msgs = (c.messages || []).slice(0, 6).map((m) => {
+          const isMe = m.side === 'me' || m.sender === 'me' || m.sender === '我' || m.from === '我' || m.is_target === false;
+          return {
+            from: isMe ? '我' : (m.from || m.sender || src.name),
+            sender: isMe ? 'me' : 'them',
+            text: m.text,
+          };
+        });
         childTasks.push(() => apiJson(`/persons/${pid}/materials`, {
           method: 'POST',
           body: {
             kind: 'chat',
-            title: c.card_title || c.tag || '微信片段',
-            body: c.distilled || c.summary || msgs.map((m) => `${m.from}：${m.text}`).join('\n'),
+            title: c.card_title || c.title || c.tag || '微信片段',
+            body: c.distilled || c.summary || msgs.map((m) => `${m.from}：${m.text}`).join('\n') || '微信对话记录',
             snippet: (c.takeaway || c.summary || '').slice(0, 120),
             isFavorite: Boolean(c.fav),
             cardMeta: {
@@ -8868,32 +9662,65 @@ async function seedDemoPackIntoBackend() {
               messages: msgs,
               ring: c.ring || 1,
               angle: c.angle || 168,
+              sourceCaptureId: c.source_capture_id || null,
             },
           },
         }));
       }
 
-      // Real photo cards (up to 3 per person; strictly skipped on Silver Shield)
-      if (src.tier !== 'silver') {
-        for (const ph of (src.photo_records || []).slice(0, 3)) {
+      // Real photo / video_clip ticket cards (strictly skipped on Silver Shield!)
+      if (!isSrcSilver) {
+        for (const ph of (src.photo_records || [])) {
+          const photoUrl = resolveSeedAssetUrl(ph.photo_url || ph.asset, ph.media_slug || ph.photo_key);
+          if (!photoUrl) continue;
           childTasks.push(async () => {
-            const prResp = await fetch(`/assets/v16/${ph.media_slug}.webp`);
+            const prResp = await fetch(photoUrl);
             if (!prResp.ok) return;
             const pBlob = await prResp.blob();
+            const fname = photoUrl.split('/').pop() || 'photo.webp';
+            const mediaType = ph.media_type === 'video_clip' || ph.ticket_meta?.media_type === 'video_clip'
+              ? 'video_clip'
+              : 'photo';
+            const duration = ph.duration || ph.ticket_meta?.duration || null;
+            const backText = typeof ph.back_text === 'string'
+              ? ph.back_text.trim()
+              : [ph.story_text, ph.caption, ph.note].filter((x) => typeof x === 'string' && x.trim()).join('\n\n').trim();
+            const backSource = ph.back_source || (mediaType === 'video_clip' ? '短视频配文' : '随手拍配文');
+            const photoTitle = ph.title || ph.tag || ph.scene_label || '生活留影';
+            const tm = ph.ticket_meta || null;
+            const happenedOn = tm && tm.year && tm.month && tm.day
+              ? `${String(tm.year).padStart(4, '20')}-${String(tm.month).padStart(2, '0')}-${String(tm.day).padStart(2, '0')}`
+              : null;
+
             const fd = new FormData();
-            fd.append('photo', pBlob, `${ph.media_slug}.webp`);
+            fd.append('photo', pBlob, fname);
             fd.append('kind', 'photo');
-            fd.append('title', ph.tag || '生活留影');
-            fd.append('body', ph.caption || '');
+            fd.append('title', photoTitle);
+            fd.append('body', backText || photoTitle);
+            if (happenedOn && /^\d{4}-\d{2}-\d{2}$/.test(happenedOn)) {
+              fd.append('happenedOn', happenedOn);
+            }
             fd.append('isFavorite', ph.fav ? 'true' : 'false');
             fd.append('cardMeta', JSON.stringify({
-              dateLabel: ph.date,
+              dateLabel: ph.date || '',
               timeLabel: ph.time || '',
-              tag: ph.tag || '相片',
-              sceneLabel: ph.scene_label || ph.tag || '',
+              tag: ph.tag || photoTitle,
+              title: photoTitle,
+              sceneLabel: ph.scene_label || tm?.location || ph.tag || '',
               palette: ph.palette || [],
               ring: ph.ring || 1,
               angle: ph.angle || 132,
+              backText,
+              back_text: backText,
+              backSource,
+              backSourceCaptureIds: ph.back_source_capture_ids || [],
+              sourceCaptureId: ph.source_capture_id || null,
+              mediaType,
+              mediaDuration: duration || '',
+              duration: duration || null,
+              ticketMeta: tm,
+              intentBucket: ph.intent_bucket || null,
+              ingestionTrace: ph.ingestion_trace || null,
             }));
             await apiJson(`/persons/${pid}/materials`, { method: 'POST', body: fd });
           });
@@ -8902,14 +9729,22 @@ async function seedDemoPackIntoBackend() {
 
       // Silver shield logs
       for (const sl of (src.shield_logs || [])) {
+        const logText = sl.text || [sl.fact, sl.countermeasure ? `应对：${sl.countermeasure}` : ''].filter(Boolean).join('\n') || '边界留痕';
         childTasks.push(() => apiJson(`/persons/${pid}/materials`, {
           method: 'POST',
           body: {
             kind: 'note',
-            title: sl.tag || '边界留痕',
-            body: sl.text || '',
+            title: sl.title || sl.tag || '边界留痕',
+            body: logText,
             isFavorite: Boolean(sl.fav),
-            cardMeta: { dateLabel: sl.date, timeLabel: sl.time || '', tag: sl.tag || '边界留痕', ring: sl.ring || 1, angle: sl.angle || 45 },
+            cardMeta: {
+              dateLabel: sl.date,
+              timeLabel: sl.time || '',
+              tag: sl.tag || '边界留痕',
+              ring: sl.ring || 1,
+              angle: sl.angle || 45,
+              sourceCaptureId: sl.source_capture_id || null,
+            },
           },
         }));
       }
@@ -8936,9 +9771,9 @@ async function seedDemoPackIntoBackend() {
         }));
       }
 
-      // First care reminder
+      // Care reminders (strictly only when persona actually has explicit care_days — zero forced peer countdowns!)
       const firstCare = (src.care_days && src.care_days[0]) || null;
-      if (firstCare) {
+      if (firstCare && firstCare.title) {
         const soonDate = new Date(Date.now() + 86400000 * (4 + i)).toISOString().slice(0, 10);
         childTasks.push(() => apiJson('/reminders', {
           method: 'POST',
@@ -8962,9 +9797,9 @@ async function seedDemoPackIntoBackend() {
     await runWithConcurrency(wrappedTasks, 5);
 
     fill.style.width = '100%';
-    lbl.textContent = '✓ 全部 8 位示范人物已加密备妥，正在开启手帐…';
+    lbl.textContent = `✓ 全部 ${personas.length} 位示范人物已加密备妥，正在开启手帐…`;
     await refreshBootstrap({ keepPersonId: false });
-    showToast('✦ 已载入 8 位心络日常示范人物');
+    showToast(`✦ 已载入 ${personas.length} 位心络日常示范人物`);
   } catch (err) {
     lbl.textContent = `载入中断：${err.message}`;
     showToast(err.message || '载入示范集失败');
@@ -9051,6 +9886,11 @@ function resetAllAccountState() {
   state.lbPhotos = [];
   state.lbIndex = 0;
   state.lbZoom = 1;
+  state.ticketPhotos = [];
+  state.ticketIndex = 0;
+  state.ticketFlipped = false;
+  state.ticketEditing = false;
+  state.ticketSaving = false;
   state.faceIdLock = false;
   state.capNativePhotoFile = null;
   state.captureSubmitting = false;
@@ -9082,12 +9922,13 @@ function resetAllAccountState() {
   document.documentElement.setAttribute('data-lighting', 'daylight');
   document.documentElement.setAttribute('data-tier', 'gold');
   document.documentElement.setAttribute('data-has-photo', 'false');
-  document.documentElement.classList.remove('is-scrolled');
+  document.documentElement.classList.remove('is-scrolled', 'mw-ticket-open');
   closeArrowPopover();
   closeAllSheets({ suppressReturnFocus: true });
   closeCupid();
   closeVoiceArc({ clearDraft: true, skipCancelBridge: false });
   closeSpotlight({ suppressReturnFocus: true });
+  closeTicketModal();
   closeLightbox();
   closeCrisisModal();
   closeStepUpModal(null);
@@ -9136,6 +9977,12 @@ function resetAllAccountState() {
   }
   const lbImg = document.getElementById('lbMainImg');
   if (lbImg) lbImg.removeAttribute('src');
+  const tkImg = document.getElementById('mwTicketImg');
+  if (tkImg) tkImg.removeAttribute('src');
+  const tkBlur = document.getElementById('mwTicketBlurImg');
+  if (tkBlur) tkBlur.removeAttribute('src');
+  const tkEdit = document.getElementById('mwTicketEditTextarea');
+  if (tkEdit) tkEdit.value = '';
   resetSeedProgressUi();
   resetAuthGateUi();
   syncModalAriaState();
@@ -10033,7 +10880,83 @@ function wireEvents() {
     if (r) confirmAndDeleteMaterial(currentPerson(), r.id, { fromLightbox: true });
   });
 
-  // MW-083 & MW-096: Complete Keyboard Navigation — Tab Focus Trap, Ctrl/Cmd+K Guard, LIFO Escape Stack, Lightbox Arrows
+  // 「在目 / Frame」 Ticket-Stub Photo 3D Flip Detail Modal (#mwTicketModal)
+  const ticketModal = document.getElementById('mwTicketModal');
+  const ticketCard3d = document.getElementById('mwTicketCard3d');
+  const ticketEditTa = document.getElementById('mwTicketEditTextarea');
+  if (ticketEditTa) attachImeEnterGuard(ticketEditTa);
+
+  let ticketTouchStartX = 0;
+  let ticketTouchStartY = 0;
+  let ticketSuppressClickUntil = 0;
+
+  document.getElementById('btnTicketClose')?.addEventListener('click', closeTicketModal);
+  document.getElementById('btnTicketPrev')?.addEventListener('click', () => stepTicketModal(-1));
+  document.getElementById('btnTicketNext')?.addEventListener('click', () => stepTicketModal(1));
+  document.getElementById('btnTicketFav')?.addEventListener('click', () => {
+    const r = state.ticketPhotos[state.ticketIndex];
+    if (r) toggleMaterialFavorite(currentPerson(), r.id);
+  });
+  document.getElementById('btnTicketSetBg')?.addEventListener('click', () => {
+    const r = state.ticketPhotos[state.ticketIndex];
+    if (r) promoteMaterialToBackground(currentPerson(), r.id);
+  });
+  document.getElementById('btnTicketDelete')?.addEventListener('click', () => {
+    const r = state.ticketPhotos[state.ticketIndex];
+    if (r) confirmAndDeleteMaterial(currentPerson(), r.id, { fromLightbox: true });
+  });
+  document.getElementById('btnTicketEditBack')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openTicketBackEditor();
+  });
+  document.getElementById('btnTicketEditCancel')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeTicketBackEditor();
+  });
+  document.getElementById('btnTicketEditSave')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    saveTicketBackNote();
+  });
+
+  if (ticketModal) {
+    ticketModal.addEventListener('click', (e) => {
+      if (e.target === ticketModal || e.target?.classList?.contains('mw-ticket-stage-wrap') || e.target?.classList?.contains('mw-ticket-stage')) {
+        closeTicketModal();
+      }
+    });
+    ticketModal.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 1 || state.ticketEditing) return;
+      if (e.target?.closest?.('.mw-ticket-back-editor, textarea, input, button')) return;
+      ticketTouchStartX = e.touches[0].clientX;
+      ticketTouchStartY = e.touches[0].clientY;
+    }, { passive: true });
+    ticketModal.addEventListener('touchend', (e) => {
+      if (!e.changedTouches.length || state.ticketEditing) return;
+      if (e.target?.closest?.('.mw-ticket-back-editor, textarea, input, button')) return;
+      const dx = e.changedTouches[0].clientX - ticketTouchStartX;
+      const dy = e.changedTouches[0].clientY - ticketTouchStartY;
+      if (state.ticketPhotos.length > 1 && Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        ticketSuppressClickUntil = Date.now() + 360;
+        stepTicketModal(dx < 0 ? 1 : -1);
+      } else if (Math.abs(dy) > 22) {
+        // User scrolled the back story body vertically; prevent accidental flip on touchend
+        ticketSuppressClickUntil = Date.now() + 260;
+      }
+    }, { passive: true });
+  }
+
+  if (ticketCard3d) {
+    const handleTicketFlipTrigger = (e) => {
+      if (Date.now() < ticketSuppressClickUntil) return;
+      if (state.ticketEditing) return;
+      if (e?.target?.closest?.('button, textarea, input, a, .mw-ticket-back-editor')) return;
+      setTicketFlipped(!state.ticketFlipped);
+    };
+    ticketCard3d.addEventListener('click', handleTicketFlipTrigger);
+    makeKeyboardActivatable(ticketCard3d, handleTicketFlipTrigger);
+  }
+
+  // MW-083 & MW-096: Complete Keyboard Navigation — Tab Focus Trap, Ctrl/Cmd+K Guard, LIFO Escape Stack, Lightbox/Ticket Arrows
   window.addEventListener('keydown', (e) => {
     if (isImeComposing(e)) return;
 
@@ -10050,6 +10973,7 @@ function wireEvents() {
         || document.getElementById('stepUpOtpModal')?.classList.contains('is-open')
         || document.getElementById('mwConfirmModal')?.classList.contains('is-open')
         || document.getElementById('voiceArcStage')?.classList.contains('is-open')
+        || document.getElementById('mwTicketModal')?.classList.contains('is-open')
         || document.getElementById('lightboxOverlay')?.classList.contains('is-open')
         || !state.session?.accessToken,
       );
@@ -10064,6 +10988,24 @@ function wireEvents() {
         openSpotlight();
       }
       return;
+    }
+
+    // Ticket-Stub Detail Modal ArrowLeft / ArrowRight navigation (ignored while typing in back editor)
+    const ticketOpen = Boolean(document.getElementById('mwTicketModal')?.classList.contains('is-open'));
+    if (ticketOpen && getActiveTopModal()?.id === 'mwTicketModal' && !state.ticketEditing && state.ticketPhotos.length > 1) {
+      const tagName = document.activeElement?.tagName;
+      if (tagName !== 'TEXTAREA' && tagName !== 'INPUT') {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          stepTicketModal(-1);
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          stepTicketModal(1);
+          return;
+        }
+      }
     }
 
     // Lightbox ArrowLeft / ArrowRight navigation
@@ -10103,6 +11045,15 @@ function wireEvents() {
         e.preventDefault();
         setArrowPopoverOpen(false);
         arrowPinBtn?.focus();
+        return;
+      }
+      if (document.getElementById('mwTicketModal')?.classList.contains('is-open')) {
+        e.preventDefault();
+        if (state.ticketEditing) {
+          closeTicketBackEditor();
+        } else {
+          closeTicketModal();
+        }
         return;
       }
       if (document.getElementById('lightboxOverlay')?.classList.contains('is-open')) {
