@@ -976,18 +976,36 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
     page.wait_for_timeout(300)
     print("[S3] Silver Veil 6+ view isolation verified cleanly!", flush=True)
 
-    # Unveil single card & confirm reload re-veils it (scoped to #feedViewport; person has record + fact veiled boxes)
+    # Unveil single card & confirm reload re-veils all (scoped to #feedViewport; person has boundary log + manual fact records)
     veiled_before = page.locator("#feedViewport .fluted-veil-box.is-veiled").count()
-    page.locator("#feedViewport [data-unveil-id]").first.tap()
+    page.locator("#feedViewport .fluted-veil-box.is-veiled [data-unveil-id]").first.tap()
     page.wait_for_timeout(350)
     veiled_after = page.locator("#feedViewport .fluted-veil-box.is-veiled").count()
     feed_text_after_unveil = page.locator("#feedViewport").text_content() or ""
-    if veiled_after >= veiled_before or veiled_boundary_phrase not in feed_text_after_unveil:
+    revealed_one = (
+        veiled_boundary_phrase in feed_text_after_unveil
+        or veiled_fact_phrase in feed_text_after_unveil
+    )
+    if veiled_after != veiled_before - 1 or not revealed_one:
         audit.finding(
             "HIGH",
             "S3",
-            f"Tapping '查看原文' failed to unveil Silver card! veiled {veiled_before}->{veiled_after}",
+            f"Tapping '查看原文' failed to unveil single Silver card! veiled {veiled_before}->{veiled_after}",
         )
+    # If a second veiled card remains, unveil it too and confirm the boundary log text renders cleanly
+    if (
+        veiled_boundary_phrase not in feed_text_after_unveil
+        and page.locator("#feedViewport .fluted-veil-box.is-veiled [data-unveil-id]").count() > 0
+    ):
+        page.locator("#feedViewport .fluted-veil-box.is-veiled [data-unveil-id]").first.tap()
+        page.wait_for_timeout(350)
+        feed_text_after_second = page.locator("#feedViewport").text_content() or ""
+        if veiled_boundary_phrase not in feed_text_after_second:
+            audit.finding(
+                "HIGH",
+                "S3",
+                "Boundary log text still missing after unveiling remaining Silver card!",
+            )
     page.reload(wait_until="networkidle")
     page.wait_for_function(
         "() => document.getElementById('personNameTitle')?.textContent?.trim() === '陆主管'",

@@ -6732,7 +6732,7 @@ function showDispatchReceipt(captureResp) {
   cardEl.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
       <strong style="font-size:13px;">✓ 已落墨拆入 ${splits.length} 条手帐</strong>
-      ${captureId ? `<button class="s-pill receipt-undo-btn" id="btnUndoDispatch" data-undo-receipt="${escapeHtml(uid)}" type="button" style="height:28px;min-width:68px;justify-content:center;font-size:11.5px;font-variant-numeric:tabular-nums;">撤销 5s</button>` : ''}
+      ${captureId ? `<button class="s-pill receipt-undo-btn" id="btnUndoDispatch" data-undo-receipt="${escapeHtml(uid)}" aria-label="撤销本次分拣" type="button" style="height:28px;min-width:68px;justify-content:center;font-size:11.5px;font-variant-numeric:tabular-nums;">撤销 5s</button>` : ''}
     </div>
     ${splits.map((sp) => {
       const target = state.people.find((x) => x.id === sp.personId);
@@ -6777,11 +6777,15 @@ function showDispatchReceipt(captureResp) {
         entry.undoIv = null;
         // iOS Redline: NEVER .remove() undo button mid-countdown — disable + '已入账' at 0s!
         undoBtn.disabled = true;
-        undoBtn.textContent = '已入账';
+        if (undoBtn.textContent !== '已入账') undoBtn.textContent = '已入账';
+        undoBtn.setAttribute('aria-label', '已入账');
         undoBtn.style.opacity = '0.48';
         return;
       }
-      undoBtn.textContent = `撤销 ${Math.max(1, Math.ceil(remMs / 1000))}s`;
+      const nextLabel = `撤销 ${Math.max(1, Math.ceil(remMs / 1000))}s`;
+      if (undoBtn.textContent !== nextLabel) {
+        undoBtn.textContent = nextLabel;
+      }
     };
     syncCountdown();
     entry.undoIv = setInterval(syncCountdown, 300);
@@ -6831,23 +6835,30 @@ function updateVoiceArcTimerText() {
 
   const elapsedSec = va.startedAt ? Math.max(0, Math.floor((Date.now() - va.startedAt) / 1000)) : 0;
   const clock = formatClockSeconds(elapsedSec);
-  if (va.mode === 'ios_native') {
-    timerEl.textContent = `正在聆听 ${clock}`;
-  } else if (va.mode === 'web_asr') {
-    timerEl.textContent = `正在聆听 ${clock}`;
+  let nextText = `准备中 ${clock}`;
+  if (va.mode === 'ios_native' || va.mode === 'web_asr') {
+    nextText = `正在聆听 ${clock}`;
   } else if (va.mode === 'manual') {
-    timerEl.textContent = `手动速记 · 可直接输入或粘贴 ${clock}`;
-  } else {
-    timerEl.textContent = `准备中 ${clock}`;
+    nextText = `手动速记 · 可直接输入或粘贴 ${clock}`;
+  }
+  if (timerEl.textContent !== nextText) {
+    timerEl.textContent = nextText;
   }
   if (dotEl) {
-    dotEl.classList.toggle('is-manual', va.mode === 'manual');
-    const scale = va.mode === 'manual' || state.reduceMotion ? 1 : (1 + Math.min(0.6, va.rms * 0.6));
-    dotEl.style.transform = `scale(${scale.toFixed(2)})`;
+    const isManual = va.mode === 'manual';
+    dotEl.classList.toggle('is-manual', isManual);
+    const scale = isManual || state.reduceMotion ? 1 : (1 + Math.min(0.6, va.rms * 0.6));
+    const nextTransform = `scale(${scale.toFixed(2)})`;
+    if (dotEl.style.transform !== nextTransform) {
+      dotEl.style.transform = nextTransform;
+    }
   }
   if (levelEl) {
     const pct = va.mode === 'manual' ? 10 : Math.max(8, Math.min(100, Math.round(10 + va.rms * 90)));
-    levelEl.style.width = `${pct}%`;
+    const nextWidth = `${pct}%`;
+    if (levelEl.style.width !== nextWidth) {
+      levelEl.style.width = nextWidth;
+    }
   }
 }
 
@@ -7092,6 +7103,7 @@ function handleNativeSpeechEvent(ev) {
   if (ev.type === 'speech.partial') {
     if (!va.open || va.userEdited) return;
     const text = [ev.transcript || '', ev.volatileTail || ''].filter(Boolean).join('').trim();
+    if (text) va.committedText = text;
     const inp = document.getElementById('voiceArcInput');
     if (inp && text) inp.value = text;
     return;
@@ -7101,6 +7113,7 @@ function handleNativeSpeechEvent(ev) {
     va.nativeAudioMime = ev.audioMimeType || 'audio/mp4';
     va.nativeDurationMs = Number(ev.durationMs || 0);
     const finalTranscript = String(ev.transcript || '').trim();
+    if (finalTranscript) va.committedText = finalTranscript;
     const inp = document.getElementById('voiceArcInput');
     if (inp && finalTranscript && (!va.userEdited || !inp.value.trim())) {
       inp.value = finalTranscript;
@@ -9728,7 +9741,23 @@ function wireEvents() {
   if (voiceArcInput) {
     attachImeEnterGuard(voiceArcInput);
     voiceArcInput.addEventListener('input', () => {
-      state.voiceArc.userEdited = true;
+      const va = state.voiceArc;
+      va.userEdited = true;
+      // When user explicitly types/pastes text before ASR hears speech, release the silent mic
+      // so silent-audio ASR never overwrites their manual multi-person text and WKWebView stays fluid.
+      if (
+        va.open &&
+        va.mode === 'ios_native' &&
+        va.sessionId &&
+        !va.committedText &&
+        voiceArcInput.value.trim()
+      ) {
+        const sid = va.sessionId;
+        va.sessionId = null;
+        cancelNativeSpeech(sid);
+        setNativeIdleTimer(false);
+        enterVoiceArcManualMode('已切换为手动文字编辑 · 点下方按钮立即分拣');
+      }
     });
   }
   if (voiceStage) {

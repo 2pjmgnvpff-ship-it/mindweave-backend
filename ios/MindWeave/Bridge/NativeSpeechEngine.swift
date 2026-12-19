@@ -1290,10 +1290,10 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         targets.recognitionRequest?.append(item.buffer.buffer)
         #endif
 
-        // Tee 2: 30fps RMS level emission (off CoreAudio thread — JSONSerialization & Task happen safely here!)
+        // Tee 2: ~8Hz RMS level emission (throttled to avoid flooding WKWebView MainActor / AX IPC)
         let shouldEmitLevel: (Bool, Int) = stateLock.withLock { st in
             guard st.activeSessionId == item.sessionId, !st.isStopping else { return (false, 0) }
-            if item.uptime - st.lastRmsEmitUptime >= 0.033 {
+            if item.uptime - st.lastRmsEmitUptime >= 0.12 {
                 st.lastRmsEmitUptime = item.uptime
                 return (true, max(0, Int((item.uptime - st.startUptime) * 1000.0)))
             }

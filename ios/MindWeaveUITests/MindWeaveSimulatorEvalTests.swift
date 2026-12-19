@@ -291,14 +291,23 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
 
             UIPasteboard.general.string = text
             pause(0.2)
-            element.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.32)).press(forDuration: 0.8)
+            let targetFrame = element.frame
+            if targetFrame.height >= 48 {
+                element.press(forDuration: 0.78)
+            } else {
+                element.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.32)).press(forDuration: 0.8)
+            }
             pause(0.35)
             if let pasteItem = findPasteMenuAction(timeout: 2.2) {
                 pasteItem.tap()
                 pause(0.5)
                 return true
             }
-            element.press(forDuration: 0.82)
+            if targetFrame.height >= 48 {
+                element.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.32)).press(forDuration: 0.8)
+            } else {
+                element.press(forDuration: 0.82)
+            }
             pause(0.35)
             if let pasteItem = findPasteMenuAction(timeout: 2.2) {
                 pasteItem.tap()
@@ -467,7 +476,14 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         dismissKeyboardSafely()
         XCTAssertTrue(tapButton(containing: "↑ 自动分析", timeout: 10, settle: 0.45), "S1: Dispatch multi-person split")
         let undoBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "撤销")).firstMatch
-        XCTAssertTrue(undoBtn.waitForExistence(timeout: 28), "S1: Live 5s Undo button MUST appear after multi-person split (zero silent skip)")
+        var undoFound = false
+        for _ in 0..<8 {
+            if undoBtn.waitForExistence(timeout: 2.0) {
+                undoFound = true
+                break
+            }
+        }
+        XCTAssertTrue(undoFound, "S1: Live 5s Undo button MUST appear after multi-person split (zero silent skip)")
         mark("s1_10_dispatch_receipt_undo", hold: 0.25)
         undoBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(
@@ -666,10 +682,10 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(firstButton(containing: "一键填入", timeout: 14).exists, "S3: Step-Up Email OTP modal MUST appear for PIPL export")
         XCTAssertTrue(tapButton(containing: "一键填入", timeout: 8, settle: 0.5), "S3: Fill dev Step-Up OTP")
         XCTAssertTrue(tapButton(containing: "验证并导出", timeout: 10, settle: 2.2), "S3: Confirm Step-Up OTP & export ZIP")
-        let exportConfirmed = firstStaticText(containing: "导出包就绪", timeout: 16).exists
-            || firstStaticText(containing: "归档已就绪", timeout: 4).exists
-            || app.buttons["取消"].waitForExistence(timeout: 4)
-            || app.buttons["Close"].waitForExistence(timeout: 2)
+        let exportConfirmed = firstStaticText(containing: "归档已就绪", timeout: 14).exists
+            || firstStaticText(containing: "导出包就绪", timeout: 2).exists
+            || app.buttons["Close"].waitForExistence(timeout: 3)
+            || app.buttons["取消"].waitForExistence(timeout: 2)
         XCTAssertTrue(exportConfirmed, "S3: PIPL export package or native Share Sheet MUST confirm ready")
         mark("s3_05_pipl_export_ready", hold: 1.5)
     }

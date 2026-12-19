@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -96,6 +97,14 @@ from mindweave.shared.enums import (
     TimeStatus,
 )
 from mindweave.shared.scopes import UserScope
+
+
+def _local_today(now: datetime, tz_name: str) -> date:
+    """Resolve user-local calendar date safely from a timezone-aware UTC timestamp."""
+    try:
+        return now.astimezone(ZoneInfo(tz_name)).date()
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return now.astimezone(ZoneInfo("Asia/Shanghai")).date()
 
 
 def record_row_to_dto(
@@ -498,6 +507,11 @@ class MemoryService:
                 else None
             )
 
+            effective_happened_on = (
+                req.happened_on
+                if req.happened_on is not None
+                else _local_today(now, await get_user_timezone(session, scope))
+            )
             row = RecordRow(
                 id=rec_id,
                 user_id=scope.user_id,
@@ -531,7 +545,7 @@ class MemoryService:
                 card_meta_enc=card_meta_enc,
                 media_object_key=object_key,
                 stamp_code=req.stamp_code,
-                happened_on=req.happened_on or now.date(),
+                happened_on=effective_happened_on,
                 pinned=req.pinned,
                 is_favorite=req.is_favorite,
                 review_state=RecordReviewState.NORMAL.value,
@@ -951,7 +965,7 @@ class MemoryService:
                             column="snippet_enc",
                             row_id=record_id,
                         ),
-                        happened_on=now.date(),
+                        happened_on=_local_today(now, tz_name),
                         pinned=True,
                         review_state=RecordReviewState.NORMAL.value,
                         version=1,
@@ -1934,6 +1948,7 @@ class MemoryService:
         body_text = strip_forbidden_dev_jargon(body_text) or "已确认记录"
         title_text = build_natural_slip_tag("", body_text)
         rec_id = new_id()
+        tz_name = await get_user_timezone(session, scope)
         rec = RecordRow(
             id=rec_id,
             user_id=scope.user_id,
@@ -1964,7 +1979,7 @@ class MemoryService:
                 column="snippet_enc",
                 row_id=rec_id,
             ),
-            happened_on=now.date(),
+            happened_on=_local_today(now, tz_name),
             pinned=True,
             review_state=RecordReviewState.NORMAL.value,
             version=1,

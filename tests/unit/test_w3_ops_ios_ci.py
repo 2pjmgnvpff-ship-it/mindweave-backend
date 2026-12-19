@@ -593,3 +593,23 @@ def test_capture_sheet_keyboard_open_compacts_chrome_and_scrolls_focused_input()
     xcui_src = _read(REPO_ROOT / "ios" / "MindWeaveUITests" / "MindWeaveSimulatorEvalTests.swift")
     assert "CGVector(dx: 0.28, dy: 0.32)" in xcui_src
     assert 'firstStaticText(containing: "银盾同盟", timeout: 3)' in xcui_src
+
+
+def test_voice_arc_and_undo_receipt_prevent_ios_ax_flood() -> None:
+    """Prevent 30fps speech.level IPC flood & countdown AX label churn from stalling 5s Undo."""
+    speech_swift = _read(REPO_ROOT / "ios" / "MindWeave" / "Bridge" / "NativeSpeechEngine.swift")
+    assert "lastRmsEmitUptime >= 0.033" not in speech_swift, (
+        "NativeSpeechEngine must throttle speech.level below 30fps to avoid flooding WKWebView IPC"
+    )
+    assert "lastRmsEmitUptime >= 0.12" in speech_swift
+
+    app_mjs = _read(WEBAPP_SRC_DIR / "scripts" / "app.mjs")
+    assert 'aria-label="撤销本次分拣"' in app_mjs
+    assert "if (undoBtn.textContent !== nextLabel)" in app_mjs
+    assert "if (timerEl.textContent !== nextText)" in app_mjs
+    assert "enterVoiceArcManualMode('已切换为手动文字编辑 · 点下方按钮立即分拣')" in app_mjs
+
+    xcui_src = _read(REPO_ROOT / "ios" / "MindWeaveUITests" / "MindWeaveSimulatorEvalTests.swift")
+    assert "undoBtn.waitForExistence(timeout: 28)" not in xcui_src
+    assert "undoBtn.waitForExistence(timeout: 2.0)" in xcui_src
+    assert 'firstStaticText(containing: "归档已就绪", timeout: 14)' in xcui_src
