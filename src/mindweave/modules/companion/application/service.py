@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import json
+import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 from uuid import UUID
 
+import anyio
 from sqlalchemy import delete, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +23,7 @@ from mindweave.core.dependencies import AppContainer
 from mindweave.core.errors import AppError, UpstreamAIError, ValidationFailedError
 from mindweave.core.idempotency import hash_request_payload
 from mindweave.core.ids import new_id
+from mindweave.core.logging import get_logger
 from mindweave.core.orm import (
     BackgroundJobRow,
     ChatMessageRow,
@@ -79,6 +81,8 @@ from mindweave.workers.ports import (
     TASK_WRITEBACK_CHAT_FACTS,
     JobQueuePort,
 )
+
+logger = get_logger(__name__)
 
 
 def format_sse_event(event: str, data: dict[str, Any]) -> str:
@@ -763,13 +767,8 @@ class CompanionService:
                                 thread_row.message_count = max(0, thread_row.message_count - 1)
                             await sess.flush()
 
-        cleanup_task = asyncio.create_task(_do_release())
-        try:
-            await asyncio.shield(cleanup_task)
-        except asyncio.CancelledError:
-            with contextlib.suppress(Exception):
-                await cleanup_task
-            raise
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait_for(_do_release(), timeout=5.0)
 
     async def send_message_json(
         self,
@@ -910,6 +909,7 @@ class CompanionService:
         idem_path: str,
     ) -> AsyncIterator[str]:
         """Validate & prepare chat turn synchronously, then return async SSE frame iterator."""
+        sse_started = time.perf_counter()
         prepared = await self._prepare_turn(
             scope=scope,
             message=message,
@@ -917,6 +917,13 @@ class CompanionService:
             client_message_id=client_message_id,
             idem_key=idem_key,
             idem_path=idem_path,
+        )
+        prepare_ms = round((time.perf_counter() - sse_started) * 1000.0, 2)
+        logger.info(
+            "companion.sse.prepared",
+            prepare_ms=prepare_ms,
+            replayed=prepared.replayed_turn is not None,
+            crisis=prepared.completed_crisis_turn is not None,
         )
         if prepared.replayed_turn is not None:
             return self._replay_turn_as_sse(prepared.replayed_turn)
@@ -982,81 +989,105 @@ class CompanionService:
 
             try:
                 stream_exc: Exception | None = None
-                async with self._container.db.user_session(scope.user_scope) as meter_session:
-                    try:
-                        maybe_iter: Any = gateway.stream_companion_reply(
-                            scope=scope.user_scope,
-                            payload=ctx.chat_input,
-                            session=meter_session,
-                        )
-                        stream_iter: AsyncIterator[str] = (
-                            await maybe_iter if inspect.isawaitable(maybe_iter) else maybe_iter
-                        )
-                        async for raw_chunk in stream_iter:
-                            if not raw_chunk:
-                                continue
+                meter_obj = getattr(gateway, "meter", None)
+                pre_meter_ids: set[UUID] = (
+                    {r.id for r in meter_obj.recent_records}
+                    if meter_obj is not None and hasattr(meter_obj, "recent_records")
+                    else set()
+                )
+                try:
+                    maybe_iter: Any = gateway.stream_companion_reply(
+                        scope=scope.user_scope,
+                        payload=ctx.chat_input,
+                        session=None,
+                    )
+                    stream_iter: AsyncIterator[str] = (
+                        await maybe_iter if inspect.isawaitable(maybe_iter) else maybe_iter
+                    )
+                    async for raw_chunk in stream_iter:
+                        if not raw_chunk:
+                            continue
 
-                            decoded_body = reply_extractor.feed(raw_chunk)
-                            if decoded_body:
-                                step = citation_proc.feed(decoded_body)
-                                safe_delta = sentence_guard.feed(step.delta_text)
-                                if safe_delta:
-                                    emitted_chunks.append(safe_delta)
-                                    if not is_illegal_intent:
-                                        yield format_sse_event("delta", {"text": safe_delta})
+                        decoded_body = reply_extractor.feed(raw_chunk)
+                        if decoded_body:
+                            step = citation_proc.feed(decoded_body)
+                            safe_delta = sentence_guard.feed(step.delta_text)
+                            if safe_delta:
+                                emitted_chunks.append(safe_delta)
+                                if not is_illegal_intent:
+                                    yield format_sse_event("delta", {"text": safe_delta})
 
-                                for cit in step.new_citations:
-                                    cit_frame = _citation_sse(cit)
-                                    if cit_frame is not None:
-                                        if is_illegal_intent:
-                                            buffered_cit_frames.append(cit_frame)
-                                        else:
-                                            yield cit_frame
+                            for cit in step.new_citations:
+                                cit_frame = _citation_sse(cit)
+                                if cit_frame is not None:
+                                    if is_illegal_intent:
+                                        buffered_cit_frames.append(cit_frame)
+                                    else:
+                                        yield cit_frame
 
-                            if reply_extractor.reply_closed and not reply_stream_finalized:
-                                reply_stream_finalized = True
-                                fin_cit = citation_proc.finalize()
-                                tail_safe = (
-                                    sentence_guard.feed(fin_cit.delta_text)
-                                    + sentence_guard.finalize()
-                                )
-                                if tail_safe:
-                                    emitted_chunks.append(tail_safe)
-                                    if not is_illegal_intent:
-                                        yield format_sse_event("delta", {"text": tail_safe})
-                                for cit in fin_cit.new_citations:
-                                    cit_frame = _citation_sse(cit)
-                                    if cit_frame is not None:
-                                        if is_illegal_intent:
-                                            buffered_cit_frames.append(cit_frame)
-                                        else:
-                                            yield cit_frame
+                        if reply_extractor.reply_closed and not reply_stream_finalized:
+                            reply_stream_finalized = True
+                            fin_cit = citation_proc.finalize()
+                            tail_safe = (
+                                sentence_guard.feed(fin_cit.delta_text) + sentence_guard.finalize()
+                            )
+                            if tail_safe:
+                                emitted_chunks.append(tail_safe)
+                                if not is_illegal_intent:
+                                    yield format_sse_event("delta", {"text": tail_safe})
+                            for cit in fin_cit.new_citations:
+                                cit_frame = _citation_sse(cit)
+                                if cit_frame is not None:
+                                    if is_illegal_intent:
+                                        buffered_cit_frames.append(cit_frame)
+                                    else:
+                                        yield cit_frame
 
-                        sidecar_output = getattr(stream_iter, "companion_output", None) or getattr(
-                            gateway, "last_companion_output", None
-                        )
-                    except NotImplementedError:
-                        gen_out, prompt_ver, _m = await gateway.generate_companion_reply(
-                            scope=scope.user_scope,
-                            payload=ctx.chat_input,
-                            session=meter_session,
-                        )
-                        sidecar_output = gen_out
-                        step = citation_proc.feed(gen_out.reply_text)
-                        safe_delta = sentence_guard.feed(step.delta_text)
-                        if safe_delta:
-                            emitted_chunks.append(safe_delta)
-                            if not is_illegal_intent:
-                                yield format_sse_event("delta", {"text": safe_delta})
-                        for cit in step.new_citations:
-                            cit_frame = _citation_sse(cit)
-                            if cit_frame is not None:
-                                if is_illegal_intent:
-                                    buffered_cit_frames.append(cit_frame)
-                                else:
-                                    yield cit_frame
-                    except Exception as exc:
-                        stream_exc = exc
+                    sidecar_output = getattr(stream_iter, "companion_output", None) or getattr(
+                        gateway, "last_companion_output", None
+                    )
+                except NotImplementedError:
+                    gen_out, prompt_ver, _m = await gateway.generate_companion_reply(
+                        scope=scope.user_scope,
+                        payload=ctx.chat_input,
+                        session=None,
+                    )
+                    sidecar_output = gen_out
+                    step = citation_proc.feed(gen_out.reply_text)
+                    safe_delta = sentence_guard.feed(step.delta_text)
+                    if safe_delta:
+                        emitted_chunks.append(safe_delta)
+                        if not is_illegal_intent:
+                            yield format_sse_event("delta", {"text": safe_delta})
+                    for cit in step.new_citations:
+                        cit_frame = _citation_sse(cit)
+                        if cit_frame is not None:
+                            if is_illegal_intent:
+                                buffered_cit_frames.append(cit_frame)
+                            else:
+                                yield cit_frame
+                except Exception as exc:
+                    stream_exc = exc
+
+                # Persist any newly recorded zero-PII AiCallRow entries in a short committed transaction
+                # AFTER streaming yields finish (never holding an asyncpg transaction open across yields!).
+                if (
+                    meter_obj is not None
+                    and hasattr(meter_obj, "recent_records")
+                    and hasattr(meter_obj, "persist_record")
+                ):
+                    pending_meter = [
+                        r
+                        for r in meter_obj.recent_records
+                        if r.id not in pre_meter_ids and r.user_id == scope.user_id
+                    ]
+                    if pending_meter:
+                        with anyio.CancelScope(shield=True):
+                            async with self._container.db.user_session(
+                                scope.user_scope
+                            ) as meter_sess:
+                                for entry in pending_meter:
+                                    await meter_obj.persist_record(meter_sess, entry)
 
                 if stream_exc is not None:
                     raise stream_exc
@@ -1146,14 +1177,15 @@ class CompanionService:
                         safety_category=prepared.safety_decision.category,
                     )
 
-                persisted_turn = await self._finalize_and_persist_assistant_turn(
-                    prepared=prepared,
-                    raw_message=message,
-                    output=candidate_output,
-                    citations=citation_proc.verified_citations,
-                    prompt_version=prompt_ver,
-                )
-                stream_completed = True
+                with anyio.CancelScope(shield=True):
+                    persisted_turn = await self._finalize_and_persist_assistant_turn(
+                        prepared=prepared,
+                        raw_message=message,
+                        output=candidate_output,
+                        citations=citation_proc.verified_citations,
+                        prompt_version=prompt_ver,
+                    )
+                    stream_completed = True
 
                 asst = persisted_turn.assistant_message
                 if asst.whisper_note:
@@ -1166,6 +1198,11 @@ class CompanionService:
                 if asst.suggestions:
                     yield format_sse_event("suggestion", {"items": asst.suggestions})
 
+                logger.info(
+                    "companion.sse.completed",
+                    total_ms=round((time.perf_counter() - sse_started) * 1000.0, 2),
+                    delta_chunks=len(emitted_chunks),
+                )
                 yield format_sse_event("done", _build_sse_done_payload(persisted_turn))
             except AppError as exc:
                 await self._release_failed_idempotency(

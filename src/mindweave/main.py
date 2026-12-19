@@ -6,7 +6,7 @@ import logging
 import mimetypes
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from sqlalchemy import text
 from starlette.datastructures import Headers
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from mindweave.core.config import Settings, get_settings
 from mindweave.core.dependencies import AppContainer, get_container
@@ -170,11 +170,112 @@ def _resolve_request_id(raw_header: str | None) -> str:
     return str(new_id())
 
 
-def _apply_security_headers(response: Response, *, path: str) -> None:
+def _apply_security_headers_to_raw_headers(
+    raw_headers: list[tuple[bytes, bytes]],
+    *,
+    path: str,
+) -> list[tuple[bytes, bytes]]:
+    existing = {k.lower() for k, _ in raw_headers}
+    updated = list(raw_headers)
     for header_name, header_value in _SECURITY_HEADERS:
-        response.headers.setdefault(header_name, header_value)
-    if not any(path == prefix or path.startswith(f"{prefix}/") for prefix in _CSP_EXEMPT_PREFIXES):
-        response.headers.setdefault("Content-Security-Policy", _DEFAULT_CSP)
+        if header_name.lower().encode("latin-1") not in existing:
+            updated.append((header_name.encode("latin-1"), header_value.encode("latin-1")))
+    if b"content-security-policy" not in existing and not any(
+        path == prefix or path.startswith(f"{prefix}/") for prefix in _CSP_EXEMPT_PREFIXES
+    ):
+        updated.append((b"content-security-policy", _DEFAULT_CSP.encode("latin-1")))
+    return updated
+
+
+class _RequestContextAndAccessLogMiddleware:
+    """Pure ASGI middleware for X-Request-Id, security headers, and zero-PII access logging.
+
+    Avoids Starlette `BaseHTTPMiddleware` (which spawns an inner `anyio` task group and
+    0-buffer memory stream that interferes with SSE `StreamingResponse` and cancels in-flight
+    `asyncpg` cleanup on client disconnect).
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        req_headers = Headers(scope=scope)
+        req_id = _resolve_request_id(req_headers.get("x-request-id"))
+        state = scope.setdefault("state", {})
+        state["request_id"] = req_id
+        method = str(scope.get("method", "GET"))
+        path = str(scope.get("path", "/"))
+
+        structlog.contextvars.clear_contextvars()
+        structlog.contextvars.bind_contextvars(request_id=req_id)
+        started = time.perf_counter()
+        response_started = False
+        req_id_bytes = req_id.encode("latin-1")
+
+        async def send_with_headers(message: Message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+                raw_hdrs = list(message.get("headers") or [])
+                filtered_hdrs = [(k, v) for (k, v) in raw_hdrs if k.lower() != b"x-request-id"]
+                filtered_hdrs.append((b"x-request-id", req_id_bytes))
+                filtered_hdrs = _apply_security_headers_to_raw_headers(filtered_hdrs, path=path)
+                message = {**message, "headers": filtered_hdrs}
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                logger.info(
+                    "http.access",
+                    method=method,
+                    path=path,
+                    status_code=int(message.get("status", 200)),
+                    latency_ms=elapsed_ms,
+                )
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_headers)
+        except AppError as exc:
+            if response_started:
+                raise
+            err_resp = problem_response(
+                status_code=exc.status_code,
+                error_code=exc.error_code,
+                title=exc.title,
+                detail=exc.detail,
+                instance=path,
+                request_id=req_id,
+                extensions=exc.extensions,
+            )
+            await err_resp(scope, receive, send_with_headers)
+        except Exception as exc:
+            if response_started:
+                logger.error(
+                    "http.stream_unhandled_exception",
+                    method=method,
+                    path=path,
+                    error_type=type(exc).__name__,
+                )
+                raise
+            logger.error(
+                "http.unhandled_exception",
+                method=method,
+                path=path,
+                error_type=type(exc).__name__,
+            )
+            err_resp = problem_response(
+                status_code=500,
+                error_code="internal_error",
+                title="Internal Server Error",
+                detail="An unexpected internal error occurred.",
+                instance=path,
+                request_id=req_id,
+            )
+            await err_resp(scope, receive, send_with_headers)
+        finally:
+            structlog.contextvars.clear_contextvars()
 
 
 def create_app(
@@ -271,59 +372,7 @@ def create_app(
         expose_headers=["X-Request-Id", "ETag"],
     )
 
-    @app.middleware("http")
-    async def request_context_and_zero_pii_access_log(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        req_id = _resolve_request_id(request.headers.get("X-Request-Id"))
-        request.state.request_id = req_id
-        structlog.contextvars.clear_contextvars()
-        structlog.contextvars.bind_contextvars(request_id=req_id)
-        started = time.perf_counter()
-        try:
-            response = await call_next(request)
-        except AppError as exc:
-            # Ensure AppErrors caught inside middleware chains still render RFC 7807 + X-Request-Id
-            response = problem_response(
-                status_code=exc.status_code,
-                error_code=exc.error_code,
-                title=exc.title,
-                detail=exc.detail,
-                instance=str(request.url.path),
-                request_id=req_id,
-                extensions=exc.extensions,
-            )
-        except Exception as exc:
-            logger.error(
-                "http.unhandled_exception",
-                method=request.method,
-                path=request.url.path,
-                error_type=type(exc).__name__,
-            )
-            response = problem_response(
-                status_code=500,
-                error_code="internal_error",
-                title="Internal Server Error",
-                detail="An unexpected internal error occurred.",
-                instance=str(request.url.path),
-                request_id=req_id,
-            )
-        finally:
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-
-        response.headers["X-Request-Id"] = req_id
-        _apply_security_headers(response, path=request.url.path)
-        logger.info(
-            "http.access",
-            method=request.method,
-            path=request.url.path,
-            status_code=response.status_code,
-            latency_ms=elapsed_ms,
-        )
-        structlog.contextvars.clear_contextvars()
-        return response
-
+    app.add_middleware(_RequestContextAndAccessLogMiddleware)
     app.add_middleware(_SseSafeGZipMiddleware, minimum_size=500)
 
     register_exception_handlers(app)

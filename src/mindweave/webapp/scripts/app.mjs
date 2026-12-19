@@ -2354,7 +2354,7 @@ function shouldAnimateOrbs() {
 
 function stopOrbAnimation() {
   if (orbRafId !== null) {
-    cancelAnimationFrame(orbRafId);
+    clearTimeout(orbRafId);
     orbRafId = null;
   }
 }
@@ -2371,28 +2371,25 @@ function syncOrbAnimationLifecycle({ paintStatic = false } = {}) {
   }
   if (orbRafId === null) {
     lastOrbTs = 0;
-    orbRafId = requestAnimationFrame(animateOrbs);
+    orbRafId = setTimeout(animateOrbs, 16);
   }
 }
 
-function animateOrbs(ts = 0) {
+function animateOrbs() {
   orbRafId = null;
   if (!shouldAnimateOrbs()) return;
   const target = getVisibleOrbTarget();
   if (!target) return;
-  if (!lastOrbTs || ts - lastOrbTs >= 66) {
-    lastOrbTs = ts;
-    const speedTarget = state.cupidThinking ? 3.4 : 1.0;
-    orbSpeed += (speedTarget - orbSpeed) * 0.14;
-    orbT += 0.065 * orbSpeed;
-    if (target === 'cupid') {
-      renderFluidOrbToCanvas(document.getElementById('cupidHeadCanvas'), 32);
-    } else {
-      renderFluidOrbToCanvas(document.getElementById('dockCupidCanvas'), 42);
-    }
+  const speedTarget = state.cupidThinking ? 2.6 : 1.0;
+  orbSpeed += (speedTarget - orbSpeed) * 0.16;
+  orbT += 0.085 * orbSpeed;
+  if (target === 'cupid') {
+    renderFluidOrbToCanvas(document.getElementById('cupidHeadCanvas'), 32);
+  } else {
+    renderFluidOrbToCanvas(document.getElementById('dockCupidCanvas'), 42);
   }
   if (shouldAnimateOrbs()) {
-    orbRafId = requestAnimationFrame(animateOrbs);
+    orbRafId = setTimeout(animateOrbs, state.cupidThinking ? 90 : 120);
   }
 }
 

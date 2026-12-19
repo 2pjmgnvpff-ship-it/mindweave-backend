@@ -28,6 +28,13 @@ fileprivate struct UpstreamResponseSnapshot: Sendable {
     let textEncodingName: String?
 }
 
+/// Composite key scoping `URLSessionTask.taskIdentifier` by its owning `URLSession` instance so
+/// standard JSON tasks (`session`) and SSE tasks (`sseSession`) NEVER collide on `taskIdentifier == 1`.
+fileprivate struct SessionTaskKey: Hashable, Sendable {
+    let sessionID: ObjectIdentifier
+    let taskIdentifier: Int
+}
+
 /// Custom `WKURLSchemeHandler` serving offline bundled `WebBundle/` assets on `mindweave://app/`,
 /// native voice `.m4a` clips on `mindweave://app/__native_audio/<id>.m4a` (with RFC 9110 `206`
 /// Range support), and transparently proxying `/v1/*` and `/healthz` (including SSE streams and
@@ -78,7 +85,10 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
-            let taskID = dataTask.taskIdentifier
+            let taskKey = SessionTaskKey(
+                sessionID: ObjectIdentifier(session),
+                taskIdentifier: dataTask.taskIdentifier
+            )
             let snapshot: UpstreamResponseSnapshot
             if let httpResponse = response as? HTTPURLResponse {
                 snapshot = UpstreamResponseSnapshot(
@@ -101,22 +111,28 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             let disposition = MainActor.assumeIsolated { () -> URLSession.ResponseDisposition in
                 guard let owner else { return .cancel }
-                return owner.handleDidReceive(responseSnapshot: snapshot, forTaskIdentifier: taskID)
+                return owner.handleDidReceive(responseSnapshot: snapshot, forTaskKey: taskKey)
             }
             completionHandler(disposition)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            let taskID = dataTask.taskIdentifier
+            let taskKey = SessionTaskKey(
+                sessionID: ObjectIdentifier(session),
+                taskIdentifier: dataTask.taskIdentifier
+            )
             MainActor.assumeIsolated {
-                owner?.handleDidReceive(data: data, forTaskIdentifier: taskID)
+                owner?.handleDidReceive(data: data, forTaskKey: taskKey)
             }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            let taskID = task.taskIdentifier
+            let taskKey = SessionTaskKey(
+                sessionID: ObjectIdentifier(session),
+                taskIdentifier: task.taskIdentifier
+            )
             MainActor.assumeIsolated {
-                owner?.handleDidComplete(taskIdentifier: taskID, error: error)
+                owner?.handleDidComplete(taskKey: taskKey, error: error)
             }
         }
     }
@@ -139,11 +155,12 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private let lock = NSLock()
     private var activeTasks: [ObjectIdentifier: URLSessionDataTask] = [:]
-    private var schemeTasksByDataTask: [Int: any WKURLSchemeTask] = [:]
-    private var schemeTaskIDsByDataTask: [Int: ObjectIdentifier] = [:]
-    private var originalURLsByDataTask: [Int: URL] = [:]
-    private var upstreamRequestsByDataTask: [Int: URLRequest] = [:]
-    private var uploadTempFilesByDataTask: [Int: URL] = [:]
+    private var activeTaskKeys: [ObjectIdentifier: SessionTaskKey] = [:]
+    private var schemeTasksByDataTask: [SessionTaskKey: any WKURLSchemeTask] = [:]
+    private var schemeTaskIDsByDataTask: [SessionTaskKey: ObjectIdentifier] = [:]
+    private var originalURLsByDataTask: [SessionTaskKey: URL] = [:]
+    private var upstreamRequestsByDataTask: [SessionTaskKey: URLRequest] = [:]
+    private var uploadTempFilesByDataTask: [SessionTaskKey: URL] = [:]
     private var stoppedTasks: Set<ObjectIdentifier> = []
     private var receivedResponseTasks: Set<ObjectIdentifier> = []
     private var retriedSchemeTasks: Set<ObjectIdentifier> = []
@@ -207,6 +224,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         tasksToCancel = Array(activeTasks.values)
         tempFilesToDelete = Array(uploadTempFilesByDataTask.values)
         activeTasks.removeAll()
+        activeTaskKeys.removeAll()
         schemeTasksByDataTask.removeAll()
         schemeTaskIDsByDataTask.removeAll()
         originalURLsByDataTask.removeAll()
@@ -274,8 +292,8 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         let tempFileToRemove: URL?
         lock.lock()
         dataTaskToCancel = activeTasks.removeValue(forKey: schemeID)
-        if let dataTask = dataTaskToCancel {
-            let tid = dataTask.taskIdentifier
+        let tid = activeTaskKeys.removeValue(forKey: schemeID)
+        if dataTaskToCancel != nil, let tid {
             stoppedTasks.insert(schemeID)
             schemeTasksByDataTask.removeValue(forKey: tid)
             // Keep `schemeTaskIDsByDataTask[tid]` until `handleDidComplete` so `stoppedTasks` is always cleaned!
@@ -864,7 +882,10 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let schemeID = ObjectIdentifier(urlSchemeTask as AnyObject)
-        let taskID = dataTask.taskIdentifier
+        let taskKey = SessionTaskKey(
+            sessionID: ObjectIdentifier(session),
+            taskIdentifier: dataTask.taskIdentifier
+        )
         let retryCandidate: URLRequest? = Self.isSafeToAutoRetry(
             builtRequest.request,
             isEventStream: builtRequest.isEventStream,
@@ -875,14 +896,15 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         stoppedTasks.remove(schemeID)
         receivedResponseTasks.remove(schemeID)
         activeTasks[schemeID] = dataTask
-        schemeTasksByDataTask[taskID] = urlSchemeTask
-        schemeTaskIDsByDataTask[taskID] = schemeID
-        originalURLsByDataTask[taskID] = originalURL
+        activeTaskKeys[schemeID] = taskKey
+        schemeTasksByDataTask[taskKey] = urlSchemeTask
+        schemeTaskIDsByDataTask[taskKey] = schemeID
+        originalURLsByDataTask[taskKey] = originalURL
         if let retryCandidate {
-            upstreamRequestsByDataTask[taskID] = retryCandidate
+            upstreamRequestsByDataTask[taskKey] = retryCandidate
         }
         if let uploadFileURL = builtRequest.uploadFileURL {
-            uploadTempFilesByDataTask[taskID] = uploadFileURL
+            uploadTempFilesByDataTask[taskKey] = uploadFileURL
         }
         lock.unlock()
 
@@ -893,20 +915,20 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
 
     fileprivate func handleDidReceive(
         responseSnapshot: UpstreamResponseSnapshot,
-        forTaskIdentifier taskIdentifier: Int
+        forTaskKey taskKey: SessionTaskKey
     ) -> URLSession.ResponseDisposition {
         let schemeTask: (any WKURLSchemeTask)?
         let originalURL: URL?
         let capturedSchemeID: ObjectIdentifier?
 
         lock.lock()
-        if let schemeID = schemeTaskIDsByDataTask[taskIdentifier],
+        if let schemeID = schemeTaskIDsByDataTask[taskKey],
            !stoppedTasks.contains(schemeID),
            activeTasks[schemeID] != nil,
-           let task = schemeTasksByDataTask[taskIdentifier] {
+           let task = schemeTasksByDataTask[taskKey] {
             receivedResponseTasks.insert(schemeID)
             schemeTask = task
-            originalURL = originalURLsByDataTask[taskIdentifier]
+            originalURL = originalURLsByDataTask[taskKey]
             capturedSchemeID = schemeID
         } else {
             schemeTask = nil
@@ -950,16 +972,16 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         return stoppedDuringCallback ? .cancel : .allow
     }
 
-    func handleDidReceive(data: Data, forTaskIdentifier taskIdentifier: Int) {
+    fileprivate func handleDidReceive(data: Data, forTaskKey taskKey: SessionTaskKey) {
         guard !data.isEmpty else { return }
 
         let schemeTask: (any WKURLSchemeTask)?
         lock.lock()
-        if let schemeID = schemeTaskIDsByDataTask[taskIdentifier],
+        if let schemeID = schemeTaskIDsByDataTask[taskKey],
            !stoppedTasks.contains(schemeID),
            activeTasks[schemeID] != nil,
            receivedResponseTasks.contains(schemeID) {
-            schemeTask = schemeTasksByDataTask[taskIdentifier]
+            schemeTask = schemeTasksByDataTask[taskKey]
         } else {
             schemeTask = nil
         }
@@ -968,7 +990,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         schemeTask?.didReceive(data)
     }
 
-    func handleDidComplete(taskIdentifier: Int, error: Error?) {
+    fileprivate func handleDidComplete(taskKey: SessionTaskKey, error: Error?) {
         let schemeTask: (any WKURLSchemeTask)?
         let wasStopped: Bool
         let hadReceivedResponse: Bool
@@ -978,14 +1000,15 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         let shouldRetryConnectionLost: Bool
 
         lock.lock()
-        let schemeID = schemeTaskIDsByDataTask.removeValue(forKey: taskIdentifier)
-        savedOriginalURL = originalURLsByDataTask.removeValue(forKey: taskIdentifier)
-        savedRequest = upstreamRequestsByDataTask.removeValue(forKey: taskIdentifier)
-        uploadTempFileToDelete = uploadTempFilesByDataTask.removeValue(forKey: taskIdentifier)
-        let candidateTask = schemeTasksByDataTask.removeValue(forKey: taskIdentifier)
+        let schemeID = schemeTaskIDsByDataTask.removeValue(forKey: taskKey)
+        savedOriginalURL = originalURLsByDataTask.removeValue(forKey: taskKey)
+        savedRequest = upstreamRequestsByDataTask.removeValue(forKey: taskKey)
+        uploadTempFileToDelete = uploadTempFilesByDataTask.removeValue(forKey: taskKey)
+        let candidateTask = schemeTasksByDataTask.removeValue(forKey: taskKey)
         if let schemeID {
             wasStopped = stoppedTasks.remove(schemeID) != nil
             activeTasks.removeValue(forKey: schemeID)
+            activeTaskKeys.removeValue(forKey: schemeID)
             hadReceivedResponse = receivedResponseTasks.remove(schemeID) != nil
             let isRetryableConnErr: Bool
             if let urlErr = error as? URLError {

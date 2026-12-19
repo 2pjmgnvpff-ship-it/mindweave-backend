@@ -1,9 +1,3 @@
-@property --cupid-angle {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
-
 :root {
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
   --font-serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif;
@@ -2176,19 +2170,19 @@ html[data-has-photo="false"] .cupid-cite-chip {
   display: inline-block;
   background: currentColor;
   opacity: 0.42;
-  animation: mwCupidDotPulse 1.2s ease-in-out infinite;
+  animation: mwCupidDotPulse 1.6s ease-in-out infinite;
 }
 .cupid-thinking-dots span:nth-child(2),
 .cupid-thinking-dots i:nth-child(2) {
-  animation-delay: 0.18s;
+  animation-delay: 0.24s;
 }
 .cupid-thinking-dots span:nth-child(3),
 .cupid-thinking-dots i:nth-child(3) {
-  animation-delay: 0.36s;
+  animation-delay: 0.48s;
 }
 @keyframes mwCupidDotPulse {
-  0%, 80%, 100% { opacity: 0.35; transform: scale(0.86); }
-  40% { opacity: 0.96; transform: scale(1.12); }
+  0%, 80%, 100% { opacity: 0.32; }
+  40% { opacity: 0.94; }
 }
 
 .cupid-prompts-strip {
@@ -2209,7 +2203,7 @@ html[data-has-photo="false"] .cupid-prompt-chip {
   border-color: rgba(24, 36, 50, 0.14);
 }
 
-/* Bottom Cupid Composer with Apple Intelligence 3-State Conic Shimmer (ONLY while thinking!) */
+/* Bottom Cupid Composer with Static Iridescent Conic Border while thinking (zero per-frame conic-gradient re-rasterization behind backdrop-filter) */
 .cupid-foot {
   padding: 8px 16px max(calc(16px + env(safe-area-inset-bottom, 0px)), calc(var(--mw-kb-inset, 0px) + 10px));
   width: 100%;
@@ -2245,11 +2239,9 @@ html[data-has-photo="false"] .cupid-prompt-chip {
   transition: box-shadow 300ms ease;
 }
 .cupid-shimmer-shell.is-thinking {
-  background: conic-gradient(from var(--cupid-angle), var(--real-light, #F4E6D0), var(--real-warm, #E6A96E), var(--real-vivid, #D46A52), var(--real-cool, #7FA6A0), var(--real-light, #F4E6D0));
-  animation: cupidSpin 1.6s linear infinite;
-  box-shadow: 0 0 22px color-mix(in srgb, var(--real-warm, #E6A96E) 48%, transparent);
+  background: conic-gradient(from 45deg, var(--real-light, #F4E6D0), var(--real-warm, #E6A96E), var(--real-vivid, #D46A52), var(--real-cool, #7FA6A0), var(--real-light, #F4E6D0));
+  box-shadow: 0 0 18px color-mix(in srgb, var(--real-warm, #E6A96E) 46%, transparent);
 }
-@keyframes cupidSpin { to { --cupid-angle: 360deg; } }
 
 .cupid-input-bar {
   display: flex;

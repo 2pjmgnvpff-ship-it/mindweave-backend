@@ -474,3 +474,39 @@ def test_hardened_webkit_e2e_script_syntax_and_coverage_mw039() -> None:
         assert future == dt.date.today() + dt.timedelta(days=3)
     finally:
         sys.modules.pop(spec.name, None)
+
+
+# =============================================================================
+# 8. Real iPhone Simulator S2 Cupid SSE & WebKit CPU Starvation Regression Gates
+# =============================================================================
+
+
+def test_cupid_sse_scheme_handler_asgi_and_animation_guards() -> None:
+    scheme_src = _read(IOS_BRIDGE_DIR / "MindWeaveSchemeHandler.swift")
+    main_src = _read(REPO_ROOT / "src" / "mindweave" / "main.py")
+    svc_src = _read(
+        REPO_ROOT / "src" / "mindweave" / "modules" / "companion" / "application" / "service.py"
+    )
+    css_src = _read(REPO_ROOT / "src" / "mindweave" / "webapp" / "styles" / "app.css")
+    js_src = _read(REPO_ROOT / "src" / "mindweave" / "webapp" / "scripts" / "app.mjs")
+
+    # 1. MindWeaveSchemeHandler keys URLSession tasks by (ObjectIdentifier(session), taskIdentifier)
+    assert "struct SessionTaskKey: Hashable, Sendable" in scheme_src
+    assert "activeTaskKeys: [ObjectIdentifier: SessionTaskKey]" in scheme_src
+    assert "schemeTasksByDataTask: [SessionTaskKey: any WKURLSchemeTask]" in scheme_src
+
+    # 2. FastAPI app uses pure ASGI middleware (never Starlette BaseHTTPMiddleware @app.middleware("http"))
+    assert "class _RequestContextAndAccessLogMiddleware:" in main_src
+    assert '@app.middleware("http")' not in main_src
+
+    # 3. Companion SSE streaming never wraps `stream_companion_reply` in an open DB transaction
+    sse_section = svc_src.split("async def prepare_sse_stream", 1)[1]
+    assert "session=None," in sse_section
+    assert "meter_obj.persist_record" in sse_section
+
+    # 4. Cupid thinking animations avoid 60–90fps software conic-gradient re-rasterization & nonstop rAF
+    assert "@keyframes cupidSpin" not in css_src
+    assert "animation: cupidSpin" not in css_src
+    orb_section = js_src.split("function animateOrbs()", 1)[1][:700]
+    assert "setTimeout(animateOrbs" in orb_section
+    assert "requestAnimationFrame(animateOrbs" not in orb_section

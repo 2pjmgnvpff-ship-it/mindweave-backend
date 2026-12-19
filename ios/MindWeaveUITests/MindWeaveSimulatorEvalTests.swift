@@ -579,14 +579,23 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(cupidInput.waitForExistence(timeout: 10), "S2: Cupid chat input must appear")
         XCTAssertTrue(enterText("周末约林晚喝咖啡点什么好？", into: cupidInput), "S2: Enter Cupid prompt")
         mark("s2_07_cupid_real_keyboard", hold: 0.9)
-        XCTAssertTrue(tapButton(containing: "发送", timeout: 10, settle: 2.2), "S2: Send Cupid question")
+        XCTAssertTrue(tapButton(containing: "发送", timeout: 10, settle: 1.0), "S2: Send Cupid question")
         dismissKeyboardSafely(safeTapElement: firstStaticText(containing: "丘比特", timeout: 3))
-        pause(1.8)
         XCTAssertTrue(
-            firstStaticText(containing: "林晚", timeout: 15).exists,
-            "S2: Cupid SSE MUST deliver a grounded reply referencing 林晚"
+            waitForButtonToDisappear(containing: "停止生成", timeout: 25),
+            "S2: Cupid SSE stream MUST complete cleanly (停止生成 button must disappear)"
         )
-        mark("s2_08_cupid_sse_reply", hold: 1.2)
+        XCTAssertTrue(
+            firstButton(containing: "发送", timeout: 8).exists,
+            "S2: Cupid composer MUST restore 发送 button after SSE completion"
+        )
+        XCTAssertTrue(
+            firstStaticText(containing: "专属记忆", timeout: 10).exists
+                || firstStaticText(containing: "燕麦奶", timeout: 4).exists
+                || firstStaticText(containing: "随时告诉我", timeout: 4).exists,
+            "S2: Cupid SSE MUST deliver a real grounded reply/whisper (never stuck on thinking dots)"
+        )
+        mark("s2_08_cupid_sse_reply", hold: 1.0)
         XCTAssertTrue(tapButton(containing: "返回手帐", timeout: 12, settle: 0.95), "S2: Close Cupid")
 
         logoutCurrentAccount()

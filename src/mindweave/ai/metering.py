@@ -135,32 +135,40 @@ class AiCallMeter:
         self._recent.append(entry)
 
         if session is not None:
-            row = AiCallRow(
-                id=entry.id,
-                user_id=entry.user_id,
-                task=entry.task,
-                provider=entry.provider,
-                model=entry.model,
-                prompt_id=entry.prompt_id,
-                prompt_version=entry.prompt_version,
-                prompt_hash=entry.prompt_hash,
-                input_tokens=entry.input_tokens,
-                output_tokens=entry.output_tokens,
-                latency_ms=entry.latency_ms,
-                cost_micros_cny=entry.cost_micros_cny,
-                outcome=entry.outcome,
-            )
-            try:
-                async with session.begin_nested():
-                    session.add(row)
-                    await session.flush()
-            except Exception as exc:
-                logger.warning(
-                    "ai_call_metering_persist_failed",
-                    user_id=str(scope.user_id),
-                    task=entry.task,
-                    provider=entry.provider,
-                    error_type=type(exc).__name__,
-                )
+            await self.persist_record(session, entry)
 
         return entry
+
+    async def persist_record(
+        self,
+        session: AsyncSession,
+        entry: MeteredCallRecord,
+    ) -> None:
+        """Persist a zero-PII `MeteredCallRecord` row into `ai_calls` inside an active session."""
+        row = AiCallRow(
+            id=entry.id,
+            user_id=entry.user_id,
+            task=entry.task,
+            provider=entry.provider,
+            model=entry.model,
+            prompt_id=entry.prompt_id,
+            prompt_version=entry.prompt_version,
+            prompt_hash=entry.prompt_hash,
+            input_tokens=entry.input_tokens,
+            output_tokens=entry.output_tokens,
+            latency_ms=entry.latency_ms,
+            cost_micros_cny=entry.cost_micros_cny,
+            outcome=entry.outcome,
+        )
+        try:
+            async with session.begin_nested():
+                session.add(row)
+                await session.flush()
+        except Exception as exc:
+            logger.warning(
+                "ai_call_metering_persist_failed",
+                user_id=str(entry.user_id),
+                task=entry.task,
+                provider=entry.provider,
+                error_type=type(exc).__name__,
+            )
