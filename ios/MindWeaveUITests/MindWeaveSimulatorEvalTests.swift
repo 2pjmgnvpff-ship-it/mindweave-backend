@@ -54,13 +54,13 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             let matches = app.buttons.matching(pred)
             let first = matches.firstMatch
             if first.waitForExistence(timeout: min(3.5, timeout)) {
-                let count = min(matches.count, 6)
-                if count > 1 {
-                    for i in 0..<count {
-                        let cand = matches.element(boundBy: i)
-                        if cand.exists && cand.isHittable && isOnScreen(cand.frame) {
-                            return cand
-                        }
+                if first.isHittable && isOnScreen(first.frame) {
+                    return first
+                }
+                for i in 1..<4 {
+                    let cand = matches.element(boundBy: i)
+                    if cand.exists && cand.isHittable && isOnScreen(cand.frame) {
+                        return cand
                     }
                 }
                 return first
@@ -446,16 +446,14 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
                 return labeledTextField
             }
             let textViews = app.textViews
-            let tvCount = min(textViews.count, 6)
-            for i in 0..<tvCount {
+            for i in 0..<4 {
                 let cand = textViews.element(boundBy: i)
                 if cand.exists && cand.isHittable && isOnScreen(cand.frame) {
                     return cand
                 }
             }
             let textFields = app.textFields
-            let tfCount = min(textFields.count, 6)
-            for i in 0..<tfCount {
+            for i in 0..<4 {
                 let cand = textFields.element(boundBy: i)
                 if cand.exists && cand.isHittable && isOnScreen(cand.frame) {
                     return cand
@@ -474,18 +472,20 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(splitArea.waitForExistence(timeout: 8), "S1: Split-Arc transcript textarea must appear")
         XCTAssertTrue(enterText("周六陪妈妈去公园散步记得带保温杯，另外下班顺路给小满买盒鲜草莓。", into: splitArea), "S1: Enter multi-person transcript")
         dismissKeyboardSafely()
-        XCTAssertTrue(tapButton(containing: "↑ 自动分析", timeout: 10, settle: 0.45), "S1: Dispatch multi-person split")
+        XCTAssertTrue(tapButton(containing: "↑ 自动分析", timeout: 10, settle: 0.05), "S1: Dispatch multi-person split")
         let undoBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "撤销")).firstMatch
-        var undoFound = false
-        for _ in 0..<8 {
-            if undoBtn.waitForExistence(timeout: 2.0) {
-                undoFound = true
-                break
+        var undoFound = undoBtn.exists
+        if !undoFound {
+            for _ in 0..<8 {
+                if undoBtn.waitForExistence(timeout: 2.0) {
+                    undoFound = true
+                    break
+                }
             }
         }
         XCTAssertTrue(undoFound, "S1: Live 5s Undo button MUST appear after multi-person split (zero silent skip)")
-        mark("s1_10_dispatch_receipt_undo", hold: 0.25)
-        undoBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        mark("s1_10_dispatch_receipt_undo", hold: 0.0)
+        undoBtn.tap()
         XCTAssertTrue(
             waitForButtonToDisappear(containing: "撤销", timeout: 10),
             "S1: 5s Undo receipt MUST dismiss after undo"

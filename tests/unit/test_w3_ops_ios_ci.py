@@ -610,6 +610,10 @@ def test_voice_arc_and_undo_receipt_prevent_ios_ax_flood() -> None:
     assert "enterVoiceArcManualMode('已切换为手动文字编辑 · 点下方按钮立即分拣')" in app_mjs
 
     xcui_src = _read(REPO_ROOT / "ios" / "MindWeaveUITests" / "MindWeaveSimulatorEvalTests.swift")
+    assert "matches.count" not in xcui_src, (
+        "XCUITest firstButton() must NEVER call matches.count (can time out on complex WKWebView AX trees)"
+    )
     assert "undoBtn.waitForExistence(timeout: 28)" not in xcui_src
     assert "undoBtn.waitForExistence(timeout: 2.0)" in xcui_src
+    assert "undoBtn.tap()" in xcui_src
     assert 'firstStaticText(containing: "归档已就绪", timeout: 14)' in xcui_src
