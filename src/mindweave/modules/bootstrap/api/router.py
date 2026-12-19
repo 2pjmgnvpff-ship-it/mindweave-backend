@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 
 from mindweave.core.dependencies import AppContainer, get_container, get_current_user_scope
+from mindweave.core.errors import ValidationFailedError
 from mindweave.modules.bootstrap.api.schemas import (
     BootstrapFactPreviewDTO,
     BootstrapMaterialPreviewDTO,
@@ -15,10 +16,41 @@ from mindweave.modules.bootstrap.api.schemas import (
 )
 from mindweave.modules.bootstrap.application.service import BootstrapService
 from mindweave.modules.bootstrap.domain.formatting import resolve_visual_token_colors
+from mindweave.modules.bootstrap.infra.query_repo import (
+    MAX_FACTS_PER_PERSON,
+    MAX_MATERIALS_PER_PERSON,
+    MAX_REMINDERS_PER_PERSON,
+    TOP_FACTS_PER_PERSON,
+    TOP_MATERIALS_PER_PERSON,
+    TOP_REMINDERS_PER_PERSON,
+)
 from mindweave.shared.enums import RecordKind
 from mindweave.shared.scopes import UserScope
 
 router = APIRouter(tags=["bootstrap"])
+
+
+def _parse_optional_limit(
+    request: Request,
+    *names: str,
+    default: int,
+    maximum: int,
+) -> int:
+    raw: str | None = None
+    for name in names:
+        val = request.query_params.get(name)
+        if val is not None and val.strip() != "":
+            raw = val.strip()
+            break
+    if raw is None:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValidationFailedError(f"Invalid integer limit for {names[0]!r}") from exc
+    if parsed < 1 or parsed > maximum:
+        raise ValidationFailedError(f"{names[0]} must be between 1 and {maximum}")
+    return parsed
 
 
 @router.get(
@@ -28,11 +60,38 @@ router = APIRouter(tags=["bootstrap"])
     response_model_exclude_none=False,
 )
 async def get_workspace_bootstrap(
+    request: Request,
     scope: UserScope = Depends(get_current_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> BootstrapResponse:
+    materials_limit = _parse_optional_limit(
+        request,
+        "materialsLimit",
+        "materials_limit",
+        default=TOP_MATERIALS_PER_PERSON,
+        maximum=MAX_MATERIALS_PER_PERSON,
+    )
+    facts_limit = _parse_optional_limit(
+        request,
+        "factsLimit",
+        "facts_limit",
+        default=TOP_FACTS_PER_PERSON,
+        maximum=MAX_FACTS_PER_PERSON,
+    )
+    reminders_limit = _parse_optional_limit(
+        request,
+        "remindersLimit",
+        "reminders_limit",
+        default=TOP_REMINDERS_PER_PERSON,
+        maximum=MAX_REMINDERS_PER_PERSON,
+    )
     service = BootstrapService(container)
-    snap = await service.load_workspace(scope)
+    snap = await service.load_workspace(
+        scope,
+        materials_limit=materials_limit,
+        facts_limit=facts_limit,
+        reminders_limit=reminders_limit,
+    )
 
     people_dtos: dict[str, BootstrapPersonDTO] = {}
     for key, agg in snap.people.items():

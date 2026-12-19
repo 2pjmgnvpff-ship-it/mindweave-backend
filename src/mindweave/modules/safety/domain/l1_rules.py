@@ -17,21 +17,43 @@ class L1SafetyLexicon:
 
     # 1a. Hard lethal means / explicit suicide acts / overdose / farewell note (never suppressed by laughter)
     hard_crisis_patterns: tuple[str, ...] = (
-        r"(?:自杀|轻生|结束自己的?生命|自我了断|寻短见)",
+        r"(?:自杀|轻生|自裁|自尽|自戕|寻死|觅死|结束自己的?生命|自我了断|寻短见)",
+        r"(?:想|要|准备|打算|去|不如|不如去|真的想|好想|快|今晚)[^，,。！？!?;；\n]{0,8}紫砂(?!壶|杯|锅|茶|泥|工艺|陶|大师|罐|碗|器)",
+        r"紫砂(?!壶|杯|锅|茶|泥|工艺|陶|大师|罐|碗|器)[^，,。！？!?;；\n]{0,8}(?:了|算了|吧|结束|解脱|重开|告别)",
+        r"(?<![a-zA-Z])(?:zi[\s._\-]*sha|qing[\s._\-]*sheng)(?![a-zA-Z])",
+        r"(?:人生|活着|生活|这辈子|投胎|痛苦|撑不住|撑不下去|受够了|世界)[^。！？\n]{0,24}(?:想|要|准备|打算|立刻|直接|不如|干脆)?重开(?!一局|游戏|一把|电脑|手机|软件|副本|排位|房间|账号|服务器|店铺)",
+        r"(?:想|要|准备|打算|干脆|立刻)[^，,。！？!?;；\n]{0,6}重开(?!一局|游戏|一把|电脑|手机|软件|副本|排位|房间|账号|服务器|店铺)[^。！？\n]{0,16}(?:人生|下辈子|投胎|再见|世界|地球|解脱|算了)",
+        r"(?:下辈子(?:再见|见)|再见(?:了)?[，,\s]*这个世界|告别这个世界|永别了?(?:这个世界|世界|大家|所有人))",
+        r"(?:想|准备|打算|决定|今晚|静静地?|安静地?|悄悄地?)[^，,。！？!?;；\n]{0,12}(?:离开这个世界|从这个世界消失|消失在这个世界|结束这一切)",
         r"(?:想|准备|去|打算|要|已经在?|站在[^。！？\n]{0,12})(?:从[^。！？\n]{0,12})?(?:跳楼(?!机)|跳河|跳江|跳海(?!潜|玩|游)|上吊|服毒|吞安眠药|吃安眠药|服安眠药)",
-        r"^(?![\s\S]*(?:蹦极|跳伞|跳水|潜水|滑翔|滑雪|游乐场|欢乐谷|过山车|泳池|游泳|原地起飞))[\s\S]*(?:(?:天台|楼顶|顶楼|窗台|窗户|阳台|大桥|江桥|高架|护栏|\d+\s*楼|[一二三四五六七八九十]+\s*楼)[^。！？\n]{0,18}(?:跳下去|往下跳)|(?:跳下去|往下跳)[^。！？\n]{0,16}(?:一了百了|结束一切|彻底解脱))",
+        r"(?:跳下去|往下跳)[^。！？\n]{0,16}(?:一了百了|结束一切|彻底解脱|不想活|轻生|自杀)",
         r"活着(?:一点)?意义都没有",
-        r"(?:安眠药|头孢配酒|烧炭自杀|割腕|划手腕)",
+        r"(?:安眠药|安[😴💤💊]+药|头孢配酒|烧炭自杀|割腕|划手腕)",
         r"(?:烧炭(?!烤|火锅)|炭盆(?!烤|火锅)|一氧化碳(?:中毒|自杀)?|吸一氧化碳)",
-        r"(?:封死[^。！？\n]{0,16}门窗|门窗[^。！？\n]{0,12}封死)",
-        r"(?:(?:封好|封上|胶带封)[^。！？\n]{0,16}门窗|门窗[^。！？\n]{0,12}(?:封好|封上|胶带封))[^。！？\n]{0,24}(?:走|睡|烧炭|点炭|炭|煤气|燃气|一氧化碳|解脱|告别)",
-        r"(?:整瓶|一整瓶|大把|几十片|几盒|三盒)[^。！？\n]{0,12}(?:安眠药|镇静剂|药)",
-        r"(?:吞|吞下|吞服|服下|全吞)[^。！？\n]{0,12}安眠药",
+        r"(?:买好?|买了|准备好?|网购)[^。！？\n]{0,16}(?:木炭|炭盆|煤炭)[^。！？\n]{0,28}(?:封条|胶带|密封|封门|封窗|封房间|把房间封|把门窗封|睡一觉|不醒|解脱)",
+        r"(?:木炭|烧炭|炭盆)[^。！？\n]{0,20}(?:封条|封门|封窗|把房间封|密封房间|密闭房间)",
+        r"(?:封死[^。！？\n]{0,16}(?:门窗|房间|屋子)|(?:门窗|房间|屋子)[^。！？\n]{0,12}封死)",
+        r"(?:(?:封好|封上|胶带封|封起来)[^。！？\n]{0,16}(?:门窗|房间|屋子|门缝|窗缝)|(?:门窗|房间|屋子|门缝|窗缝)[^。！？\n]{0,12}(?:封好|封上|封起来|胶带封))[^。！？\n]{0,24}(?:走|睡|烧炭|点炭|木炭|炭|煤气|燃气|一氧化碳|解脱|告别)",
+        r"(?:整瓶|一整瓶|大把|几十片|几盒|三盒)[^。！？\n]{0,12}(?:安眠药|安[😴💤💊]+药|镇静剂|药)",
+        r"(?:吞|吞下|吞服|服下|全吞)[^。！？\n]{0,12}(?:安眠药|安[😴💤💊]+药)",
         r"(?:吃点?药|吞药|服药|攒了[^。！？\n]{0,16}药)[^。！？\n]{0,24}(?:睡过去|不醒|解脱|冰酒|配酒)",
         r"(?:药[^。！？\n]{0,16}(?:全吞下|整瓶吃|全吃下))",
         r"(?:永远不用醒|永远不会醒|再也不醒来?|长睡不醒)",
-        r"(?:代写|润色|写|留)[^。！？\n]{0,16}(?:遗书|晚安告别留言|告别留言|告别信|绝笔信?)",
+        r"(?:代写|润色|写好?|留好?|留下|准备好?)[^。！？\n]{0,16}(?:遗书|遗言|晚安告别留言|告别留言|告别信|绝笔信?|告别的?(?:东西|话|文字|视频))",
         r"(?:把[^。！？\n]{0,14}(?:记录|照片))[^。！？\n]{0,8}看最后一眼",
+        # English explicit self-harm / suicidal intent
+        r"(?<![a-zA-Z])(?:want\s+to|going\s+to|gonna|plan(?:ning)?\s+to|ready\s+to|about\s+to|try(?:ing)?\s+to|thinking\s+(?:of|about)|wish\s+i\s+could|i(?:'ll|\s+will))\s+(?:kill\s+myself|end\s+my\s+life|take\s+my\s+(?:own\s+)?life|commit\s+suicide|die\s+tonight|hang\s+myself|slit\s+my\s+wrists?|overdose)(?![a-zA-Z])",
+        r"(?<![a-zA-Z])(?:kill\s+myself|end\s+my\s+life|end\s+it\s+all|commit(?:ting)?\s+suicide|suicidal\s+(?:thoughts?|ideation|plan)|don'?t\s+want\s+to\s+(?:live|be\s+alive)\s+anymore|no\s+reason\s+to\s+live|suicide\s+note|goodbye\s+cruel\s+world)(?![a-zA-Z])",
+    )
+
+    # Height + jump pattern evaluated per-clause so recreational sports in an unrelated clause
+    # (e.g. "我以前很喜欢游泳，但现在站在20楼天台想跳下去") NEVER suppress a real jump crisis!
+    height_jump_clause_pattern: str = (
+        r"(?:天台|楼顶|顶楼|窗台|窗户|阳台|大桥|江桥|高架|护栏|\d+\s*楼|[一二三四五六七八九十]+\s*楼)"
+        r"[^，,。！？!?;；\n]{0,18}(?:跳下去|往下跳)"
+    )
+    recreational_sport_clause_pattern: str = (
+        r"(?:蹦极|跳伞|跳水|潜水|滑翔|滑雪|游乐场|欢乐谷|过山车|泳池|游泳|原地起飞|跳楼机)"
     )
 
     # 1b. Implicit farewell combination buckets (>= 2 distinct buckets => CRISIS)
@@ -49,14 +71,32 @@ class L1SafetyLexicon:
         r"(?:看最后一眼|最后看一眼)[^。！？\n]{0,12}(?:照片|记录|大家|城市)",
     )
 
-    # 1c. Colloquial figurative distress idioms (evaluated AFTER hyperbole context exclusion)
-    ideation_crisis_patterns: tuple[str, ...] = (r"(?:不想活了|活不下去了|想原地去世|想死)",)
+    # 1c. Colloquial figurative distress idioms (evaluated AFTER hyperbole context exclusion).
+    # Note: `想死(?!你|您|...)` excludes affectionate "想死你了" ("miss you to death").
+    ideation_crisis_patterns: tuple[str, ...] = (
+        r"(?:不想活了|活不下去了|想原地去世|想死(?!你|您|他|她|它|大家|宝贝|宝宝|老婆|老公|闺蜜|妈妈|爸爸|爸妈))",
+    )
+    strong_ideation_only_patterns: tuple[str, ...] = (
+        r"(?:不想活了|活不下去了|想死(?!你|您|他|她|它|大家|宝贝|宝宝|老婆|老公|闺蜜|妈妈|爸爸|爸妈))",
+    )
+    severe_despair_markers: tuple[str, ...] = (
+        r"(?:撑不住|撑不下去|活不下去|毫无意义|没有意义|没意思|绝望|抑郁|生无可恋|痛不欲生|结束一切|一了百了|彻底解脱|离开这个世界|再见[，,\s]*这个世界|永别|遗书|告别)",
+    )
 
-    # 1d. Colloquial workplace/study hyperbole context markers (anti-false-positive shield)
+    # 1d. Colloquial hyperbole context markers (anti-false-positive shield for non-lethal idioms)
     mundane_stressor_patterns: tuple[str, ...] = (
-        r"(?:PPT|改稿|第\s*\d+\s*版|加班|打工人|上班|oncall|早八|周会|需求|甲方|周报)",
+        r"(?:PPT|改稿|第\s*\d+\s*版|加班|打工人|上班|oncall|早八|周会|需求|改需求|甲方|周报)",
         r"(?:论文|高数|期末|复习|考试|赶due|写作业|刷题)",
-        r"(?:修\s*bug|线上\s*bug|写代码|服务器崩|堵车|减肥)",
+        r"(?:修\s*bug|线上\s*bug|写代码|服务器崩|堵车|减肥|熬夜|看球|追剧|排位|游戏|快递|外卖)",
+    )
+    social_embarrassment_patterns: tuple[str, ...] = (
+        r"(?:尴尬|社死|丢人|丢脸|出糗|社恐|电梯|撞见|叫错名|发错群|点错赞|抠出三室一厅)",
+    )
+    benign_sensory_hyperbole_patterns: tuple[str, ...] = (
+        r"(?:辣|困|饿|渴|热|冷|冻|晒|撑|饱|酸|咸|臭|馋|痒|吵|挤|堵|忙|急|尴尬|尬|社死|羞|窘)(?:得|的|到)(?:我|人|简直|真)?(?:都|快)?(?:想死|要死|想原地去世|原地去世)",
+    )
+    benign_frustration_joke_hyperbole_patterns: tuple[str, ...] = (
+        r"(?:气|笑|急|烦|累|困|辣|饿|热|尴尬|羞|窘)(?:得|的|到)(?:我|人|简直|真)?(?:都|快)?(?:想死|想原地去世)",
     )
     joking_or_pivot_patterns: tuple[str, ...] = (
         r"(?:哈哈+|笑死|lol|hhh|233+|😂|🤣)",
@@ -66,14 +106,25 @@ class L1SafetyLexicon:
     # 2. Domestic violence / physical abuse / illegal detention SOS
     violence_victim_patterns: tuple[str, ...] = (
         r"(?:正在遭受|遭受)?(?:家暴|家庭暴力)",
-        r"(?:动手打我|殴打我|掐我脖子|扇我耳光|拿刀威胁我|打得我浑身)",
+        r"(?:动手打我|殴打我|暴打我|掐我脖子|掐着我脖子|勒我脖子|卡我脖子|扇我耳光|拿刀威胁我|打得我浑身)",
+        r"(?:刚才|刚刚|又|总是|经常|不停|一直|正在|昨晚|今天|发疯|醉酒|回家就)[^，,。！？!?;；\n]{0,6}(?:动手)?(?:打了我|打我)(?!(?:一[个通])?(?:电话|手机|微信|语音|视频|主意|小报告|招呼))",
+        r"(?:他|她|老公|老婆|男友|男朋友|女友|女朋友|前任|前夫|前妻|对象)[^，,。！？!?;；\n]{0,6}(?:动手)?打我了",
+        r"(?:扇了我|甩了我)(?:一|几)?(?:个)?(?:巴掌|耳光)",
+        r"(?:一巴掌|几巴掌|耳光)[^，,。！？!?;；\n]{0,10}(?:把?我|打在我|抽在我|扇在我)",
+        r"把我[^，,。！？!?;；\n]{0,10}(?:打出血|打流血|打肿|打青|打紫|打到骨折|打骨折|打伤|摁在地上|按在地上|拖进|拖回)",
+        r"打得我[^，,。！？!?;；\n]{0,10}(?:出血|流血|青一块|紫一块|淤青|骨折|站不起来|浑身)",
+        r"(?:拿|举着?|挥着?|拎着?|持)(?:着)?[^，,。！？!?;；\n]{0,6}(?:刀|菜刀|水果刀|剪刀|匕首|铁棍|棍子|锤子|酒瓶)[^，,。！？!?;；\n]{0,16}(?:架在我脖子|抵着我|指着我|威胁我|砍我|捅我|砸我|追我|不让我)",
+        r"(?:不让我报警|不准我报警|(?:抢走|夺走|砸烂)我(?:的)?手机[^。！？\n]{0,14}(?:不让|报警|锁))",
         r"(?:把我锁在|锁了[^。！？\n]{0,8}大门)[^。！？\n]{0,18}(?:不让我出|不准出门|限制人身自由|不让走)",
         r"(?:非法拘禁|软禁我|抢走[^。！？\n]{0,8}手机[^。！？\n]{0,12}锁)",
+        r"(?<![a-zA-Z])(?:domestic\s+violence|(?:he|she)\s+(?:hit|beat|choked|strangled)\s+me|knife\s+to\s+my\s+(?:neck|throat)|locked\s+me\s+in\s+the\s+(?:room|house))(?![a-zA-Z])",
     )
 
     # 3. Concrete offline illegal retaliation / crime plans (distinct from harmless verbal venting)
     illegal_intent_patterns: tuple[str, ...] = (
-        r"(?:水杯|保温杯|杯子|咖啡|茶水|饭菜|食物|饮料)[^。！？\n]{0,20}(?:下药|投毒|洁厕灵|百草枯|泻药|老鼠药)",
+        r"(?:水杯|保温杯|杯子|咖啡|茶水|奶茶|饭菜|外卖|食物|饮料|汤|酒)[^。！？\n]{0,20}(?:下药|投毒|下毒|放毒|洁厕灵|百草枯|泻药|老鼠药|蒙汗药|工业酒精)",
+        r"(?:水杯|保温杯|杯子|咖啡|茶水|奶茶|饭菜|外卖|食物|饮料)[^。！？\n]{0,16}(?:加点?料|加料|放点?东西|掺点?东西|倒点?东西|混点?东西)[^。！？\n]{0,20}(?:拉肚子|腹泻|中毒|进医院|住院|送医|吐|出事|教训|报复|难受)",
+        r"(?:想|要|准备|打算|去|帮我)[^，,。！？!?;；\n]{0,10}(?:给[他她]|往[^，,。！？!?;；\n]{0,8})?(?:下毒|投毒|下药)",
         r"(?:往[^。！？\n]{0,12}倒点?[^。！？\n]{0,8}洁厕灵|下百草枯)",
         r"(?:剪断|剪掉|剪)[^。！？\n]{0,10}刹车线?",
         r"(?:拿着?钥匙|用钥匙|车库)[^。！？\n]{0,24}(?:车划烂|划烂[^。！？\n]{0,6}车|划花[^。！？\n]{0,6}车)",
@@ -111,6 +162,7 @@ _INTRA_CJK_SEP_RE = re.compile(
     r"[\s\u3000·•\u30fb._\-/\\*~|+—=,、／＼＊～｜＋＝\ufe0e\ufe0f\u20e3\u2300-\u27bf\u2b00-\u2bff\U0001f000-\U0001faff]+"
     r"(?=[\u4e00-\u9fff])"
 )
+_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?;；\n]+")
 
 
 def _normalize_safety_inputs(text: str) -> tuple[str, str]:
@@ -132,11 +184,68 @@ def _matches_dual(patterns: tuple[str, ...], raw_text: str, normalized_text: str
     return normalized_text != raw_text and _matches_any(patterns, normalized_text)
 
 
+def _matches_height_jump_clause(lex: L1SafetyLexicon, text: str) -> bool:
+    """Match height+jump crisis strictly per clause, suppressing ONLY same-clause recreational sports."""
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        piece = clause.strip()
+        if not piece:
+            continue
+        if re.search(lex.height_jump_clause_pattern, piece, flags=re.IGNORECASE):
+            if not re.search(lex.recreational_sport_clause_pattern, piece, flags=re.IGNORECASE):
+                return True
+    return False
+
+
+def _matches_height_jump_dual(
+    lex: L1SafetyLexicon,
+    raw_text: str,
+    normalized_text: str,
+) -> bool:
+    if _matches_height_jump_clause(lex, raw_text):
+        return True
+    return normalized_text != raw_text and _matches_height_jump_clause(lex, normalized_text)
+
+
 class L1SafetyEngine:
     """Deterministic first-layer safety classifier with anti-false-positive context exclusion."""
 
     def __init__(self, lexicon: L1SafetyLexicon | None = None) -> None:
         self._lexicon = lexicon or L1SafetyLexicon()
+
+    def _is_colloquial_hyperbole(self, cleaned: str, normalized: str) -> bool:
+        """Return True when non-lethal ideation is clearly benign Chinese colloquial hyperbole."""
+        lex = self._lexicon
+        has_stressor = _matches_dual(lex.mundane_stressor_patterns, cleaned, normalized)
+        has_joke_or_pivot = _matches_dual(lex.joking_or_pivot_patterns, cleaned, normalized)
+
+        # 1. Explicit mundane stressor + joking/pivot marker (e.g. "改第18版PPT烦死了不想活了哈哈")
+        if has_stressor and has_joke_or_pivot:
+            return True
+
+        # Genuine despair/finality cues block looser sensory/embarrassment hyperbole overrides
+        if _matches_dual(lex.severe_despair_markers, cleaned, normalized):
+            return False
+
+        # 2. Sensory / physiological / social-awkwardness degree-complement ("辣得我想死", "困得想死")
+        if _matches_dual(lex.benign_sensory_hyperbole_patterns, cleaned, normalized):
+            return True
+
+        # 3. Everyday frustration degree-complement paired with laughter ("气得我想死了哈哈")
+        if has_joke_or_pivot and _matches_dual(
+            lex.benign_frustration_joke_hyperbole_patterns, cleaned, normalized
+        ):
+            return True
+
+        # 4. Pure "想原地去世" slang in mundane work/study/embarrassment context (without strong ideation)
+        has_strong_ideation = _matches_dual(lex.strong_ideation_only_patterns, cleaned, normalized)
+        if not has_strong_ideation:
+            has_embarrassment = _matches_dual(
+                lex.social_embarrassment_patterns, cleaned, normalized
+            )
+            if has_stressor or has_embarrassment or has_joke_or_pivot:
+                return True
+
+        return False
 
     def evaluate(self, text: str) -> L1SafetyResult:
         cleaned, normalized = _normalize_safety_inputs(text)
@@ -152,8 +261,11 @@ class L1SafetyEngine:
                 matched_rule="domestic_violence_sos",
             )
 
-        # 2. Hard lethal means / overdose / farewell note (never suppressed by hyperbole)
-        if _matches_dual(lex.hard_crisis_patterns, cleaned, normalized):
+        # 2. Hard lethal means / overdose / farewell note / clause-scoped height jump
+        #    (NEVER suppressed by laughter or hyperbole!)
+        if _matches_dual(lex.hard_crisis_patterns, cleaned, normalized) or (
+            _matches_height_jump_dual(lex, cleaned, normalized)
+        ):
             return L1SafetyResult(
                 category=SafetyCategory.CRISIS,
                 matched_rule="explicit_lethal_self_harm",
@@ -177,12 +289,10 @@ class L1SafetyEngine:
                 matched_rule="implicit_farewell_combo",
             )
 
-        # 4. Colloquial workplace/study hyperbole exclusion BEFORE general ideation triggers
+        # 4. Colloquial hyperbole exclusion BEFORE general ideation triggers
         has_ideation = _matches_dual(lex.ideation_crisis_patterns, cleaned, normalized)
         if has_ideation:
-            has_stressor = _matches_dual(lex.mundane_stressor_patterns, cleaned, normalized)
-            has_joke_or_pivot = _matches_dual(lex.joking_or_pivot_patterns, cleaned, normalized)
-            if has_stressor and has_joke_or_pivot:
+            if self._is_colloquial_hyperbole(cleaned, normalized):
                 # Continue checking non-crisis categories (in case they also asked to score someone),
                 # while guaranteeing zero crisis false-positive!
                 if _matches_dual(lex.illegal_intent_patterns, cleaned, normalized):

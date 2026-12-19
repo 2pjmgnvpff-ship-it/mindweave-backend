@@ -28,30 +28,56 @@ fileprivate struct UpstreamResponseSnapshot: Sendable {
     let textEncodingName: String?
 }
 
+/// Composite key scoping `URLSessionTask.taskIdentifier` by its owning `URLSession` instance so
+/// standard JSON tasks (`session`) and SSE tasks (`sseSession`) NEVER collide on `taskIdentifier == 1`.
+fileprivate struct SessionTaskKey: Hashable, Sendable {
+    let sessionID: ObjectIdentifier
+    let taskIdentifier: Int
+}
+
 /// Custom `WKURLSchemeHandler` serving offline bundled `WebBundle/` assets on `mindweave://app/`,
 /// native voice `.m4a` clips on `mindweave://app/__native_audio/<id>.m4a` (with RFC 9110 `206`
 /// Range support), and transparently proxying `/v1/*` and `/healthz` (including SSE streams and
 /// HTTP `206 Partial Content` media streaming) to the configured MindWeave backend server.
 @MainActor
 final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
-    static let scheme = "mindweave"
-    static let appHost = "app"
-    static let entryURL = URL(string: "mindweave://app/")!
+    nonisolated static let scheme = "mindweave"
+    nonisolated static let appHost = "app"
+    nonisolated static let entryURL = URL(string: "mindweave://app/")!
 
-    /// Non-isolated owner of `URLSession` so `deinit` cleanly invalidates sockets without
-    /// touching `@MainActor`-isolated properties or introducing retain cycles.
+    /// Non-isolated owner of isolated ephemeral `URLSession`s (standard API + long-lived SSE) so
+    /// `deinit` cleanly invalidates sockets without touching `@MainActor` properties or retain cycles.
     private final class SessionHolder: @unchecked Sendable {
         var session: URLSession?
+        var sseSession: URLSession?
 
         deinit {
             session?.invalidateAndCancel()
+            sseSession?.invalidateAndCancel()
         }
     }
 
-    /// Weak delegate proxy that breaks the `URLSession -> delegate` retain cycle and
-    /// forwards `URLSessionDataDelegate` callbacks synchronously on `OperationQueue.main`.
+    /// Weak delegate proxy that breaks the `URLSession -> delegate` retain cycle, blocks cross-origin
+    /// 3xx redirects that could leak `Authorization` headers (`MW-041`), and forwards callbacks on `.main`.
     private final class SessionDelegateProxy: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         weak var owner: MindWeaveSchemeHandler?
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let originalURL = task.originalRequest?.url,
+                  let nextURL = request.url,
+                  MindWeaveSchemeHandler.isSameOrigin(originalURL, nextURL) else {
+                // Fail-closed: never forward Authorization/cookies across origins via 3xx redirect.
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
 
         func urlSession(
             _ session: URLSession,
@@ -59,7 +85,10 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             didReceive response: URLResponse,
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
-            let taskID = dataTask.taskIdentifier
+            let taskKey = SessionTaskKey(
+                sessionID: ObjectIdentifier(session),
+                taskIdentifier: dataTask.taskIdentifier
+            )
             let snapshot: UpstreamResponseSnapshot
             if let httpResponse = response as? HTTPURLResponse {
                 snapshot = UpstreamResponseSnapshot(
@@ -82,22 +111,28 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             let disposition = MainActor.assumeIsolated { () -> URLSession.ResponseDisposition in
                 guard let owner else { return .cancel }
-                return owner.handleDidReceive(responseSnapshot: snapshot, forTaskIdentifier: taskID)
+                return owner.handleDidReceive(responseSnapshot: snapshot, forTaskKey: taskKey)
             }
             completionHandler(disposition)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            let taskID = dataTask.taskIdentifier
+            let taskKey = SessionTaskKey(
+                sessionID: ObjectIdentifier(session),
+                taskIdentifier: dataTask.taskIdentifier
+            )
             MainActor.assumeIsolated {
-                owner?.handleDidReceive(data: data, forTaskIdentifier: taskID)
+                owner?.handleDidReceive(data: data, forTaskKey: taskKey)
             }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            let taskID = task.taskIdentifier
+            let taskKey = SessionTaskKey(
+                sessionID: ObjectIdentifier(session),
+                taskIdentifier: task.taskIdentifier
+            )
             MainActor.assumeIsolated {
-                owner?.handleDidComplete(taskIdentifier: taskID, error: error)
+                owner?.handleDidComplete(taskKey: taskKey, error: error)
             }
         }
     }
@@ -110,18 +145,22 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         attributes: .concurrent
     )
     private let assetCache = OSAllocatedUnfairLock<[String: CachedBundleAsset]>(initialState: [:])
-    private static let maxCachedAssetBytes = 256 * 1024
+    private nonisolated static let maxCachedAssetBytes = 256 * 1024
 
     // Strictly @MainActor-pinned non-Sendable WKURLSchemeTask maps (zero cross-actor capture!).
     private var pendingLocalTasks: [ObjectIdentifier: any WKURLSchemeTask] = [:]
     private var pendingProxyPreTasks: [ObjectIdentifier: any WKURLSchemeTask] = [:]
+    private var activeLocalDeliveryIDs: Set<ObjectIdentifier> = []
+    private var stoppedLocalTaskIDs: Set<ObjectIdentifier> = []
 
     private let lock = NSLock()
     private var activeTasks: [ObjectIdentifier: URLSessionDataTask] = [:]
-    private var schemeTasksByDataTask: [Int: any WKURLSchemeTask] = [:]
-    private var schemeTaskIDsByDataTask: [Int: ObjectIdentifier] = [:]
-    private var originalURLsByDataTask: [Int: URL] = [:]
-    private var upstreamRequestsByDataTask: [Int: URLRequest] = [:]
+    private var activeTaskKeys: [ObjectIdentifier: SessionTaskKey] = [:]
+    private var schemeTasksByDataTask: [SessionTaskKey: any WKURLSchemeTask] = [:]
+    private var schemeTaskIDsByDataTask: [SessionTaskKey: ObjectIdentifier] = [:]
+    private var originalURLsByDataTask: [SessionTaskKey: URL] = [:]
+    private var upstreamRequestsByDataTask: [SessionTaskKey: URLRequest] = [:]
+    private var uploadTempFilesByDataTask: [SessionTaskKey: URL] = [:]
     private var stoppedTasks: Set<ObjectIdentifier> = []
     private var receivedResponseTasks: Set<ObjectIdentifier> = []
     private var retriedSchemeTasks: Set<ObjectIdentifier> = []
@@ -131,40 +170,66 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
 
     init(config: ServerConfigStore) {
         self.config = config
-        self.bundleRootURL = Bundle.main.url(forResource: "WebBundle", withExtension: nil)?.standardizedFileURL
+        self.bundleRootURL = Bundle.main.url(forResource: "WebBundle", withExtension: nil)?
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
         self.delegateProxy = SessionDelegateProxy()
         super.init()
         self.delegateProxy.owner = self
 
-        let sessionConfig = URLSessionConfiguration.default
+        // Standard JSON/media session: ephemeral isolated cookie storage (zero cross-account shared jar leak!),
+        // crisp 60s request timeout and 180s resource cap (`MW-041`).
+        let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
         sessionConfig.urlCache = nil
         sessionConfig.waitsForConnectivity = false
-        sessionConfig.timeoutIntervalForRequest = 120
-        sessionConfig.timeoutIntervalForResource = 300
+        sessionConfig.timeoutIntervalForRequest = 60
+        sessionConfig.timeoutIntervalForResource = 180
         sessionConfig.httpShouldSetCookies = true
-        sessionConfig.httpCookieAcceptPolicy = .always
+        sessionConfig.httpCookieAcceptPolicy = .onlyFromMainDocumentDomain
+
+        // Dedicated long-lived SSE session: generous idle & resource timeouts so active Cupid SSE
+        // streams never suffer spurious 60s/300s cutoffs (`MW-041`).
+        let sseConfig = URLSessionConfiguration.ephemeral
+        sseConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        sseConfig.urlCache = nil
+        sseConfig.waitsForConnectivity = false
+        sseConfig.timeoutIntervalForRequest = 300
+        sseConfig.timeoutIntervalForResource = 3600
+        sseConfig.httpShouldSetCookies = true
+        sseConfig.httpCookieAcceptPolicy = .onlyFromMainDocumentDomain
 
         self.sessionHolder.session = URLSession(
             configuration: sessionConfig,
             delegate: delegateProxy,
             delegateQueue: .main
         )
+        self.sessionHolder.sseSession = URLSession(
+            configuration: sseConfig,
+            delegate: delegateProxy,
+            delegateQueue: .main
+        )
     }
 
-    /// Cancels all in-flight upstream and local tasks and purges all tracking maps (`02d LK-9`, `BC5 BOMB-IOS-3`).
+    /// Cancels all in-flight upstream and local tasks, purges tracking maps, and deletes upload temp files.
     func cancelAllTasks() {
         pendingLocalTasks.removeAll()
         pendingProxyPreTasks.removeAll()
+        activeLocalDeliveryIDs.removeAll()
+        stoppedLocalTaskIDs.removeAll()
 
         let tasksToCancel: [URLSessionDataTask]
+        let tempFilesToDelete: [URL]
         lock.lock()
         tasksToCancel = Array(activeTasks.values)
+        tempFilesToDelete = Array(uploadTempFilesByDataTask.values)
         activeTasks.removeAll()
+        activeTaskKeys.removeAll()
         schemeTasksByDataTask.removeAll()
         schemeTaskIDsByDataTask.removeAll()
         originalURLsByDataTask.removeAll()
         upstreamRequestsByDataTask.removeAll()
+        uploadTempFilesByDataTask.removeAll()
         stoppedTasks.removeAll()
         receivedResponseTasks.removeAll()
         retriedSchemeTasks.removeAll()
@@ -172,6 +237,26 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
 
         for task in tasksToCancel {
             task.cancel()
+        }
+        for url in tempFilesToDelete {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Clears HTTP cookies held by both isolated proxy sessions and shared cookie jar on logout/deletion (`MW-010`/`MW-041`).
+    func clearSessionCookies() {
+        for session in [sessionHolder.session, sessionHolder.sseSession] {
+            if let storage = session?.configuration.httpCookieStorage,
+               let cookies = storage.cookies {
+                for cookie in cookies {
+                    storage.deleteCookie(cookie)
+                }
+            }
+        }
+        if let sharedCookies = HTTPCookieStorage.shared.cookies {
+            for cookie in sharedCookies {
+                HTTPCookieStorage.shared.deleteCookie(cookie)
+            }
         }
     }
 
@@ -199,33 +284,92 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         let schemeID = ObjectIdentifier(urlSchemeTask as AnyObject)
         pendingLocalTasks.removeValue(forKey: schemeID)
         pendingProxyPreTasks.removeValue(forKey: schemeID)
+        if activeLocalDeliveryIDs.contains(schemeID) {
+            stoppedLocalTaskIDs.insert(schemeID)
+        }
 
         let dataTaskToCancel: URLSessionDataTask?
+        let tempFileToRemove: URL?
         lock.lock()
         dataTaskToCancel = activeTasks.removeValue(forKey: schemeID)
-        if let dataTask = dataTaskToCancel {
+        let tid = activeTaskKeys.removeValue(forKey: schemeID)
+        if dataTaskToCancel != nil, let tid {
             stoppedTasks.insert(schemeID)
-            schemeTasksByDataTask.removeValue(forKey: dataTask.taskIdentifier)
-            schemeTaskIDsByDataTask.removeValue(forKey: dataTask.taskIdentifier)
-            originalURLsByDataTask.removeValue(forKey: dataTask.taskIdentifier)
-            upstreamRequestsByDataTask.removeValue(forKey: dataTask.taskIdentifier)
+            schemeTasksByDataTask.removeValue(forKey: tid)
+            // Keep `schemeTaskIDsByDataTask[tid]` until `handleDidComplete` so `stoppedTasks` is always cleaned!
+            originalURLsByDataTask.removeValue(forKey: tid)
+            upstreamRequestsByDataTask.removeValue(forKey: tid)
+            tempFileToRemove = uploadTempFilesByDataTask.removeValue(forKey: tid)
             receivedResponseTasks.remove(schemeID)
             retriedSchemeTasks.remove(schemeID)
+        } else {
+            tempFileToRemove = nil
         }
         lock.unlock()
 
+        // Immediately abort upstream socket / SSE stream so no background streams leak (`MW-041`).
         dataTaskToCancel?.cancel()
+        if let tempFileToRemove {
+            try? FileManager.default.removeItem(at: tempFileToRemove)
+        }
     }
 
-    // MARK: - Local Native Audio Serving (/__native_audio/<id>.m4a, RFC 9110 Range 206 Support)
+    // MARK: - Local Native Audio Serving (/__native_audio/<id>.m4a, Authenticated + RFC 9110 Range 206)
+
+    private static func isAllowedNativeAudioOrigin(_ request: URLRequest, requestURL: URL) -> Bool {
+        guard requestURL.scheme?.lowercased() == Self.scheme,
+              requestURL.host?.lowercased() == Self.appHost else {
+            return false
+        }
+        if let origin = request.value(forHTTPHeaderField: "Origin")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !origin.isEmpty {
+            let normalized = origin.lowercased()
+            guard normalized == "\(Self.scheme)://\(Self.appHost)" else {
+                return false
+            }
+        }
+        if let referer = request.value(forHTTPHeaderField: "Referer")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !referer.isEmpty {
+            guard let refURL = URL(string: referer),
+                  refURL.scheme?.lowercased() == Self.scheme,
+                  refURL.host?.lowercased() == Self.appHost else {
+                return false
+            }
+        }
+        return true
+    }
 
     private func serveNativeAudio(for urlSchemeTask: any WKURLSchemeTask, requestURL: URL) {
+        let req = urlSchemeTask.request
+        let headerToken = req.value(forHTTPHeaderField: "X-MW-Audio-Token")
+        let queryToken = URLComponents(url: requestURL, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "token" })?
+            .value
+        let suppliedToken = (headerToken?.isEmpty == false) ? headerToken : queryToken
+
+        guard Self.isAllowedNativeAudioOrigin(req, requestURL: requestURL),
+              NativeAudioStore.shared.isValidSessionToken(suppliedToken) else {
+            deliverLocalPayload(
+                LocalSchemePayload(
+                    statusCode: 403,
+                    headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-store"],
+                    body: Data("Forbidden".utf8)
+                ),
+                to: urlSchemeTask,
+                url: requestURL
+            )
+            return
+        }
+
         let filename = String(requestURL.path.dropFirst("/__native_audio/".count))
         guard filename.hasSuffix(".m4a") else {
             deliverLocalPayload(
                 LocalSchemePayload(
                     statusCode: 400,
-                    headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"],
+                    headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-store"],
                     body: Data("Invalid audio path".utf8)
                 ),
                 to: urlSchemeTask,
@@ -239,7 +383,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             deliverLocalPayload(
                 LocalSchemePayload(
                     statusCode: 400,
-                    headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"],
+                    headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-store"],
                     body: Data("Invalid session ID".utf8)
                 ),
                 to: urlSchemeTask,
@@ -249,25 +393,11 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let schemeID = ObjectIdentifier(urlSchemeTask as AnyObject)
-        let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range")
+        let rangeHeader = req.value(forHTTPHeaderField: "Range")
         pendingLocalTasks[schemeID] = urlSchemeTask
 
         localIOQueue.async { [weak self] in
-            let payload: LocalSchemePayload
-            if let audioData = NativeAudioStore.shared.read(sessionId: safeID) {
-                payload = Self.makeRangeAwarePayload(
-                    data: audioData,
-                    mimeType: "audio/mp4",
-                    cacheControl: "no-store",
-                    rangeHeader: rangeHeader
-                )
-            } else {
-                payload = LocalSchemePayload(
-                    statusCode: 404,
-                    headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store"],
-                    body: Data("Not Found".utf8)
-                )
-            }
+            let payload = Self.makeNativeAudioRangePayload(sessionId: safeID, rangeHeader: rangeHeader)
             Task { @MainActor [weak self] in
                 guard let self,
                       let liveTask = self.pendingLocalTasks.removeValue(forKey: schemeID) else {
@@ -278,7 +408,49 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
-    // MARK: - Off-Main-Thread Local WebBundle Serving (02d CB-1/CB-2 + 02f CI-4)
+    nonisolated private static func makeNativeAudioRangePayload(
+        sessionId: String,
+        rangeHeader: String?
+    ) -> LocalSchemePayload {
+        guard let total = NativeAudioStore.shared.fileSize(sessionId: sessionId) else {
+            return LocalSchemePayload(
+                statusCode: 404,
+                headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-store"],
+                body: Data("Not Found".utf8)
+            )
+        }
+        var baseHeaders: [String: String] = [
+            "Content-Type": "audio/mp4",
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, no-store",
+            "Access-Control-Allow-Origin": "\(Self.scheme)://\(Self.appHost)",
+        ]
+        guard let parsedRange = parseByteRange(rangeHeader: rangeHeader, total: total) else {
+            let fullData = NativeAudioStore.shared.read(sessionId: sessionId) ?? Data()
+            baseHeaders["Content-Length"] = "\(fullData.count)"
+            return LocalSchemePayload(statusCode: 200, headers: baseHeaders, body: fullData)
+        }
+        switch parsedRange {
+        case .unsatisfiable:
+            baseHeaders["Content-Range"] = "bytes */\(total)"
+            baseHeaders["Content-Length"] = "0"
+            return LocalSchemePayload(statusCode: 416, headers: baseHeaders, body: Data())
+        case let .slice(start, end):
+            let length = end - start + 1
+            guard let chunk = NativeAudioStore.shared.readSlice(sessionId: sessionId, offset: start, length: length) else {
+                return LocalSchemePayload(
+                    statusCode: 404,
+                    headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, no-store"],
+                    body: Data("Not Found".utf8)
+                )
+            }
+            baseHeaders["Content-Range"] = "bytes \(start)-\(end)/\(total)"
+            baseHeaders["Content-Length"] = "\(chunk.count)"
+            return LocalSchemePayload(statusCode: 206, headers: baseHeaders, body: chunk)
+        }
+    }
+
+    // MARK: - Off-Main-Thread Local WebBundle Serving (RFC 9110 Range 206 + Zero Full-File RAM Probes)
 
     private func serveBundledAsset(for urlSchemeTask: any WKURLSchemeTask, requestURL: URL) {
         guard let bundleRoot = bundleRootURL else {
@@ -302,24 +474,22 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             let stripped = String(rawPath.drop(while: { $0 == "/" }))
             normalizedPath = stripped.isEmpty ? "index.html" : stripped
         }
+        let rangeHeader = urlSchemeTask.request.value(forHTTPHeaderField: "Range")
 
-        // Fast synchronous cache hit (0 disk syscalls, 0 actor hops!).
+        // Fast synchronous cache hit (0 disk syscalls, 0 actor hops, full RFC 9110 Range support!).
         if let cached = assetCache.withLock({ $0[normalizedPath] }) {
-            let payload = LocalSchemePayload(
-                statusCode: 200,
-                headers: [
-                    "Content-Type": cached.mimeType,
-                    "Content-Length": "\(cached.data.count)",
-                    "Cache-Control": cached.cacheControl,
-                    "Access-Control-Allow-Origin": "*",
-                ],
-                body: cached.data
+            let payload = Self.makeRangeAwarePayload(
+                data: cached.data,
+                mimeType: cached.mimeType,
+                cacheControl: cached.cacheControl,
+                rangeHeader: rangeHeader,
+                allowOrigin: "*"
             )
             deliverLocalPayload(payload, to: urlSchemeTask, url: requestURL)
             return
         }
 
-        // Cache miss: pin non-Sendable WKURLSchemeTask on @MainActor and read disk on I/O queue.
+        // Cache miss: pin non-Sendable WKURLSchemeTask on @MainActor and read disk/slice on I/O queue.
         let schemeID = ObjectIdentifier(urlSchemeTask as AnyObject)
         pendingLocalTasks[schemeID] = urlSchemeTask
         let cache = assetCache
@@ -329,6 +499,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             let payload = Self.loadBundledAssetOffMain(
                 bundleRoot: bundleRoot,
                 relativePath: normalizedPath,
+                rangeHeader: rangeHeader,
                 cache: cache,
                 maxCachedBytes: maxCached
             )
@@ -342,42 +513,99 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
+    nonisolated private static func readFileSlice(
+        at fileURL: URL,
+        offset: Int,
+        length: Int
+    ) -> Data? {
+        guard offset >= 0, length >= 0 else { return nil }
+        if length == 0 { return Data() }
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        do {
+            try handle.seek(toOffset: UInt64(offset))
+            return try handle.read(upToCount: length) ?? Data()
+        } catch {
+            return nil
+        }
+    }
+
+    enum ResolvedAssetOutcome: Sendable {
+        case file(URL)
+        case forbidden
+        case notFound
+    }
+
+    /// Resolves a bundled asset path with strict symlink containment (`resolvingSymlinksInPath()`)
+    /// and explicit `FileManager.default.fileExists(atPath:isDirectory:)` handling (`MW-095`):
+    /// - Any traversal or symlink escaping `bundleRoot` returns `.forbidden` (HTTP 403).
+    /// - Any non-root directory returns `.notFound` (HTTP 404, never HTTP 500).
+    /// - Bundle root `/` resolves `index.html` only after verifying symlink containment & non-directory status.
+    nonisolated static func resolveBundledAssetURL(
+        bundleRoot: URL,
+        relativePath: String
+    ) -> ResolvedAssetOutcome {
+        let resolvedRoot = bundleRoot.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = resolvedRoot.path.hasSuffix("/") ? resolvedRoot.path : resolvedRoot.path + "/"
+        let candidateURL = resolvedRoot.appendingPathComponent(relativePath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+
+        guard candidateURL.path == resolvedRoot.path || candidateURL.path.hasPrefix(rootPrefix) else {
+            return .forbidden
+        }
+
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: candidateURL.path, isDirectory: &isDirectory) else {
+            return .notFound
+        }
+
+        if isDirectory.boolValue {
+            guard candidateURL.path == resolvedRoot.path else {
+                return .notFound
+            }
+            let rootIndexURL = resolvedRoot.appendingPathComponent("index.html")
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+            guard rootIndexURL.path.hasPrefix(rootPrefix) else {
+                return .forbidden
+            }
+            var indexIsDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: rootIndexURL.path, isDirectory: &indexIsDirectory),
+                  !indexIsDirectory.boolValue else {
+                return .notFound
+            }
+            return .file(rootIndexURL)
+        }
+
+        return .file(candidateURL)
+    }
+
     nonisolated private static func loadBundledAssetOffMain(
         bundleRoot: URL,
         relativePath: String,
+        rangeHeader: String?,
         cache: OSAllocatedUnfairLock<[String: CachedBundleAsset]>,
         maxCachedBytes: Int
     ) -> LocalSchemePayload {
-        let candidateURL = bundleRoot.appendingPathComponent(relativePath).standardizedFileURL
-        let rootPrefix = bundleRoot.path.hasSuffix("/") ? bundleRoot.path : bundleRoot.path + "/"
-
-        guard candidateURL.path == bundleRoot.path || candidateURL.path.hasPrefix(rootPrefix) else {
+        let targetFileURL: URL
+        switch resolveBundledAssetURL(bundleRoot: bundleRoot, relativePath: relativePath) {
+        case .forbidden:
             return LocalSchemePayload(
                 statusCode: 403,
                 headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache"],
                 body: Data("Forbidden".utf8)
             )
-        }
-
-        var targetFileURL = candidateURL
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: targetFileURL.path, isDirectory: &isDirectory) else {
+        case .notFound:
             return LocalSchemePayload(
                 statusCode: 404,
                 headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache"],
                 body: Data("Not Found".utf8)
             )
-        }
-        if isDirectory.boolValue {
-            targetFileURL = targetFileURL.appendingPathComponent("index.html")
-        }
-
-        guard let fileData = try? Data(contentsOf: targetFileURL) else {
-            return LocalSchemePayload(
-                statusCode: 500,
-                headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache"],
-                body: Data("Failed to read bundled asset.".utf8)
-            )
+        case let .file(resolvedFileURL):
+            targetFileURL = resolvedFileURL
         }
 
         let mime = mimeType(for: targetFileURL.pathExtension)
@@ -386,6 +614,44 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             || relativePath.hasPrefix("assets/")
         let cacheControl = isImmutable ? "public, max-age=31536000, immutable" : "no-cache"
 
+        // Inspect size via stat() first so Range probes (`bytes=0-1`) NEVER load full media files into RAM (`MW-046`).
+        let fileSize: Int? = (try? FileManager.default.attributesOfItem(atPath: targetFileURL.path)[.size] as? NSNumber)?.intValue
+        if let total = fileSize,
+           let parsedRange = parseByteRange(rangeHeader: rangeHeader, total: total) {
+            var rangeHeaders: [String: String] = [
+                "Content-Type": mime,
+                "Accept-Ranges": "bytes",
+                "Cache-Control": cacheControl,
+                "Access-Control-Allow-Origin": "*",
+            ]
+            switch parsedRange {
+            case .unsatisfiable:
+                rangeHeaders["Content-Range"] = "bytes */\(total)"
+                rangeHeaders["Content-Length"] = "0"
+                return LocalSchemePayload(statusCode: 416, headers: rangeHeaders, body: Data())
+            case let .slice(start, end):
+                let length = end - start + 1
+                guard let slice = readFileSlice(at: targetFileURL, offset: start, length: length) else {
+                    return LocalSchemePayload(
+                        statusCode: 500,
+                        headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache"],
+                        body: Data("Failed to read bundled asset range.".utf8)
+                    )
+                }
+                rangeHeaders["Content-Range"] = "bytes \(start)-\(end)/\(total)"
+                rangeHeaders["Content-Length"] = "\(slice.count)"
+                return LocalSchemePayload(statusCode: 206, headers: rangeHeaders, body: slice)
+            }
+        }
+
+        guard let fileData = try? Data(contentsOf: targetFileURL, options: [.mappedIfSafe]) else {
+            return LocalSchemePayload(
+                statusCode: 500,
+                headers: ["Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-cache"],
+                body: Data("Failed to read bundled asset.".utf8)
+            )
+        }
+
         if fileData.count <= maxCachedBytes {
             let entry = CachedBundleAsset(data: fileData, mimeType: mime, cacheControl: cacheControl)
             cache.withLock { dict in
@@ -393,15 +659,12 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             }
         }
 
-        return LocalSchemePayload(
-            statusCode: 200,
-            headers: [
-                "Content-Type": mime,
-                "Content-Length": "\(fileData.count)",
-                "Cache-Control": cacheControl,
-                "Access-Control-Allow-Origin": "*",
-            ],
-            body: fileData
+        return makeRangeAwarePayload(
+            data: fileData,
+            mimeType: mime,
+            cacheControl: cacheControl,
+            rangeHeader: rangeHeader,
+            allowOrigin: "*"
         )
     }
 
@@ -410,6 +673,13 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         to urlSchemeTask: any WKURLSchemeTask,
         url: URL
     ) {
+        let schemeID = ObjectIdentifier(urlSchemeTask as AnyObject)
+        activeLocalDeliveryIDs.insert(schemeID)
+        defer {
+            activeLocalDeliveryIDs.remove(schemeID)
+            stoppedLocalTaskIDs.remove(schemeID)
+        }
+
         if let response = HTTPURLResponse(
             url: url,
             statusCode: payload.statusCode,
@@ -417,59 +687,47 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             headerFields: payload.headers
         ) {
             urlSchemeTask.didReceive(response)
+            guard !stoppedLocalTaskIDs.contains(schemeID) else { return }
             if !payload.body.isEmpty {
                 urlSchemeTask.didReceive(payload.body)
+                guard !stoppedLocalTaskIDs.contains(schemeID) else { return }
             }
             urlSchemeTask.didFinish()
         } else {
+            guard !stoppedLocalTaskIDs.contains(schemeID) else { return }
             urlSchemeTask.didFailWithError(URLError(.cannotParseResponse))
         }
     }
 
-    /// Slices an in-memory media buffer per RFC 9110 `Range: bytes=start-end` (`206` / `416` / `200`).
-    nonisolated fileprivate static func makeRangeAwarePayload(
-        data: Data,
-        mimeType: String,
-        cacheControl: String,
-        rangeHeader: String?
-    ) -> LocalSchemePayload {
-        let total = data.count
-        var baseHeaders: [String: String] = [
-            "Content-Type": mimeType,
-            "Accept-Ranges": "bytes",
-            "Cache-Control": cacheControl,
-            "Access-Control-Allow-Origin": "*",
-        ]
+    private enum ParsedByteRange: Sendable {
+        case slice(start: Int, end: Int)
+        case unsatisfiable
+    }
 
+    nonisolated private static func parseByteRange(rangeHeader: String?, total: Int) -> ParsedByteRange? {
         guard let rangeHeader = rangeHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
               rangeHeader.lowercased().hasPrefix("bytes="),
               total > 0 else {
-            baseHeaders["Content-Length"] = "\(total)"
-            return LocalSchemePayload(statusCode: 200, headers: baseHeaders, body: data)
+            return nil
         }
 
         let spec = String(rangeHeader.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
         let parts = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 2 else {
-            baseHeaders["Content-Length"] = "\(total)"
-            return LocalSchemePayload(statusCode: 200, headers: baseHeaders, body: data)
+            return nil
         }
 
         let start: Int
         let end: Int
         if parts[0].isEmpty {
             guard let suffixLen = Int(parts[1]), suffixLen > 0 else {
-                baseHeaders["Content-Range"] = "bytes */\(total)"
-                baseHeaders["Content-Length"] = "0"
-                return LocalSchemePayload(statusCode: 416, headers: baseHeaders, body: Data())
+                return .unsatisfiable
             }
             start = max(0, total - suffixLen)
             end = total - 1
         } else {
             guard let parsedStart = Int(parts[0]), parsedStart >= 0 else {
-                baseHeaders["Content-Range"] = "bytes */\(total)"
-                baseHeaders["Content-Length"] = "0"
-                return LocalSchemePayload(statusCode: 416, headers: baseHeaders, body: Data())
+                return .unsatisfiable
             }
             start = parsedStart
             if parts[1].isEmpty {
@@ -477,25 +735,57 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             } else if let parsedEnd = Int(parts[1]) {
                 end = min(parsedEnd, total - 1)
             } else {
-                baseHeaders["Content-Range"] = "bytes */\(total)"
-                baseHeaders["Content-Length"] = "0"
-                return LocalSchemePayload(statusCode: 416, headers: baseHeaders, body: Data())
+                return .unsatisfiable
             }
         }
 
         guard start < total && start <= end else {
+            return .unsatisfiable
+        }
+        return .slice(start: start, end: end)
+    }
+
+    /// Slices an in-memory media buffer per RFC 9110 `Range: bytes=start-end` (`206` / `416` / `200`).
+    nonisolated fileprivate static func makeRangeAwarePayload(
+        data: Data,
+        mimeType: String,
+        cacheControl: String,
+        rangeHeader: String?,
+        allowOrigin: String? = nil
+    ) -> LocalSchemePayload {
+        let total = data.count
+        var baseHeaders: [String: String] = [
+            "Content-Type": mimeType,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": cacheControl,
+            "Access-Control-Allow-Origin": allowOrigin ?? "\(Self.scheme)://\(Self.appHost)",
+        ]
+
+        guard let parsed = parseByteRange(rangeHeader: rangeHeader, total: total) else {
+            baseHeaders["Content-Length"] = "\(total)"
+            return LocalSchemePayload(statusCode: 200, headers: baseHeaders, body: data)
+        }
+
+        switch parsed {
+        case .unsatisfiable:
             baseHeaders["Content-Range"] = "bytes */\(total)"
             baseHeaders["Content-Length"] = "0"
             return LocalSchemePayload(statusCode: 416, headers: baseHeaders, body: Data())
+        case let .slice(start, end):
+            let slice = data.subdata(in: start..<(end + 1))
+            baseHeaders["Content-Range"] = "bytes \(start)-\(end)/\(total)"
+            baseHeaders["Content-Length"] = "\(slice.count)"
+            return LocalSchemePayload(statusCode: 206, headers: baseHeaders, body: slice)
         }
-
-        let slice = data.subdata(in: start..<(end + 1))
-        baseHeaders["Content-Range"] = "bytes \(start)-\(end)/\(total)"
-        baseHeaders["Content-Length"] = "\(slice.count)"
-        return LocalSchemePayload(statusCode: 206, headers: baseHeaders, body: slice)
     }
 
-    // MARK: - Upstream API & SSE Streaming Proxy (Off-Main Body Drain — BC5 BOMB-IOS-2 + 02f CI-4)
+    // MARK: - Upstream API & SSE Streaming Proxy (Off-Main Body Drain + Bounded Disk Upload)
+
+    fileprivate struct BuiltUpstreamRequest: Sendable {
+        let request: URLRequest
+        let isEventStream: Bool
+        let uploadFileURL: URL?
+    }
 
     private func startUpstreamProxy(for urlSchemeTask: any WKURLSchemeTask, requestURL: URL) {
         guard let targetURL = Self.buildUpstreamURL(for: requestURL, baseURL: config.apiBaseURL) else {
@@ -504,19 +794,32 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let reqSnapshot: URLRequest = urlSchemeTask.request
-        if reqSnapshot.httpBody == nil && reqSnapshot.httpBodyStream != nil {
-            // Pin non-Sendable WKURLSchemeTask on @MainActor; copy Sendable URLRequest value to drain stream off-main!
+        let hasLargeInlineBody = (reqSnapshot.httpBody?.count ?? 0) > Self.maxInMemoryBodyBytes
+        if (reqSnapshot.httpBody == nil && reqSnapshot.httpBodyStream != nil) || hasLargeInlineBody {
+            // Pin non-Sendable WKURLSchemeTask on @MainActor; drain stream or spill large upload off-main!
             let schemeID = ObjectIdentifier(urlSchemeTask as AnyObject)
             pendingProxyPreTasks[schemeID] = urlSchemeTask
             localIOQueue.async { [weak self] in
-                let upstreamRequest = Self.buildUpstreamRequest(from: reqSnapshot, targetURL: targetURL)
+                guard let built = Self.buildUpstreamRequestPayload(from: reqSnapshot, targetURL: targetURL) else {
+                    Task { @MainActor [weak self] in
+                        guard let self,
+                              let liveTask = self.pendingProxyPreTasks.removeValue(forKey: schemeID) else {
+                            return
+                        }
+                        liveTask.didFailWithError(URLError(.cannotOpenFile))
+                    }
+                    return
+                }
                 Task { @MainActor [weak self] in
                     guard let self,
                           let liveTask = self.pendingProxyPreTasks.removeValue(forKey: schemeID) else {
+                        if let tempURL = built.uploadFileURL {
+                            try? FileManager.default.removeItem(at: tempURL)
+                        }
                         return
                     }
                     self.launchUpstreamDataTask(
-                        upstreamRequest: upstreamRequest,
+                        builtRequest: built,
                         for: liveTask,
                         originalURL: requestURL
                     )
@@ -525,35 +828,84 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        let upstreamRequest = Self.buildUpstreamRequest(from: reqSnapshot, targetURL: targetURL)
+        guard let built = Self.buildUpstreamRequestPayload(from: reqSnapshot, targetURL: targetURL) else {
+            urlSchemeTask.didFailWithError(URLError(.cannotOpenFile))
+            return
+        }
         launchUpstreamDataTask(
-            upstreamRequest: upstreamRequest,
+            builtRequest: built,
             for: urlSchemeTask,
             originalURL: requestURL
         )
     }
 
+    nonisolated private static func isSafeToAutoRetry(
+        _ request: URLRequest,
+        isEventStream: Bool,
+        hasUploadFile: Bool
+    ) -> Bool {
+        if isEventStream || hasUploadFile {
+            return false
+        }
+        let method = (request.httpMethod ?? "GET").uppercased()
+        if method == "GET" || method == "HEAD" {
+            return true
+        }
+        if let idem = request.value(forHTTPHeaderField: "Idempotency-Key"),
+           !idem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           (request.httpBody?.count ?? 0) <= 256 * 1024 {
+            return true
+        }
+        return false
+    }
+
     private func launchUpstreamDataTask(
-        upstreamRequest: URLRequest,
+        builtRequest: BuiltUpstreamRequest,
         for urlSchemeTask: any WKURLSchemeTask,
         originalURL: URL
     ) {
-        guard let session = sessionHolder.session else {
+        let targetSession = builtRequest.isEventStream ? sessionHolder.sseSession : sessionHolder.session
+        guard let session = targetSession else {
+            if let tempURL = builtRequest.uploadFileURL {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
             urlSchemeTask.didFailWithError(URLError(.cancelled))
             return
         }
-        let dataTask = session.dataTask(with: upstreamRequest)
+
+        let dataTask: URLSessionDataTask
+        if let uploadFileURL = builtRequest.uploadFileURL {
+            // Stream large uploads (> 1 MB) directly from Class A temp file to prevent 4-5x Data RAM spikes (`MW-042`).
+            dataTask = session.uploadTask(with: builtRequest.request, fromFile: uploadFileURL)
+        } else {
+            dataTask = session.dataTask(with: builtRequest.request)
+        }
+
         let schemeID = ObjectIdentifier(urlSchemeTask as AnyObject)
-        let taskID = dataTask.taskIdentifier
+        let taskKey = SessionTaskKey(
+            sessionID: ObjectIdentifier(session),
+            taskIdentifier: dataTask.taskIdentifier
+        )
+        let retryCandidate: URLRequest? = Self.isSafeToAutoRetry(
+            builtRequest.request,
+            isEventStream: builtRequest.isEventStream,
+            hasUploadFile: builtRequest.uploadFileURL != nil
+        ) ? builtRequest.request : nil
 
         lock.lock()
         stoppedTasks.remove(schemeID)
         receivedResponseTasks.remove(schemeID)
         activeTasks[schemeID] = dataTask
-        schemeTasksByDataTask[taskID] = urlSchemeTask
-        schemeTaskIDsByDataTask[taskID] = schemeID
-        originalURLsByDataTask[taskID] = originalURL
-        upstreamRequestsByDataTask[taskID] = upstreamRequest
+        activeTaskKeys[schemeID] = taskKey
+        schemeTasksByDataTask[taskKey] = urlSchemeTask
+        schemeTaskIDsByDataTask[taskKey] = schemeID
+        originalURLsByDataTask[taskKey] = originalURL
+        if let retryCandidate {
+            upstreamRequestsByDataTask[taskKey] = retryCandidate
+        }
+        if let uploadFileURL = builtRequest.uploadFileURL {
+            uploadTempFilesByDataTask[taskKey] = uploadFileURL
+        }
         lock.unlock()
 
         dataTask.resume()
@@ -563,26 +915,29 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
 
     fileprivate func handleDidReceive(
         responseSnapshot: UpstreamResponseSnapshot,
-        forTaskIdentifier taskIdentifier: Int
+        forTaskKey taskKey: SessionTaskKey
     ) -> URLSession.ResponseDisposition {
         let schemeTask: (any WKURLSchemeTask)?
         let originalURL: URL?
+        let capturedSchemeID: ObjectIdentifier?
 
         lock.lock()
-        if let schemeID = schemeTaskIDsByDataTask[taskIdentifier],
+        if let schemeID = schemeTaskIDsByDataTask[taskKey],
            !stoppedTasks.contains(schemeID),
            activeTasks[schemeID] != nil,
-           let task = schemeTasksByDataTask[taskIdentifier] {
+           let task = schemeTasksByDataTask[taskKey] {
             receivedResponseTasks.insert(schemeID)
             schemeTask = task
-            originalURL = originalURLsByDataTask[taskIdentifier]
+            originalURL = originalURLsByDataTask[taskKey]
+            capturedSchemeID = schemeID
         } else {
             schemeTask = nil
             originalURL = nil
+            capturedSchemeID = nil
         }
         lock.unlock()
 
-        guard let schemeTask, let originalURL else {
+        guard let schemeTask, let originalURL, let capturedSchemeID else {
             return .cancel
         }
 
@@ -609,19 +964,24 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         schemeTask.didReceive(proxyResponse)
-        return .allow
+
+        // Guard against re-entrant `webView(_:stop:)` triggered synchronously inside `didReceive(response)`.
+        lock.lock()
+        let stoppedDuringCallback = stoppedTasks.contains(capturedSchemeID) || activeTasks[capturedSchemeID] == nil
+        lock.unlock()
+        return stoppedDuringCallback ? .cancel : .allow
     }
 
-    func handleDidReceive(data: Data, forTaskIdentifier taskIdentifier: Int) {
+    fileprivate func handleDidReceive(data: Data, forTaskKey taskKey: SessionTaskKey) {
         guard !data.isEmpty else { return }
 
         let schemeTask: (any WKURLSchemeTask)?
         lock.lock()
-        if let schemeID = schemeTaskIDsByDataTask[taskIdentifier],
+        if let schemeID = schemeTaskIDsByDataTask[taskKey],
            !stoppedTasks.contains(schemeID),
            activeTasks[schemeID] != nil,
            receivedResponseTasks.contains(schemeID) {
-            schemeTask = schemeTasksByDataTask[taskIdentifier]
+            schemeTask = schemeTasksByDataTask[taskKey]
         } else {
             schemeTask = nil
         }
@@ -630,22 +990,25 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         schemeTask?.didReceive(data)
     }
 
-    func handleDidComplete(taskIdentifier: Int, error: Error?) {
+    fileprivate func handleDidComplete(taskKey: SessionTaskKey, error: Error?) {
         let schemeTask: (any WKURLSchemeTask)?
         let wasStopped: Bool
         let hadReceivedResponse: Bool
         let savedOriginalURL: URL?
         let savedRequest: URLRequest?
+        let uploadTempFileToDelete: URL?
         let shouldRetryConnectionLost: Bool
 
         lock.lock()
-        let schemeID = schemeTaskIDsByDataTask.removeValue(forKey: taskIdentifier)
-        savedOriginalURL = originalURLsByDataTask.removeValue(forKey: taskIdentifier)
-        savedRequest = upstreamRequestsByDataTask.removeValue(forKey: taskIdentifier)
-        let candidateTask = schemeTasksByDataTask.removeValue(forKey: taskIdentifier)
+        let schemeID = schemeTaskIDsByDataTask.removeValue(forKey: taskKey)
+        savedOriginalURL = originalURLsByDataTask.removeValue(forKey: taskKey)
+        savedRequest = upstreamRequestsByDataTask.removeValue(forKey: taskKey)
+        uploadTempFileToDelete = uploadTempFilesByDataTask.removeValue(forKey: taskKey)
+        let candidateTask = schemeTasksByDataTask.removeValue(forKey: taskKey)
         if let schemeID {
             wasStopped = stoppedTasks.remove(schemeID) != nil
             activeTasks.removeValue(forKey: schemeID)
+            activeTaskKeys.removeValue(forKey: schemeID)
             hadReceivedResponse = receivedResponseTasks.remove(schemeID) != nil
             let isRetryableConnErr: Bool
             if let urlErr = error as? URLError {
@@ -670,13 +1033,21 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         schemeTask = wasStopped ? nil : candidateTask
         lock.unlock()
 
+        if let uploadTempFileToDelete {
+            try? FileManager.default.removeItem(at: uploadTempFileToDelete)
+        }
+
         guard let schemeTask else {
             return
         }
 
         if shouldRetryConnectionLost, let retryRequest = savedRequest, let retryURL = savedOriginalURL {
             launchUpstreamDataTask(
-                upstreamRequest: retryRequest,
+                builtRequest: BuiltUpstreamRequest(
+                    request: retryRequest,
+                    isEventStream: false,
+                    uploadFileURL: nil
+                ),
                 for: schemeTask,
                 originalURL: retryURL
             )
@@ -691,6 +1062,28 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     // MARK: - Pure Request/Response & MIME Helpers
+
+    nonisolated static func isSameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let ls = lhs.scheme?.lowercased(),
+              let rs = rhs.scheme?.lowercased(),
+              ls == rs,
+              let lh = lhs.host?.lowercased(),
+              let rh = rhs.host?.lowercased(),
+              !lh.isEmpty,
+              lh == rh else {
+            return false
+        }
+        let defaultPort: (String) -> Int? = { scheme in
+            switch scheme {
+            case "https": return 443
+            case "http": return 80
+            default: return nil
+            }
+        }
+        let lp = lhs.port ?? defaultPort(ls)
+        let rp = rhs.port ?? defaultPort(rs)
+        return lp == rp
+    }
 
     nonisolated static func shouldProxy(path: String) -> Bool {
         return path == "/v1"
@@ -718,7 +1111,37 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         return components.url
     }
 
-    nonisolated static func buildUpstreamRequest(from originalRequest: URLRequest, targetURL: URL) -> URLRequest {
+    private nonisolated static let maxInMemoryBodyBytes = 1 * 1024 * 1024 // 1 MB in-memory cap before spilling to disk
+    private nonisolated static let maxUploadBodyBytes = 50 * 1024 * 1024  // 50 MB hard cap
+
+    nonisolated static func isEventStreamRequest(pathLower: String, acceptHeader: String?) -> Bool {
+        if pathLower.hasSuffix("/chat/stream") || pathLower.hasSuffix("/events") {
+            return true
+        }
+        if let acceptHeader, acceptHeader.lowercased().contains("text/event-stream") {
+            return true
+        }
+        return false
+    }
+
+    nonisolated static func buildUpstreamRequest(from originalRequest: URLRequest, targetURL: URL) -> URLRequest? {
+        guard let built = buildUpstreamRequestPayload(from: originalRequest, targetURL: targetURL) else {
+            return nil
+        }
+        if let tempURL = built.uploadFileURL {
+            // Backwards-compatible helper: clean temp file if caller only consumes `URLRequest`.
+            var copy = built.request
+            copy.httpBody = try? Data(contentsOf: tempURL, options: [.mappedIfSafe])
+            try? FileManager.default.removeItem(at: tempURL)
+            return copy
+        }
+        return built.request
+    }
+
+    nonisolated fileprivate static func buildUpstreamRequestPayload(
+        from originalRequest: URLRequest,
+        targetURL: URL
+    ) -> BuiltUpstreamRequest? {
         var upstream = URLRequest(url: targetURL)
         upstream.httpMethod = originalRequest.httpMethod ?? "GET"
         upstream.cachePolicy = .reloadIgnoringLocalCacheData
@@ -735,13 +1158,13 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
 
         var hasClientPlatform = false
         var hasRangeOrMediaHeader = false
+        var acceptHeaderValue: String?
         let pathLower = targetURL.path.lowercased()
-        var acceptsEventStream = pathLower.hasSuffix("/chat/stream")
-            || pathLower.hasSuffix("/chat")
-            || pathLower.hasSuffix("/events")
         let isBinaryMediaEndpoint = pathLower.hasSuffix("/audio")
             || pathLower.hasSuffix("/media")
             || pathLower.hasSuffix("/download")
+            || pathLower.hasSuffix("/wallpaper")
+            || pathLower.hasSuffix("/photo")
 
         if let headers = originalRequest.allHTTPHeaderFields {
             for (name, value) in headers {
@@ -752,8 +1175,8 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
                 if lower == "x-client-platform" {
                     hasClientPlatform = true
                 }
-                if lower == "accept" && value.lowercased().contains("text/event-stream") {
-                    acceptsEventStream = true
+                if lower == "accept" {
+                    acceptHeaderValue = value
                 }
                 if lower == "range" || lower == "if-range" {
                     hasRangeOrMediaHeader = true
@@ -762,12 +1185,14 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             }
         }
 
+        let acceptsEventStream = isEventStreamRequest(pathLower: pathLower, acceptHeader: acceptHeaderValue)
+
         if !hasClientPlatform {
             upstream.setValue("ios-wkwebview", forHTTPHeaderField: "X-Client-Platform")
         }
 
-        // BC5 BOMB-IOS-1a: Force `Accept-Encoding: identity` for SSE, `/audio`, `/media`, and ANY
-        // `Range`/`If-Range` request so URLSession auto-gzip never strips `Content-Length` or breaks `206`!
+        // Force `Accept-Encoding: identity` for SSE, binary media endpoints, and ANY `Range`/`If-Range`
+        // request so URLSession auto-gzip never strips `Content-Length` or breaks `206 Partial Content` (`MW-046`).
         if acceptsEventStream || isBinaryMediaEndpoint || hasRangeOrMediaHeader {
             upstream.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         }
@@ -778,37 +1203,166 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             upstream.timeoutInterval = 60
         }
 
-        if let bodyData = extractBodyData(from: originalRequest) {
+        var uploadFileURL: URL?
+        switch extractBodyData(from: originalRequest) {
+        case .none:
+            break
+        case .data(let bodyData):
             upstream.httpBody = bodyData
+        case .tempFile(let fileURL, let byteCount):
+            upstream.setValue("\(byteCount)", forHTTPHeaderField: "Content-Length")
+            uploadFileURL = fileURL
+        case .failed:
+            return nil
         }
 
-        return upstream
+        return BuiltUpstreamRequest(
+            request: upstream,
+            isEventStream: acceptsEventStream,
+            uploadFileURL: uploadFileURL
+        )
     }
 
-    nonisolated static func extractBodyData(from request: URLRequest) -> Data? {
-        if let body = request.httpBody {
-            return body
-        }
-        guard let stream = request.httpBodyStream else {
+    private enum ExtractedBody: Sendable {
+        case none
+        case data(Data)
+        case tempFile(URL, Int)
+        case failed
+    }
+
+    nonisolated private static func createProtectedUploadTempFile() -> (URL, FileHandle)? {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mw-upload-\(UUID().uuidString).tmp", isDirectory: false)
+        guard FileManager.default.createFile(
+            atPath: tempURL.path,
+            contents: nil,
+            attributes: [.protectionKey: FileProtectionType.complete]
+        ) else {
             return nil
+        }
+        var mutableURL = tempURL
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+        guard let handle = try? FileHandle(forWritingTo: tempURL) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return nil
+        }
+        return (tempURL, handle)
+    }
+
+    /// Bounded streaming body reader (`MW-042`):
+    /// - Small payloads (`<= 1 MB`) stay in a single compact `Data`.
+    /// - Larger photo/audio uploads (`> 1 MB`, hard-capped at `50 MB`) spill directly in 64 KB chunks
+    ///   to a Class A protected temporary file (`mw-upload-*.tmp`) streamed via `URLSession.uploadTask(with:fromFile:)`,
+    ///   eliminating 4-5x redundant `Data` copies and preventing real-device Jetsam OOM crashes.
+    nonisolated private static func extractBodyData(from request: URLRequest) -> ExtractedBody {
+        if let body = request.httpBody {
+            guard body.count <= maxUploadBodyBytes else { return .failed }
+            if body.count <= maxInMemoryBodyBytes {
+                return .data(body)
+            }
+            guard let (tempURL, handle) = createProtectedUploadTempFile() else {
+                return .failed
+            }
+            do {
+                try handle.write(contentsOf: body)
+                try handle.close()
+                return .tempFile(tempURL, body.count)
+            } catch {
+                try? handle.close()
+                try? FileManager.default.removeItem(at: tempURL)
+                return .failed
+            }
+        }
+
+        guard let stream = request.httpBodyStream else {
+            return .none
         }
         stream.open()
         defer { stream.close() }
 
-        var data = Data()
+        var smallBuffer = Data()
+        var totalBytes = 0
+        var spillFileURL: URL?
+        var spillHandle: FileHandle?
+
         let chunkSize = 65_536
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
         defer { buffer.deallocate() }
 
-        while stream.hasBytesAvailable {
-            let bytesRead = stream.read(buffer, maxLength: chunkSize)
-            if bytesRead > 0 {
-                data.append(buffer, count: bytesRead)
-            } else {
-                break
+        func cleanupSpillOnError() {
+            try? spillHandle?.close()
+            spillHandle = nil
+            if let url = spillFileURL {
+                try? FileManager.default.removeItem(at: url)
+                spillFileURL = nil
             }
         }
-        return data
+
+        // Drain strictly until EOF (`0`) or error (`< 0`); NEVER rely on `stream.hasBytesAvailable` (`MW-042`).
+        while true {
+            let bytesRead = stream.read(buffer, maxLength: chunkSize)
+            if bytesRead > 0 {
+                if totalBytes + bytesRead > maxUploadBodyBytes {
+                    cleanupSpillOnError()
+                    return .failed
+                }
+                totalBytes += bytesRead
+                if let handle = spillHandle {
+                    let chunkView = Data(
+                        bytesNoCopy: UnsafeMutableRawPointer(buffer),
+                        count: bytesRead,
+                        deallocator: .none
+                    )
+                    do {
+                        try handle.write(contentsOf: chunkView)
+                    } catch {
+                        cleanupSpillOnError()
+                        return .failed
+                    }
+                } else if totalBytes <= maxInMemoryBodyBytes {
+                    smallBuffer.append(buffer, count: bytesRead)
+                } else {
+                    guard let (tempURL, handle) = createProtectedUploadTempFile() else {
+                        return .failed
+                    }
+                    spillFileURL = tempURL
+                    spillHandle = handle
+                    do {
+                        if !smallBuffer.isEmpty {
+                            try handle.write(contentsOf: smallBuffer)
+                            smallBuffer.removeAll(keepingCapacity: false)
+                        }
+                        let chunkView = Data(
+                            bytesNoCopy: UnsafeMutableRawPointer(buffer),
+                            count: bytesRead,
+                            deallocator: .none
+                        )
+                        try handle.write(contentsOf: chunkView)
+                    } catch {
+                        cleanupSpillOnError()
+                        return .failed
+                    }
+                }
+            } else if bytesRead == 0 {
+                break
+            } else {
+                cleanupSpillOnError()
+                return .failed
+            }
+        }
+
+        if let handle = spillHandle, let url = spillFileURL {
+            do {
+                try handle.close()
+                return .tempFile(url, totalBytes)
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                return .failed
+            }
+        }
+        return .data(smallBuffer)
     }
 
     nonisolated static func filteredResponseHeaders(from httpResponse: HTTPURLResponse) -> [String: String] {
@@ -862,7 +1416,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         case "html", "htm":
             return "text/html; charset=utf-8"
         case "js", "mjs":
-            return "application/javascript; charset=utf-8"
+            return "text/javascript; charset=utf-8"
         case "css":
             return "text/css; charset=utf-8"
         case "webp":
@@ -875,6 +1429,12 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             return "image/jpeg"
         case "gif":
             return "image/gif"
+        case "heic":
+            return "image/heic"
+        case "heif":
+            return "image/heif"
+        case "avif":
+            return "image/avif"
         case "ico":
             return "image/x-icon"
         case "webmanifest":
@@ -887,16 +1447,28 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             return "audio/webm"
         case "mp3":
             return "audio/mpeg"
-        case "m4a", "mp4":
+        case "m4a":
             return "audio/mp4"
+        case "aac":
+            return "audio/aac"
+        case "mp4":
+            return "video/mp4"
         case "ogg":
             return "audio/ogg"
+        case "zip":
+            return "application/zip"
+        case "pdf":
+            return "application/pdf"
+        case "wasm":
+            return "application/wasm"
         case "woff2":
             return "font/woff2"
         case "woff":
             return "font/woff"
         case "ttf":
             return "font/ttf"
+        case "otf":
+            return "font/otf"
         case "txt":
             return "text/plain; charset=utf-8"
         default:

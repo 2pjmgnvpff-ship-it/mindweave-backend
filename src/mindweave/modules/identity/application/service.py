@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hmac
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -48,6 +48,7 @@ from mindweave.modules.identity.infra.apple_verifier import (
     AppleJwksTokenVerifier,
     NoopEmailOtpSender,
 )
+from mindweave.modules.identity.infra.email_sender import SmtpEmailOtpSender
 from mindweave.modules.identity.infra.repositories import (
     IdentitySystemRepository,
     IdentityUserRepository,
@@ -56,6 +57,18 @@ from mindweave.shared.enums import ConsentKind
 from mindweave.shared.scopes import UserScope
 
 logger = get_logger(__name__)
+
+
+def _effective_token_time(now: datetime, tokens_valid_after: datetime | None) -> datetime:
+    now_utc = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
+    if tokens_valid_after is None:
+        return now_utc
+    watermark = (
+        tokens_valid_after.replace(tzinfo=UTC)
+        if tokens_valid_after.tzinfo is None
+        else tokens_valid_after.astimezone(UTC)
+    )
+    return max(now_utc, watermark)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +105,15 @@ class IdentityService:
 
     OTP_RATE_LIMIT_CAPACITY: int = 5
     OTP_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    OTP_ACTIVE_PROTECTION_SECONDS: int = 120
+
+    OTP_REQUEST_IP_CAPACITY_PROD: int = 10
+    OTP_REQUEST_IP_CAPACITY_DEV: int = 30
+    OTP_REQUEST_IP_EMAIL_CAPACITY_PROD: int = 2
+    OTP_REQUEST_IP_EMAIL_CAPACITY_DEV: int = 3
+    OTP_REQUEST_IP_EMAIL_CAPACITY_TEST: int = 5
+    OTP_VERIFY_IP_CAPACITY_PROD: int = 20
+    OTP_VERIFY_IP_CAPACITY_DEV: int = 40
 
     def __init__(
         self,
@@ -111,7 +133,8 @@ class IdentityService:
             cached_verifier = container.extras.get("apple_verifier")
             if cached_verifier is None:
                 cached_verifier = AppleJwksTokenVerifier(
-                    allow_dev_mock=container.settings.allow_dev_mock_apple_auth
+                    allow_dev_mock=container.settings.allow_dev_mock_apple_auth,
+                    allowed_audiences=tuple(container.settings.apple_allowed_audiences),
                 )
                 container.extras["apple_verifier"] = cached_verifier
             self._apple_verifier = cached_verifier
@@ -121,9 +144,34 @@ class IdentityService:
         else:
             cached_sender = container.extras.get("otp_sender")
             if cached_sender is None:
-                cached_sender = NoopEmailOtpSender()
+                settings = container.settings
+                if settings.smtp_host.strip():
+                    cached_sender = SmtpEmailOtpSender(
+                        host=settings.smtp_host,
+                        port=settings.smtp_port,
+                        username=settings.smtp_user,
+                        password=settings.smtp_password,
+                        from_addr=settings.smtp_from,
+                        use_tls=settings.smtp_use_tls,
+                        use_ssl=settings.smtp_use_ssl,
+                        timeout_seconds=settings.smtp_timeout_seconds,
+                    )
+                elif settings.environment in ("dev", "test"):
+                    cached_sender = NoopEmailOtpSender()
+                else:
+                    raise RuntimeError(
+                        f"Email OTP sender is not configured for environment={settings.environment!r}; "
+                        "set MINDWEAVE_SMTP_HOST or register container.extras['otp_sender']."
+                    )
                 container.extras["otp_sender"] = cached_sender
             self._otp_sender = cached_sender
+
+        if container.settings.environment not in ("dev", "test") and isinstance(
+            self._otp_sender, NoopEmailOtpSender
+        ):
+            raise RuntimeError(
+                f"NoopEmailOtpSender is forbidden in environment={container.settings.environment!r}"
+            )
 
     async def authenticate_apple(
         self,
@@ -154,20 +202,96 @@ class IdentityService:
             client_ip=client_ip,
         )
 
+    def _resolve_otp_rate_limits(self) -> tuple[int, int, int]:
+        """Return `(request_ip_cap, request_ip_email_cap, verify_ip_cap)` based on environment."""
+        env = self._container.settings.environment
+        is_deployed = env not in ("dev", "test")
+        req_ip_cap = (
+            self.OTP_REQUEST_IP_CAPACITY_PROD if is_deployed else self.OTP_REQUEST_IP_CAPACITY_DEV
+        )
+        if is_deployed:
+            req_ip_email_cap = self.OTP_REQUEST_IP_EMAIL_CAPACITY_PROD
+        elif env == "dev":
+            req_ip_email_cap = self.OTP_REQUEST_IP_EMAIL_CAPACITY_DEV
+        else:
+            req_ip_email_cap = self.OTP_REQUEST_IP_EMAIL_CAPACITY_TEST
+        verify_ip_cap = (
+            self.OTP_VERIFY_IP_CAPACITY_PROD if is_deployed else self.OTP_VERIFY_IP_CAPACITY_DEV
+        )
+        extras = self._container.extras
+        if "otp_request_ip_capacity" in extras:
+            req_ip_cap = int(extras["otp_request_ip_capacity"])
+        if "otp_request_ip_email_capacity" in extras:
+            req_ip_email_cap = int(extras["otp_request_ip_email_capacity"])
+        if "otp_verify_ip_capacity" in extras:
+            verify_ip_cap = int(extras["otp_verify_ip_capacity"])
+        return req_ip_cap, req_ip_email_cap, verify_ip_cap
+
+    def _enforce_otp_ip_rate_limit(
+        self,
+        *,
+        action: str,
+        client_ip: str | None,
+        capacity: int,
+    ) -> None:
+        ip_key = (client_ip or "").strip() or "unknown"
+        window = float(self.OTP_RATE_LIMIT_WINDOW_SECONDS)
+        self._container.rate_limiter.check(
+            f"otp:{action}:ip:{ip_key}",
+            capacity=max(1, capacity),
+            refill_per_second=max(1, capacity) / window,
+        )
+
+    def _enforce_otp_ip_email_rate_limit(
+        self,
+        *,
+        client_ip: str | None,
+        email_hmac: bytes,
+        capacity: int,
+    ) -> None:
+        ip_key = (client_ip or "").strip() or "unknown"
+        window = float(self.OTP_RATE_LIMIT_WINDOW_SECONDS)
+        self._container.rate_limiter.check(
+            f"otp:request:ip_email:{ip_key}:{email_hmac.hex()}",
+            capacity=max(1, capacity),
+            refill_per_second=max(1, capacity) / window,
+        )
+
     async def request_email_otp(
         self,
         *,
         email: str,
         purpose: OtpPurpose,
+        authenticated_scope: UserScope | None = None,
+        client_ip: str | None = None,
     ) -> OtpChallengeIssuedResult:
+        req_ip_cap, req_ip_email_cap, _ = self._resolve_otp_rate_limits()
+        self._enforce_otp_ip_rate_limit(
+            action="request",
+            client_ip=client_ip,
+            capacity=req_ip_cap,
+        )
+
         try:
             normalized_email = normalize_email(email)
         except InvalidEmailError as exc:
             raise ValidationFailedError("Invalid email address format") from exc
 
+        if purpose is OtpPurpose.REAUTH and authenticated_scope is None:
+            raise UnauthorizedError(
+                "Bearer authentication is required for step-up re-authentication"
+            )
+
         email_hmac = hash_contact_lookup(
             normalized_email, secret=self._container.settings.jwt_secret
         )
+
+        if purpose is OtpPurpose.LOGIN:
+            self._enforce_otp_ip_email_rate_limit(
+                client_ip=client_ip,
+                email_hmac=email_hmac,
+                capacity=req_ip_email_cap,
+            )
 
         ttl_seconds = self._container.settings.otp_ttl_seconds
         challenge_id = new_id()
@@ -179,6 +303,24 @@ class IdentityService:
         )
 
         async with self._container.db.system_session() as sys_sess:
+            if purpose is OtpPurpose.REAUTH:
+                assert authenticated_scope is not None
+                belongs = await self._verify_email_belongs_to_user(
+                    sys_sess_identities=await self._sys_repo.list_user_identities(
+                        sys_sess, user_id=authenticated_scope.user_id
+                    ),
+                    scope=authenticated_scope,
+                    normalized_email=normalized_email,
+                    email_hmac=email_hmac,
+                )
+                if not belongs:
+                    raise ForbiddenError("Email does not match the authenticated account")
+                self._enforce_otp_ip_email_rate_limit(
+                    client_ip=client_ip,
+                    email_hmac=email_hmac,
+                    capacity=req_ip_email_cap,
+                )
+
             await self._sys_repo.acquire_email_otp_advisory_lock(
                 sys_sess,
                 email_hmac=email_hmac,
@@ -196,12 +338,25 @@ class IdentityService:
                     extensions={"retryAfterSeconds": self.OTP_RATE_LIMIT_WINDOW_SECONDS},
                 )
 
-            await self._sys_repo.invalidate_unconsumed_otp_challenges(
-                sys_sess,
-                email_hmac=email_hmac,
-                purpose=purpose,
-                now=now,
-            )
+            if purpose is OtpPurpose.REAUTH:
+                # Reauth is authenticated to the account owner; safe to supersede prior reauth OTPs.
+                await self._sys_repo.invalidate_unconsumed_otp_challenges(
+                    sys_sess,
+                    email_hmac=email_hmac,
+                    purpose=purpose,
+                    now=now,
+                )
+            else:
+                # MW-033: Keep recent unexpired login OTPs usable so unauthenticated spam cannot
+                # invalidate a victim's legitimate in-flight login code; only prune stale ones.
+                await self._sys_repo.invalidate_unconsumed_otp_challenges(
+                    sys_sess,
+                    email_hmac=email_hmac,
+                    purpose=purpose,
+                    now=now,
+                    created_before=now - timedelta(seconds=self.OTP_ACTIVE_PROTECTION_SECONDS),
+                )
+
             await self._sys_repo.create_otp_challenge(
                 sys_sess,
                 challenge_id=challenge_id,
@@ -244,6 +399,13 @@ class IdentityService:
         authenticated_scope: UserScope | None = None,
         client_ip: str | None = None,
     ) -> AuthSessionResult | ReauthIssuedResult:
+        _, _, verify_ip_cap = self._resolve_otp_rate_limits()
+        self._enforce_otp_ip_rate_limit(
+            action="verify",
+            client_ip=client_ip,
+            capacity=verify_ip_cap,
+        )
+
         try:
             normalized_email = normalize_email(email)
         except InvalidEmailError as exc:
@@ -330,11 +492,22 @@ class IdentityService:
                     )
             else:
                 challenge.consumed_at = now
+                await self._sys_repo.invalidate_unconsumed_otp_challenges(
+                    sys_sess,
+                    email_hmac=email_hmac,
+                    purpose=purpose,
+                    now=now,
+                    exclude_challenge_id=challenge.id,
+                )
                 verified_purpose = purpose
                 if purpose is OtpPurpose.REAUTH:
                     assert authenticated_scope is not None
+                    user_row = await self._sys_repo.get_user(sys_sess, authenticated_scope.user_id)
+                    reauth_now = _effective_token_time(
+                        now, user_row.tokens_valid_after if user_row is not None else None
+                    )
                     reauth_jwt, _ = self._container.tokens.create_reauth_token(
-                        authenticated_scope.user_id, now=now
+                        authenticated_scope.user_id, now=reauth_now
                     )
                     await self._audit.record(
                         sys_sess,
@@ -391,7 +564,13 @@ class IdentityService:
                 raise ForbiddenError("Apple identity does not match the authenticated account")
 
             matched.last_login_at = now
-            reauth_jwt, _ = self._container.tokens.create_reauth_token(scope.user_id, now=now)
+            user_row = await self._sys_repo.get_user(sys_sess, scope.user_id)
+            reauth_now = _effective_token_time(
+                now, user_row.tokens_valid_after if user_row is not None else None
+            )
+            reauth_jwt, _ = self._container.tokens.create_reauth_token(
+                scope.user_id, now=reauth_now
+            )
             await self._audit.record(
                 sys_sess,
                 user_id=scope.user_id,
@@ -490,7 +669,10 @@ class IdentityService:
                 row.revoked_at = now
                 await sys_sess.flush()
 
-                access_jwt, _ = self._container.tokens.create_access_token(row.user_id, now=now)
+                token_now = _effective_token_time(now, user_row.tokens_valid_after)
+                access_jwt, _ = self._container.tokens.create_access_token(
+                    row.user_id, now=token_now
+                )
                 result = RefreshedSessionResult(
                     access_token=access_jwt,
                     refresh_token=new_raw_refresh,
@@ -511,21 +693,39 @@ class IdentityService:
         client_ip: str | None = None,
     ) -> None:
         now = self._container.clock.now()
+        invalid_refresh_error: UnauthorizedError | None = None
         async with self._container.db.system_session() as sys_sess:
-            if refresh_token is not None and refresh_token.strip():
-                token_hash = hash_opaque_token(refresh_token.strip())
-                row = await self._sys_repo.get_user_refresh_token(
-                    sys_sess,
-                    user_id=scope.user_id,
-                    token_hash=token_hash,
+            if refresh_token is not None:
+                cleaned = refresh_token.strip()
+                row = (
+                    await self._sys_repo.get_user_refresh_token(
+                        sys_sess,
+                        user_id=scope.user_id,
+                        token_hash=hash_opaque_token(cleaned),
+                    )
+                    if cleaned
+                    else None
                 )
-                if row is not None:
+                if row is None:
+                    # Never silently return 200 without revoking on bogus refreshToken (MW-005):
+                    # revoke all caller sessions, advance tokens_valid_after, commit, then raise 401.
+                    await self._sys_repo.revoke_all_user_refresh_tokens(
+                        sys_sess,
+                        user_id=scope.user_id,
+                        now=now,
+                    )
+                    revocation_scope = "all_invalid_refresh_token"
+                    invalid_refresh_error = UnauthorizedError(
+                        "Invalid refresh token; active sessions have been revoked",
+                        error_code="invalid_refresh_token",
+                    )
+                else:
                     await self._sys_repo.revoke_refresh_family(
                         sys_sess,
                         family_id=row.family_id,
                         now=now,
                     )
-                revocation_scope = "family"
+                    revocation_scope = "family"
             else:
                 await self._sys_repo.revoke_all_user_refresh_tokens(
                     sys_sess,
@@ -533,6 +733,12 @@ class IdentityService:
                     now=now,
                 )
                 revocation_scope = "all"
+
+            await self._sys_repo.advance_user_tokens_valid_after(
+                sys_sess,
+                user_id=scope.user_id,
+                now=now,
+            )
 
             await self._audit.record(
                 sys_sess,
@@ -543,6 +749,9 @@ class IdentityService:
                 metadata={"revocationScope": revocation_scope},
                 client_ip=client_ip,
             )
+
+        if invalid_refresh_error is not None:
+            raise invalid_refresh_error
 
     async def list_consents(self, scope: UserScope) -> list[ConsentRecord]:
         async with self._container.db.user_session(scope) as session:
@@ -670,7 +879,10 @@ class IdentityService:
                     metadata={"provider": provider.value, "isNewUser": False},
                     client_ip=client_ip,
                 )
-                access_jwt, _ = self._container.tokens.create_access_token(user_row.id, now=now)
+                token_now = _effective_token_time(now, user_row.tokens_valid_after)
+                access_jwt, _ = self._container.tokens.create_access_token(
+                    user_row.id, now=token_now
+                )
                 existing_user_id = user_row.id
                 existing_identity_id = existing.id
                 needs_contact_backfill = existing.contact_enc is None and contact_str is not None

@@ -342,14 +342,16 @@ async def test_v16_promote_photo_material_to_background_extracts_chroma_and_guar
             data={"kind": "photo", "title": "留痕附件", "body": "书面确认邮件留痕。"},
             files={"photo": ("proof.jpg", jpeg_bytes, "image/jpeg")},
         )
-        assert silver_photo.status_code == 201
+        assert silver_photo.status_code == 422
+        assert silver_photo.json()["code"] == "silver_tier_photo_forbidden"
 
         silver_promo = await client.post(
             f"/v1/persons/{silver_id}/background:from-material",
             headers=_headers(token, idem="v16-silver-promote"),
-            json={"materialId": silver_photo.json()["id"]},
+            json={"materialId": pm["id"]},
         )
         assert silver_promo.status_code == 422
+        assert silver_promo.json()["code"] == "silver_tier_photo_forbidden"
 
 
 @pytest.mark.asyncio

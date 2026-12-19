@@ -35,6 +35,8 @@ from mindweave.modules.reminders.domain.schedule import (
     DEFAULT_LEAD_DAYS,
     ReminderScheduleError,
     compute_next_fire_slot,
+    compute_yearly_slot_for_occurrence,
+    evaluate_yearly_done_transition,
     normalize_lead_days,
     resolve_next_lunar_occurrence_date,
     validate_timezone_name,
@@ -406,26 +408,51 @@ class ReminderService:
         dek = await self._container.load_user_dek(session, scope)
         now = _ensure_utc(self._container.clock.now())
 
+        orig_rule = ReminderRule(row.rule)
+        orig_status = ReminderStatus(row.status)
+        orig_is_lunar = row.is_lunar
+        orig_target_month = row.target_month
+        orig_target_day = row.target_day
+        orig_is_leap = row.is_leap_month
+        orig_once_date = row.once_date
+        orig_fire_hour = row.fire_hour
+        orig_fire_minute = row.fire_minute
+        orig_leads = list(normalize_lead_days(row.lead_days))
+        orig_tz = row.timezone
+        orig_next_fire_at = row.next_fire_at
+        orig_next_lead_day = row.next_lead_day
+        orig_last_fired_at = row.last_fired_at
+        orig_action_done_at = row.action_done_at
+
+        cleaned_title: str | None = None
         if inp.title is not None:
             cleaned_title = inp.title.strip()
             if not cleaned_title:
                 raise ValidationFailedError("Reminder title must not be empty")
-            row.title_enc = self._reminders.encrypt_title(dek, scope, row.id, cleaned_title)
 
-        new_rule = inp.rule if inp.rule is not None else ReminderRule(row.rule)
-        new_is_lunar = inp.is_lunar if inp.is_lunar is not None else row.is_lunar
-        new_target_month = inp.target_month if inp.target_month is not None else row.target_month
-        new_target_day = inp.target_day if inp.target_day is not None else row.target_day
-        new_is_leap = inp.is_leap_month if inp.is_leap_month is not None else row.is_leap_month
-        new_once_date = inp.once_date if inp.once_date is not None else row.once_date
-        new_fire_hour = inp.fire_hour if inp.fire_hour is not None else row.fire_hour
-        new_fire_minute = inp.fire_minute if inp.fire_minute is not None else row.fire_minute
-        new_tz = inp.timezone.strip() if inp.timezone is not None else row.timezone
-        new_status = inp.status if inp.status is not None else ReminderStatus(row.status)
+        new_rule = inp.rule if inp.rule is not None else orig_rule
+        new_is_lunar = inp.is_lunar if inp.is_lunar is not None else orig_is_lunar
+        new_target_month = inp.target_month if inp.target_month is not None else orig_target_month
+        new_target_day = inp.target_day if inp.target_day is not None else orig_target_day
+        new_is_leap = inp.is_leap_month if inp.is_leap_month is not None else orig_is_leap
+        new_once_date = inp.once_date if inp.once_date is not None else orig_once_date
+        new_fire_hour = inp.fire_hour if inp.fire_hour is not None else orig_fire_hour
+        new_fire_minute = inp.fire_minute if inp.fire_minute is not None else orig_fire_minute
+        new_tz = inp.timezone.strip() if inp.timezone is not None else orig_tz
+        new_status = inp.status if inp.status is not None else orig_status
 
+        is_yearly_complete_via_patch = (
+            new_rule is ReminderRule.YEARLY and inp.status is ReminderStatus.COMPLETED
+        )
+        if is_yearly_complete_via_patch and orig_status is ReminderStatus.CANCELLED:
+            raise ConflictError("Cancelled reminder cannot be marked done")
+
+        effective_target_status = (
+            ReminderStatus.ACTIVE if is_yearly_complete_via_patch else new_status
+        )
         if (
             person is not None
-            and new_status is ReminderStatus.ACTIVE
+            and effective_target_status is ReminderStatus.ACTIVE
             and (person.archived_at is not None or person.state == PersonState.ARCHIVED.value)
         ):
             raise ValidationFailedError(
@@ -464,7 +491,7 @@ class ReminderService:
             new_leads = (
                 list(normalize_lead_days(inp.lead_days))
                 if inp.lead_days is not None
-                else list(normalize_lead_days(row.lead_days))
+                else list(orig_leads)
             )
             if (
                 new_rule is ReminderRule.ONCE
@@ -501,6 +528,98 @@ class ReminderService:
         except ReminderScheduleError as exc:
             raise ValidationFailedError(str(exc)) from exc
 
+        calendar_changed = (
+            new_rule is not orig_rule
+            or new_is_lunar != orig_is_lunar
+            or new_target_month != orig_target_month
+            or new_target_day != orig_target_day
+            or new_is_leap != orig_is_leap
+            or (new_rule is ReminderRule.ONCE and new_once_date != orig_once_date)
+        )
+        schedule_timing_changed = (
+            new_fire_hour != orig_fire_hour
+            or new_fire_minute != orig_fire_minute
+            or new_leads != orig_leads
+            or new_tz != orig_tz
+        )
+        non_status_changed = (
+            cleaned_title is not None or calendar_changed or schedule_timing_changed
+        )
+
+        if is_yearly_complete_via_patch:
+            try:
+                eval_result = evaluate_yearly_done_transition(
+                    timezone=new_tz,
+                    fire_hour=new_fire_hour,
+                    fire_minute=new_fire_minute,
+                    lead_days=new_leads,
+                    is_lunar=new_is_lunar,
+                    target_month=new_target_month,
+                    target_day=new_target_day,
+                    is_leap_month=new_is_leap if new_is_lunar else False,
+                    current_next_fire_at=(
+                        slot.scheduled_for_utc
+                        if (calendar_changed and slot is not None)
+                        else orig_next_fire_at
+                    ),
+                    current_next_lead_day=(
+                        slot.lead_day
+                        if (calendar_changed and slot is not None)
+                        else orig_next_lead_day
+                    ),
+                    last_fired_at=None if calendar_changed else orig_last_fired_at,
+                    action_done_at=None if calendar_changed else orig_action_done_at,
+                    now_utc=now,
+                )
+            except ReminderScheduleError as exc:
+                raise ValidationFailedError(str(exc)) from exc
+
+            if (
+                eval_result.already_done_for_cycle
+                and not non_status_changed
+                and orig_status is ReminderStatus.ACTIVE
+            ):
+                return self._reminders.decrypt_row(row, scope, dek)
+
+            chosen_yearly_slot = eval_result.next_slot
+            if eval_result.already_done_for_cycle and schedule_timing_changed:
+                recomputed = compute_yearly_slot_for_occurrence(
+                    occurrence_date=eval_result.next_slot.occurrence_date,
+                    timezone=new_tz,
+                    fire_hour=new_fire_hour,
+                    fire_minute=new_fire_minute,
+                    lead_days=new_leads,
+                    reference_utc=now,
+                )
+                if recomputed is not None:
+                    chosen_yearly_slot = recomputed
+
+            if cleaned_title is not None:
+                row.title_enc = self._reminders.encrypt_title(dek, scope, row.id, cleaned_title)
+            row.rule = ReminderRule.YEARLY.value
+            row.is_lunar = new_is_lunar
+            row.target_month = new_target_month
+            row.target_day = new_target_day
+            row.is_leap_month = new_is_leap if new_is_lunar else False
+            row.once_date = None
+            row.fire_hour = new_fire_hour
+            row.fire_minute = new_fire_minute
+            row.lead_days = new_leads
+            row.timezone = new_tz
+            row.status = ReminderStatus.ACTIVE.value
+            row.next_fire_at = chosen_yearly_slot.scheduled_for_utc
+            row.next_lead_day = chosen_yearly_slot.lead_day
+            if not eval_result.already_done_for_cycle:
+                row.action_done_at = now
+                self._record_done_telemetry(session, scope, row.rule, now)
+            row.version += 1
+            row.updated_at = now
+            await session.flush()
+            return self._reminders.decrypt_row(row, scope, dek)
+
+        if cleaned_title is not None:
+            row.title_enc = self._reminders.encrypt_title(dek, scope, row.id, cleaned_title)
+
         row.rule = new_rule.value
         row.is_lunar = new_is_lunar if keep_lunar_meta else False
         row.target_month = new_target_month if keep_lunar_meta else None
@@ -518,11 +637,40 @@ class ReminderService:
                 raise ValidationFailedError(
                     "All reminder fire slots for onceDate are already in the past"
                 )
-            row.next_fire_at = slot.scheduled_for_utc
-            row.next_lead_day = slot.lead_day
+            chosen_slot = slot
+            if (
+                orig_status is ReminderStatus.ACTIVE
+                and new_rule is ReminderRule.YEARLY
+                and not calendar_changed
+                and orig_action_done_at is not None
+                and orig_next_fire_at is not None
+            ):
+                orig_tz_obj = validate_timezone_name(orig_tz)
+                orig_occ = _ensure_utc(orig_next_fire_at).astimezone(
+                    orig_tz_obj
+                ).date() + timedelta(
+                    days=orig_next_lead_day if orig_next_lead_day is not None else 0
+                )
+                if orig_occ > slot.occurrence_date:
+                    preserved_slot = compute_yearly_slot_for_occurrence(
+                        occurrence_date=orig_occ,
+                        timezone=new_tz,
+                        fire_hour=new_fire_hour,
+                        fire_minute=new_fire_minute,
+                        lead_days=new_leads,
+                        reference_utc=now,
+                    )
+                    if preserved_slot is not None:
+                        chosen_slot = preserved_slot
+            row.next_fire_at = chosen_slot.scheduled_for_utc
+            row.next_lead_day = chosen_slot.lead_day
+            if calendar_changed or orig_status is not ReminderStatus.ACTIVE:
+                row.action_done_at = None
         else:
             row.next_fire_at = None
             row.next_lead_day = None
+            if calendar_changed:
+                row.action_done_at = None
 
         row.version += 1
         row.updated_at = now
@@ -557,6 +705,25 @@ class ReminderService:
         await session.flush()
         return self._reminders.decrypt_row(row, scope, dek)
 
+    def _record_done_telemetry(
+        self,
+        session: AsyncSession,
+        scope: UserScope,
+        rule_value: str,
+        now: datetime,
+    ) -> None:
+        # North-Star metric telemetry (PRD §3 & §8 — strictly zero PII / no content or names!)
+        session.add(
+            TelemetryEventRow(
+                id=new_id(),
+                user_id=scope.user_id,
+                event_name="reminder_action_done",
+                metadata_json={"rule": rule_value},
+                occurred_at=now,
+                created_at=now,
+            )
+        )
+
     async def mark_reminder_done(
         self,
         session: AsyncSession,
@@ -566,32 +733,69 @@ class ReminderService:
         row = await self._reminders.get_for_update(session, scope, reminder_id)
         if row is None:
             raise NotFoundError("Reminder not found")
-        if row.person_id is not None:
+        person = (
             await self._require_valid_person_for_reminder(session, scope, row.person_id)
+            if row.person_id is not None
+            else None
+        )
         if row.status == ReminderStatus.CANCELLED.value:
             raise ConflictError("Cancelled reminder cannot be marked done")
 
         dek = await self._container.load_user_dek(session, scope)
         now = _ensure_utc(self._container.clock.now())
-        row.action_done_at = now
+
         if row.rule == ReminderRule.ONCE.value:
+            # Idempotent for already-completed one-off reminders: zero state drift & zero duplicate telemetry
+            if row.status == ReminderStatus.COMPLETED.value:
+                return self._reminders.decrypt_row(row, scope, dek)
+            row.action_done_at = now
             row.status = ReminderStatus.COMPLETED.value
             row.next_fire_at = None
             row.next_lead_day = None
+            row.version += 1
+            row.updated_at = now
+            self._record_done_telemetry(session, scope, row.rule, now)
+            await session.flush()
+            return self._reminders.decrypt_row(row, scope, dek)
+
+        # Yearly recurring (solar or lunar): advance strictly to next future annual occurrence
+        # while staying ACTIVE; repeating `:done` in the same cycle is idempotent.
+        if person is not None and (
+            person.archived_at is not None or person.state == PersonState.ARCHIVED.value
+        ):
+            raise ValidationFailedError(
+                "Cannot complete or activate a recurring reminder for an archived person"
+            )
+
+        try:
+            eval_result = evaluate_yearly_done_transition(
+                timezone=row.timezone,
+                fire_hour=row.fire_hour,
+                fire_minute=row.fire_minute,
+                lead_days=row.lead_days,
+                is_lunar=row.is_lunar,
+                target_month=row.target_month,
+                target_day=row.target_day,
+                is_leap_month=row.is_leap_month,
+                current_next_fire_at=row.next_fire_at,
+                current_next_lead_day=row.next_lead_day,
+                last_fired_at=row.last_fired_at,
+                action_done_at=row.action_done_at,
+                now_utc=now,
+            )
+        except ReminderScheduleError as exc:
+            raise ValidationFailedError(str(exc)) from exc
+
+        if eval_result.already_done_for_cycle and row.status == ReminderStatus.ACTIVE.value:
+            return self._reminders.decrypt_row(row, scope, dek)
+
+        row.status = ReminderStatus.ACTIVE.value
+        row.next_fire_at = eval_result.next_slot.scheduled_for_utc
+        row.next_lead_day = eval_result.next_slot.lead_day
+        row.action_done_at = now
         row.version += 1
         row.updated_at = now
-
-        # North-Star metric telemetry (PRD §3 & §8 — strictly zero PII / no content or names!)
-        session.add(
-            TelemetryEventRow(
-                id=new_id(),
-                user_id=scope.user_id,
-                event_name="reminder_action_done",
-                metadata_json={"rule": row.rule},
-                occurred_at=now,
-                created_at=now,
-            )
-        )
+        self._record_done_telemetry(session, scope, row.rule, now)
         await session.flush()
         return self._reminders.decrypt_row(row, scope, dek)
 
@@ -645,6 +849,13 @@ class ReminderService:
             except KeyShreddedError:
                 logger.warning("reminders.skip_shredded_user", reminder_id=str(reminder_id))
                 continue
+            except Exception as exc:
+                logger.error(
+                    "reminders.deliver_item_failed",
+                    reminder_id=str(reminder_id),
+                    error_type=type(exc).__name__,
+                )
+                continue
 
             if slot_delivered:
                 delivered_slots += 1
@@ -666,6 +877,12 @@ class ReminderService:
         reminder_id: UUID,
         now: datetime,
     ) -> tuple[bool, int, bool]:
+        claimed_delivery_id: UUID | None = None
+        pending_messages: list[PushMessage] = []
+        completed = False
+
+        # Phase 1: Short transaction holding FOR UPDATE SKIP LOCKED ONLY for DB claim & rollover.
+        # Commit and release row locks BEFORE performing any external APNs / WebPush network I/O.
         async with self._container.db.user_session(scope) as session:
             row = await session.scalar(
                 select(ReminderRow)
@@ -717,13 +934,13 @@ class ReminderService:
 
             if not targets:
                 channel = "in_app"
-                delivery_status = "no_device"
+                initial_status = "no_device"
             elif len({t.platform for t in targets}) == 1:
                 channel = targets[0].platform.value
-                delivery_status = "delivered"
+                initial_status = "dispatching"
             else:
                 channel = "multi"
-                delivery_status = "delivered"
+                initial_status = "dispatching"
 
             claimed_delivery_id = await self._reminders.claim_delivery_fire_slot(
                 session,
@@ -732,11 +949,10 @@ class ReminderService:
                 scheduled_for=scheduled_for,
                 lead_day=lead_day,
                 channel=channel,
-                status=delivery_status,
+                status=initial_status,
                 delivered_at=now,
             )
 
-            sent_count = 0
             if claimed_delivery_id is not None:
                 if targets:
                     copy = build_desensitized_push_copy(
@@ -745,20 +961,20 @@ class ReminderService:
                         reminder_id=row.id,
                     )
                     for target in targets:
-                        msg = PushMessage(
-                            device_id=target.id,
-                            user_id=scope.user_id,
-                            reminder_id=row.id,
-                            platform=target.platform,
-                            push_token=target.push_token,
-                            title=copy.title,
-                            body=copy.body,
-                            deeplink_path=copy.deeplink_path,
-                            scheduled_for=scheduled_for,
-                            lead_day=lead_day,
+                        pending_messages.append(
+                            PushMessage(
+                                device_id=target.id,
+                                user_id=scope.user_id,
+                                reminder_id=row.id,
+                                platform=target.platform,
+                                push_token=target.push_token,
+                                title=copy.title,
+                                body=copy.body,
+                                deeplink_path=copy.deeplink_path,
+                                scheduled_for=scheduled_for,
+                                lead_day=lead_day,
+                            )
                         )
-                        await self._push_provider.send(msg)
-                        sent_count += 1
                 row.last_fired_at = now
 
             effective_once_date = row.once_date
@@ -782,7 +998,6 @@ class ReminderService:
                 is_leap_month=row.is_leap_month,
                 after_utc=max(scheduled_for, now),
             )
-            completed = False
             if next_slot is None:
                 row.next_fire_at = None
                 row.next_lead_day = None
@@ -796,7 +1011,50 @@ class ReminderService:
             row.version += 1
             row.updated_at = now
             await session.flush()
-            return claimed_delivery_id is not None, sent_count, completed
+
+        # Phase 2: Execute external push I/O completely outside DB transactions / row locks.
+        sent_count = 0
+        failed_count = 0
+        if claimed_delivery_id is not None and pending_messages:
+            for msg in pending_messages:
+                try:
+                    await self._push_provider.send(msg)
+                    sent_count += 1
+                except Exception as exc:
+                    failed_count += 1
+                    logger.warning(
+                        "reminders.push_device_failed",
+                        reminder_id=str(reminder_id),
+                        device_id=str(msg.device_id),
+                        platform=msg.platform.value,
+                        error_type=type(exc).__name__,
+                    )
+
+            # Phase 3: Finalize delivery status in an isolated short transaction.
+            if failed_count == 0:
+                final_status = "delivered"
+            elif sent_count > 0:
+                final_status = "partial_failure"
+            else:
+                final_status = "failed"
+            try:
+                async with self._container.db.user_session(scope) as status_session:
+                    await self._reminders.update_delivery_status(
+                        status_session,
+                        scope,
+                        delivery_id=claimed_delivery_id,
+                        status=final_status,
+                        delivered_at=_ensure_utc(self._container.clock.now()),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "reminders.delivery_status_update_failed",
+                    reminder_id=str(reminder_id),
+                    delivery_id=str(claimed_delivery_id),
+                    error_type=type(exc).__name__,
+                )
+
+        return claimed_delivery_id is not None, sent_count, completed
 
 
 async def scan_and_deliver_due_reminders(

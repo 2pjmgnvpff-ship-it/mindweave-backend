@@ -10,7 +10,13 @@ from pydantic import AliasChoices, Field
 
 from mindweave.ai.schemas.contracts import CrisisCardPayload
 from mindweave.core.dto import CamelModel, CursorPage
+from mindweave.modules.companion.domain.tier_policy import crisis_card_for_category
 from mindweave.modules.companion.infra.repository import HydratedChatMessage, HydratedCitation
+from mindweave.modules.safety.domain.templates import (
+    SafetyLevel,
+    normalize_hotline_dict,
+    safety_level_for,
+)
 from mindweave.shared.enums import ChatRole, SafetyCategory, Tier
 
 
@@ -69,7 +75,7 @@ class CrisisCardDto(CamelModel):
             template_id=card.template_id,
             title=card.title,
             care_message=card.care_message,
-            hotlines=card.hotlines,
+            hotlines=[normalize_hotline_dict(h) for h in card.hotlines],
             disclaimer=card.disclaimer,
         )
 
@@ -88,6 +94,8 @@ class ChatMessageDto(CamelModel):
     cited_material_ids: list[UUID] = Field(default_factory=list)
     tier_snapshot: Tier
     safety_category: SafetyCategory = SafetyCategory.NORMAL
+    safety_level: SafetyLevel = "normal"
+    crisis_card: CrisisCardDto | None = None
     has_unrecorded_gap: bool = False
     client_message_id: str | None = None
     created_at: datetime
@@ -95,20 +103,33 @@ class ChatMessageDto(CamelModel):
     @classmethod
     def from_hydrated(cls, msg: HydratedChatMessage) -> ChatMessageDto:
         citation_dtos = [ChatCitationDto.from_hydrated(c) for c in msg.citations]
+        resolved_card: CrisisCardPayload | None = msg.crisis_card
+        if resolved_card is None and msg.role is ChatRole.ASSISTANT:
+            resolved_card = crisis_card_for_category(msg.safety_category)
+        crisis_dto = (
+            CrisisCardDto.from_payload(resolved_card) if resolved_card is not None else None
+        )
+        is_crisis_assistant = crisis_dto is not None
         return cls(
             id=msg.id,
             person_id=msg.person_id,
             thread_id=msg.thread_id,
             role=msg.role,
             content=msg.content,
-            whisper_note=msg.whisper_note,
-            perspectives=msg.perspectives if msg.tier_snapshot is Tier.GOLD else [],
-            suggestions=msg.suggestions,
+            whisper_note=None if is_crisis_assistant else msg.whisper_note,
+            perspectives=(
+                []
+                if is_crisis_assistant
+                else (msg.perspectives if msg.tier_snapshot is Tier.GOLD else [])
+            ),
+            suggestions=[] if is_crisis_assistant else msg.suggestions,
             citations=citation_dtos,
             referenced_material_ids=msg.referenced_material_ids,
             cited_material_ids=[c.material_id for c in citation_dtos],
             tier_snapshot=msg.tier_snapshot,
             safety_category=msg.safety_category,
+            safety_level=safety_level_for(msg.safety_category),
+            crisis_card=crisis_dto,
             has_unrecorded_gap=msg.has_unrecorded_gap,
             client_message_id=msg.client_message_id,
             created_at=msg.created_at,

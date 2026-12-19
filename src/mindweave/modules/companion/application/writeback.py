@@ -29,7 +29,10 @@ from mindweave.core.orm import (
     UserPreferenceRow,
 )
 from mindweave.modules.companion.domain.output_guard import sanitize_text
-from mindweave.modules.companion.domain.tier_policy import decide_chat_writeback_gate
+from mindweave.modules.companion.domain.tier_policy import (
+    decide_chat_writeback_gate,
+    should_writeback_chat_message,
+)
 from mindweave.modules.memory.infra.reminders_helper import upsert_reminder_for_fact
 from mindweave.modules.memory.infra.repository import (
     apply_bitemporal_supersession_for_fact,
@@ -200,6 +203,20 @@ async def writeback_facts_from_chat_message(
             row_id=msg_row.id,
         )
 
+        # Defense-in-depth writeback gate (MW-054): skip questions, greetings, XSS/test strings,
+        # and non-declarative chat turns even if queued or invoked directly.
+        if not should_writeback_chat_message(
+            raw_user_text, SafetyCategory(msg_row.safety_category)
+        ):
+            return WritebackResult(
+                capture_id=existing_capture.id if existing_capture is not None else new_id(),
+                record_ids=[],
+                confirmed_fact_ids=[],
+                pending_fact_ids=[],
+                inbox_item_ids=[],
+                status="skipped",
+            )
+
         # Persist CaptureRow(source='chat') FIRST (Invariant I2)
         capture_id = existing_capture.id if existing_capture is not None else new_id()
         if existing_capture is None:
@@ -363,8 +380,8 @@ async def writeback_facts_from_chat_message(
                     row_id=rec_id,
                 ),
                 happened_on=local_today,
-                pinned=True,
-                review_state=RecordReviewState.NORMAL.value,
+                pinned=False,
+                review_state=RecordReviewState.HELD.value,
                 version=1,
                 created_at=now,
                 updated_at=now,
@@ -504,6 +521,7 @@ async def writeback_facts_from_chat_message(
 
         multi_person = len(distinct_targets) > 1
         records_by_person: dict[UUID, RecordRow] = {}
+        confirmed_persons: set[UUID] = set()
 
         for target_pid, cands, is_locked_to_current, item in resolved_items:
             target_person = persons_by_id[target_pid]
@@ -607,6 +625,7 @@ async def writeback_facts_from_chat_message(
                 polarity_flipped=is_polarity_flip,
                 extraction_ok=True,
                 confidence_threshold=container.settings.gate_confidence_threshold,
+                is_chat_writeback=True,
             )
 
             fid = new_id()
@@ -648,6 +667,7 @@ async def writeback_facts_from_chat_message(
 
             if fact_status is FactStatus.CONFIRMED:
                 confirmed_fact_ids.append(fid)
+                confirmed_persons.add(target_pid)
                 await apply_bitemporal_supersession_for_fact(
                     session,
                     scope=scope.user_scope,
@@ -740,6 +760,11 @@ async def writeback_facts_from_chat_message(
                 )
                 session.add(irow)
                 inbox_item_ids.append(iid)
+
+        for target_pid, rec_row in records_by_person.items():
+            if target_pid not in confirmed_persons:
+                rec_row.review_state = RecordReviewState.HELD.value
+                rec_row.pinned = False
 
         capture_row.status = (
             CaptureStatus.NEEDS_REVIEW.value if pending_fact_ids else CaptureStatus.COMPLETED.value

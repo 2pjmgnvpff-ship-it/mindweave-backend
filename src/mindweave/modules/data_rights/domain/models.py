@@ -21,6 +21,7 @@ from mindweave.shared.enums import UNASSIGNED_PERSON_SLUG, Tier
 
 EXPORT_SCHEMA_VERSION = "1.0"
 AIGC_STANDARD_GB45438 = "GB 45438-2025"
+ARCHIVE_STANDARD_GBT45438 = "GB/T 45438-2025"
 JOURNAL_AIGC_DISCLOSURE_FOOTER = "手账内容含 AI 基于您的单方记录整理生成，仅作个人私密备忘"
 
 TIER_HEADINGS: dict[str, str] = {
@@ -329,6 +330,29 @@ def _sanitize_export_sections(sections: Mapping[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def build_export_manifest(
+    *,
+    export_id: str,
+    exported_at_iso: str,
+    entries: Sequence[tuple[str, bytes]],
+) -> dict[str, Any]:
+    """Build standalone top-level `manifest.json` describing every exported file & SHA-256."""
+    return {
+        "schemaVersion": EXPORT_SCHEMA_VERSION,
+        "exportId": export_id,
+        "exportedAt": exported_at_iso,
+        "archiveStandard": ARCHIVE_STANDARD_GBT45438,
+        "files": [
+            {
+                "path": path,
+                "bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+            for path, content in entries
+        ],
+    }
+
+
 def package_export_zip(
     *,
     export_id: str,
@@ -336,8 +360,9 @@ def package_export_zip(
     exported_at_iso: str,
     sections: Mapping[str, Any],
     media_items: Sequence[ExportMediaItem],
+    include_manifest: bool = False,
 ) -> ExportArchiveBundle:
-    """Build portable in-memory ZIP archive with `data.json`, `journal.md`, and `media/*`."""
+    """Build portable in-memory ZIP archive with `data.json`, `journal.md`, `media/*`, and optional `manifest.json`."""
     sanitized_sections = _sanitize_export_sections(sections)
     media_manifest = [
         {
@@ -396,6 +421,24 @@ def package_export_zip(
     )
     journal_bytes = journal_md.encode("utf-8")
 
+    manifest_bytes: bytes | None = None
+    if include_manifest:
+        manifest_entries: list[tuple[str, bytes]] = [
+            ("data.json", data_json_bytes),
+            ("journal.md", journal_bytes),
+            *((item.archive_path, item.data) for item in media_items),
+        ]
+        manifest_doc = build_export_manifest(
+            export_id=export_id,
+            exported_at_iso=exported_at_iso,
+            entries=manifest_entries,
+        )
+        manifest_bytes = json.dumps(
+            manifest_doc,
+            ensure_ascii=False,
+            indent=2,
+        ).encode("utf-8")
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.comment = json.dumps(
@@ -407,6 +450,8 @@ def package_export_zip(
         zf.writestr("journal.md", journal_bytes)
         for item in media_items:
             zf.writestr(item.archive_path, item.data)
+        if manifest_bytes is not None:
+            zf.writestr("manifest.json", manifest_bytes)
 
     zip_bytes = buf.getvalue()
     zip_sha256_hex = hashlib.sha256(zip_bytes).hexdigest()

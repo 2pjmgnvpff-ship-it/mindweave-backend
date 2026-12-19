@@ -31,8 +31,55 @@ private final class OwnedPCMBuffer: @unchecked Sendable {
     }
 }
 
-/// Clones a Float32 PCM buffer into fresh owned memory so Tee 1 (ASR) and Tee 3 (`.m4a` writer)
-/// never race on the CoreAudio realtime tap's recycled backing buffer.
+/// Fixed-capacity O(1) ring buffer (drop-oldest on overflow, zero array reallocations)
+/// transferring raw PCM buffers and scalar RMS measurements off the CoreAudio realtime thread.
+private struct FixedRingBuffer<Element: Sendable>: Sendable {
+    private var storage: [Element?]
+    private var head: Int = 0
+    private var count: Int = 0
+
+    let capacity: Int
+
+    init(capacity: Int) {
+        let cap = max(1, capacity)
+        self.capacity = cap
+        self.storage = Array(repeating: nil, count: cap)
+    }
+
+    var isEmpty: Bool { count == 0 }
+
+    mutating func pushDropOldest(_ element: Element) {
+        if count == capacity {
+            storage[head] = element
+            head = (head + 1) % capacity
+        } else {
+            let tail = (head + count) % capacity
+            storage[tail] = element
+            count += 1
+        }
+    }
+
+    mutating func pop() -> Element? {
+        guard count > 0 else { return nil }
+        let elem = storage[head]
+        storage[head] = nil
+        head = (head + 1) % capacity
+        count -= 1
+        return elem
+    }
+
+    mutating func removeAll() {
+        guard count > 0 else { return }
+        for idx in 0..<capacity {
+            storage[idx] = nil
+        }
+        head = 0
+        count = 0
+    }
+}
+
+/// Clones a Float32/Int16 PCM buffer into fresh owned memory so off-realtime ASR and `.m4a` encoding
+/// never race on CoreAudio's recycled input tap buffer.
 private func clonePCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
     let frameLength = source.frameLength
     guard frameLength > 0,
@@ -58,7 +105,7 @@ private func clonePCMBuffer(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
     return nil
 }
 
-/// Computes normalized RMS in `[0.0, 1.0]` using Accelerate `vDSP_rmsqv` (zero allocations).
+/// Computes normalized RMS in `[0.0, 1.0]` using Accelerate `vDSP_rmsqv` (stack-only, zero allocations).
 private func computeNormalizedRMS(_ buffer: AVAudioPCMBuffer) -> Double {
     let count = vDSP_Length(buffer.frameLength)
     guard count > 0, let channelData = buffer.floatChannelData?[0] else {
@@ -75,6 +122,7 @@ private func computeNormalizedRMS(_ buffer: AVAudioPCMBuffer) -> Double {
 
 /// Converts a source PCM buffer into `targetFormat` using dynamic AudioKit#1990 `frameCapacity`
 /// sizing so variable CoreAudio callback sizes (1024/4096/4800) never truncate or crash.
+/// MUST ONLY be invoked off the CoreAudio realtime thread (`audioProcessingQueue` / `fileWriteQueue`).
 private func convertPCMBuffer(
     _ input: AVAudioPCMBuffer,
     using converter: AVAudioConverter,
@@ -138,9 +186,7 @@ private enum SpeechConcurrencyBridge {
 
 #if compiler(>=6.2)
 /// iOS 26+ `SpeechAnalyzer` + `DictationTranscriber(.progressiveLongDictation)` session driver.
-/// Uses `SpeechAnalyzer.bestAvailableAudioFormat` (`Int16` 16kHz) + two-buffer accumulator
-/// (`committedSegments` + `volatileTail`), checking availability strictly via
-/// `DictationTranscriber.supportedLocale(equivalentTo:)` and `AssetInventory.status(forModules:)`.
+/// All mutable state including `readerTask` is strictly synchronized under `lock` (`MW-012`).
 @available(iOS 26.0, *)
 private final class IOS26SpeechAnalyzerDriver: @unchecked Sendable {
     private let analyzer: SpeechAnalyzer
@@ -148,12 +194,12 @@ private final class IOS26SpeechAnalyzerDriver: @unchecked Sendable {
     let targetFormat: AVAudioFormat
     private let continuation: AsyncStream<AnalyzerInput>.Continuation
     private let lock = OSAllocatedUnfairLock<State>(initialState: State())
-    private var readerTask: Task<Void, Never>?
 
     private struct State: Sendable {
         var committedSegments: [String] = []
         var volatileTail: String = ""
         var finished = false
+        var readerTask: Task<Void, Never>?
     }
 
     static func makeIfReady(
@@ -170,8 +216,6 @@ private final class IOS26SpeechAnalyzerDriver: @unchecked Sendable {
         )
         let status = await AssetInventory.status(forModules: [transcriber])
         guard status == .installed else {
-            // Trigger background download opportunistically without blocking current utterance!
-            // Capture ONLY Sendable `supported` Locale and build a fresh transcriber inside the task.
             Task.detached(priority: .utility) {
                 let dlTranscriber = DictationTranscriber(
                     locale: supported,
@@ -231,7 +275,7 @@ private final class IOS26SpeechAnalyzerDriver: @unchecked Sendable {
 
     private func startResultLoop(onUpdate: @escaping @Sendable (String, String, Int) -> Void) {
         let transcriberBox = UncheckedSpeechBox(value: self.transcriber)
-        readerTask = Task.detached(priority: .userInitiated) { [weak self] in
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 for try await result in transcriberBox.value.results {
                     guard let self else { break }
@@ -254,6 +298,16 @@ private final class IOS26SpeechAnalyzerDriver: @unchecked Sendable {
             } catch {
                 // Handled gracefully during finalize/cancel
             }
+        }
+        let shouldCancelImmediately: Bool = lock.withLock { st in
+            if st.finished {
+                return true
+            }
+            st.readerTask = task
+            return false
+        }
+        if shouldCancelImmediately {
+            task.cancel()
         }
     }
 
@@ -284,8 +338,13 @@ private final class IOS26SpeechAnalyzerDriver: @unchecked Sendable {
                 group.cancelAll()
             }
         }
-        readerTask?.cancel()
-        readerTask = nil
+        let taskToCancel = lock.withLock { st -> Task<Void, Never>? in
+            let existing = st.readerTask
+            st.readerTask = nil
+            return existing
+        }
+        taskToCancel?.cancel()
+
         return lock.withLock { st in
             let combined = (st.committedSegments + (st.volatileTail.isEmpty ? [] : [st.volatileTail])).joined()
             return (combined, max(1, st.committedSegments.count))
@@ -293,10 +352,14 @@ private final class IOS26SpeechAnalyzerDriver: @unchecked Sendable {
     }
 
     func cancel() {
-        lock.withLock { $0.finished = true }
+        let taskToCancel = lock.withLock { st -> Task<Void, Never>? in
+            st.finished = true
+            let existing = st.readerTask
+            st.readerTask = nil
+            return existing
+        }
         continuation.finish()
-        readerTask?.cancel()
-        readerTask = nil
+        taskToCancel?.cancel()
         let analyzerBox = UncheckedSpeechBox(value: analyzer)
         Task.detached {
             await analyzerBox.value.cancelAndFinishNow()
@@ -307,23 +370,28 @@ private final class IOS26SpeechAnalyzerDriver: @unchecked Sendable {
 
 /// Low-latency, Swift 6 strict-concurrency-clean native iOS Chinese speech & dual-tee audio engine.
 ///
-/// Architecture highlights:
-/// - **Pre-warmed `AVAudioEngine` + `AVAudioSession`**: `< 40ms` hold-to-speak startup,
-///   `setAllowHapticsAndSystemSoundsDuringRecording(true)` so Taptic Engine works mid-hold.
-/// - **Dual-Tee Lock-Free Audio Pipeline**:
-///   - Tee 1: Live Chinese streaming ASR (`SpeechAnalyzer` + `.progressiveLongDictation` on iOS 26+
-///     when installed, instant 0ms fallback to `SFSpeechRecognizer(zh-CN)` on iOS 16–25+ with
-///     `addsPunctuation`, `contextualStrings`, 48s seamless rollover, and iOS 18 silence-gap guard).
-///   - Tee 2: 30fps `vDSP_rmsqv` RMS metering driving JS silk ribbon waveform.
-///   - Tee 3: Independent `OwnedPCMBuffer` clone written as 32 kbps AAC `.m4a` on serial `fileWriteQueue`.
-/// - **B4 Mode Exclusivity (`capture | dictation | chat`)**: Starting any mode atomically cancels
-///   any prior overlapping session.
+/// Concurrency & realtime safety guarantees (`MW-012` / `MW-010` / `IOS-15`):
+/// - **Zero heavy work on CoreAudio realtime thread**: `handleRealtimeAudioTap` ONLY computes
+///   stack-only `vDSP_rmsqv` + raw PCM copy into a pre-allocated ring buffer via `withLockIfAvailable`
+///   and wakes dedicated serial `audioProcessingQueue`. Zero `JSONSerialization`, zero Swift
+///   `Dictionary`, zero `AVAudioConverter`, zero `DispatchQueue.main`/`Task` inside the audio tap!
+/// - **Zero cross-thread ARC races**:
+///   - `targetsLock` atomically protects all tap-consumed ASR references (`recognitionRequest`,
+///     `speechConverter`, `speechTargetFormat`, `ios26DriverBox`).
+///   - `fileWriteQueue` exclusively owns `audioFile`, `fileConverter`, `fileProcessingFormat`.
+///   - `controlQueue` exclusively owns `audioEngine`, `recognizer`, `recognitionTask`, and timers.
+/// - **Monotonic `recognitionGeneration` guard**: prevents stale callbacks from prior 48s rollover
+///   tasks from duplicating transcripts.
+/// - **Pre-start cancellation tracking**: prevents hot-mic capture if user cancels while permission
+///   prompts are presented.
 @MainActor
 final class NativeSpeechEngine {
     typealias EventEmitter = @MainActor (String) -> Void
 
     private let emitJSON: EventEmitter
     private let pipeline: SpeechAudioPipeline
+    private var cancelledBeforeStart: Set<String> = []
+    private var cancelAllEpoch: UInt64 = 0
 
     init(emitJSON: @escaping EventEmitter) {
         self.emitJSON = emitJSON
@@ -350,6 +418,8 @@ final class NativeSpeechEngine {
             pipeline.warm(localeIdentifier: locale, contextualStrings: hints)
         case "start":
             let sessionId = (dict["sessionId"] as? String) ?? UUID().uuidString
+            cancelledBeforeStart.remove(sessionId)
+            let startEpoch = cancelAllEpoch
             let modeRaw = (dict["mode"] as? String)?.lowercased() ?? "capture"
             let mode = NativeSpeechMode(rawValue: modeRaw) ?? .capture
             let locale = (dict["locale"] as? String) ?? "zh-CN"
@@ -368,31 +438,80 @@ final class NativeSpeechEngine {
                 preferOnDevice: preferOnDevice
             )
             Task { @MainActor [weak self] in
-                await self?.startWithPermissions(cfg)
+                await self?.startWithPermissions(cfg, startEpoch: startEpoch)
             }
         case "stop":
             let sessionId = dict["sessionId"] as? String
+            if let sessionId, !sessionId.isEmpty {
+                recordCancelledBeforeStart(sessionId)
+            } else {
+                cancelAllEpoch &+= 1
+            }
             Task { @MainActor [weak self] in
                 await self?.pipeline.stop(sessionId: sessionId)
             }
         case "cancel":
             let sessionId = dict["sessionId"] as? String
+            if let sessionId, !sessionId.isEmpty {
+                recordCancelledBeforeStart(sessionId)
+            } else {
+                cancelAllEpoch &+= 1
+            }
             pipeline.cancel(sessionId: sessionId)
-        case "acknowledgedraftuploaded":
+        case "acknowledgedraftuploaded", "deletedraft", "delete":
             if let sessionId = (dict["sessionId"] as? String) ?? (dict["draftId"] as? String) {
                 NativeAudioStore.shared.acknowledgeUploaded(sessionId: sessionId)
             }
+        case "purgeall":
+            let reqId = (dict["reqId"] as? String) ?? ""
+            cancelAllEpoch &+= 1
+            pipeline.cancel(sessionId: nil)
+            let deletedCount = NativeAudioStore.shared.purgeAllLocalAudio()
+            var payload: [String: Any] = [
+                "type": "speech.purged",
+                "ok": true,
+                "deletedCount": deletedCount,
+            ]
+            if !reqId.isEmpty {
+                payload["reqId"] = reqId
+            }
+            emitDict(payload)
         default:
-            break
+            if let reqId = dict["reqId"] as? String, !reqId.isEmpty {
+                emitDict([
+                    "type": "speech.error",
+                    "reqId": reqId,
+                    "ok": false,
+                    "code": "unsupported_action",
+                    "message": "不支持的语音控制指令",
+                ])
+            }
         }
     }
 
+    func cancel(sessionId: String?) {
+        if let sessionId, !sessionId.isEmpty {
+            recordCancelledBeforeStart(sessionId)
+        } else {
+            cancelAllEpoch &+= 1
+        }
+        pipeline.cancel(sessionId: sessionId)
+    }
+
     func shutdown() {
+        cancelAllEpoch &+= 1
         pipeline.shutdown()
     }
 
     var isActivelyRecording: Bool {
         pipeline.isActive
+    }
+
+    private func recordCancelledBeforeStart(_ sessionId: String) {
+        if cancelledBeforeStart.count >= 64 {
+            cancelledBeforeStart.removeAll()
+        }
+        cancelledBeforeStart.insert(sessionId)
     }
 
     // MARK: - Permissions
@@ -402,7 +521,7 @@ final class NativeSpeechEngine {
         let speechStatus = Self.currentSpeechStatusString()
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
         let onDevice = recognizer?.supportsOnDeviceRecognition ?? false
-        let granted = (micStatus != "denied") && (speechStatus != "denied")
+        let granted = (micStatus == "granted") && (speechStatus == "granted")
         var payload: [String: Any] = [
             "type": "speech.permission",
             "ok": true,
@@ -418,9 +537,12 @@ final class NativeSpeechEngine {
         emitDict(payload)
     }
 
-    private func startWithPermissions(_ config: NativeSpeechStartConfig) async {
+    private func startWithPermissions(_ config: NativeSpeechStartConfig, startEpoch: UInt64) async {
         // 1. Microphone permission
         let micGranted = await Self.ensureMicPermission()
+        if cancelAllEpoch != startEpoch || cancelledBeforeStart.remove(config.sessionId) != nil {
+            return
+        }
         guard micGranted else {
             emitDict([
                 "type": "speech.error",
@@ -435,6 +557,9 @@ final class NativeSpeechEngine {
 
         // 2. Speech recognition permission (if denied, still allow .m4a audio capture when recordAudio == true!)
         let speechGranted = await Self.ensureSpeechPermission()
+        if cancelAllEpoch != startEpoch || cancelledBeforeStart.remove(config.sessionId) != nil {
+            return
+        }
         if !speechGranted && !config.recordAudio {
             emitDict([
                 "type": "speech.error",
@@ -525,11 +650,12 @@ final class NativeSpeechEngine {
     }
 }
 
-// MARK: - Non-Isolated Dual-Tee Audio & Speech Pipeline
+// MARK: - Non-Isolated Race-Free Dual-Tee Audio & Speech Pipeline (`MW-012`)
 
 private final class SpeechAudioPipeline: @unchecked Sendable {
     private let emitRawJSON: @Sendable (String) -> Void
     private let controlQueue = DispatchQueue(label: "app.mindweave.speech.control", qos: .userInitiated)
+    private let audioProcessingQueue = DispatchQueue(label: "app.mindweave.speech.process", qos: .userInitiated)
     private let fileWriteQueue = DispatchQueue(label: "app.mindweave.speech.filewrite", qos: .utility)
 
     private struct RuntimeState: Sendable {
@@ -540,6 +666,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         var committedSegments: [String] = []
         var currentSegmentText: String = ""
         var segmentCount: Int = 1
+        var recognitionGeneration: UInt64 = 0
         var engineName: String = "ios_sf_speech"
         var onDevice: Bool = false
         var contextualStrings: [String] = []
@@ -551,25 +678,51 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         var isStopping: Bool = false
     }
 
+    /// Lock-protected atomic snapshot of ASR targets consumed on `audioProcessingQueue`
+    /// and swapped on `controlQueue` — eliminates all cross-thread ARC races (`MW-012`).
+    private struct TapTargets: @unchecked Sendable {
+        var sessionId: String?
+        var recordAudio: Bool = false
+        var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+        var speechConverter: AVAudioConverter?
+        var speechTargetFormat: AVAudioFormat?
+        #if compiler(>=6.2)
+        var ios26DriverBox: AnyObject?
+        #endif
+    }
+
+    private struct MailboxItem: Sendable {
+        let buffer: OwnedPCMBuffer
+        let rms: Double
+        let uptime: TimeInterval
+        let sessionId: String
+        let mode: String
+    }
+
+    private struct MailboxState: Sendable {
+        var acceptingSessionId: String?
+        var ring = FixedRingBuffer<MailboxItem>(capacity: 24)
+        var drainScheduled: Bool = false
+    }
+
     private let stateLock = OSAllocatedUnfairLock<RuntimeState>(initialState: RuntimeState())
+    private let targetsLock = OSAllocatedUnfairLock<TapTargets>(initialState: TapTargets())
+    private let mailboxLock = OSAllocatedUnfairLock<MailboxState>(initialState: MailboxState())
+
+    // Exclusively owned by `controlQueue`
     private var audioEngine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
-    private var audioFile: AVAudioFile?
-    private var fileConverter: AVAudioConverter?
-    private var fileProcessingFormat: AVAudioFormat?
-    private var speechConverter: AVAudioConverter?
-    private var speechTargetFormat: AVAudioFormat?
-
-    #if compiler(>=6.2)
-    private var ios26DriverBox: AnyObject?
-    #endif
-
     private var rolloverTimer: DispatchSourceTimer?
     private var maxDurationTimer: DispatchSourceTimer?
     private var keepAliveTimer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
+
+    // Exclusively owned by `fileWriteQueue` (ZERO cross-queue access!)
+    private var fileWriterSessionId: String?
+    private var audioFile: AVAudioFile?
+    private var fileConverter: AVAudioConverter?
+    private var fileProcessingFormat: AVAudioFormat?
 
     var isActive: Bool {
         stateLock.withLock { $0.activeSessionId != nil }
@@ -596,7 +749,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
             if self.recognizer == nil || self.recognizer?.locale.identifier != localeIdentifier {
                 self.recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier))
             }
-            self.configureAudioSessionIfNeeded(activate: false)
+            // Do NOT mutate global AVAudioSession category during warm() so Bluetooth A2DP playback stays intact.
             self.audioEngine.prepare()
         }
     }
@@ -611,6 +764,14 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         let value: AnyObject
     }
     #endif
+
+    private struct SendableFormatBox: @unchecked Sendable {
+        let format: AVAudioFormat
+    }
+
+    private struct SendableBox<T>: @unchecked Sendable {
+        let value: T
+    }
 
     func start(config: NativeSpeechStartConfig, speechAuthorized: Bool) async {
         // B4 mode exclusivity: cancel any overlapping session first.
@@ -684,52 +845,31 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     return
                 }
 
-                var recordingURL: URL? = nil
-                self.fileConverter = nil
-                self.fileProcessingFormat = nil
-                self.audioFile = nil
-                if config.recordAudio {
+                let hwFormatBox = SendableFormatBox(format: hwFormat)
+                let recordingURL: URL? = self.fileWriteQueue.sync {
+                    self.closeAudioFileOnFileQueue()
+                    guard config.recordAudio else { return nil }
                     let outURL = NativeAudioStore.shared.makeRecordingURL(sessionId: config.sessionId)
                     try? FileManager.default.removeItem(at: outURL)
-                    let aacSettings: [String: Any] = [
-                        AVFormatIDKey: kAudioFormatMPEG4AAC,
-                        AVSampleRateKey: 16_000.0,
-                        AVNumberOfChannelsKey: 1,
-                        AVEncoderBitRateKey: 32_000,
-                        AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
-                    ]
-                    if let targetFloat = AVAudioFormat(
-                        commonFormat: .pcmFormatFloat32,
-                        sampleRate: 16_000.0,
-                        channels: 1,
-                        interleaved: false
-                    ),
-                       let conv = AVAudioConverter(from: hwFormat, to: targetFloat),
-                       let file = try? AVAudioFile(
-                           forWriting: outURL,
-                           settings: aacSettings,
-                           commonFormat: .pcmFormatFloat32,
-                           interleaved: false
-                       ) {
-                        self.audioFile = file
-                        self.fileConverter = conv
-                        self.fileProcessingFormat = targetFloat
-                        recordingURL = outURL
-                    }
+                    return self.openAudioFileOnFileQueue(
+                        sessionId: config.sessionId,
+                        outURL: outURL,
+                        hwFormat: hwFormatBox.format
+                    ) ? outURL : nil
                 }
 
                 var engineName = speechAuthorized ? "ios_sf_speech" : "ios_audio_only"
                 var usingOnDevice = false
-                self.speechConverter = nil
-                self.speechTargetFormat = nil
+                var initialTargets = TapTargets()
+                initialTargets.sessionId = config.sessionId
+                initialTargets.recordAudio = (recordingURL != nil)
 
                 #if compiler(>=6.2)
-                self.ios26DriverBox = nil
                 if let handoff = readyHandoff {
-                    self.ios26DriverBox = handoff.driver
-                    self.speechTargetFormat = handoff.format
+                    initialTargets.ios26DriverBox = handoff.driver
+                    initialTargets.speechTargetFormat = handoff.format
                     if handoff.format != hwFormat {
-                        self.speechConverter = AVAudioConverter(from: hwFormat, to: handoff.format)
+                        initialTargets.speechConverter = AVAudioConverter(from: hwFormat, to: handoff.format)
                     }
                     engineName = "ios_speech_analyzer"
                     usingOnDevice = true
@@ -739,6 +879,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 let initialEngineName = engineName
                 let initialUsingOnDevice = usingOnDevice
                 let finalRecordingURL = recordingURL
+                let frozenTargets = initialTargets
 
                 self.stateLock.withLock { st in
                     st.activeSessionId = config.sessionId
@@ -748,6 +889,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     st.committedSegments = []
                     st.currentSegmentText = ""
                     st.segmentCount = 1
+                    st.recognitionGeneration &+= 1
                     st.engineName = initialEngineName
                     st.onDevice = initialUsingOnDevice
                     st.contextualStrings = config.contextualStrings
@@ -755,8 +897,14 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     st.preferOnDevice = config.preferOnDevice
                     st.retriedCloudFallback = false
                     st.recordingFileURL = finalRecordingURL
-                    st.recordAudio = config.recordAudio
+                    st.recordAudio = (finalRecordingURL != nil)
                     st.isStopping = false
+                }
+
+                self.targetsLock.withLock { $0 = frozenTargets }
+                self.mailboxLock.withLock { box in
+                    box.ring.removeAll()
+                    box.acceptingSessionId = config.sessionId
                 }
 
                 if engineName == "ios_sf_speech" {
@@ -791,13 +939,23 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     try self.audioEngine.start()
                 } catch {
                     inputNode.removeTap(onBus: 0)
+                    self.mailboxLock.withLock { box in
+                        box.acceptingSessionId = nil
+                        box.ring.removeAll()
+                    }
                     self.teardownLegacySpeechOnly()
-                    self.audioFile = nil
+                    self.clearTapTargets()
+                    self.fileWriteQueue.sync {
+                        self.closeAudioFileOnFileQueue()
+                    }
                     if let url = recordingURL {
                         NativeAudioStore.shared.discard(sessionId: config.sessionId)
                         try? FileManager.default.removeItem(at: url)
                     }
-                    self.stateLock.withLock { $0.activeSessionId = nil }
+                    self.stateLock.withLock { st in
+                        st.activeSessionId = nil
+                        st.recordingFileURL = nil
+                    }
                     NativeAudioSession.setSpeechEngineHoldingSession(false)
                     self.emitDict([
                         "type": "speech.error",
@@ -837,7 +995,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         }
         guard shouldStop else { return }
 
-        // Stop timers and audio tap first on controlQueue, signal end-of-audio to recognizer.
+        // Stop timers, audio tap, and detach realtime targets atomically on controlQueue.
         #if compiler(>=6.2)
         let activeIOS26Box: SendableAnyObjectBox? = await withCheckedContinuation { cont in
             controlQueue.async { [weak self] in
@@ -850,11 +1008,15 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 self.maxDurationTimer?.cancel()
                 self.maxDurationTimer = nil
 
+                self.mailboxLock.withLock { box in
+                    box.acceptingSessionId = nil
+                }
                 self.audioEngine.inputNode.removeTap(onBus: 0)
                 self.audioEngine.stop()
-                self.recognitionRequest?.endAudio()
-                let box = self.ios26DriverBox.map(SendableAnyObjectBox.init)
-                self.ios26DriverBox = nil
+
+                let oldTargets = self.clearTapTargets()
+                oldTargets.recognitionRequest?.endAudio()
+                let box = oldTargets.ios26DriverBox.map(SendableAnyObjectBox.init)
                 cont.resume(returning: box)
             }
         }
@@ -868,12 +1030,27 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 self.maxDurationTimer?.cancel()
                 self.maxDurationTimer = nil
 
+                self.mailboxLock.withLock { box in
+                    box.acceptingSessionId = nil
+                }
                 self.audioEngine.inputNode.removeTap(onBus: 0)
                 self.audioEngine.stop()
-                self.recognitionRequest?.endAudio()
+
+                let oldTargets = self.clearTapTargets()
+                oldTargets.recognitionRequest?.endAudio()
             }
         }
         #endif
+
+        // Drain off-realtime processing queue before closing the `.m4a` writer!
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            audioProcessingQueue.async { [weak self] in
+                self?.mailboxLock.withLock { box in
+                    box.ring.removeAll()
+                }
+                cont.resume()
+            }
+        }
 
         // Wait briefly (<= 650ms) for trailing Chinese syllables to finalize.
         let finalIOS26Result: (String, Int)?
@@ -892,7 +1069,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         // Drain serial file writer queue so `.m4a` MOOV atom flushes cleanly before reading!
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             fileWriteQueue.async { [weak self] in
-                self?.audioFile = nil
+                self?.closeAudioFileOnFileQueue()
                 cont.resume()
             }
         }
@@ -958,6 +1135,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     "mode": snapshot.1.rawValue,
                     "transcript": snapshot.2,
                     "audioUrl": audioUrl,
+                    "audioToken": audioUrl.isEmpty ? "" : NativeAudioStore.shared.sessionToken,
                     "audioMimeType": audioUrl.isEmpty ? "" : "audio/mp4",
                     "audioByteLength": byteLength,
                     "durationMs": Int(snapshot.7 * 1000.0),
@@ -990,19 +1168,23 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
             self.maxDurationTimer?.cancel()
             self.maxDurationTimer = nil
 
+            self.mailboxLock.withLock { box in
+                box.acceptingSessionId = nil
+                box.ring.removeAll()
+            }
             self.audioEngine.inputNode.removeTap(onBus: 0)
             self.audioEngine.stop()
             self.teardownLegacySpeechOnly()
 
+            let oldTargets = self.clearTapTargets()
             #if compiler(>=6.2)
-            if #available(iOS 26.0, *), let drv = self.ios26DriverBox as? IOS26SpeechAnalyzerDriver {
+            if #available(iOS 26.0, *), let drv = oldTargets.ios26DriverBox as? IOS26SpeechAnalyzerDriver {
                 drv.cancel()
             }
-            self.ios26DriverBox = nil
             #endif
 
             self.fileWriteQueue.async { [weak self] in
-                self?.audioFile = nil
+                self?.closeAudioFileOnFileQueue()
                 NativeAudioStore.shared.discard(sessionId: targetURL.0)
                 if let url = targetURL.1 {
                     try? FileManager.default.removeItem(at: url)
@@ -1018,73 +1200,187 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
             guard let self else { return }
             self.keepAliveTimer?.cancel()
             self.keepAliveTimer = nil
+            self.clearTapTargets()
             self.audioEngine.stop()
             self.audioEngine.reset()
+            self.fileWriteQueue.async { [weak self] in
+                self?.closeAudioFileOnFileQueue()
+            }
             NativeAudioSession.setSpeechEngineHoldingSession(false)
-            NativeAudioSession.deactivate()
+            NativeAudioSession.restorePlaybackAndDeactivate()
         }
     }
 
-    // MARK: - Realtime Audio Tap (CoreAudio Thread — Lock-Free / Zero Heavy Work)
+    // MARK: - Realtime Audio Tap (CoreAudio IO Thread — Zero JSON / Zero Conversion / Zero Unsynchronized Refs)
 
     private func handleRealtimeAudioTap(
         buffer: AVAudioPCMBuffer,
         sessionId: String,
         mode: String
     ) {
-        // Tee 1: Feed Speech Recognizer (iOS 26 SpeechAnalyzer via dedicated Int16 converter OR SFSpeechRecognizer)
+        // Fast non-blocking check so stopped sessions perform zero buffer copies on the realtime thread.
+        let accepting: Bool = mailboxLock.withLockIfAvailable { box in
+            box.acceptingSessionId == sessionId
+        } ?? false
+        guard accepting else { return }
+
+        let rms = computeNormalizedRMS(buffer)
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        guard let cloned = clonePCMBuffer(buffer) else { return }
+
+        let item = MailboxItem(
+            buffer: OwnedPCMBuffer(cloned),
+            rms: rms,
+            uptime: nowUptime,
+            sessionId: sessionId,
+            mode: mode
+        )
+        let shouldScheduleDrain: Bool = mailboxLock.withLockIfAvailable { box in
+            guard box.acceptingSessionId == sessionId else { return false }
+            box.ring.pushDropOldest(item)
+            if box.drainScheduled {
+                return false
+            }
+            box.drainScheduled = true
+            return true
+        } ?? false
+
+        if shouldScheduleDrain {
+            audioProcessingQueue.async { [weak self] in
+                self?.drainRealtimeBuffers()
+            }
+        }
+    }
+
+    /// Consumes queued PCM frames OFF the CoreAudio realtime thread on serial `audioProcessingQueue`.
+    private func drainRealtimeBuffers() {
+        while true {
+            let nextItem: MailboxItem? = mailboxLock.withLock { box in
+                if let popped = box.ring.pop() {
+                    return popped
+                }
+                box.drainScheduled = false
+                return nil
+            }
+            guard let item = nextItem else { return }
+            processBufferedAudioItem(item)
+        }
+    }
+
+    private func processBufferedAudioItem(_ item: MailboxItem) {
+        let targets = targetsLock.withLock { $0 }
+        guard targets.sessionId == item.sessionId else { return }
+
+        // Tee 1: Feed Speech Recognizer (off CoreAudio thread, using strong lock-captured refs!)
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *), let drv = ios26DriverBox as? IOS26SpeechAnalyzerDriver {
+        if #available(iOS 26.0, *), let drv = targets.ios26DriverBox as? IOS26SpeechAnalyzerDriver {
             let converted: AVAudioPCMBuffer?
-            if let conv = speechConverter, let fmt = speechTargetFormat {
-                converted = convertPCMBuffer(buffer, using: conv, targetFormat: fmt)
+            if let conv = targets.speechConverter, let fmt = targets.speechTargetFormat {
+                converted = convertPCMBuffer(item.buffer.buffer, using: conv, targetFormat: fmt)
             } else {
-                converted = clonePCMBuffer(buffer)
+                converted = item.buffer.buffer
             }
             if let converted {
                 drv.yieldBuffer(OwnedPCMBuffer(converted))
             }
         } else {
-            recognitionRequest?.append(buffer)
+            targets.recognitionRequest?.append(item.buffer.buffer)
         }
         #else
-        recognitionRequest?.append(buffer)
+        targets.recognitionRequest?.append(item.buffer.buffer)
         #endif
 
-        // Tee 2: 30fps vDSP RMS metering
-        let now = ProcessInfo.processInfo.systemUptime
+        // Tee 2: ~8Hz RMS level emission (throttled to avoid flooding WKWebView MainActor / AX IPC)
         let shouldEmitLevel: (Bool, Int) = stateLock.withLock { st in
-            guard st.activeSessionId == sessionId, !st.isStopping else { return (false, 0) }
-            if now - st.lastRmsEmitUptime >= 0.033 {
-                st.lastRmsEmitUptime = now
-                return (true, Int((now - st.startUptime) * 1000.0))
+            guard st.activeSessionId == item.sessionId, !st.isStopping else { return (false, 0) }
+            if item.uptime - st.lastRmsEmitUptime >= 0.12 {
+                st.lastRmsEmitUptime = item.uptime
+                return (true, max(0, Int((item.uptime - st.startUptime) * 1000.0)))
             }
             return (false, 0)
         }
         if shouldEmitLevel.0 {
-            let rms = computeNormalizedRMS(buffer)
             emitDict([
                 "type": "speech.level",
-                "sessionId": sessionId,
-                "mode": mode,
-                "rms": rms,
+                "sessionId": item.sessionId,
+                "mode": item.mode,
+                "rms": item.rms,
                 "elapsedMs": shouldEmitLevel.1,
             ])
         }
 
-        // Tee 3: Clone buffer into sole-ownership OwnedPCMBuffer and encode `.m4a` on serial writer queue
-        if let cloned = clonePCMBuffer(buffer) {
-            let owned = OwnedPCMBuffer(cloned)
+        // Tee 3: Forward owned PCM buffer to dedicated serial `fileWriteQueue` for AAC `.m4a` encoding.
+        if targets.recordAudio {
+            let owned = item.buffer
+            let expectedSessionId = item.sessionId
             fileWriteQueue.async { [weak self] in
-                guard let self,
-                      let file = self.audioFile,
-                      let conv = self.fileConverter,
-                      let fmt = self.fileProcessingFormat,
-                      let pcm16k = convertPCMBuffer(owned.buffer, using: conv, targetFormat: fmt) else {
-                    return
-                }
-                try? file.write(from: pcm16k)
+                self?.writePCMOnFileQueue(owned, expectedSessionId: expectedSessionId)
             }
+        }
+    }
+
+    // MARK: - File Writer Helpers (Strictly Confined to `fileWriteQueue`)
+
+    private func openAudioFileOnFileQueue(
+        sessionId: String,
+        outURL: URL,
+        hwFormat: AVAudioFormat
+    ) -> Bool {
+        let aacSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 32_000,
+            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+        ]
+        guard let targetFloat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000.0,
+            channels: 1,
+            interleaved: false
+        ),
+              let conv = AVAudioConverter(from: hwFormat, to: targetFloat),
+              let file = try? AVAudioFile(
+                  forWriting: outURL,
+                  settings: aacSettings,
+                  commonFormat: .pcmFormatFloat32,
+                  interleaved: false
+              ) else {
+            return false
+        }
+        // Apply Class A FileProtectionType.complete + backup exclusion immediately upon creation (`MW-010`).
+        NativeAudioStore.shared.protectRecordingFile(at: outURL)
+        self.fileWriterSessionId = sessionId
+        self.audioFile = file
+        self.fileConverter = conv
+        self.fileProcessingFormat = targetFloat
+        return true
+    }
+
+    private func writePCMOnFileQueue(_ owned: OwnedPCMBuffer, expectedSessionId: String) {
+        guard fileWriterSessionId == expectedSessionId,
+              let file = audioFile,
+              let conv = fileConverter,
+              let fmt = fileProcessingFormat,
+              let pcm16k = convertPCMBuffer(owned.buffer, using: conv, targetFormat: fmt) else {
+            return
+        }
+        try? file.write(from: pcm16k)
+    }
+
+    private func closeAudioFileOnFileQueue() {
+        fileWriterSessionId = nil
+        audioFile = nil
+        fileConverter = nil
+        fileProcessingFormat = nil
+    }
+
+    @discardableResult
+    private func clearTapTargets() -> TapTargets {
+        targetsLock.withLock { current in
+            let prev = current
+            current = TapTargets()
+            return prev
         }
     }
 
@@ -1112,7 +1408,16 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         let useOnDevice = preferOnDevice && recognizer.supportsOnDeviceRecognition
         req.requiresOnDeviceRecognition = useOnDevice
 
-        self.recognitionRequest = req
+        let generation: UInt64 = stateLock.withLock { st in
+            st.recognitionGeneration &+= 1
+            return st.recognitionGeneration
+        }
+
+        let reqBox = SendableBox(value: req)
+        targetsLock.withLock { targets in
+            targets.sessionId = sessionId
+            targets.recognitionRequest = reqBox.value
+        }
         let modeStr = mode.rawValue
 
         self.recognitionTask = SpeechConcurrencyBridge.startRecognitionTaskNonisolated(
@@ -1121,6 +1426,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         ) { [weak self] text, isFinal, error in
             self?.handleLegacyRecognitionUpdate(
                 sessionId: sessionId,
+                generation: generation,
                 mode: modeStr,
                 text: text,
                 isFinal: isFinal,
@@ -1132,6 +1438,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
 
     private func handleLegacyRecognitionUpdate(
         sessionId: String,
+        generation: UInt64,
         mode: String,
         text: String?,
         isFinal: Bool,
@@ -1141,7 +1448,11 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 let emitPayload: (String, String, Int)? = stateLock.withLock { st in
-                    guard st.activeSessionId == sessionId else { return nil }
+                    // Ignore delayed callbacks from rolled-over or cancelled recognition tasks (`IOS-15`).
+                    guard st.activeSessionId == sessionId,
+                          st.recognitionGeneration == generation else {
+                        return nil
+                    }
                     // iOS 18 silence-gap transcript reset guard: if partial shrinks sharply and
                     // is not a prefix of currentSegmentText, commit prior text before accepting new clause!
                     if st.currentSegmentText.count >= 4,
@@ -1169,9 +1480,10 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
 
         if let nsErr = error as NSError? {
             let errCode = nsErr.code
-            // F3: On-device model not cached (kAFAssistantErrorDomain 1101/1107/1110) within 1.5s with 0 partials
+            // F3: On-device model not cached (kAFAssistantErrorDomain 1101/1107/1110) within 2.0s with 0 partials
             let shouldRetryCloud: Bool = stateLock.withLock { st in
                 guard st.activeSessionId == sessionId,
+                      st.recognitionGeneration == generation,
                       !st.isStopping,
                       st.onDevice,
                       !st.retriedCloudFallback,
@@ -1249,14 +1561,19 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 st.currentSegmentText = ""
             }
             st.segmentCount += 1
+            // Invalidate prior task callbacks immediately before stopping old task (`MW-047`).
+            st.recognitionGeneration &+= 1
             return (st.activeMode, st.localeIdentifier, st.contextualStrings, st.preferOnDevice && !st.retriedCloudFallback)
         }
         guard let info else { return }
 
-        let oldReq = recognitionRequest
+        let oldReqBox: SendableBox<SFSpeechAudioBufferRecognitionRequest?> = targetsLock.withLock { targets in
+            let prev = targets.recognitionRequest
+            targets.recognitionRequest = nil
+            return SendableBox(value: prev)
+        }
         let oldTask = recognitionTask
-        oldReq?.endAudio()
-        oldTask?.finish()
+        recognitionTask = nil
 
         _ = startLegacySFSpeechSegment(
             sessionId: sessionId,
@@ -1265,6 +1582,9 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
             contextualStrings: info.2,
             preferOnDevice: info.3
         )
+
+        oldReqBox.value?.endAudio()
+        oldTask?.finish()
     }
 
     private func scheduleMaxDurationTimer(sessionId: String, maxDurationSec: Double) {
@@ -1289,16 +1609,22 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
             let active = self.stateLock.withLock { $0.activeSessionId != nil }
             guard !active else { return }
             NativeAudioSession.setSpeechEngineHoldingSession(false)
-            NativeAudioSession.deactivate()
+            // Restore A2DP `.playback` category & deactivate HFP cleanly (`MW-047`).
+            NativeAudioSession.restorePlaybackAndDeactivate()
         }
         keepAliveTimer = timer
         timer.resume()
     }
 
     private func teardownLegacySpeechOnly() {
-        recognitionRequest?.endAudio()
+        stateLock.withLock { $0.recognitionGeneration &+= 1 }
+        let oldReqBox: SendableBox<SFSpeechAudioBufferRecognitionRequest?> = targetsLock.withLock { targets in
+            let prev = targets.recognitionRequest
+            targets.recognitionRequest = nil
+            return SendableBox(value: prev)
+        }
+        oldReqBox.value?.endAudio()
         recognitionTask?.cancel()
-        recognitionRequest = nil
         recognitionTask = nil
     }
 
@@ -1308,12 +1634,12 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
             let options: AVAudioSession.CategoryOptions
             #if compiler(>=6.2)
             if #available(iOS 26.0, *) {
-                options = [.defaultToSpeaker, .allowBluetoothHFP, .mixWithOthers]
+                options = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
             } else {
-                options = [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+                options = [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
             }
             #else
-            options = [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
+            options = [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
             #endif
             try session.setCategory(.playAndRecord, mode: .spokenAudio, options: options)
             try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
@@ -1326,7 +1652,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         }
     }
 
-    // MARK: - Interruption, Route Change & Media Services Reset Resilience (F6, F7, LiveKit#886)
+    // MARK: - Interruption, Route Change & Media Services Reset Resilience (MW-047)
 
     private func installAudioSessionObservers() {
         let nc = NotificationCenter.default
@@ -1368,35 +1694,57 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
     private func handleExternalInterruption(reason: String, userMessage: String) {
         controlQueue.async { [weak self] in
             guard let self else { return }
-            let snapshot: (String, String, String)? = self.stateLock.withLock { st in
+            self.keepAliveTimer?.cancel()
+            self.keepAliveTimer = nil
+
+            let snapshot: (String, String, String, URL?)? = self.stateLock.withLock { st in
                 guard let sid = st.activeSessionId, !st.isStopping else { return nil }
                 st.activeSessionId = nil
                 st.isStopping = false
+                let recURL = st.recordingFileURL
+                st.recordingFileURL = nil
                 let partial = (st.committedSegments + (st.currentSegmentText.isEmpty ? [] : [st.currentSegmentText]))
                     .joined()
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                return (sid, st.activeMode.rawValue, partial)
+                return (sid, st.activeMode.rawValue, partial, recURL)
             }
-            guard let snapshot else { return }
+            guard let snapshot else {
+                NativeAudioSession.setSpeechEngineHoldingSession(false)
+                NativeAudioSession.restorePlaybackAndDeactivate()
+                return
+            }
 
             self.rolloverTimer?.cancel()
             self.rolloverTimer = nil
             self.maxDurationTimer?.cancel()
             self.maxDurationTimer = nil
+
+            self.mailboxLock.withLock { box in
+                box.acceptingSessionId = nil
+                box.ring.removeAll()
+            }
             self.audioEngine.inputNode.removeTap(onBus: 0)
             self.audioEngine.stop()
             self.audioEngine.reset()
             self.teardownLegacySpeechOnly()
+
+            let oldTargets = self.clearTapTargets()
             #if compiler(>=6.2)
-            if #available(iOS 26.0, *), let drv = self.ios26DriverBox as? IOS26SpeechAnalyzerDriver {
+            if #available(iOS 26.0, *), let drv = oldTargets.ios26DriverBox as? IOS26SpeechAnalyzerDriver {
                 drv.cancel()
             }
-            self.ios26DriverBox = nil
             #endif
+
             self.fileWriteQueue.async { [weak self] in
-                self?.audioFile = nil
+                self?.closeAudioFileOnFileQueue()
+                // Clean up orphaned interrupted `.m4a` so unuploaded plaintext audio never lingers (`MW-010`/`MW-047`).
+                NativeAudioStore.shared.discard(sessionId: snapshot.0)
+                if let recURL = snapshot.3 {
+                    try? FileManager.default.removeItem(at: recURL)
+                }
             }
             NativeAudioSession.setSpeechEngineHoldingSession(false)
+            NativeAudioSession.restorePlaybackAndDeactivate()
 
             self.emitDict([
                 "type": "speech.error",
@@ -1415,20 +1763,55 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
     }
 
     private func handleRouteOrReset(reallocateEngine: Bool) {
-        let activeSid = stateLock.withLock { $0.activeSessionId }
-        if let activeSid {
-            Task { [weak self] in
-                await self?.stop(sessionId: activeSid)
-            }
-        }
-        controlQueue.async { [weak self] in
-            guard let self else { return }
-            self.fileConverter = nil
-            self.speechConverter = nil
-            if reallocateEngine {
+        if reallocateEngine {
+            // Media services reset invalidates the active audio graph; tear down cleanly with zero orphan files,
+            // then reallocate AVAudioEngine serialized on `controlQueue` (`MW-047`).
+            handleExternalInterruption(reason: "media_services_reset", userMessage: "音频服务已重置，已保留刚才说的话")
+            controlQueue.async { [weak self] in
+                guard let self else { return }
+                self.clearTapTargets()
                 self.audioEngine.stop()
                 self.audioEngine.reset()
                 self.audioEngine = AVAudioEngine()
+                self.fileWriteQueue.async { [weak self] in
+                    self?.closeAudioFileOnFileQueue()
+                }
+            }
+            return
+        }
+
+        // Bluetooth HFP disconnect or route change: serialize `stop()` BEFORE clearing converters & restoring A2DP!
+        let activeSid = stateLock.withLock { $0.activeSessionId }
+        if let activeSid {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.stop(sessionId: activeSid)
+                self.controlQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.targetsLock.withLock { targets in
+                        targets.speechConverter = nil
+                    }
+                    self.fileWriteQueue.async { [weak self] in
+                        self?.fileConverter = nil
+                    }
+                    let stillIdle = self.stateLock.withLock { $0.activeSessionId == nil }
+                    if stillIdle {
+                        NativeAudioSession.setSpeechEngineHoldingSession(false)
+                        NativeAudioSession.restorePlaybackAndDeactivate()
+                    }
+                }
+            }
+        } else {
+            controlQueue.async { [weak self] in
+                guard let self else { return }
+                self.targetsLock.withLock { targets in
+                    targets.speechConverter = nil
+                }
+                self.fileWriteQueue.async { [weak self] in
+                    self?.fileConverter = nil
+                }
+                NativeAudioSession.setSpeechEngineHoldingSession(false)
+                NativeAudioSession.restorePlaybackAndDeactivate()
             }
         }
     }

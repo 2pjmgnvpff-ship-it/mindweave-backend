@@ -60,9 +60,11 @@ class LocalEncryptedBlobStore:
     def _paths(self, object_key: str) -> tuple[Path, Path]:
         rel = _safe_rel_key(object_key)
         blob_path = (self._root / rel).resolve()
-        if not str(blob_path).startswith(str(self._root)):
+        if blob_path == self._root or not blob_path.is_relative_to(self._root):
             raise ValueError("Path traversal blocked")
         meta_path = blob_path.with_name(blob_path.name + ".ct")
+        if not meta_path.is_relative_to(self._root):
+            raise ValueError("Path traversal blocked")
         return blob_path, meta_path
 
     async def put_encrypted(
@@ -121,7 +123,11 @@ class LocalEncryptedBlobStore:
 
     async def delete_user_prefix(self, *, user_id: UUID) -> int:
         user_dir = (self._root / str(user_id)).resolve()
-        if not str(user_dir).startswith(str(self._root)) or not user_dir.exists():
+        if (
+            user_dir == self._root
+            or not user_dir.is_relative_to(self._root)
+            or not user_dir.exists()
+        ):
             return 0
 
         def _purge() -> int:

@@ -12,11 +12,19 @@ from mindweave.modules.bootstrap.domain.formatting import (
     MaterialPreview,
     ReminderPreview,
 )
-from mindweave.modules.bootstrap.infra.query_repo import BootstrapQueryRepository
+from mindweave.modules.bootstrap.infra.query_repo import (
+    MAX_FACTS_PER_PERSON,
+    MAX_MATERIALS_PER_PERSON,
+    MAX_REMINDERS_PER_PERSON,
+    TOP_FACTS_PER_PERSON,
+    TOP_MATERIALS_PER_PERSON,
+    TOP_REMINDERS_PER_PERSON,
+    BootstrapQueryRepository,
+)
 from mindweave.modules.people.domain.entities import PersonProfile, PhotoSlot
 from mindweave.modules.people.domain.tier_transition import partition_person_ids
 from mindweave.modules.people.infra.repository import PeopleRepository
-from mindweave.shared.enums import CupidLayout, Edition
+from mindweave.shared.enums import CupidLayout, Edition, RecordKind, Tier
 from mindweave.shared.scopes import UserScope
 
 
@@ -101,7 +109,17 @@ class BootstrapService:
             now=now,
         )
 
-    async def load_workspace(self, scope: UserScope) -> WorkspaceBootstrapSnapshot:
+    async def load_workspace(
+        self,
+        scope: UserScope,
+        *,
+        materials_limit: int = TOP_MATERIALS_PER_PERSON,
+        facts_limit: int = TOP_FACTS_PER_PERSON,
+        reminders_limit: int = TOP_REMINDERS_PER_PERSON,
+    ) -> WorkspaceBootstrapSnapshot:
+        resolved_materials_limit = max(1, min(materials_limit, MAX_MATERIALS_PER_PERSON))
+        resolved_facts_limit = max(1, min(facts_limit, MAX_FACTS_PER_PERSON))
+        resolved_reminders_limit = max(1, min(reminders_limit, MAX_REMINDERS_PER_PERSON))
         prefix = self._container.settings.api_prefix.rstrip("/")
         async with self._container.db.user_session(scope) as session:
             dek = await self._container.load_user_dek(session, scope)
@@ -154,13 +172,25 @@ class BootstrapService:
             row_map = {r.id: r for r in person_rows}
 
             materials_by_pid = await self._query_repo.load_top_materials_by_person(
-                session, scope, dek, ordered_ids
+                session,
+                scope,
+                dek,
+                ordered_ids,
+                per_person_limit=resolved_materials_limit,
             )
             facts_by_pid = await self._query_repo.load_facts_by_person(
-                session, scope, dek, ordered_ids
+                session,
+                scope,
+                dek,
+                ordered_ids,
+                per_person_limit=resolved_facts_limit,
             )
             reminders_by_pid = await self._query_repo.load_upcoming_reminders_by_person(
-                session, scope, dek, ordered_ids
+                session,
+                scope,
+                dek,
+                ordered_ids,
+                per_person_limit=resolved_reminders_limit,
             )
             cooling_by_pid = await self._query_repo.count_cooling_items_by_person(
                 session, scope, ordered_ids
@@ -172,22 +202,31 @@ class BootstrapService:
                 if row is None:
                     continue
                 profile = self._people_repo.decrypt_person_row(row, scope=scope, dek=dek)
+                is_silver = profile.tier is Tier.SILVER
                 mat_items = [
                     (
                         m,
-                        self._material_media_url(scope, m.id, m.media_object_key, now=now),
+                        None
+                        if (is_silver and m.kind is RecordKind.PHOTO)
+                        else self._material_media_url(scope, m.id, m.media_object_key, now=now),
                     )
                     for m in materials_by_pid.get(pid, ())
                 ]
                 people_dict[str(pid)] = BootstrapPersonAggregate(
                     profile=profile,
-                    avatar_url=self._photo_url(
+                    avatar_url=None
+                    if is_silver
+                    else self._photo_url(
                         scope, pid, PhotoSlot.AVATAR, profile.avatar_object_key, now=now
                     ),
-                    main_photo_url=self._photo_url(
+                    main_photo_url=None
+                    if is_silver
+                    else self._photo_url(
                         scope, pid, PhotoSlot.MAIN, profile.main_photo_object_key, now=now
                     ),
-                    sub_photo_url=self._photo_url(
+                    sub_photo_url=None
+                    if is_silver
+                    else self._photo_url(
                         scope, pid, PhotoSlot.SUB, profile.sub_photo_object_key, now=now
                     ),
                     materials=mat_items,

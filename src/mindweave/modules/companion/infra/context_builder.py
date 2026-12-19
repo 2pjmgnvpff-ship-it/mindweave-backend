@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mindweave.ai.schemas.contracts import (
@@ -15,6 +15,7 @@ from mindweave.ai.schemas.contracts import (
     ContextMaterialItem,
     ConversationTurn,
 )
+from mindweave.core.clock import to_user_local
 from mindweave.core.crypto import EnvelopeCipher
 from mindweave.core.errors import NotFoundError
 from mindweave.core.orm import (
@@ -23,6 +24,7 @@ from mindweave.core.orm import (
     FactRow,
     PersonRow,
     RecordRow,
+    ReminderRow,
     UserPreferenceRow,
 )
 from mindweave.modules.companion.domain.output_guard import sanitize_text
@@ -36,6 +38,7 @@ from mindweave.shared.enums import (
     FactType,
     PersonState,
     RecordReviewState,
+    ReminderStatus,
     SafetyCategory,
     Tier,
 )
@@ -48,6 +51,28 @@ def _make_snippet(body: str, max_len: int = 80) -> str:
     if len(compact) <= max_len:
         return compact
     return compact[: max_len - 1].rstrip() + "…"
+
+
+def _format_reminder_schedule(row: ReminderRow, tz_name: str) -> str:
+    """Format a concise human-readable date/schedule label for an active ReminderRow."""
+    next_date_str: str | None = None
+    if row.next_fire_at is not None:
+        next_date_str = to_user_local(row.next_fire_at, tz_name).date().isoformat()
+
+    if row.is_lunar and row.target_month is not None and row.target_day is not None:
+        leap_prefix = "闰" if row.is_leap_month else ""
+        base = f"农历{leap_prefix}{row.target_month}月{row.target_day}日"
+        if next_date_str:
+            return f"{base}，下次提醒 {next_date_str}"
+        return base
+    if row.once_date is not None:
+        return row.once_date.isoformat()
+    if row.target_month is not None and row.target_day is not None:
+        base = f"每年{row.target_month}月{row.target_day}日"
+        if next_date_str:
+            return f"{base}，下次提醒 {next_date_str}"
+        return base
+    return next_date_str or ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +101,9 @@ class BuiltCompanionContext:
     record_catalog: dict[UUID, CitationRecordMeta]
     timezone: str
     late_night_care_enabled: bool
+    short_memo: str = ""
+    context_sub: str = ""
+    active_reminders: list[str] = field(default_factory=list)
 
 
 class ContextBuilder:
@@ -93,12 +121,18 @@ class ContextBuilder:
         default_timezone: str = "Asia/Shanghai",
         max_fact_tokens: int = 4000,
         max_fact_chars: int = 6000,
+        max_auto_materials: int = 12,
+        max_material_chars: int = 4000,
+        max_active_reminders: int = 8,
         recent_turn_limit: int = 12,
     ) -> None:
         self._cipher = cipher
         self._default_timezone = default_timezone
         self._max_fact_tokens = max_fact_tokens
         self._max_fact_chars = max_fact_chars
+        self._max_auto_materials = max_auto_materials
+        self._max_material_chars = max_material_chars
+        self._max_active_reminders = max_active_reminders
         self._recent_turn_limit = recent_turn_limit
 
     def _decrypt_record_meta(
@@ -185,6 +219,32 @@ class ContextBuilder:
             if person_row.role_tag_enc is not None
             else ""
         )
+        raw_context_sub = (
+            self._cipher.decrypt_str(
+                dek,
+                person_row.context_sub_enc,
+                user_id=scope.user_id,
+                table="persons",
+                column="context_sub_enc",
+                row_id=person_row.id,
+            )
+            if person_row.context_sub_enc is not None
+            else ""
+        )
+        context_sub = sanitize_text(raw_context_sub, allow_empty=True).cleaned_text
+        raw_short_memo = (
+            self._cipher.decrypt_str(
+                dek,
+                person_row.short_memo_enc,
+                user_id=scope.user_id,
+                table="persons",
+                column="short_memo_enc",
+                row_id=person_row.id,
+            )
+            if person_row.short_memo_enc is not None
+            else ""
+        )
+        short_memo = sanitize_text(raw_short_memo, allow_empty=True).cleaned_text
         traits: list[str] = []
         if person_row.traits_enc is not None:
             raw_traits = self._cipher.decrypt_json(
@@ -212,6 +272,7 @@ class ContextBuilder:
         dedup_ref_ids = list(dict.fromkeys(referenced_material_ids))
         referenced_materials: list[ContextMaterialItem] = []
         record_catalog: dict[UUID, CitationRecordMeta] = {}
+        used_material_chars = 0
 
         if dedup_ref_ids:
             ref_rows = (
@@ -244,15 +305,93 @@ class ContextBuilder:
                     snippet=clean_snippet,
                     happened_on=happened_str,
                 )
+                masked_title = mask_hard_pii(clean_title).masked_text
+                masked_body = mask_hard_pii(body).masked_text
                 referenced_materials.append(
                     ContextMaterialItem(
                         record_id=rec.id,
                         kind=rec.kind,
-                        title=mask_hard_pii(clean_title).masked_text,
-                        body=mask_hard_pii(body).masked_text,
+                        title=masked_title,
+                        body=masked_body,
                         happened_on=happened_str,
                     )
                 )
+                used_material_chars += len(masked_title) + len(masked_body)
+
+        # 2b. Auto-fill recent & favorited confirmed/active scrapbook materials up to budget
+        #     (prioritizing manually attached `referenced_material_ids` above; strictly excluding
+        #     soft-deleted, held venting, and pending/rejected/superseded-only capture records!).
+        if self._max_auto_materials > 0:
+            has_any_fact = exists(
+                select(FactRow.id).where(
+                    FactRow.user_id == scope.user_id,
+                    FactRow.record_id == RecordRow.id,
+                )
+            )
+            has_active_confirmed_fact = exists(
+                select(FactRow.id).where(
+                    FactRow.user_id == scope.user_id,
+                    FactRow.person_id == scope.person_id,
+                    FactRow.record_id == RecordRow.id,
+                    FactRow.status == FactStatus.CONFIRMED.value,
+                    FactRow.invalid_at.is_(None),
+                )
+            )
+            auto_rec_stmt = select(RecordRow).where(
+                RecordRow.user_id == scope.user_id,
+                RecordRow.person_id == scope.person_id,
+                RecordRow.deleted_at.is_(None),
+                RecordRow.review_state != RecordReviewState.HELD.value,
+                or_(~has_any_fact, has_active_confirmed_fact),
+            )
+            if dedup_ref_ids:
+                auto_rec_stmt = auto_rec_stmt.where(RecordRow.id.notin_(dedup_ref_ids))
+
+            auto_rec_rows = (
+                await session.scalars(
+                    auto_rec_stmt.order_by(
+                        RecordRow.is_favorite.desc(),
+                        RecordRow.pinned.desc(),
+                        RecordRow.happened_on.desc().nulls_last(),
+                        RecordRow.created_at.desc(),
+                        RecordRow.id.desc(),
+                    ).limit(self._max_auto_materials)
+                )
+            ).all()
+
+            for rec in auto_rec_rows:
+                if rec.id in record_catalog:
+                    continue
+                clean_title, body, clean_snippet = self._decrypt_record_meta(
+                    scope=scope, dek=dek, rec=rec
+                )
+                body_excerpt = _make_snippet(body, max_len=500)
+                masked_title = mask_hard_pii(clean_title).masked_text
+                masked_body = mask_hard_pii(body_excerpt).masked_text
+                item_chars = len(masked_title) + len(masked_body)
+                if (
+                    used_material_chars > 0
+                    and used_material_chars + item_chars > self._max_material_chars
+                ):
+                    continue
+                happened_str = rec.happened_on.isoformat() if rec.happened_on is not None else None
+                record_catalog[rec.id] = CitationRecordMeta(
+                    record_id=rec.id,
+                    kind=rec.kind,
+                    title=clean_title,
+                    snippet=clean_snippet,
+                    happened_on=happened_str,
+                )
+                referenced_materials.append(
+                    ContextMaterialItem(
+                        record_id=rec.id,
+                        kind=rec.kind,
+                        title=masked_title,
+                        body=masked_body,
+                        happened_on=happened_str,
+                    )
+                )
+                used_material_chars += item_chars
 
         # 3. Query ONLY confirmed, active (`invalid_at IS NULL`) facts for (scope.user_id, scope.person_id),
         #    physically excluding pending/rejected/superseded facts and held/deleted records!
@@ -351,6 +490,44 @@ class ContextBuilder:
                     ),
                 )
 
+        # 4b. Load active upcoming reminders strictly scoped to (scope.user_id, scope.person_id)
+        active_reminders: list[str] = []
+        if self._max_active_reminders > 0:
+            rem_rows = (
+                await session.scalars(
+                    select(ReminderRow)
+                    .where(
+                        ReminderRow.user_id == scope.user_id,
+                        ReminderRow.person_id == scope.person_id,
+                        ReminderRow.status == ReminderStatus.ACTIVE.value,
+                    )
+                    .order_by(
+                        ReminderRow.next_fire_at.asc().nulls_last(),
+                        ReminderRow.created_at.desc(),
+                        ReminderRow.id.desc(),
+                    )
+                    .limit(self._max_active_reminders)
+                )
+            ).all()
+            for rem_row in rem_rows:
+                raw_rem_title = self._cipher.decrypt_str(
+                    dek,
+                    rem_row.title_enc,
+                    user_id=scope.user_id,
+                    table="reminders",
+                    column="title_enc",
+                    row_id=rem_row.id,
+                )
+                clean_rem_title = sanitize_text(raw_rem_title, allow_empty=True).cleaned_text
+                if not clean_rem_title:
+                    continue
+                schedule_label = _format_reminder_schedule(rem_row, tz_name)
+                entry = (
+                    f"{clean_rem_title}（{schedule_label}）" if schedule_label else clean_rem_title
+                )
+                if entry not in active_reminders:
+                    active_reminders.append(entry)
+
         # 5. Load ChatThreadRow rolling summary + last 12 ChatMessageRow turns for (user_id, person_id)
         thread_row = await session.scalar(
             select(ChatThreadRow).where(
@@ -405,12 +582,26 @@ class ContextBuilder:
                 )
             )
 
+        prompt_traits: list[str] = [mask_hard_pii(t).masked_text for t in traits]
+        if context_sub:
+            ctx_entry = f"关系背景：{mask_hard_pii(context_sub).masked_text}"
+            if ctx_entry not in prompt_traits:
+                prompt_traits.append(ctx_entry)
+        if short_memo:
+            memo_entry = f"人物备注：{mask_hard_pii(short_memo).masked_text}"
+            if memo_entry not in prompt_traits:
+                prompt_traits.append(memo_entry)
+        for rem_entry in active_reminders:
+            labeled_rem = f"近期提醒：{mask_hard_pii(rem_entry).masked_text}"
+            if labeled_rem not in prompt_traits:
+                prompt_traits.append(labeled_rem)
+
         chat_input = CompanionChatInput(
             person_id=scope.person_id,
             person_name=mask_hard_pii(person_name).masked_text,
             tier=tier,
             role_tag=mask_hard_pii(role_tag).masked_text,
-            traits=[mask_hard_pii(t).masked_text for t in traits],
+            traits=prompt_traits,
             confirmed_facts=confirmed_fact_items,
             referenced_materials=referenced_materials,
             rolling_summary=rolling_summary,
@@ -431,4 +622,7 @@ class ContextBuilder:
             record_catalog=record_catalog,
             timezone=tz_name,
             late_night_care_enabled=late_night_care_enabled,
+            short_memo=short_memo,
+            context_sub=context_sub,
+            active_reminders=active_reminders,
         )

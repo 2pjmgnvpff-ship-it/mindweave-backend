@@ -1,4 +1,4 @@
-name: Real Apple iOS Simulator Evaluation (MindWeave)
+name: Real Apple iOS Simulator & WebKit E2E Evaluation (MindWeave)
 
 on:
   workflow_dispatch:
@@ -6,17 +6,146 @@ on:
     branches: ["main", "ios-ipa-*"]
     paths:
       - "src/mindweave/webapp/**"
+      - "src/mindweave/modules/**"
+      - "src/mindweave/core/**"
       - "ios/**"
       - "scripts/sync_ios_web_bundle.sh"
+      - "scripts/audit_webkit_e2e.py"
       - ".github/workflows/ios-simulator-eval.yml"
+  pull_request:
+    paths:
+      - "src/mindweave/webapp/**"
+      - "src/mindweave/modules/**"
+      - "src/mindweave/core/**"
+      - "ios/**"
+      - "scripts/sync_ios_web_bundle.sh"
+      - "scripts/audit_webkit_e2e.py"
+      - ".github/workflows/ios-simulator-eval.yml"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ios-sim-eval-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  webkit-e2e-audit:
+    name: Hardened WebKit E2E Audit Gate (PG16 FORCE RLS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_password
+          POSTGRES_DB: mindweave
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d mindweave"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Install locked backend dependencies
+        run: |
+          set -euo pipefail
+          uv sync --frozen --no-dev
+
+      - name: Install Playwright WebKit runtime
+        run: |
+          set -euo pipefail
+          uv pip install --python .venv/bin/python playwright
+          uv run playwright install --with-deps webkit
+
+      - name: Bootstrap PostgreSQL 16 FORCE RLS roles & run migrations
+        env:
+          PGPASSWORD: postgres_ci_password
+        run: |
+          set -euo pipefail
+          psql -h 127.0.0.1 -p 55432 -U postgres -d mindweave <<'SQL'
+          CREATE ROLE mindweave_owner LOGIN PASSWORD 'mindweave_owner' CREATEDB;
+          CREATE ROLE mindweave_app LOGIN PASSWORD 'mindweave_app' NOSUPERUSER NOBYPASSRLS;
+          CREATE ROLE mindweave_system LOGIN PASSWORD 'mindweave_system' NOSUPERUSER BYPASSRLS;
+          ALTER DATABASE mindweave OWNER TO mindweave_owner;
+          ALTER SCHEMA public OWNER TO mindweave_owner;
+          GRANT USAGE ON SCHEMA public TO mindweave_app, mindweave_system;
+          SQL
+          export MINDWEAVE_APP_DATABASE_URL="postgresql+asyncpg://mindweave_app:mindweave_app@127.0.0.1:55432/mindweave"
+          export MINDWEAVE_SYSTEM_DATABASE_URL="postgresql+asyncpg://mindweave_system:mindweave_system@127.0.0.1:55432/mindweave"
+          export MINDWEAVE_MIGRATION_DATABASE_URL="postgresql+asyncpg://mindweave_owner:mindweave_owner@127.0.0.1:55432/mindweave"
+          uv run alembic upgrade head
+
+      - name: Boot live backend & run hardened WebKit E2E gate
+        run: |
+          set -euo pipefail
+          mkdir -p webkit_eval_out "${RUNNER_TEMP}/mw-webkit-blobs"
+          export MINDWEAVE_ENVIRONMENT="dev"
+          export MINDWEAVE_EXPOSE_DEV_OTP_IN_RESPONSE="true"
+          export MINDWEAVE_AI_PRIMARY_PROVIDER="fake"
+          export MINDWEAVE_AI_FALLBACK_PROVIDER="none"
+          export MINDWEAVE_EMBED_WORKER_IN_API="true"
+          export MINDWEAVE_BLOB_STORAGE_DIR="${RUNNER_TEMP}/mw-webkit-blobs"
+          export MINDWEAVE_APP_DATABASE_URL="postgresql+asyncpg://mindweave_app:mindweave_app@127.0.0.1:55432/mindweave"
+          export MINDWEAVE_SYSTEM_DATABASE_URL="postgresql+asyncpg://mindweave_system:mindweave_system@127.0.0.1:55432/mindweave"
+          export MINDWEAVE_CORS_ORIGINS='["mindweave://app","http://127.0.0.1:8767"]'
+
+          nohup uv run uvicorn mindweave.main:app --host 127.0.0.1 --port 8767 --timeout-keep-alive 75 --log-level info > webkit_eval_out/backend.log 2>&1 &
+          UVICORN_PID=$!
+
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8767/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:8767/healthz
+
+          set +e
+          uv run python scripts/audit_webkit_e2e.py --base-url http://127.0.0.1:8767 --out-dir webkit_eval_out
+          E2E_STATUS=$?
+          set -e
+
+          kill "${UVICORN_PID}" 2>/dev/null || true
+
+          echo "=== Backend HTTP 5xx Gate (WebKit E2E) ==="
+          HTTP_GATE_STATUS=0
+          if grep -En '(status_code=5[0-9]{2}|HTTP/1\.[01]" 5[0-9]{2})' webkit_eval_out/backend.log; then
+            echo "::error::Backend emitted HTTP 5xx error(s) during WebKit E2E audit!"
+            HTTP_GATE_STATUS=1
+          else
+            echo "ZERO 5xx backend HTTP errors!"
+          fi
+
+          if (( E2E_STATUS != 0 || HTTP_GATE_STATUS != 0 )); then
+            exit 1
+          fi
+
+      - name: Upload WebKit E2E Audit Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MindWeave-WebKit-E2E-Audit
+          path: |
+            webkit_eval_out/
+          retention-days: 14
+          if-no-files-found: warn
+
   real-ios-simulator-eval:
-    name: Real iPhone Simulator 3-Session Video + XCUITest Eval
+    name: Real iPhone Simulator 3-Session Video + XCUITest Eval (PG16)
     runs-on: macos-latest
     timeout-minutes: 35
 
@@ -38,7 +167,7 @@ jobs:
           swift --version
           xcrun simctl list runtimes
 
-      - name: Sync v16 Lumina WebBundle and generate MindWeave.xcodeproj
+      - name: Sync WebBundle and generate MindWeave.xcodeproj
         run: |
           set -euo pipefail
           chmod +x ./scripts/sync_ios_web_bundle.sh
@@ -55,18 +184,18 @@ jobs:
           python-version: "3.12"
           enable-cache: false
 
-      - name: Install backend dependencies
+      - name: Install locked backend dependencies
         run: |
           set -euo pipefail
-          uv sync --frozen --no-dev || uv sync --no-dev
+          uv sync --frozen --no-dev
 
-      - name: Bootstrap local PostgreSQL 15 with FORCE RLS roles
+      - name: Bootstrap local PostgreSQL 16 with FORCE RLS roles
         run: |
           set -euo pipefail
-          if ! brew list postgresql@15 >/dev/null 2>&1; then
-            brew install postgresql@15
+          if ! brew list postgresql@16 >/dev/null 2>&1; then
+            brew install postgresql@16
           fi
-          PG_PREFIX="$(brew --prefix postgresql@15)"
+          PG_PREFIX="$(brew --prefix postgresql@16)"
           PG_BIN="${PG_PREFIX}/bin"
           PGDATA="${RUNNER_TEMP}/mw-pgdata"
           rm -rf "${PGDATA}"
@@ -90,6 +219,7 @@ jobs:
 
           "${PG_BIN}/psql" -h 127.0.0.1 -p 55432 -U postgres -d mindweave <<'SQL'
           GRANT ALL PRIVILEGES ON DATABASE mindweave TO mindweave_owner;
+          ALTER SCHEMA public OWNER TO mindweave_owner;
           GRANT USAGE, CREATE ON SCHEMA public TO mindweave_owner;
           GRANT USAGE ON SCHEMA public TO mindweave_app, mindweave_system;
           SQL
@@ -99,14 +229,12 @@ jobs:
           export MINDWEAVE_MIGRATION_DATABASE_URL="postgresql+asyncpg://mindweave_owner:mindweave_owner@127.0.0.1:55432/mindweave"
           uv run alembic upgrade head
 
-      - name: Start live MindWeave v16 backend on 127.0.0.1:8766
+      - name: Start live MindWeave backend on 127.0.0.1:8766
         run: |
           set -euo pipefail
           mkdir -p sim_eval_out "${RUNNER_TEMP}/mw-blobs"
           export MINDWEAVE_ENVIRONMENT="dev"
-          export MINDWEAVE_EMAIL_PROVIDER="noop"
           export MINDWEAVE_EXPOSE_DEV_OTP_IN_RESPONSE="true"
-          export MINDWEAVE_OTP_RESEND_COOLDOWN_SECONDS="0"
           export MINDWEAVE_AI_PRIMARY_PROVIDER="fake"
           export MINDWEAVE_AI_FALLBACK_PROVIDER="none"
           export MINDWEAVE_EMBED_WORKER_IN_API="true"
@@ -120,7 +248,7 @@ jobs:
 
           for i in $(seq 1 40); do
             if curl -fsS http://127.0.0.1:8766/healthz >/dev/null 2>&1; then
-              echo "MindWeave v16 backend ready on http://127.0.0.1:8766"
+              echo "MindWeave backend ready on http://127.0.0.1:8766"
               break
             fi
             sleep 0.5
@@ -230,15 +358,23 @@ jobs:
           ls -lh sim_eval_out/real_ios_simulator_walkthrough.mp4 || true
           grep "MW_STEP_MARK|" sim_eval_out/xcodebuild_test.log | tee sim_eval_out/step_marks.txt || true
 
-          echo "=== Backend HTTP Error Check ==="
-          grep -E "status_code=[45]" sim_eval_out/backend.log || echo "ZERO 4xx/5xx backend HTTP errors!"
-
           xcrun simctl shutdown "${UDID}" || true
           if [[ -f "${RUNNER_TEMP}/uvicorn.pid" ]]; then
             kill "$(cat "${RUNNER_TEMP}/uvicorn.pid")" || true
           fi
 
-          exit "${TEST_STATUS}"
+          echo "=== Backend HTTP 4xx/5xx Strict Gate ==="
+          HTTP_ERROR_STATUS=0
+          if grep -En '(status_code=[45][0-9]{2}|HTTP/1\.[01]" [45][0-9]{2})' sim_eval_out/backend.log; then
+            echo "::error::Unexpected 4xx/5xx HTTP response(s) detected in sim_eval_out/backend.log!"
+            HTTP_ERROR_STATUS=1
+          else
+            echo "ZERO unexpected 4xx/5xx backend HTTP errors!"
+          fi
+
+          if (( TEST_STATUS != 0 || HTTP_ERROR_STATUS != 0 )); then
+            exit 1
+          fi
 
       - name: Upload Real iOS Simulator Video, Step Markers & Logs
         if: always()

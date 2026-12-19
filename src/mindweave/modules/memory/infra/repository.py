@@ -24,7 +24,6 @@ from mindweave.core.orm import (
     ReminderRow,
     UserPreferenceRow,
 )
-from mindweave.modules.capture.domain.routing import derive_monogram
 from mindweave.modules.memory.domain.bitemporal import (
     ExistingFactSnapshot,
     NewFactCandidate,
@@ -282,6 +281,8 @@ async def create_person_with_primary_alias(
     now: datetime,
     slug: str | None = None,
 ) -> PersonRow:
+    from mindweave.modules.capture.domain.routing import derive_monogram
+
     cleaned_name = strip_forbidden_dev_jargon(display_name.strip()) or "未命名角色"
     person_id = new_id()
     rank = await next_rank_for_tier(session, scope, tier)

@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import Field, field_validator
 
 from mindweave.core.dto import CamelModel
+from mindweave.modules.people.domain.copy_policy import CSS_OBJECT_POSITION_PATTERN
 from mindweave.shared.enums import AliasKind, PersonState, Tier
 
 
@@ -166,5 +167,7 @@ class SetBackgroundFromMaterialRequest(CamelModel):
 
     material_id: UUID
     face_zone: str | None = Field(default=None, pattern=r"^(left|center|right)$")
-    desk_focus: str | None = Field(default=None, max_length=32)
-    phone_focus: str | None = Field(default=None, max_length=32)
+    desk_focus: str | None = Field(default=None, max_length=32, pattern=CSS_OBJECT_POSITION_PATTERN)
+    phone_focus: str | None = Field(
+        default=None, max_length=32, pattern=CSS_OBJECT_POSITION_PATTERN
+    )

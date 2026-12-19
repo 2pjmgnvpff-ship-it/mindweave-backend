@@ -6,17 +6,20 @@ import logging
 import mimetypes
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import structlog
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from sqlalchemy import text
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from mindweave.core.config import Settings, get_settings
 from mindweave.core.dependencies import AppContainer, get_container
@@ -44,6 +47,61 @@ mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/webp", ".webp")
 
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"([?&](?:token|sig|signature|access_token|refresh_token|reauth_token|export_token|"
+    r"api_key|secret|code|otp|uid)=)([^&\s\"']+)",
+    re.IGNORECASE,
+)
+
+_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Permissions-Policy", "microphone=(self), camera=(), geolocation=(), payment=(), usb=()"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+)
+_DEFAULT_CSP = (
+    "default-src 'self'; script-src 'self'; script-src-attr 'none'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' data:; "
+    "connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; "
+    "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+)
+_CSP_EXEMPT_PREFIXES: tuple[str, ...] = ("/docs", "/redoc", "/workbench")
+_STATIC_CACHE_CONTROL: dict[str, str] = {
+    "assets": "public, max-age=86400",
+    "styles": "public, max-age=300, must-revalidate",
+    "scripts": "public, max-age=300, must-revalidate",
+}
+
+
+class _SseSafeGZipMiddleware(GZipMiddleware):
+    """GZipMiddleware that bypasses SSE `text/event-stream` responses so streaming never buffers."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            req_headers = Headers(scope=scope)
+            accept = req_headers.get("accept", "").lower()
+            path = str(scope.get("path", ""))
+            if "text/event-stream" in accept or path.endswith("/chat/stream"):
+                await self.app(scope, receive, send)
+                return
+        await super().__call__(scope, receive, send)
+
+
+class _CachedStaticFiles(StaticFiles):
+    """StaticFiles mount emitting explicit Cache-Control headers on successful static responses."""
+
+    def __init__(self, *, directory: str, cache_control: str) -> None:
+        super().__init__(directory=directory)
+        self._cache_control = cache_control
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers.setdefault("Cache-Control", self._cache_control)
+        return response
+
 
 _ALL_MODULE_ROUTERS = (
     identity_router,
@@ -57,6 +115,40 @@ _ALL_MODULE_ROUTERS = (
     data_rights_router,
     telemetry_router,
 )
+
+
+def redact_sensitive_query_params(value: str) -> str:
+    """Redact export tokens, signed media signatures, and sensitive query params from log lines (MW-006)."""
+    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1[REDACTED]", value)
+
+
+class AccessLogQueryRedactionFilter(logging.Filter):
+    """Logging filter for `uvicorn.access` preserving AccessFormatter's 5-tuple args while redacting secrets."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = redact_sensitive_query_params(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                redact_sensitive_query_params(arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        elif isinstance(record.args, dict):
+            record.args = {
+                k: (redact_sensitive_query_params(v) if isinstance(v, str) else v)
+                for k, v in record.args.items()
+            }
+        return True
+
+
+def install_access_log_redaction_filter() -> None:
+    """Attach `AccessLogQueryRedactionFilter` idempotently to `uvicorn.access` logger and handlers."""
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, AccessLogQueryRedactionFilter) for f in access_logger.filters):
+        access_logger.addFilter(AccessLogQueryRedactionFilter())
+    for handler in access_logger.handlers:
+        if not any(isinstance(f, AccessLogQueryRedactionFilter) for f in handler.filters):
+            handler.addFilter(AccessLogQueryRedactionFilter())
 
 
 class HealthStatusResponse(CamelModel):
@@ -78,6 +170,114 @@ def _resolve_request_id(raw_header: str | None) -> str:
     return str(new_id())
 
 
+def _apply_security_headers_to_raw_headers(
+    raw_headers: list[tuple[bytes, bytes]],
+    *,
+    path: str,
+) -> list[tuple[bytes, bytes]]:
+    existing = {k.lower() for k, _ in raw_headers}
+    updated = list(raw_headers)
+    for header_name, header_value in _SECURITY_HEADERS:
+        if header_name.lower().encode("latin-1") not in existing:
+            updated.append((header_name.encode("latin-1"), header_value.encode("latin-1")))
+    if b"content-security-policy" not in existing and not any(
+        path == prefix or path.startswith(f"{prefix}/") for prefix in _CSP_EXEMPT_PREFIXES
+    ):
+        updated.append((b"content-security-policy", _DEFAULT_CSP.encode("latin-1")))
+    return updated
+
+
+class _RequestContextAndAccessLogMiddleware:
+    """Pure ASGI middleware for X-Request-Id, security headers, and zero-PII access logging.
+
+    Avoids Starlette `BaseHTTPMiddleware` (which spawns an inner `anyio` task group and
+    0-buffer memory stream that interferes with SSE `StreamingResponse` and cancels in-flight
+    `asyncpg` cleanup on client disconnect).
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        req_headers = Headers(scope=scope)
+        req_id = _resolve_request_id(req_headers.get("x-request-id"))
+        state = scope.setdefault("state", {})
+        state["request_id"] = req_id
+        method = str(scope.get("method", "GET"))
+        path = str(scope.get("path", "/"))
+
+        structlog.contextvars.clear_contextvars()
+        structlog.contextvars.bind_contextvars(request_id=req_id)
+        started = time.perf_counter()
+        response_started = False
+        req_id_bytes = req_id.encode("latin-1")
+
+        async def send_with_headers(message: Message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+                raw_hdrs = list(message.get("headers") or [])
+                filtered_hdrs = [(k, v) for (k, v) in raw_hdrs if k.lower() != b"x-request-id"]
+                filtered_hdrs.append((b"x-request-id", req_id_bytes))
+                filtered_hdrs = _apply_security_headers_to_raw_headers(filtered_hdrs, path=path)
+                message = {**message, "headers": filtered_hdrs}
+                elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                logger.info(
+                    "http.access",
+                    method=method,
+                    path=path,
+                    status_code=int(message.get("status", 200)),
+                    latency_ms=elapsed_ms,
+                )
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_headers)
+        except AppError as exc:
+            if response_started:
+                raise
+            err_resp = problem_response(
+                status_code=exc.status_code,
+                error_code=exc.error_code,
+                title=exc.title,
+                detail=exc.detail,
+                instance=path,
+                request_id=req_id,
+                extensions=exc.extensions,
+            )
+            await err_resp(scope, receive, send_with_headers)
+        except Exception as exc:
+            if response_started:
+                logger.error(
+                    "http.stream_unhandled_exception",
+                    method=method,
+                    path=path,
+                    error_type=type(exc).__name__,
+                )
+                raise
+            logger.error(
+                "http.unhandled_exception",
+                method=method,
+                path=path,
+                error_type=type(exc).__name__,
+            )
+            err_resp = problem_response(
+                status_code=500,
+                error_code="internal_error",
+                title="Internal Server Error",
+                detail="An unexpected internal error occurred.",
+                instance=path,
+                request_id=req_id,
+            )
+            await err_resp(scope, receive, send_with_headers)
+        finally:
+            structlog.contextvars.clear_contextvars()
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -91,6 +291,7 @@ def create_app(
         json_logs=resolved_settings.environment not in ("dev", "test"),
         level=logging.DEBUG if resolved_settings.debug else logging.INFO,
     )
+    install_access_log_redaction_filter()
 
     owns_container = container is None
     app_container = container or AppContainer.build(resolved_settings)
@@ -100,17 +301,27 @@ def create_app(
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         import asyncio
 
+        install_access_log_redaction_filter()
         app_instance.state.container = app_container
         wire_container_services(app_container)
         worker_task: asyncio.Task[None] | None = None
+        worker_stop_event: asyncio.Event | None = None
+        app_instance.state.embedded_worker_task = None
         if resolved_settings.embed_worker_in_api:
             from mindweave.workers.__main__ import build_default_worker_runner
 
             embedded_runner = build_default_worker_runner(app_container)
+            worker_stop_event = asyncio.Event()
             worker_task = asyncio.create_task(
-                embedded_runner.run_forever(poll_interval=0.5),
+                embedded_runner.run_forever(
+                    poll_interval=1.0,
+                    max_idle_poll_interval=15.0,
+                    stop_event=worker_stop_event,
+                    install_signal_handlers=False,
+                ),
                 name="mindweave-embedded-worker",
             )
+            app_instance.state.embedded_worker_task = worker_task
         logger.info(
             "app.startup",
             service=resolved_settings.service_name,
@@ -121,12 +332,20 @@ def create_app(
         try:
             yield
         finally:
+            if worker_stop_event is not None:
+                worker_stop_event.set()
             if worker_task is not None:
-                worker_task.cancel()
                 try:
-                    await worker_task
+                    await asyncio.wait_for(worker_task, timeout=10.0)
+                except TimeoutError:
+                    worker_task.cancel()
+                    try:
+                        await worker_task
+                    except asyncio.CancelledError:
+                        pass
                 except asyncio.CancelledError:
                     pass
+                app_instance.state.embedded_worker_task = None
             if owns_container:
                 await app_container.db.dispose()
             logger.info("app.shutdown", service=resolved_settings.service_name)
@@ -143,66 +362,18 @@ def create_app(
     )
     app.state.container = app_container
 
+    cors_has_wildcard = any(origin.strip() == "*" for origin in resolved_settings.cors_origins)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_origins,
-        allow_credentials=True,
+        allow_credentials=bool(resolved_settings.cors_allow_credentials and not cors_has_wildcard),
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["X-Request-Id", "ETag"],
     )
 
-    @app.middleware("http")
-    async def request_context_and_zero_pii_access_log(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        req_id = _resolve_request_id(request.headers.get("X-Request-Id"))
-        request.state.request_id = req_id
-        structlog.contextvars.clear_contextvars()
-        structlog.contextvars.bind_contextvars(request_id=req_id)
-        started = time.perf_counter()
-        try:
-            response = await call_next(request)
-        except AppError as exc:
-            # Ensure AppErrors caught inside middleware chains still render RFC 7807 + X-Request-Id
-            response = problem_response(
-                status_code=exc.status_code,
-                error_code=exc.error_code,
-                title=exc.title,
-                detail=exc.detail,
-                instance=str(request.url.path),
-                request_id=req_id,
-                extensions=exc.extensions,
-            )
-        except Exception as exc:
-            logger.error(
-                "http.unhandled_exception",
-                method=request.method,
-                path=request.url.path,
-                error_type=type(exc).__name__,
-            )
-            response = problem_response(
-                status_code=500,
-                error_code="internal_error",
-                title="Internal Server Error",
-                detail="An unexpected internal error occurred.",
-                instance=str(request.url.path),
-                request_id=req_id,
-            )
-        finally:
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-
-        response.headers["X-Request-Id"] = req_id
-        logger.info(
-            "http.access",
-            method=request.method,
-            path=request.url.path,
-            status_code=response.status_code,
-            latency_ms=elapsed_ms,
-        )
-        structlog.contextvars.clear_contextvars()
-        return response
+    app.add_middleware(_RequestContextAndAccessLogMiddleware)
+    app.add_middleware(_SseSafeGZipMiddleware, minimum_size=500)
 
     register_exception_handlers(app)
 
@@ -233,6 +404,18 @@ def create_app(
                 instance=str(request.url.path),
                 request_id=req_id,
             )
+        embedded_task = getattr(request.app.state, "embedded_worker_task", None)
+        if embedded_task is not None and embedded_task.done():
+            logger.error("ops.readyz_worker_dead")
+            req_id = getattr(request.state, "request_id", None)
+            return problem_response(
+                status_code=503,
+                error_code="worker_unavailable",
+                title="Service Unavailable",
+                detail="Embedded background worker is not running.",
+                instance=str(request.url.path),
+                request_id=req_id,
+            )
         return ReadinessStatusResponse(status="ready", database="ok")
 
     webapp_dir = Path(__file__).resolve().parent / "webapp"
@@ -242,13 +425,18 @@ def create_app(
             if subdir.is_dir():
                 app.mount(
                     f"/{subdir_name}",
-                    StaticFiles(directory=str(subdir)),
+                    _CachedStaticFiles(
+                        directory=str(subdir),
+                        cache_control=_STATIC_CACHE_CONTROL[subdir_name],
+                    ),
                     name=f"webapp-{subdir_name}",
                 )
 
         webapp_index_path = webapp_dir / "index.html"
 
-        @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+        @app.api_route(
+            "/", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False
+        )
         async def production_webapp_root() -> HTMLResponse:
             return HTMLResponse(
                 content=webapp_index_path.read_text(encoding="utf-8"),

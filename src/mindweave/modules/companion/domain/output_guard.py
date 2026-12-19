@@ -9,6 +9,9 @@ import re
 from dataclasses import dataclass, field
 
 from mindweave.ai.schemas.contracts import CompanionChatOutput
+from mindweave.ai.validators.stream_reply import (
+    StreamingReplyExtractor as StreamingReplyExtractor,
+)
 from mindweave.shared.enums import Tier
 
 # Not-To-Do §1.3 & Crisis SOP §3.1: Parasitic dependency / virtual-lover phrases strictly banned
@@ -424,100 +427,6 @@ def sanitize_companion_output(
         removed_dev_jargon=tuple(dict.fromkeys(jargon)),
     )
     return sanitized, combined_report
-
-
-class StreamingReplyExtractor:
-    """Incrementally extracts `<reply>...</reply>` body across chunk splits while capturing tail tags."""
-
-    def __init__(self) -> None:
-        self._state: str = "detect"
-        self._buf: str = ""
-        self._tail_buf: str = ""
-        self.used_xml_tags: bool = False
-        self.reply_closed: bool = False
-
-    @property
-    def tail_text(self) -> str:
-        return self._tail_buf
-
-    def _drain_tagged_body(self) -> str:
-        lower_buf = self._buf.lower()
-        close_idx = lower_buf.find("</reply>")
-        if close_idx != -1:
-            body_part = self._buf[:close_idx]
-            self._tail_buf += self._buf[close_idx + 8 :]
-            self._buf = ""
-            self._state = "tagged_tail"
-            self.reply_closed = True
-            return body_part
-
-        # Hold back 1..7 character suffix if it matches a prefix of `"</reply>"`
-        hold = 0
-        for k in range(min(7, len(lower_buf)), 0, -1):
-            if "</reply>".startswith(lower_buf[-k:]):
-                hold = k
-                break
-
-        if hold == 0:
-            emitted = self._buf
-            self._buf = ""
-            return emitted
-
-        emit_len = len(self._buf) - hold
-        if emit_len <= 0:
-            return ""
-        emitted = self._buf[:emit_len]
-        self._buf = self._buf[emit_len:]
-        return emitted
-
-    def feed(self, chunk: str) -> str:
-        if not chunk:
-            return ""
-
-        if self._state == "plain":
-            return chunk
-
-        if self._state == "tagged_tail":
-            self._tail_buf += chunk
-            return ""
-
-        if self._state == "detect":
-            self._buf += chunk
-            lstripped = self._buf.lstrip()
-            if not lstripped:
-                return ""
-            lower_start = lstripped.lower()
-            if len(lower_start) < 7 and "<reply>".startswith(lower_start):
-                return ""
-            if lower_start.startswith("<reply>"):
-                self.used_xml_tags = True
-                self._state = "tagged_body"
-                self._buf = lstripped[7:]
-                return self._drain_tagged_body()
-
-            self._state = "plain"
-            emitted = self._buf
-            self._buf = ""
-            return emitted
-
-        # _state == "tagged_body"
-        self._buf += chunk
-        return self._drain_tagged_body()
-
-    def finalize(self) -> str:
-        if self._state == "detect":
-            rem = self._buf
-            self._buf = ""
-            self._state = "plain"
-            return rem
-        if self._state == "tagged_body":
-            rem = self._buf
-            self._buf = ""
-            self.reply_closed = True
-            if rem and "</reply>".startswith(rem.lower()):
-                return ""
-            return rem
-        return ""
 
 
 def _find_flushable_segments(

@@ -1,4 +1,5 @@
 import Network
+import os
 import SwiftUI
 import UIKit
 import WebKit
@@ -17,13 +18,36 @@ private enum BridgeChannel: String, CaseIterable {
     #endif
 }
 
-/// Clean public-API `WKWebView` subclass suppressing the gray Safari keyboard accessory toolbar
-/// (`inputAccessoryView = nil` + empty iPad `inputAssistantItem` groups) with ZERO private
-/// `WKContentView` ObjC runtime swizzling (App Store Review Guideline 2.5.1 safe!).
+/// Clean public-API `WKWebView` subclass providing a lightweight porcelain `"完成"` keyboard dismiss
+/// toolbar (closing the real-iPhone multiline `<textarea>` / numeric OTP keyboard trap without
+/// breaking WebKit scroll physics — `MW-045`) and enforcing UIKit's unique `scrollsToTop` rule so
+/// `statusBarTapProxy` reliably receives status-bar taps, with ZERO private ObjC swizzling.
 @MainActor
 private final class MindWeaveWKWebView: WKWebView {
+    private nonisolated static let logger = Logger(subsystem: "app.mindweave.ios", category: "WebView")
+    weak var uniqueStatusBarScrollView: UIScrollView?
+
+    private lazy var dismissAccessoryToolbar: UIToolbar = {
+        let toolbar = UIToolbar(frame: CGRect(x: 0, y: 0, width: 320, height: 40))
+        toolbar.autoresizingMask = [.flexibleWidth]
+        toolbar.barStyle = .default
+        toolbar.isTranslucent = true
+        let flex = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
+        let doneButton = UIBarButtonItem(
+            title: "完成",
+            style: .done,
+            target: self,
+            action: #selector(handleKeyboardDoneTapped)
+        )
+        doneButton.accessibilityLabel = "完成"
+        doneButton.accessibilityIdentifier = "mindweave.keyboardDone"
+        toolbar.items = [flex, doneButton]
+        toolbar.sizeToFit()
+        return toolbar
+    }()
+
     override var inputAccessoryView: UIView? {
-        nil
+        dismissAccessoryToolbar
     }
 
     override var inputAssistantItem: UITextInputAssistantItem {
@@ -31,6 +55,51 @@ private final class MindWeaveWKWebView: WKWebView {
         item.leadingBarButtonGroups = []
         item.trailingBarButtonGroups = []
         return item
+    }
+
+    @objc private func handleKeyboardDoneTapped() {
+        NativeHaptics.shared.trigger("porcelainTick")
+        evaluateJavaScript(
+            "if (document.activeElement && typeof document.activeElement.blur === 'function') { document.activeElement.blur(); }"
+        ) { _, error in
+            if let error {
+                let nsErr = error as NSError
+                Self.logger.error(
+                    "evaluateJavaScript(keyboardDoneBlur) failed: domain=\(nsErr.domain, privacy: .public) code=\(nsErr.code, privacy: .public) desc=\(nsErr.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+        endEditing(true)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        enforceUniqueStatusBarScrollProxy()
+    }
+
+    /// Recursively ensures `uniqueStatusBarScrollView` is the SOLE `UIScrollView` with
+    /// `scrollsToTop == true` inside this `WKWebView` (preventing internal `WKChildScrollView`s
+    /// from triggering UIKit's mutual-exclusion rule and silencing status-bar taps — `MW-045`).
+    func enforceUniqueStatusBarScrollProxy() {
+        guard let proxy = uniqueStatusBarScrollView else { return }
+        Self.disableCompetingScrollsToTop(in: self, keeping: proxy)
+        if !proxy.scrollsToTop {
+            proxy.scrollsToTop = true
+        }
+    }
+
+    private static func disableCompetingScrollsToTop(in view: UIView, keeping proxy: UIScrollView) {
+        for subview in view.subviews {
+            if let sv = subview as? UIScrollView {
+                if sv === proxy {
+                    continue
+                }
+                if sv.scrollsToTop {
+                    sv.scrollsToTop = false
+                }
+            }
+            disableCompetingScrollsToTop(in: subview, keeping: proxy)
+        }
     }
 }
 
@@ -63,12 +132,21 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 struct WebContainerView: UIViewRepresentable {
     @ObservedObject var config: ServerConfigStore
     @ObservedObject var biometricLock: BiometricLockManager
+    @ObservedObject var appearance: AppAppearanceStore
 
     /// Warm Gleb sunrise ivory backdrop (`#FAF6F0`) eliminating transparent compositing & FOUC.
     private static let porcelainUIColor = UIColor(
         red: 0.980,
         green: 0.965,
         blue: 0.941,
+        alpha: 1.0
+    )
+
+    /// Dark obsidian backdrop (`#0F1114`) matching Auth Gate, Evening Mode, and Darkroom Lightbox.
+    private static let obsidianUIColor = UIColor(
+        red: 0.059,
+        green: 0.067,
+        blue: 0.078,
         alpha: 1.0
     )
 
@@ -83,8 +161,10 @@ struct WebContainerView: UIViewRepresentable {
     }
 
     /// Document-start bootstrap script keeping all API requests same-origin on `mindweave://app/v1/*`,
-    /// declaring native speech & native UI readiness, and gating debug surfaces strictly via `#if DEBUG`.
+    /// declaring native speech & native UI readiness, injecting the per-launch native audio token,
+    /// and gating debug surfaces strictly via `#if DEBUG`.
     static func bootstrapScriptSource(serverURL: String) -> String {
+        let escapedAudioToken = jsonStringLiteral(NativeAudioStore.shared.sessionToken)
         #if DEBUG
         let escapedServerURL = jsonStringLiteral(serverURL)
         return """
@@ -93,6 +173,7 @@ struct WebContainerView: UIViewRepresentable {
         window.__MW_IOS_NATIVE__ = true;
         window.__MW_SPEECH_NATIVE__ = true;
         window.__MW_NATIVE_UI__ = true;
+        window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
         window.__MW_DEBUG_BUILD__ = true;
         window.__MW_API_BASE__ = "";
         window.__MW_SERVER_URL__ = \(escapedServerURL);
@@ -105,6 +186,7 @@ struct WebContainerView: UIViewRepresentable {
         window.__MW_IOS_NATIVE__ = true;
         window.__MW_SPEECH_NATIVE__ = true;
         window.__MW_NATIVE_UI__ = true;
+        window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
         window.__MW_DEBUG_BUILD__ = false;
         window.__MW_API_BASE__ = "";
         """
@@ -120,7 +202,7 @@ struct WebContainerView: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(config: config, biometricLock: biometricLock)
+        Coordinator(config: config, biometricLock: biometricLock, appearance: appearance)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -151,8 +233,9 @@ struct WebContainerView: UIViewRepresentable {
         webView.uiDelegate = coordinator
         webView.navigationDelegate = coordinator
         webView.isOpaque = true
-        webView.backgroundColor = Self.porcelainUIColor
-        webView.scrollView.backgroundColor = Self.porcelainUIColor
+        let initialBg = appearance.isDarkBackdrop ? Self.obsidianUIColor : Self.porcelainUIColor
+        webView.backgroundColor = initialBg
+        webView.scrollView.backgroundColor = initialBg
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.bounces = false
@@ -194,6 +277,11 @@ struct WebContainerView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         let coordinator = context.coordinator
+        let targetBg = appearance.isDarkBackdrop ? Self.obsidianUIColor : Self.porcelainUIColor
+        if uiView.backgroundColor != targetBg {
+            uiView.backgroundColor = targetBg
+            uiView.scrollView.backgroundColor = targetBg
+        }
 
         #if DEBUG
         if coordinator.lastServerURL != config.apiBaseURLString {
@@ -209,6 +297,7 @@ struct WebContainerView: UIViewRepresentable {
 
         if coordinator.lastReloadToken != config.reloadToken {
             coordinator.lastReloadToken = config.reloadToken
+            coordinator.markWebAppNotReadyForReload()
             coordinator.schemeHandler.cancelAllTasks()
             uiView.load(URLRequest(url: MindWeaveSchemeHandler.entryURL))
         }
@@ -227,8 +316,11 @@ struct WebContainerView: UIViewRepresentable {
         WKNavigationDelegate,
         UIScrollViewDelegate,
         UIGestureRecognizerDelegate {
+        private nonisolated static let logger = Logger(subsystem: "app.mindweave.ios", category: "WebBridge")
+
         let config: ServerConfigStore
         let biometricLock: BiometricLockManager
+        let appearance: AppAppearanceStore
         let schemeHandler: MindWeaveSchemeHandler
         private var speechEngine: NativeSpeechEngine?
         private var nativeUI: NativeUICoordinator?
@@ -237,13 +329,21 @@ struct WebContainerView: UIViewRepresentable {
         private let pathMonitorQueue = DispatchQueue(label: "app.mindweave.netpath", qos: .utility)
         private var lastPathSatisfied: Bool = false
         private var notificationObservers: [NSObjectProtocol] = []
+        private var recentTerminateUptimes: [TimeInterval] = []
+        private var isWebAppReady: Bool = false
+        private var pendingShortcutQueue: [String] = []
         var lastReloadToken: UUID
         var lastServerURL: String
         weak var webView: WKWebView?
 
-        init(config: ServerConfigStore, biometricLock: BiometricLockManager) {
+        init(
+            config: ServerConfigStore,
+            biometricLock: BiometricLockManager,
+            appearance: AppAppearanceStore
+        ) {
             self.config = config
             self.biometricLock = biometricLock
+            self.appearance = appearance
             self.schemeHandler = MindWeaveSchemeHandler(config: config)
             self.lastReloadToken = config.reloadToken
             self.lastServerURL = config.apiBaseURLString
@@ -256,10 +356,23 @@ struct WebContainerView: UIViewRepresentable {
             self.biometricLock.isVoiceRecordingActive = { [weak engine] in
                 engine?.isActivelyRecording ?? false
             }
+            self.biometricLock.onPasscodeDisabledFallback = { [weak self] notice in
+                self?.emitNativeEventDict([
+                    "type": "biometrics.passcodeFallback",
+                    "reason": "passcode_not_set",
+                    "requireReauth": true,
+                    "enabled": false,
+                    "notice": notice,
+                ])
+            }
 
             self.nativeUI = NativeUICoordinator(
                 config: config,
-                biometricLock: biometricLock
+                biometricLock: biometricLock,
+                appearance: appearance,
+                onWebAppReady: { [weak self] in
+                    self?.handleWebAppReady()
+                }
             ) { [weak self] dict in
                 self?.emitNativeEventDict(dict)
             }
@@ -273,12 +386,17 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         func teardown(webView: WKWebView) {
+            isWebAppReady = false
+            pendingShortcutQueue.removeAll()
             for observer in notificationObservers {
                 NotificationCenter.default.removeObserver(observer)
             }
             notificationObservers.removeAll()
             pathMonitor.cancel()
 
+            if let mwWebView = webView as? MindWeaveWKWebView {
+                mwWebView.uniqueStatusBarScrollView = nil
+            }
             statusBarTapProxy?.delegate = nil
             statusBarTapProxy?.removeFromSuperview()
             statusBarTapProxy = nil
@@ -301,9 +419,57 @@ struct WebContainerView: UIViewRepresentable {
             webView.navigationDelegate = nil
         }
 
+        func markWebAppNotReadyForReload() {
+            isWebAppReady = false
+        }
+
+        private func handleWebAppReady() {
+            isWebAppReady = true
+            flushPendingShortcutIfNeeded()
+        }
+
+        private func enqueueOrEmitShortcut(_ shortcutType: String) {
+            guard !shortcutType.isEmpty else { return }
+            // Drain any matching cold-start box entry once Coordinator owns delivery.
+            _ = MindWeaveAppDelegate.consumePendingShortcut()
+            if isWebAppReady {
+                emitShortcutAction(shortcutType)
+            } else if !pendingShortcutQueue.contains(shortcutType) {
+                pendingShortcutQueue.append(shortcutType)
+            }
+        }
+
+        private func flushPendingShortcutIfNeeded() {
+            if let pendingShortcut = MindWeaveAppDelegate.consumePendingShortcut(),
+               !pendingShortcut.isEmpty,
+               !pendingShortcutQueue.contains(pendingShortcut) {
+                pendingShortcutQueue.append(pendingShortcut)
+            }
+            guard isWebAppReady, !pendingShortcutQueue.isEmpty else { return }
+            let queued = pendingShortcutQueue
+            pendingShortcutQueue.removeAll()
+            for shortcutType in queued {
+                emitShortcutAction(shortcutType)
+            }
+        }
+
+        /// Evaluates JavaScript on `WKWebView` and logs any failure with a non-PII diagnostic
+        /// (`context`, `domain`, `code`, `localizedDescription`) instead of swallowing errors (`MW-095`).
+        private func evaluateJS(_ script: String, context: String, in targetWebView: WKWebView? = nil) {
+            guard let activeWebView = targetWebView ?? webView else { return }
+            activeWebView.evaluateJavaScript(script) { _, error in
+                if let error {
+                    let nsErr = error as NSError
+                    Self.logger.error(
+                        "evaluateJavaScript(\(context, privacy: .public)) failed: domain=\(nsErr.domain, privacy: .public) code=\(nsErr.code, privacy: .public) desc=\(nsErr.localizedDescription, privacy: .public)"
+                    )
+                }
+            }
+        }
+
         /// Transparent `1x1pt` parked scroll view (`contentSize = (1, 2)`, `contentOffset.y = 1`,
-        /// `scrollsToTop = true`) so tapping the iPhone status bar ALWAYS fires `statusbar.tap`
-        /// even while outer `webView.scrollView.contentOffset.y == 0` (`01m` & `02g`).
+        /// `scrollsToTop = true`) designated as the SOLE `scrollsToTop` scroll view inside `WKWebView`
+        /// so tapping the iOS status bar reliably emits `statusbar.tap` (`MW-045`).
         private func installStatusBarTapProxy(on webView: WKWebView) {
             statusBarTapProxy?.removeFromSuperview()
             let proxy = UIScrollView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
@@ -319,13 +485,16 @@ struct WebContainerView: UIViewRepresentable {
             proxy.delegate = self
             webView.addSubview(proxy)
             statusBarTapProxy = proxy
+            if let mwWebView = webView as? MindWeaveWKWebView {
+                mwWebView.uniqueStatusBarScrollView = proxy
+                mwWebView.enforceUniqueStatusBarScrollProxy()
+            }
         }
 
         /// Single unified Swift→JS push channel (`window.__mwNativeEvent?.(<json>)`).
         func emitNativeEventJSON(_ json: String) {
-            guard let webView else { return }
             let js = "window.__mwNativeEvent && window.__mwNativeEvent(\(json));"
-            webView.evaluateJavaScript(js, completionHandler: nil)
+            evaluateJS(js, context: "nativeEvent")
         }
 
         private func emitNativeEventDict(_ dict: [String: Any]) {
@@ -337,12 +506,16 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         func syncRuntimeGlobals(in webView: WKWebView) {
+            let escapedAudioToken = WebContainerView.jsonStringLiteral(NativeAudioStore.shared.sessionToken)
             #if DEBUG
             let escaped = WebContainerView.jsonStringLiteral(config.apiBaseURLString)
             let js = """
             try { window.localStorage.removeItem('mw.apiBase'); } catch (e) {}
+            window.__MW_NATIVE_IOS__ = true;
+            window.__MW_IOS_NATIVE__ = true;
             window.__MW_SPEECH_NATIVE__ = true;
             window.__MW_NATIVE_UI__ = true;
+            window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
             window.__MW_DEBUG_BUILD__ = true;
             window.__MW_API_BASE__ = "";
             window.__MW_SERVER_URL__ = \(escaped);
@@ -350,13 +523,16 @@ struct WebContainerView: UIViewRepresentable {
             #else
             let js = """
             try { window.localStorage.removeItem('mw.apiBase'); } catch (e) {}
+            window.__MW_NATIVE_IOS__ = true;
+            window.__MW_IOS_NATIVE__ = true;
             window.__MW_SPEECH_NATIVE__ = true;
             window.__MW_NATIVE_UI__ = true;
+            window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
             window.__MW_DEBUG_BUILD__ = false;
             window.__MW_API_BASE__ = "";
             """
             #endif
-            webView.evaluateJavaScript(js, completionHandler: nil)
+            evaluateJS(js, context: "syncRuntimeGlobals", in: webView)
         }
 
         #if DEBUG
@@ -443,7 +619,7 @@ struct WebContainerView: UIViewRepresentable {
                 let shortcutType = (note.userInfo?["shortcutType"] as? String) ?? ""
                 MainActor.assumeIsolated {
                     guard !shortcutType.isEmpty else { return }
-                    self?.emitShortcutAction(shortcutType)
+                    self?.enqueueOrEmitShortcut(shortcutType)
                 }
             }
             observers.append(shortcutObs)
@@ -475,18 +651,40 @@ struct WebContainerView: UIViewRepresentable {
                 insetPx = 0
             } else if let endFrame {
                 let webFrameInWindow = webView.convert(webView.bounds, to: nil)
-                let overlap = max(0.0, webFrameInWindow.maxY - endFrame.minY)
-                insetPx = Int(overlap.rounded())
+                let screenBounds = webView.window?.windowScene?.screen.bounds
+                    ?? webView.window?.bounds
+                    ?? webFrameInWindow
+                let endFrameInWindow = webView.window?.convert(endFrame, from: nil) ?? endFrame
+                let intersection = webFrameInWindow.intersection(endFrameInWindow)
+                // iPad floating / undocked / split-width keyboard: `endFrame.maxY < screen.bounds.height`
+                // or narrower than full screen -> force `--mw-kb-inset: 0px` so sheets never fly off-screen (`MW-045`).
+                let isUndockedFromScreenBottom = endFrame.maxY < (screenBounds.height - 24.0)
+                let isFloatingWidth = endFrame.width < (screenBounds.width - 20.0)
+                let isDockedAtWebBottom = abs(endFrameInWindow.maxY - webFrameInWindow.maxY) < 24.0
+                if intersection.isNull || intersection.isEmpty
+                    || isUndockedFromScreenBottom
+                    || isFloatingWidth
+                    || !isDockedAtWebBottom {
+                    insetPx = 0
+                } else {
+                    insetPx = Int(max(0.0, intersection.height).rounded())
+                }
             } else {
                 return
             }
             let durationMs = max(0, Int((durationSec * 1000.0).rounded()))
             let curveCss = Self.cssCurve(for: curveRaw)
 
-            // Prevent iOS WKWebView from double-shifting the fixed app viewport on top of --mw-kb-inset!
-            webView.scrollView.setContentOffset(.zero, animated: false)
-            DispatchQueue.main.async { [weak webView] in
-                webView?.scrollView.setContentOffset(.zero, animated: false)
+            // Guarded async offset clamp avoids synchronous WebKit cursor-scroll fighting (`MW-045`).
+            if abs(webView.scrollView.contentOffset.x) > 0.5 || abs(webView.scrollView.contentOffset.y) > 0.5 {
+                DispatchQueue.main.async { [weak webView] in
+                    MainActor.assumeIsolated {
+                        guard let sv = webView?.scrollView else { return }
+                        if abs(sv.contentOffset.x) > 0.5 || abs(sv.contentOffset.y) > 0.5 {
+                            sv.setContentOffset(.zero, animated: false)
+                        }
+                    }
+                }
             }
 
             let kbOpenJS = insetPx > 0 ? "true" : "false"
@@ -501,7 +699,7 @@ struct WebContainerView: UIViewRepresentable {
               document.documentElement.classList.toggle('is-kb-open', \(kbOpenJS));
             })();
             """
-            webView.evaluateJavaScript(cssJS, completionHandler: nil)
+            evaluateJS(cssJS, context: "keyboardFrame", in: webView)
             emitNativeEventDict([
                 "type": "keyboard.change",
                 "height": insetPx,
@@ -545,7 +743,7 @@ struct WebContainerView: UIViewRepresentable {
               document.documentElement.classList.toggle('mw-reduce-motion', \(reduceMotionJS));
             })();
             """
-            webView.evaluateJavaScript(cssJS, completionHandler: nil)
+            evaluateJS(cssJS, context: "accessibilityTraits", in: webView)
             emitNativeEventDict([
                 "type": "a11y.change",
                 "preferredContentSize": category.rawValue,
@@ -598,9 +796,9 @@ struct WebContainerView: UIViewRepresentable {
                             "type": "network.ready",
                             "interface": iface,
                         ])
-                        self.webView?.evaluateJavaScript(
+                        self.evaluateJS(
                             "window.__mwOnNetworkPathReady && window.__mwOnNetworkPathReady();",
-                            completionHandler: nil
+                            context: "networkPathReady"
                         )
                     }
                 }
@@ -622,8 +820,17 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            if scrollView === webView?.scrollView && scrollView.contentOffset != .zero {
-                scrollView.contentOffset = .zero
+            guard scrollView === webView?.scrollView else { return }
+            if abs(scrollView.contentOffset.x) > 0.5 || abs(scrollView.contentOffset.y) > 0.5 {
+                // Async clamp prevents synchronous cursor-scroll fighting during multiline text editing (`MW-045`).
+                DispatchQueue.main.async { [weak scrollView] in
+                    MainActor.assumeIsolated {
+                        guard let sv = scrollView else { return }
+                        if abs(sv.contentOffset.x) > 0.5 || abs(sv.contentOffset.y) > 0.5 {
+                            sv.setContentOffset(.zero, animated: false)
+                        }
+                    }
+                }
             }
         }
 
@@ -644,12 +851,38 @@ struct WebContainerView: UIViewRepresentable {
             true
         }
 
-        // MARK: - WKScriptMessageHandler
+        // MARK: - WKScriptMessageHandler (Strict Main-Frame + mindweave://app Origin Enforcement — MW-011)
+
+        private static func isTrustedBridgeMessage(_ message: WKScriptMessage) -> Bool {
+            let frame = message.frameInfo
+            guard frame.isMainFrame else {
+                return false
+            }
+            let originProto = frame.securityOrigin.`protocol`.lowercased()
+            let originHost = frame.securityOrigin.host.lowercased()
+            guard originProto == MindWeaveSchemeHandler.scheme,
+                  originHost == MindWeaveSchemeHandler.appHost else {
+                return false
+            }
+            guard let requestURL = frame.request.url,
+                  requestURL.scheme?.lowercased() == MindWeaveSchemeHandler.scheme,
+                  requestURL.host?.lowercased() == MindWeaveSchemeHandler.appHost else {
+                return false
+            }
+            return true
+        }
 
         func userContentController(
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
         ) {
+            guard Self.isTrustedBridgeMessage(message) else {
+                Self.logger.warning(
+                    "Rejected untrusted bridge message on channel=\(message.name, privacy: .public) isMainFrame=\(message.frameInfo.isMainFrame)"
+                )
+                return
+            }
+
             guard let channel = BridgeChannel(rawValue: message.name) else {
                 return
             }
@@ -676,66 +909,83 @@ struct WebContainerView: UIViewRepresentable {
             }
         }
 
+        private func makeBiometricsResultPayload(
+            reqId: String,
+            ok: Bool,
+            caps: BiometricCapabilities,
+            enabledOverride: Bool? = nil,
+            graceOverride: Int? = nil,
+            error: String? = nil
+        ) -> [String: Any] {
+            let resolvedEnabled = enabledOverride ?? caps.enabled
+            let resolvedGrace = graceOverride ?? caps.graceSeconds
+            var payload: [String: Any] = [
+                "type": "biometrics.result",
+                "reqId": reqId,
+                "ok": ok,
+                "available": caps.available,
+                "enabled": resolvedEnabled,
+                "isEnabled": resolvedEnabled,
+                "locked": caps.locked,
+                "biometryKind": caps.biometryKind,
+                "biometryType": caps.biometryKind,
+                "labelCn": caps.labelCn,
+                "graceSeconds": resolvedGrace,
+            ]
+            if let error, !error.isEmpty {
+                payload["error"] = error
+            }
+            return payload
+        }
+
         private func handleBiometricsMessage(_ body: Any) {
             guard let dict = body as? [String: Any] else { return }
             let reqId = (dict["reqId"] as? String) ?? ""
-            let action = ((dict["action"] as? String) ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let action = ((dict["action"] as? String) ?? "getState")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
 
             switch action {
-            case "status", "getstatus":
+            case "status", "getstatus", "getstate", "state":
                 let caps = biometricLock.capabilities()
-                emitNativeEventDict([
-                    "type": "biometrics.result",
-                    "reqId": reqId,
-                    "ok": true,
-                    "available": caps.available,
-                    "enabled": caps.enabled,
-                    "locked": caps.locked,
-                    "biometryKind": caps.biometryKind,
-                    "labelCn": caps.labelCn,
-                    "graceSeconds": caps.graceSeconds,
-                ])
+                emitNativeEventDict(makeBiometricsResultPayload(reqId: reqId, ok: true, caps: caps))
             case "setgrace":
                 let secs = (dict["graceSeconds"] as? NSNumber)?.intValue ?? 0
                 let applied = biometricLock.setGraceSeconds(secs)
                 let caps = biometricLock.capabilities()
-                emitNativeEventDict([
-                    "type": "biometrics.result",
-                    "reqId": reqId,
-                    "ok": true,
-                    "available": caps.available,
-                    "enabled": caps.enabled,
-                    "locked": caps.locked,
-                    "biometryKind": caps.biometryKind,
-                    "labelCn": caps.labelCn,
-                    "graceSeconds": applied,
-                ])
+                emitNativeEventDict(
+                    makeBiometricsResultPayload(reqId: reqId, ok: true, caps: caps, graceOverride: applied)
+                )
             case "setenabled":
                 let targetEnabled = (dict["enabled"] as? Bool) ?? false
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     let outcome = await self.biometricLock.setLockEnabled(targetEnabled)
                     let caps = self.biometricLock.capabilities()
-                    var payload: [String: Any] = [
-                        "type": "biometrics.result",
-                        "reqId": reqId,
-                        "ok": outcome.ok,
-                        "available": caps.available,
-                        "enabled": outcome.enabled,
-                        "locked": caps.locked,
-                        "biometryKind": caps.biometryKind,
-                        "labelCn": caps.labelCn,
-                        "graceSeconds": caps.graceSeconds,
-                    ]
-                    if let err = outcome.error {
-                        payload["error"] = err
-                    }
-                    self.emitNativeEventDict(payload)
+                    self.emitNativeEventDict(
+                        self.makeBiometricsResultPayload(
+                            reqId: reqId,
+                            ok: outcome.ok,
+                            caps: caps,
+                            enabledOverride: outcome.enabled,
+                            error: outcome.error
+                        )
+                    )
                 }
             case "unlock":
                 biometricLock.triggerUnlock(userInitiated: true)
             default:
-                break
+                if !reqId.isEmpty {
+                    let caps = biometricLock.capabilities()
+                    emitNativeEventDict(
+                        makeBiometricsResultPayload(
+                            reqId: reqId,
+                            ok: false,
+                            caps: caps,
+                            error: "unsupported_action"
+                        )
+                    )
+                }
             }
         }
 
@@ -778,12 +1028,16 @@ struct WebContainerView: UIViewRepresentable {
             guard let dict = body as? [String: Any] else {
                 return
             }
+            let reqId = (dict["reqId"] as? String) ?? ""
             let title = dict["title"] as? String
             let text = (dict["text"] as? String) ?? (dict["content"] as? String)
             let filename = dict["filename"] as? String
             let urlString = dict["url"] as? String
-            let base64Data = (dict["base64"] as? String) ?? (dict["binaryBase64"] as? String)
+            let base64Data = (dict["base64Data"] as? String)
+                ?? (dict["base64"] as? String)
+                ?? (dict["binaryBase64"] as? String)
             let mimeType = dict["mimeType"] as? String
+
             presentNativeShare(
                 title: title,
                 text: text,
@@ -792,7 +1046,22 @@ struct WebContainerView: UIViewRepresentable {
                 base64Data: base64Data,
                 mimeType: mimeType,
                 biometricLock: biometricLock
-            )
+            ) { [weak self] completed, activityType, errorMessage in
+                guard let self else { return }
+                var payload: [String: Any] = [
+                    "type": "share.result",
+                    "reqId": reqId,
+                    "ok": (errorMessage == nil),
+                    "completed": completed,
+                ]
+                if let activityType, !activityType.isEmpty {
+                    payload["activityType"] = activityType
+                }
+                if let errorMessage, !errorMessage.isEmpty {
+                    payload["error"] = errorMessage
+                }
+                self.emitNativeEventDict(payload)
+            }
         }
 
         private func handleClipboardMessage(_ body: Any) {
@@ -802,31 +1071,107 @@ struct WebContainerView: UIViewRepresentable {
             }
             if let dict = body as? [String: Any],
                let text = (dict["text"] as? String) ?? (dict["value"] as? String) {
+                let reqId = (dict["reqId"] as? String) ?? ""
                 if (dict["localOnly"] as? Bool) == true {
-                    nativeUI?.handleBridgeMessage(
-                        ["action": "copySensitive", "text": text],
-                        webView: webView
-                    )
+                    var forward: [String: Any] = [
+                        "action": "copySensitive",
+                        "text": text,
+                        "reqId": reqId,
+                    ]
+                    if let ttl = dict["ttlSeconds"] {
+                        forward["ttlSeconds"] = ttl
+                    }
+                    nativeUI?.handleBridgeMessage(forward, webView: webView)
                 } else {
                     UIPasteboard.general.string = text
+                    if !reqId.isEmpty {
+                        emitNativeEventDict([
+                            "type": "clipboard.result",
+                            "reqId": reqId,
+                            "ok": true,
+                            "localOnly": false,
+                        ])
+                    }
                 }
             }
         }
 
         private func handleAudioMessage(_ body: Any) {
             if let command = body as? String {
-                NativeAudioSession.handleCommand(command)
+                let normalized = command.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if normalized == "purgeall" || normalized == "purge" || normalized == "wipe" {
+                    performLocalAudioAndSessionPurge(reqId: "")
+                    return
+                }
+                NativeAudioSession.handleCommand(normalized)
                 return
             }
             if let dict = body as? [String: Any] {
-                let command = (dict["action"] as? String)
+                let reqId = (dict["reqId"] as? String) ?? ""
+                let command = ((dict["action"] as? String)
                     ?? (dict["mode"] as? String)
                     ?? (dict["category"] as? String)
-                    ?? "playAndRecord"
-                NativeAudioSession.handleCommand(command)
+                    ?? "playAndRecord")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+
+                switch command {
+                case "purgeall", "purge", "wipe", "clearall":
+                    performLocalAudioAndSessionPurge(reqId: reqId)
+                case "delete", "discard", "acknowledgeuploaded":
+                    let sid = ((dict["sessionId"] as? String) ?? (dict["draftId"] as? String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !sid.isEmpty {
+                        NativeAudioStore.shared.discard(sessionId: sid)
+                    }
+                    if !reqId.isEmpty {
+                        emitNativeEventDict([
+                            "type": "audio.result",
+                            "reqId": reqId,
+                            "action": "delete",
+                            "ok": !sid.isEmpty,
+                            "sessionId": sid,
+                        ])
+                    }
+                default:
+                    NativeAudioSession.handleCommand(command)
+                    if !reqId.isEmpty {
+                        emitNativeEventDict([
+                            "type": "audio.result",
+                            "reqId": reqId,
+                            "action": command,
+                            "ok": true,
+                        ])
+                    }
+                }
                 return
             }
             NativeAudioSession.activateForVoiceAndPlayback()
+        }
+
+        /// Wipes all local `.m4a`/`.json` recordings, temp preview/share files, and HTTP/WebKit caches
+        /// when the user logs out or deletes their account (`MW-010`).
+        private func performLocalAudioAndSessionPurge(reqId: String) {
+            speechEngine?.cancel(sessionId: nil)
+            let deletedCount = NativeAudioStore.shared.purgeAllLocalAudio()
+            schemeHandler.clearSessionCookies()
+
+            let dataTypes: Set<String> = [
+                WKWebsiteDataTypeCookies,
+                WKWebsiteDataTypeDiskCache,
+                WKWebsiteDataTypeMemoryCache,
+            ]
+            WKWebsiteDataStore.default().removeData(ofTypes: dataTypes, modifiedSince: .distantPast) { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.emitNativeEventDict([
+                        "type": "audio.result",
+                        "reqId": reqId,
+                        "action": "purgeAll",
+                        "ok": true,
+                        "deletedCount": deletedCount,
+                    ])
+                }
+            }
         }
 
         #if DEBUG
@@ -893,13 +1238,15 @@ struct WebContainerView: UIViewRepresentable {
             type: WKMediaCaptureType,
             decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void
         ) {
-            if origin.`protocol`.lowercased() == MindWeaveSchemeHandler.scheme {
+            if frame.isMainFrame,
+               origin.`protocol`.lowercased() == MindWeaveSchemeHandler.scheme,
+               origin.host.lowercased() == MindWeaveSchemeHandler.appHost {
                 if type == .microphone || type == .cameraAndMicrophone {
                     NativeAudioSession.activateForVoiceAndPlayback()
                 }
                 decisionHandler(.grant)
             } else {
-                decisionHandler(.prompt)
+                decisionHandler(.deny)
             }
         }
 
@@ -960,7 +1307,7 @@ struct WebContainerView: UIViewRepresentable {
             presenter.present(alert, animated: true)
         }
 
-        // MARK: - WKNavigationDelegate
+        // MARK: - WKNavigationDelegate (Strict Origin Lock — MW-011)
 
         func webView(
             _ webView: WKWebView,
@@ -968,60 +1315,134 @@ struct WebContainerView: UIViewRepresentable {
             decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
         ) {
             guard let url = navigationAction.request.url else {
-                decisionHandler(.allow)
+                decisionHandler(.cancel)
                 return
             }
 
             let scheme = url.scheme?.lowercased() ?? ""
-            if scheme == MindWeaveSchemeHandler.scheme
-                || scheme == "about"
-                || scheme == "blob"
-                || scheme == "data" {
+            let host = url.host?.lowercased() ?? ""
+
+            // ONLY allow bundled same-origin `mindweave://app/...` and initial `about:blank` inside WKWebView!
+            if scheme == MindWeaveSchemeHandler.scheme && host == MindWeaveSchemeHandler.appHost {
+                decisionHandler(.allow)
+                return
+            }
+            if url.absoluteString.lowercased() == "about:blank" {
                 decisionHandler(.allow)
                 return
             }
 
-            // Route 24h crisis hotlines (`tel:`), mail/SMS directly to iOS (NEVER hijack with Safari!).
+            // Route 24h crisis hotlines (`tel:`), mail/SMS directly to iOS via UIApplication.shared.open.
             if scheme == "tel" || scheme == "mailto" || scheme == "sms" {
                 openExternallyIfSupported(url)
                 decisionHandler(.cancel)
                 return
             }
 
-            if (scheme == "http" || scheme == "https"),
-               navigationAction.navigationType == .linkActivated {
-                openExternallyIfSupported(url)
+            // NEVER load arbitrary http(s) origins inside WKWebView! Route user-tapped external links out.
+            if scheme == "https" || scheme == "http" {
+                if navigationAction.navigationType == .linkActivated {
+                    openExternallyIfSupported(url)
+                }
                 decisionHandler(.cancel)
                 return
             }
 
-            decisionHandler(.allow)
+            // Fail-closed: cancel all unknown/untrusted schemes (including data:/blob:/file:/javascript:).
+            Self.logger.warning("Cancelled disallowed WKWebView navigation with scheme=\(scheme, privacy: .public)")
+            decisionHandler(.cancel)
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            isWebAppReady = false
             syncRuntimeGlobals(in: webView)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             syncRuntimeGlobals(in: webView)
             syncAccessibilityTraits()
-            if let pendingShortcut = MindWeaveAppDelegate.consumePendingShortcut() {
-                emitShortcutAction(pendingShortcut)
+            if let mwWebView = webView as? MindWeaveWKWebView {
+                mwWebView.enforceUniqueStatusBarScrollProxy()
+            }
+            // Only flush queued cold-start Home Screen Quick Actions once JS has signaled
+            // `mwNativeUI({ action: "ready" })` so ES module listeners are guaranteed mounted (`MW-095`).
+            flushPendingShortcutIfNeeded()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return
+            }
+            Self.logger.error("WKWebView provisional navigation failed: \(error.localizedDescription, privacy: .public)")
+            let now = ProcessInfo.processInfo.systemUptime
+            recentTerminateUptimes = recentTerminateUptimes.filter { now - $0 < 30.0 }
+            recentTerminateUptimes.append(now)
+            if recentTerminateUptimes.count <= 2 {
+                isWebAppReady = false
+                webView.load(URLRequest(url: MindWeaveSchemeHandler.entryURL))
             }
         }
 
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                return
+            }
+            Self.logger.error("WKWebView navigation failed: \(error.localizedDescription, privacy: .public)")
+        }
+
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            isWebAppReady = false
             schemeHandler.cancelAllTasks()
-            webView.load(URLRequest(url: MindWeaveSchemeHandler.entryURL))
+            let now = ProcessInfo.processInfo.systemUptime
+            recentTerminateUptimes = recentTerminateUptimes.filter { now - $0 < 30.0 }
+            recentTerminateUptimes.append(now)
+            if recentTerminateUptimes.count <= 3 {
+                webView.load(URLRequest(url: MindWeaveSchemeHandler.entryURL))
+            } else {
+                Self.logger.error("Suppressed WKWebView reload loop after repeated WebContent terminations.")
+            }
         }
 
         private func openExternallyIfSupported(_ url: URL) {
             guard let scheme = url.scheme?.lowercased() else { return }
-            if scheme == "tel" || scheme == "mailto" || scheme == "sms" {
+            if scheme == "tel" {
+                UIApplication.shared.open(url, options: [:]) { [weak self] opened in
+                    guard !opened else { return }
+                    Task { @MainActor [weak self] in
+                        self?.presentDialFallbackAlert(for: url)
+                    }
+                }
+            } else if scheme == "mailto" || scheme == "sms" || scheme == "https" || scheme == "http" {
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
-            } else if scheme == "http" || scheme == "https" {
-                nativeUI?.openSafari(url)
             }
+        }
+
+        /// Ensures 24h crisis hotlines (`tel:12356`, `tel:110`, etc.) remain actionable on iPad / Wi-Fi-only devices (`MW-095`).
+        private func presentDialFallbackAlert(for url: URL) {
+            let rawNumber = (url.absoluteString
+                .replacingOccurrences(of: "tel:", with: "", options: [.caseInsensitive, .anchored])
+                .removingPercentEncoding ?? url.absoluteString)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\n\r"))
+            guard !rawNumber.isEmpty else { return }
+            UIPasteboard.general.string = rawNumber
+            guard let presenter = topMostViewController(),
+                  !(presenter is UIAlertController) else {
+                return
+            }
+            let alert = UIAlertController(
+                title: "求助热线",
+                message: "当前设备不支持直接拨号，号码 \(rawNumber) 已复制，请使用手机拨打。",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "好", style: .default))
+            biometricLock.suppressNextInactiveLock(forSeconds: 4.0)
+            presenter.present(alert, animated: true)
         }
     }
 }

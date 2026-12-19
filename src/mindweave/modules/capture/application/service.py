@@ -120,6 +120,17 @@ _TERMINAL_CAPTURE_STATUSES = frozenset(
         CaptureStatus.NEEDS_REVIEW.value,
         CaptureStatus.SAVED_AS_NOTE.value,
         CaptureStatus.REVERTED.value,
+        "undone",
+        "failed",
+        "cancelled",
+    }
+)
+
+_IN_PROGRESS_CAPTURE_STATUSES = frozenset(
+    {
+        CaptureStatus.TRANSCRIBING.value,
+        CaptureStatus.EXTRACTING.value,
+        CaptureStatus.ROUTED.value,
     }
 )
 
@@ -282,6 +293,11 @@ class CapturePipelineService:
                     or active_person.state == PersonState.ARCHIVED.value
                 ):
                     raise ValidationFailedError("Cannot capture into an archived person")
+                if (
+                    cmd.source is CaptureSource.IMAGE
+                    and Tier.from_any(active_person.tier) is Tier.SILVER
+                ):
+                    keep_image = False
 
             tz_name = await get_user_timezone(session, cmd.scope)
             if cmd.source is CaptureSource.VOICE:
@@ -456,19 +472,30 @@ class CapturePipelineService:
         response_serializer: Callable[[CaptureResponse], dict[str, Any]] | None = None,
     ) -> CaptureResponse:
         """Process a `received` capture into per-person records, gated facts, inbox items, and reminders."""
-        # 1. Load capture metadata & known persons in a short read session
+        # 1. Load capture metadata & known persons in a short locked session and mark in-progress
         async with self.container.db.user_session(scope) as session:
             capture = await session.scalar(
-                select(CaptureRow).where(
+                select(CaptureRow)
+                .where(
                     CaptureRow.id == capture_id,
                     CaptureRow.user_id == scope.user_id,
                 )
+                .with_for_update()
             )
             if capture is None:
                 raise NotFoundError("Capture not found")
             if capture.status in _TERMINAL_CAPTURE_STATUSES:
                 dek = await self.container.load_user_dek(session, scope)
                 return self._capture_row_to_response(dek, capture)
+
+            source = CaptureSource(capture.source)
+            if capture.status == CaptureStatus.RECEIVED.value:
+                capture.status = (
+                    CaptureStatus.TRANSCRIBING.value
+                    if source is CaptureSource.VOICE
+                    else CaptureStatus.EXTRACTING.value
+                )
+                await session.flush()
 
             dek = await self.container.load_user_dek(session, scope)
             tz_name = await get_user_timezone(session, scope)
@@ -479,7 +506,6 @@ class CapturePipelineService:
                 cipher=self.container.cipher,
             )
 
-            source = CaptureSource(capture.source)
             route_mode = RouteMode(capture.route_mode)
             scoped_person_id = capture.scoped_person_id
             audio_object_key = capture.audio_object_key
@@ -701,6 +727,9 @@ class CapturePipelineService:
             )
             if capture is None:
                 raise NotFoundError("Capture not found")
+            if capture.status in _TERMINAL_CAPTURE_STATUSES:
+                dek = await self.container.load_user_dek(session, scope)
+                return self._capture_row_to_response(dek, capture)
 
             dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
@@ -995,8 +1024,16 @@ class CapturePipelineService:
                 slip_tag = build_natural_slip_tag(first_title, slip_body)
 
                 rec_id = new_id()
+                person_record_kind = record_kind
+                person_media_key = media_key
+                if p_prof.tier is Tier.SILVER and person_record_kind is RecordKind.PHOTO:
+                    person_record_kind = (
+                        RecordKind.CHAT if parsed_chat_messages else RecordKind.NOTE
+                    )
+                    person_media_key = None
+
                 person_card_meta: dict[str, Any] = {}
-                if record_kind is RecordKind.CHAT:
+                if person_record_kind is RecordKind.CHAT:
                     person_msgs = extract_chat_card_messages(
                         effective_text,
                         default_target_label=p_prof.display_name,
@@ -1006,11 +1043,11 @@ class CapturePipelineService:
                         "summary": slip_body[:160],
                         "messages": person_msgs or parsed_chat_messages,
                     }
-                elif record_kind is RecordKind.VOICE:
+                elif person_record_kind is RecordKind.VOICE:
                     segs = split_voice_segments(slip_body)
                     if segs:
                         person_card_meta = {"segments": segs}
-                elif record_kind is RecordKind.PHOTO and parsed_chat_messages:
+                elif person_record_kind is RecordKind.PHOTO and parsed_chat_messages:
                     person_card_meta = {
                         "sourceApp": "wechat",
                         "summary": slip_body[:160],
@@ -1035,7 +1072,7 @@ class CapturePipelineService:
                     user_id=scope.user_id,
                     person_id=pid,
                     capture_id=capture.id,
-                    kind=record_kind.value,
+                    kind=person_record_kind.value,
                     title_enc=self.container.cipher.encrypt_str(
                         dek,
                         slip_tag,
@@ -1061,8 +1098,10 @@ class CapturePipelineService:
                         row_id=rec_id,
                     ),
                     card_meta_enc=card_meta_enc,
-                    media_object_key=media_key,
-                    audio_duration_ms=duration_ms if record_kind is RecordKind.VOICE else None,
+                    media_object_key=person_media_key,
+                    audio_duration_ms=(
+                        duration_ms if person_record_kind is RecordKind.VOICE else None
+                    ),
                     happened_on=now.astimezone(ZoneInfo(tz_name)).date(),
                     pinned=True,
                     review_state=rec_review_state.value,
@@ -1081,7 +1120,7 @@ class CapturePipelineService:
                             tier=p_prof.tier,
                             is_new_person=pid in newly_created_person_ids,
                             material_id=rec_id,
-                            kind=record_kind,
+                            kind=person_record_kind,
                             tag=slip_tag,
                             dur=format_duration_mmss(duration_ms),
                             body=slip_body,
@@ -1494,6 +1533,9 @@ class CapturePipelineService:
             )
             if capture is None:
                 raise NotFoundError("Capture not found")
+            if capture.status in _TERMINAL_CAPTURE_STATUSES:
+                dek = await self.container.load_user_dek(session, scope)
+                return self._capture_row_to_response(dek, capture)
 
             dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
@@ -1549,10 +1591,20 @@ class CapturePipelineService:
                 )
                 candidate_ids = [p.person_id for p in known_profiles]
 
+            is_silver_target = resolved_tier is Tier.SILVER
             record_kind = (
                 RecordKind.VOICE
                 if source is CaptureSource.VOICE
-                else (RecordKind.PHOTO if capture.image_object_key else RecordKind.NOTE)
+                else (
+                    RecordKind.PHOTO
+                    if (capture.image_object_key and not is_silver_target)
+                    else RecordKind.NOTE
+                )
+            )
+            fallback_media_key = (
+                capture.audio_object_key
+                if is_silver_target
+                else (capture.audio_object_key or capture.image_object_key)
             )
             body_text = strip_forbidden_dev_jargon(fallback_text.strip()) or (
                 "原声录音已妥善保存，稍后可补充归类。"
@@ -1595,7 +1647,7 @@ class CapturePipelineService:
                     column="snippet_enc",
                     row_id=rec_id,
                 ),
-                media_object_key=capture.audio_object_key or capture.image_object_key,
+                media_object_key=fallback_media_key,
                 audio_duration_ms=duration_ms if record_kind is RecordKind.VOICE else None,
                 happened_on=now.astimezone(ZoneInfo(tz_name)).date(),
                 pinned=True,
@@ -1789,15 +1841,35 @@ class CapturePipelineService:
         """Yield SSE events (`transcript`, `splits`, optional `needs_review`, and `done`)."""
         snap = await self.get_capture(scope=scope, capture_id=capture_id)
 
-        # If queued and a background worker is running concurrently, poll briefly;
-        # if still `received` with no external worker claiming it, process inline so SSE completes deterministically.
+        # Wait passively while a background worker is running or has already claimed the capture
+        # (`transcribing` / `extracting` / `routed`) so SSE never races the worker (MW-032).
         if snap.status.value not in _TERMINAL_CAPTURE_STATUSES:
-            for _ in range(3):
-                await asyncio.sleep(0.03)
+            has_bg_worker = bool(
+                self._get_job_queue() is not None and self.container.settings.embed_worker_in_api
+            )
+            poll_interval = 0.05 if not has_bg_worker else 0.1
+            max_wait_s = (
+                max(float(self.container.settings.ai_timeout_seconds), 10.0)
+                if (has_bg_worker or snap.status.value in _IN_PROGRESS_CAPTURE_STATUSES)
+                else 0.15
+            )
+            elapsed = 0.0
+            while elapsed < max_wait_s:
+                await asyncio.sleep(poll_interval)
+                elapsed += poll_interval
                 snap = await self.get_capture(scope=scope, capture_id=capture_id)
                 if snap.status.value in _TERMINAL_CAPTURE_STATUSES:
                     break
-            if snap.status.value not in _TERMINAL_CAPTURE_STATUSES:
+                # Extend wait if a background worker just claimed the capture while polling
+                if snap.status.value in _IN_PROGRESS_CAPTURE_STATUSES and max_wait_s < 10.0:
+                    max_wait_s = max(float(self.container.settings.ai_timeout_seconds), 10.0)
+
+            # Fallback inline processing ONLY if still unclaimed `received` with no embedded worker.
+            if (
+                snap.status is CaptureStatus.RECEIVED
+                and not has_bg_worker
+                and snap.status.value not in _TERMINAL_CAPTURE_STATUSES
+            ):
                 ephemeral_key: str | None = None
                 for ext in ("png", "jpg", "webp"):
                     cand_key = f"{scope.user_id}/captures/{capture_id}/_ephemeral.{ext}"
@@ -1884,6 +1956,7 @@ class CapturePipelineService:
         route_path: str,
     ) -> tuple[CaptureUndoResponse | None, IdempotencyHit | None]:
         req_hash = hash_request_payload({"action": "undo", "captureId": str(capture_id)})
+        media_keys_to_delete: list[str] = []
         async with self.container.db.user_session(scope) as session:
             idem_row, hit = await self.container.idempotency.claim_or_replay(
                 session,
@@ -1921,6 +1994,7 @@ class CapturePipelineService:
                 scope=scope,
                 capture=capture,
                 now=now,
+                collected_media_keys=media_keys_to_delete,
             )
             resp = CaptureUndoResponse(
                 capture_id=capture.id,
@@ -1936,7 +2010,12 @@ class CapturePipelineService:
                 status_code=200,
                 response_body=resp.model_dump(mode="json", by_alias=True),
             )
-            return resp, None
+
+        # MW-031: Purge all encrypted voice/image blobs after DB transaction commits
+        for obj_key in dict.fromkeys(media_keys_to_delete):
+            await self.container.storage.delete_object(object_key=obj_key)
+
+        return resp, None
 
     # =========================================================================
     # Helpers
@@ -2007,12 +2086,21 @@ class CapturePipelineService:
                 if summary_raw.get("crisisCard"):
                     crisis_card = CrisisCardDto.model_validate(summary_raw["crisisCard"])
 
+        try:
+            resolved_status = CaptureStatus(row.status)
+        except ValueError:
+            resolved_status = (
+                CaptureStatus.REVERTED
+                if row.status in ("undone", "cancelled")
+                else CaptureStatus.SAVED_AS_NOTE
+            )
+
         return CaptureResponse(
             capture_id=row.id,
             source=CaptureSource(row.source),
             route_mode=RouteMode(row.route_mode),
             scoped_person_id=row.scoped_person_id,
-            status=CaptureStatus(row.status),
+            status=resolved_status,
             transcript=transcript,
             transcript_html=transcript_html,
             splits=splits,
@@ -2049,10 +2137,26 @@ async def handle_process_capture_job(
     )
 
 
-def decode_optional_base64(value: str | None, *, field_name: str) -> bytes | None:
+def decode_optional_base64(
+    value: str | None,
+    *,
+    field_name: str,
+    max_decoded_bytes: int | None = None,
+) -> bytes | None:
     if not value:
         return None
+    if max_decoded_bytes is not None:
+        max_b64_len = ((max_decoded_bytes + 2) // 3) * 4 + 64
+        if len(value) > max_b64_len:
+            raise PayloadTooLargeError(
+                f"{field_name} exceeds maximum allowed size ({max_decoded_bytes} bytes)."
+            )
     try:
-        return base64.b64decode(value, validate=True)
+        decoded = base64.b64decode(value, validate=True)
     except Exception as exc:
         raise ValidationFailedError(f"Invalid base64 encoding for {field_name}") from exc
+    if max_decoded_bytes is not None and len(decoded) > max_decoded_bytes:
+        raise PayloadTooLargeError(
+            f"{field_name} exceeds maximum allowed size ({max_decoded_bytes} bytes)."
+        )
+    return decoded

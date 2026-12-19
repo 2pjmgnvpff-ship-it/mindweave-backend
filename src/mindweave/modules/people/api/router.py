@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 
 from mindweave.core.dependencies import (
     AppContainer,
+    enforce_route_rate_limit,
     get_container,
     get_current_user_scope,
     get_media_user_scope,
     parse_if_match_version,
     require_idempotency_key,
+)
+from mindweave.modules.memory.api.media_http import (
+    build_range_media_response,
+    read_upload_bounded,
 )
 from mindweave.modules.people.api.schemas import (
     AliasSeedItem,
@@ -42,8 +47,6 @@ from mindweave.shared.enums import AliasKind
 from mindweave.shared.scopes import UserScope
 
 router = APIRouter(tags=["people"])
-
-_STREAM_CHUNK_BYTES = 64 * 1024
 
 
 def _profile_to_dto(service: PeopleService, scope: UserScope, profile: PersonProfile) -> PersonDTO:
@@ -420,15 +423,29 @@ async def delete_person_alias(
 async def upload_person_photo(
     person_id: UUID,
     slot: PhotoSlot,
+    request: Request,
     response: Response,
     file: UploadFile = File(...),
     scope: UserScope = Depends(get_current_user_scope),
     idem_key: str = Depends(require_idempotency_key),
     container: AppContainer = Depends(get_container),
 ) -> PersonDTO:
+    enforce_route_rate_limit(
+        container,
+        bucket="person_photo_upload",
+        user_id=scope.user_id,
+        client_ip=request.client.host if request.client is not None else None,
+        prod_capacity=20,
+        dev_capacity=200,
+        window_seconds=60.0,
+        extras_override_key="photo_upload_rate_limit_capacity",
+    )
     service = PeopleService(container)
-    max_read = container.settings.max_image_bytes + 1
-    raw_bytes = await file.read(max_read)
+    raw_bytes = await read_upload_bounded(
+        file,
+        max_bytes=container.settings.max_image_bytes,
+        label="Uploaded photo",
+    )
 
     def _serialize(profile: PersonProfile) -> dict[str, Any]:
         return _profile_to_dto(service, scope, profile).model_dump(mode="json", by_alias=True)
@@ -484,21 +501,14 @@ async def set_person_background_from_material(
 async def get_person_photo(
     person_id: UUID,
     slot: PhotoSlot,
+    request: Request,
     scope: UserScope = Depends(get_media_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     service = PeopleService(container)
     plaintext, content_type = await service.get_photo(scope, person_id, slot)
-
-    def _chunks(buf: bytes) -> Iterator[bytes]:
-        for offset in range(0, len(buf), _STREAM_CHUNK_BYTES):
-            yield buf[offset : offset + _STREAM_CHUNK_BYTES]
-
-    return StreamingResponse(
-        _chunks(plaintext),
-        media_type=content_type,
-        headers={
-            "Cache-Control": "private, no-store",
-            "Content-Length": str(len(plaintext)),
-        },
+    return build_range_media_response(
+        request,
+        data=plaintext,
+        content_type=content_type,
     )

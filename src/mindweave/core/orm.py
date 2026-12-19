@@ -44,6 +44,9 @@ class UserRow(Base):
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="active")
+    tokens_valid_after: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -112,6 +115,25 @@ class RefreshTokenRow(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class ConsumedReauthJtiRow(Base):
+    """Tracks consumed single-use step-up reauth JWT JTIs to prevent replay (MW-005)."""
+
+    __tablename__ = "consumed_reauth_jtis"
+    __table_args__ = (Index("ix_consumed_reauth_jtis_expires", "expires_at"),)
+
+    jti: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    consumed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class BackgroundJobRow(Base):
@@ -722,6 +744,7 @@ SYSTEM_SCOPED_TABLES: tuple[str, ...] = (
     "auth_identities",
     "email_otp_challenges",
     "refresh_tokens",
+    "consumed_reauth_jtis",
     "background_jobs",
     "audit_log",
 )
@@ -732,6 +755,13 @@ def _register_all_user_tables() -> None:
         DataTableRegistration("auth_identities", "identity", "identities", "cascade_from_users"),
         DataTableRegistration(
             "refresh_tokens", "identity", None, "cascade_from_users", "Session credentials only"
+        ),
+        DataTableRegistration(
+            "consumed_reauth_jtis",
+            "identity",
+            None,
+            "cascade_from_users",
+            "Single-use step-up reauth JTI replay log",
         ),
         DataTableRegistration(
             "user_keys",

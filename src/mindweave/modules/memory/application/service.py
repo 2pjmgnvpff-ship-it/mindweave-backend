@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +19,7 @@ from mindweave.core.errors import (
     BadRequestError,
     ConflictError,
     NotFoundError,
+    PayloadTooLargeError,
     ValidationFailedError,
     VersionMismatchError,
 )
@@ -95,6 +97,14 @@ from mindweave.shared.enums import (
     TimeStatus,
 )
 from mindweave.shared.scopes import UserScope
+
+
+def _local_today(now: datetime, tz_name: str) -> date:
+    """Resolve user-local calendar date safely from a timezone-aware UTC timestamp."""
+    try:
+        return now.astimezone(ZoneInfo(tz_name)).date()
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return now.astimezone(ZoneInfo("Asia/Shanghai")).date()
 
 
 def record_row_to_dto(
@@ -315,11 +325,13 @@ class MemoryService:
         limit: int = 20,
         include_held: bool = False,
         kind: RecordKind | None = None,
+        query: str | None = None,
     ) -> CursorPage[MaterialDto]:
         async with self.container.db.user_session(scope) as session:
-            await require_person_row(session, scope, person_id)
+            person = await require_person_row(session, scope, person_id)
             dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
+            is_silver = Tier.from_any(person.tier) is Tier.SILVER
 
             stmt = select(RecordRow).where(
                 RecordRow.user_id == scope.user_id,
@@ -332,27 +344,63 @@ class MemoryService:
                 stmt = stmt.where(RecordRow.kind == kind.value)
 
             stmt = apply_created_cursor_filter(stmt, RecordRow, cursor)
-            stmt = stmt.order_by(RecordRow.created_at.desc(), RecordRow.id.desc()).limit(limit + 1)
-            rows = list((await session.scalars(stmt)).all())
+            stmt = stmt.order_by(RecordRow.created_at.desc(), RecordRow.id.desc())
 
-            has_more = len(rows) > limit
-            page_rows = rows[:limit]
-            next_cursor = (
-                build_created_cursor(page_rows[-1].created_at, page_rows[-1].id)
-                if has_more and page_rows
-                else None
-            )
-            items = [
-                record_row_to_dto(
+            cleaned_q = (query or "").strip().lower()
+            if not cleaned_q:
+                rows = list((await session.scalars(stmt.limit(limit + 1))).all())
+                has_more = len(rows) > limit
+                page_rows = rows[:limit]
+                next_cursor = (
+                    build_created_cursor(page_rows[-1].created_at, page_rows[-1].id)
+                    if has_more and page_rows
+                    else None
+                )
+                items = []
+                for r in page_rows:
+                    dto = record_row_to_dto(
+                        self.container.cipher,
+                        dek,
+                        r,
+                        tokens=self.container.tokens,
+                        now=now,
+                    )
+                    if is_silver and dto.kind is RecordKind.PHOTO:
+                        dto = dto.model_copy(update={"has_media": False, "media_url": None})
+                    items.append(dto)
+                return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
+
+            # Decrypted substring filter for Spotlight / history search (MW-078)
+            all_rows = list((await session.scalars(stmt)).all())
+            matched_rows: list[tuple[RecordRow, MaterialDto]] = []
+            for r in all_rows:
+                dto = record_row_to_dto(
                     self.container.cipher,
                     dek,
                     r,
                     tokens=self.container.tokens,
                     now=now,
                 )
-                for r in page_rows
-            ]
-            return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
+                if is_silver and dto.kind is RecordKind.PHOTO:
+                    dto = dto.model_copy(update={"has_media": False, "media_url": None})
+                haystack = f"{dto.title}\n{dto.body}\n{dto.snippet}\n{dto.stamp_code or ''}".lower()
+                if cleaned_q in haystack:
+                    matched_rows.append((r, dto))
+                    if len(matched_rows) > limit:
+                        break
+
+            has_more = len(matched_rows) > limit
+            page_pairs = matched_rows[:limit]
+            next_cursor = (
+                build_created_cursor(page_pairs[-1][0].created_at, page_pairs[-1][0].id)
+                if has_more and page_pairs
+                else None
+            )
+            return CursorPage(
+                items=[dto for _, dto in page_pairs],
+                next_cursor=next_cursor,
+                has_more=has_more,
+            )
 
     async def create_material(
         self,
@@ -364,17 +412,22 @@ class MemoryService:
         idem_key: str,
         route_path: str,
     ) -> tuple[MaterialDto | None, IdempotencyHit | None]:
+        max_img_bytes = self.container.settings.max_image_bytes
         raw_photo = photo_bytes
         if raw_photo is None and req.photo_base64:
+            max_b64_len = ((max_img_bytes + 2) // 3) * 4 + 64
+            if len(req.photo_base64) > max_b64_len:
+                raise PayloadTooLargeError(
+                    f"Image file size exceeds maximum allowed ({max_img_bytes} bytes)."
+                )
             try:
                 raw_photo = base64.b64decode(req.photo_base64, validate=True)
             except Exception as exc:
                 raise ValidationFailedError("Invalid base64 photo payload") from exc
 
-        sanitized = None
-        if raw_photo is not None:
-            sanitized = validate_and_strip_image_exif(
-                raw_photo, max_bytes=self.container.settings.max_image_bytes
+        if raw_photo is not None and len(raw_photo) > max_img_bytes:
+            raise PayloadTooLargeError(
+                f"Image file size ({len(raw_photo)} bytes) exceeds maximum allowed ({max_img_bytes} bytes)."
             )
 
         req_hash = hash_request_payload(
@@ -398,7 +451,20 @@ class MemoryService:
             if hit is not None:
                 return None, hit
 
-            await require_person_row(session, scope, person_id)
+            person = await require_person_row(session, scope, person_id)
+            if Tier.from_any(person.tier) is Tier.SILVER and (
+                req.kind is RecordKind.PHOTO or raw_photo is not None
+            ):
+                raise ValidationFailedError(
+                    "银箭人物遵循零照片隐私护盾，不可上传留影相片或图片附件。",
+                    error_code="silver_tier_photo_forbidden",
+                    extensions={"field": "kind"},
+                )
+
+            sanitized = None
+            if raw_photo is not None:
+                sanitized = validate_and_strip_image_exif(raw_photo, max_bytes=max_img_bytes)
+
             dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
             rec_id = req.id or new_id()
@@ -441,6 +507,11 @@ class MemoryService:
                 else None
             )
 
+            effective_happened_on = (
+                req.happened_on
+                if req.happened_on is not None
+                else _local_today(now, await get_user_timezone(session, scope))
+            )
             row = RecordRow(
                 id=rec_id,
                 user_id=scope.user_id,
@@ -474,7 +545,7 @@ class MemoryService:
                 card_meta_enc=card_meta_enc,
                 media_object_key=object_key,
                 stamp_code=req.stamp_code,
-                happened_on=req.happened_on or now.date(),
+                happened_on=effective_happened_on,
                 pinned=req.pinned,
                 is_favorite=req.is_favorite,
                 review_state=RecordReviewState.NORMAL.value,
@@ -729,12 +800,14 @@ class MemoryService:
             )
             if row is None or not row.media_object_key:
                 raise NotFoundError("Material media not found")
-            await _load_material_owner_or_404(
+            owner = await _load_material_owner_or_404(
                 session,
                 scope=scope,
                 person_id=row.person_id,
                 not_found_msg="Material media not found",
             )
+            if Tier.from_any(owner.tier) is Tier.SILVER and row.kind == RecordKind.PHOTO.value:
+                raise NotFoundError("Photo media is unavailable for silver-shield persons.")
             dek = await self.container.load_user_dek(session, scope)
             object_key = row.media_object_key
 
@@ -758,6 +831,7 @@ class MemoryService:
         include_invalidated: bool = False,
         cursor: str | None = None,
         limit: int = 50,
+        query: str | None = None,
     ) -> CursorPage[FactDto]:
         async with self.container.db.user_session(scope) as session:
             await require_person_row(session, scope, person_id)
@@ -775,18 +849,41 @@ class MemoryService:
                 stmt = stmt.where(FactRow.invalid_at.is_(None))
 
             stmt = apply_created_cursor_filter(stmt, FactRow, cursor)
-            stmt = stmt.order_by(FactRow.created_at.desc(), FactRow.id.desc()).limit(limit + 1)
-            rows = list((await session.scalars(stmt)).all())
+            stmt = stmt.order_by(FactRow.created_at.desc(), FactRow.id.desc())
 
-            has_more = len(rows) > limit
-            page_rows = rows[:limit]
+            cleaned_q = (query or "").strip().lower()
+            if not cleaned_q:
+                rows = list((await session.scalars(stmt.limit(limit + 1))).all())
+                has_more = len(rows) > limit
+                page_rows = rows[:limit]
+                next_cursor = (
+                    build_created_cursor(page_rows[-1].created_at, page_rows[-1].id)
+                    if has_more and page_rows
+                    else None
+                )
+                items = [fact_row_to_dto(self.container.cipher, dek, r) for r in page_rows]
+                return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
+
+            all_rows = list((await session.scalars(stmt)).all())
+            matched: list[tuple[FactRow, FactDto]] = []
+            for r in all_rows:
+                dto = fact_row_to_dto(self.container.cipher, dek, r)
+                if cleaned_q in dto.content.lower():
+                    matched.append((r, dto))
+                    if len(matched) > limit:
+                        break
+            has_more = len(matched) > limit
+            page_pairs = matched[:limit]
             next_cursor = (
-                build_created_cursor(page_rows[-1].created_at, page_rows[-1].id)
-                if has_more and page_rows
+                build_created_cursor(page_pairs[-1][0].created_at, page_pairs[-1][0].id)
+                if has_more and page_pairs
                 else None
             )
-            items = [fact_row_to_dto(self.container.cipher, dek, r) for r in page_rows]
-            return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
+            return CursorPage(
+                items=[dto for _, dto in page_pairs],
+                next_cursor=next_cursor,
+                has_more=has_more,
+            )
 
     async def create_fact(
         self,
@@ -868,7 +965,7 @@ class MemoryService:
                             column="snippet_enc",
                             row_id=record_id,
                         ),
-                        happened_on=now.date(),
+                        happened_on=_local_today(now, tz_name),
                         pinned=True,
                         review_state=RecordReviewState.NORMAL.value,
                         version=1,
@@ -1157,6 +1254,134 @@ class MemoryService:
     # Pending Inbox (InboxItemRow)
     # =========================================================================
 
+    async def _hydrate_inbox_items(
+        self,
+        session: AsyncSession,
+        *,
+        scope: UserScope,
+        dek: bytes,
+        rows: list[InboxItemRow],
+    ) -> list[InboxItemDto]:
+        if not rows:
+            return []
+
+        all_person_ids: set[UUID] = set()
+        all_fact_ids: set[UUID] = set()
+        for row in rows:
+            if row.person_id is not None:
+                all_person_ids.add(row.person_id)
+            if row.candidate_person_ids:
+                all_person_ids.update(row.candidate_person_ids)
+            if row.fact_ids:
+                all_fact_ids.update(row.fact_ids)
+
+        persons_by_id: dict[UUID, PersonRow] = {}
+        if all_person_ids:
+            person_rows = (
+                await session.scalars(
+                    select(PersonRow).where(
+                        PersonRow.user_id == scope.user_id,
+                        PersonRow.id.in_(list(all_person_ids)),
+                    )
+                )
+            ).all()
+            persons_by_id = {p.id: p for p in person_rows}
+
+        facts_by_id: dict[UUID, FactRow] = {}
+        if all_fact_ids:
+            fact_rows = (
+                await session.scalars(
+                    select(FactRow).where(
+                        FactRow.user_id == scope.user_id,
+                        FactRow.id.in_(list(all_fact_ids)),
+                    )
+                )
+            ).all()
+            facts_by_id = {f.id: f for f in fact_rows}
+
+        person_name_cache: dict[UUID, str] = {}
+        person_role_cache: dict[UUID, str] = {}
+        fact_dto_cache: dict[UUID, FactDto] = {}
+
+        def _get_person_name(person_row: PersonRow) -> str:
+            cached = person_name_cache.get(person_row.id)
+            if cached is None:
+                cached = decrypt_person_display_name(self.container.cipher, dek, person_row)
+                person_name_cache[person_row.id] = cached
+            return cached
+
+        def _get_person_role(person_row: PersonRow) -> str:
+            cached = person_role_cache.get(person_row.id)
+            if cached is None:
+                cached = decrypt_person_role_tag(self.container.cipher, dek, person_row)
+                person_role_cache[person_row.id] = cached
+            return cached
+
+        def _get_fact_dto(fact_row: FactRow) -> FactDto:
+            cached = fact_dto_cache.get(fact_row.id)
+            if cached is None:
+                cached = fact_row_to_dto(self.container.cipher, dek, fact_row)
+                fact_dto_cache[fact_row.id] = cached
+            return cached
+
+        hydrated: list[InboxItemDto] = []
+        for row in rows:
+            payload = decrypt_inbox_payload(self.container.cipher, dek, row)
+            summary = strip_forbidden_dev_jargon(str(payload.get("summary") or ""))
+            mention_val = payload.get("mention")
+            mention = str(mention_val) if isinstance(mention_val, str) and mention_val else None
+
+            person_name: str | None = None
+            if row.person_id is not None:
+                person_row = persons_by_id.get(row.person_id)
+                if person_row is not None and person_row.slug != UNASSIGNED_PERSON_SLUG:
+                    person_name = _get_person_name(person_row)
+
+            fact_dtos: list[FactDto] = []
+            for fid in row.fact_ids:
+                frow = facts_by_id.get(fid)
+                if frow is not None:
+                    fact_dtos.append(_get_fact_dto(frow))
+
+            candidate_dtos: list[InboxCandidatePersonDto] = []
+            for cid in row.candidate_person_ids:
+                p = persons_by_id.get(cid)
+                if p is not None and p.deleted_at is None and p.slug != UNASSIGNED_PERSON_SLUG:
+                    candidate_dtos.append(
+                        InboxCandidatePersonDto(
+                            person_id=p.id,
+                            display_name=_get_person_name(p),
+                            monogram=p.monogram,
+                            tier=Tier(p.tier),
+                            role_tag=_get_person_role(p),
+                            state=PersonState(p.state),
+                        )
+                    )
+
+            hydrated.append(
+                InboxItemDto(
+                    id=row.id,
+                    kind=InboxItemKind(row.kind),
+                    status=InboxItemStatus(row.status),
+                    person_id=row.person_id if person_name is not None else None,
+                    person_name=person_name,
+                    capture_id=row.capture_id,
+                    record_id=row.record_id,
+                    fact_ids=list(row.fact_ids),
+                    facts=fact_dtos,
+                    candidate_persons=candidate_dtos,
+                    summary=summary,
+                    mention=mention,
+                    resolution_action=InboxResolutionAction(row.resolution_action)
+                    if row.resolution_action
+                    else None,
+                    expires_at=row.expires_at,
+                    resolved_at=row.resolved_at,
+                    created_at=row.created_at,
+                )
+            )
+        return hydrated
+
     async def _hydrate_inbox_item(
         self,
         session: AsyncSession,
@@ -1165,83 +1390,8 @@ class MemoryService:
         dek: bytes,
         row: InboxItemRow,
     ) -> InboxItemDto:
-        payload = decrypt_inbox_payload(self.container.cipher, dek, row)
-        summary = strip_forbidden_dev_jargon(str(payload.get("summary") or ""))
-        mention_val = payload.get("mention")
-        mention = str(mention_val) if isinstance(mention_val, str) and mention_val else None
-
-        person_name: str | None = None
-        if row.person_id is not None:
-            person_row = await session.scalar(
-                select(PersonRow).where(
-                    PersonRow.id == row.person_id,
-                    PersonRow.user_id == scope.user_id,
-                )
-            )
-            if person_row is not None and person_row.slug != UNASSIGNED_PERSON_SLUG:
-                person_name = decrypt_person_display_name(self.container.cipher, dek, person_row)
-
-        fact_dtos: list[FactDto] = []
-        if row.fact_ids:
-            fact_rows = (
-                await session.scalars(
-                    select(FactRow).where(
-                        FactRow.user_id == scope.user_id,
-                        FactRow.id.in_(list(row.fact_ids)),
-                    )
-                )
-            ).all()
-            by_id = {f.id: f for f in fact_rows}
-            for fid in row.fact_ids:
-                if fid in by_id:
-                    fact_dtos.append(fact_row_to_dto(self.container.cipher, dek, by_id[fid]))
-
-        candidate_dtos: list[InboxCandidatePersonDto] = []
-        if row.candidate_person_ids:
-            cand_rows = (
-                await session.scalars(
-                    select(PersonRow).where(
-                        PersonRow.user_id == scope.user_id,
-                        PersonRow.id.in_(list(row.candidate_person_ids)),
-                        PersonRow.deleted_at.is_(None),
-                    )
-                )
-            ).all()
-            cand_by_id = {p.id: p for p in cand_rows if p.slug != UNASSIGNED_PERSON_SLUG}
-            for cid in row.candidate_person_ids:
-                p = cand_by_id.get(cid)
-                if p is not None:
-                    candidate_dtos.append(
-                        InboxCandidatePersonDto(
-                            person_id=p.id,
-                            display_name=decrypt_person_display_name(self.container.cipher, dek, p),
-                            monogram=p.monogram,
-                            tier=Tier(p.tier),
-                            role_tag=decrypt_person_role_tag(self.container.cipher, dek, p),
-                            state=PersonState(p.state),
-                        )
-                    )
-
-        return InboxItemDto(
-            id=row.id,
-            kind=InboxItemKind(row.kind),
-            status=InboxItemStatus(row.status),
-            person_id=row.person_id if person_name is not None else None,
-            person_name=person_name,
-            capture_id=row.capture_id,
-            record_id=row.record_id,
-            fact_ids=list(row.fact_ids),
-            facts=fact_dtos,
-            candidate_persons=candidate_dtos,
-            summary=summary,
-            mention=mention,
-            resolution_action=InboxResolutionAction(row.resolution_action)
-            if row.resolution_action
-            else None,
-            expires_at=row.expires_at,
-            resolved_at=row.resolved_at,
-            created_at=row.created_at,
-        )
+        items = await self._hydrate_inbox_items(session, scope=scope, dek=dek, rows=[row])
+        return items[0]
 
     async def list_inbox(
         self,
@@ -1274,10 +1424,7 @@ class MemoryService:
                 if has_more and page_rows
                 else None
             )
-            items = [
-                await self._hydrate_inbox_item(session, scope=scope, dek=dek, row=r)
-                for r in page_rows
-            ]
+            items = await self._hydrate_inbox_items(session, scope=scope, dek=dek, rows=page_rows)
             return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
 
     async def resolve_inbox_item(
@@ -1324,6 +1471,7 @@ class MemoryService:
             # Check if item.person_id is the internal __unassigned__ placeholder
             current_person_row: PersonRow | None = None
             effective_current_person_id = item.person_id
+            current_person_state: PersonState | None = None
             if item.person_id is not None:
                 current_person_row = await session.scalar(
                     select(PersonRow).where(
@@ -1336,6 +1484,24 @@ class MemoryService:
                     and current_person_row.slug == UNASSIGNED_PERSON_SLUG
                 ):
                     effective_current_person_id = None
+                elif current_person_row is not None and current_person_row.deleted_at is None:
+                    current_person_state = PersonState(current_person_row.state)
+
+            if item.status != InboxItemStatus.OPEN.value:
+                raise ConflictError(
+                    f"Inbox item is already {item.status} and cannot be resolved again.",
+                    error_code="inbox_not_open",
+                )
+
+            # Validate any supplied target_person_id belongs to scope.user_id,
+            # has deleted_at IS NULL, and slug != UNASSIGNED_PERSON_SLUG!
+            validated_target_person: PersonRow | None = None
+            target_person_state: PersonState | None = None
+            if req.target_person_id is not None:
+                validated_target_person = await require_person_row(
+                    session, scope, req.target_person_id
+                )
+                target_person_state = PersonState(validated_target_person.state)
 
             try:
                 validate_inbox_resolution(
@@ -1347,20 +1513,19 @@ class MemoryService:
                         target_person_id=req.target_person_id,
                         display_name=req.display_name,
                         fallback_mention=fallback_mention,
+                        current_person_state=current_person_state,
+                        target_person_state=target_person_state,
                     )
                 )
             except InboxDomainError as exc:
-                if exc.code == "inbox_not_open":
+                if exc.code in (
+                    "inbox_not_open",
+                    "active_person_create_conflict",
+                    "create_person_conflict",
+                    "merge_source_not_provisional",
+                ):
                     raise ConflictError(str(exc), error_code=exc.code) from exc
                 raise BadRequestError(str(exc), error_code=exc.code) from exc
-
-            # Validate any supplied target_person_id belongs to scope.user_id,
-            # has deleted_at IS NULL, and slug != UNASSIGNED_PERSON_SLUG!
-            validated_target_person: PersonRow | None = None
-            if req.target_person_id is not None:
-                validated_target_person = await require_person_row(
-                    session, scope, req.target_person_id
-                )
 
             now = self.container.clock.now()
             tz_name = await get_user_timezone(session, scope)
@@ -1557,27 +1722,45 @@ class MemoryService:
 
             elif req.action is InboxResolutionAction.CREATE_PERSON:
                 desired_tier = req.tier or Tier.CRYSTAL
+                provisional_person: PersonRow | None = None
                 if (
                     current_person_row is not None
                     and current_person_row.slug != UNASSIGNED_PERSON_SLUG
                     and current_person_row.deleted_at is None
                 ):
-                    # Promote existing provisional person to active
-                    current_person_row.state = PersonState.ACTIVE.value
-                    if req.tier is not None and current_person_row.tier != req.tier.value:
-                        current_person_row.tier = req.tier.value
-                        current_person_row.rank = await next_rank_for_tier(session, scope, req.tier)
+                    if current_person_row.state != PersonState.PROVISIONAL.value:
+                        raise ConflictError(
+                            "Cannot execute create_person on an already active or archived person; "
+                            "use 'confirm' to confirm facts without altering their tier.",
+                            error_code="active_person_create_conflict",
+                        )
+                    provisional_person = current_person_row
+                elif validated_target_person is not None:
+                    if validated_target_person.state != PersonState.PROVISIONAL.value:
+                        raise ConflictError(
+                            "Cannot execute create_person targeting an already active or existing "
+                            "person; use 'confirm' or 'assign_person' instead.",
+                            error_code="active_person_create_conflict",
+                        )
+                    provisional_person = validated_target_person
+
+                if provisional_person is not None:
+                    # Promote existing PROVISIONAL person to ACTIVE (never mutates ACTIVE persons)
+                    provisional_person.state = PersonState.ACTIVE.value
+                    if req.tier is not None and provisional_person.tier != req.tier.value:
+                        provisional_person.tier = req.tier.value
+                        provisional_person.rank = await next_rank_for_tier(session, scope, req.tier)
                     if req.display_name and req.display_name.strip():
                         clean_name = strip_forbidden_dev_jargon(req.display_name.strip())
-                        current_person_row.display_name_enc = self.container.cipher.encrypt_str(
+                        provisional_person.display_name_enc = self.container.cipher.encrypt_str(
                             dek,
                             clean_name,
                             user_id=scope.user_id,
                             table="persons",
                             column="display_name_enc",
-                            row_id=current_person_row.id,
+                            row_id=provisional_person.id,
                         )
-                        current_person_row.monogram = derive_monogram(clean_name)
+                        provisional_person.monogram = derive_monogram(clean_name)
                         norm = normalize_alias_for_index(clean_name)
                         if norm:
                             hmac_val = self.container.cipher.compute_blind_index(
@@ -1589,7 +1772,7 @@ class MemoryService:
                             existing_alias = await session.scalar(
                                 select(PersonAliasRow).where(
                                     PersonAliasRow.user_id == scope.user_id,
-                                    PersonAliasRow.person_id == current_person_row.id,
+                                    PersonAliasRow.person_id == provisional_person.id,
                                     PersonAliasRow.alias_hmac == hmac_val,
                                 )
                             )
@@ -1599,7 +1782,7 @@ class MemoryService:
                                     PersonAliasRow(
                                         id=aid,
                                         user_id=scope.user_id,
-                                        person_id=current_person_row.id,
+                                        person_id=provisional_person.id,
                                         alias_hmac=hmac_val,
                                         alias_enc=self.container.cipher.encrypt_str(
                                             dek,
@@ -1614,9 +1797,9 @@ class MemoryService:
                                         created_at=now,
                                     )
                                 )
-                    current_person_row.updated_at = now
-                    current_person_row.version += 1
-                    promoted_person = current_person_row
+                    provisional_person.updated_at = now
+                    provisional_person.version += 1
+                    promoted_person = provisional_person
                 else:
                     name_to_create = (req.display_name or fallback_mention or "").strip()
                     promoted_person = await create_person_with_primary_alias(
@@ -1665,6 +1848,11 @@ class MemoryService:
                 assert validated_target_person is not None
                 if current_person_row is None or current_person_row.deleted_at is not None:
                     raise NotFoundError("Provisional source person not found for merge")
+                if current_person_row.state != PersonState.PROVISIONAL.value:
+                    raise ConflictError(
+                        "merge_person can only merge a provisional source person.",
+                        error_code="merge_source_not_provisional",
+                    )
                 target_person = validated_target_person
                 if target_person.state == PersonState.PROVISIONAL.value:
                     target_person.state = PersonState.ACTIVE.value
@@ -1760,6 +1948,7 @@ class MemoryService:
         body_text = strip_forbidden_dev_jargon(body_text) or "已确认记录"
         title_text = build_natural_slip_tag("", body_text)
         rec_id = new_id()
+        tz_name = await get_user_timezone(session, scope)
         rec = RecordRow(
             id=rec_id,
             user_id=scope.user_id,
@@ -1790,7 +1979,7 @@ class MemoryService:
                 column="snippet_enc",
                 row_id=rec_id,
             ),
-            happened_on=now.date(),
+            happened_on=_local_today(now, tz_name),
             pinned=True,
             review_state=RecordReviewState.NORMAL.value,
             version=1,

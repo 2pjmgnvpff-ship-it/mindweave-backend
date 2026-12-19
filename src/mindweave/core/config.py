@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 DEFAULT_DEV_KEK_HEX = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 DEFAULT_DEV_JWT_SECRET = "mindweave-dev-jwt-secret-change-in-production-32bytes!"  # noqa: S105
+DEFAULT_APPLE_AUDIENCES: tuple[str, ...] = ("app.mindweave.ios",)
+
+
+def _parse_str_list(raw: Any) -> list[str]:
+    if isinstance(raw, list | tuple | set):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            parsed = json.loads(text)
+            if not isinstance(parsed, list):
+                raise ValueError("Expected a JSON list of strings")
+            return [str(item).strip() for item in parsed if str(item).strip()]
+        return [part.strip() for part in text.split(",") if part.strip()]
+    raise ValueError("Expected a list of strings or comma/JSON-encoded string")
 
 
 class Settings(BaseSettings):
@@ -21,7 +39,7 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    environment: Literal["dev", "test", "staging", "prod_cn"] = "dev"
+    environment: Literal["dev", "test", "staging", "prod", "prod_cn"] = "dev"
     service_name: str = "mindweave-backend"
     api_prefix: str = "/v1"
     debug: bool = False
@@ -54,8 +72,21 @@ class Settings(BaseSettings):
     refresh_token_ttl_days: int = 30
     otp_ttl_seconds: int = 600  # 10 min
     otp_max_attempts: int = 5
-    allow_dev_mock_apple_auth: bool = True
+    apple_allowed_audiences: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: list(DEFAULT_APPLE_AUDIENCES)
+    )
+    allow_dev_mock_apple_auth: bool = False
     expose_dev_otp_in_response: bool = False
+
+    # SMTP Email OTP Delivery (MW-007)
+    smtp_host: str = ""
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_user: str = ""
+    smtp_password: str = Field(default="", repr=False)
+    smtp_from: str = "noreply@mindweave.app"
+    smtp_use_tls: bool = True
+    smtp_use_ssl: bool = False
+    smtp_timeout_seconds: float = Field(default=10.0, gt=0.0)
 
     # Storage
     blob_storage_dir: Path = Field(
@@ -110,6 +141,12 @@ class Settings(BaseSettings):
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://127.0.0.1:8790", "http://localhost:8790"]
     )
+    cors_allow_credentials: bool = True
+
+    @field_validator("apple_allowed_audiences", mode="before")
+    @classmethod
+    def _normalize_apple_audiences(cls, value: Any) -> list[str]:
+        return _parse_str_list(value)
 
     @model_validator(mode="after")
     def _validate_production_guardrails(self) -> Settings:
@@ -120,22 +157,39 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ADR-001 forbids reasoning models (DeepSeek-R1/reasoner) due to first-token latency"
             )
-        if self.environment in ("staging", "prod_cn") and (
-            self.allow_dev_mock_apple_auth or self.expose_dev_otp_in_response
-        ):
-            raise ValueError("Dev auth shortcuts must be disabled in staging and prod_cn")
+
+        has_wildcard_cors = any(origin.strip() == "*" for origin in self.cors_origins)
+        is_deployed = self.environment in ("staging", "prod", "prod_cn")
+
+        if is_deployed and (self.allow_dev_mock_apple_auth or self.expose_dev_otp_in_response):
+            raise ValueError(
+                "Dev auth shortcuts (allow_dev_mock_apple_auth / expose_dev_otp_in_response) "
+                "must be disabled in staging, prod, and prod_cn"
+            )
+        if has_wildcard_cors and is_deployed:
+            raise ValueError("Wildcard CORS origin '*' is forbidden in staging, prod, and prod_cn")
+        if has_wildcard_cors and self.cors_allow_credentials:
+            raise ValueError(
+                "Wildcard CORS origin '*' cannot be combined with allow_credentials=True"
+            )
+
         if self.environment == "prod_cn":
             if self.ai_primary_provider == "gemini" or self.ai_fallback_provider == "gemini":
                 raise ValueError(
                     "Compliance Gate M6: Gemini provider is strictly forbidden in prod_cn; "
                     "switch to a domestic filed model (dashscope / ark / deepseek)."
                 )
+        if is_deployed:
             if self.ai_primary_provider == "fake" or self.ai_fallback_provider == "fake":
-                raise ValueError("prod_cn must not use fake AI provider")
+                raise ValueError(f"{self.environment} must not use fake AI provider")
             if self.kek_hex == DEFAULT_DEV_KEK_HEX:
-                raise ValueError("prod_cn must not use DEFAULT_DEV_KEK_HEX")
+                raise ValueError(f"{self.environment} must not use DEFAULT_DEV_KEK_HEX")
             if self.jwt_secret == DEFAULT_DEV_JWT_SECRET:
-                raise ValueError("prod_cn must not use DEFAULT_DEV_JWT_SECRET")
+                raise ValueError(f"{self.environment} must not use DEFAULT_DEV_JWT_SECRET")
+            if not self.apple_allowed_audiences:
+                raise ValueError(
+                    f"{self.environment} requires non-empty apple_allowed_audiences for Apple Sign-In"
+                )
         return self
 
 

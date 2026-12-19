@@ -23,12 +23,15 @@ from mindweave.modules.people.domain.copy_policy import (
     MAX_SHORT_MEMO_LEN,
     derive_monogram,
     validate_alias_text,
+    validate_css_object_position,
+    validate_face_zone,
     validate_name_cn,
     validate_optional_copy_field,
     validate_traits,
     validate_visual_tokens,
 )
 from mindweave.modules.people.domain.entities import (
+    PHOTO_VISUAL_TOKEN_KEYS,
     CopyPolicyViolationError,
     InvalidMoveError,
     InvalidTierTransitionError,
@@ -501,6 +504,7 @@ class PeopleService:
     ) -> tuple[dict[str, Any], int]:
         path = f"/v1/persons/{person_id}/tier"
         req_hash = hash_request_payload({"tier": target_tier.value})
+        blobs_to_delete: list[str] = []
 
         async with self._container.db.user_session(scope) as session:
             idem_row, hit = await self._container.idempotency.claim_or_replay(
@@ -530,7 +534,33 @@ class PeopleService:
                 raise _translate_domain_error(exc) from exc
 
             now = self._container.clock.now()
-            if plan.previous_tier is not plan.new_tier or plan.rank_updates:
+            cleared_photos = False
+            if plan.new_tier is Tier.SILVER:
+                for key in (
+                    target_row.avatar_object_key,
+                    target_row.main_photo_object_key,
+                    target_row.sub_photo_object_key,
+                ):
+                    if key:
+                        blobs_to_delete.append(key)
+                        cleared_photos = True
+                if target_row.has_photo:
+                    cleared_photos = True
+                target_row.avatar_object_key = None
+                target_row.main_photo_object_key = None
+                target_row.sub_photo_object_key = None
+                target_row.has_photo = False
+                if target_row.visual_tokens:
+                    cleaned_tokens = {
+                        k: v
+                        for k, v in target_row.visual_tokens.items()
+                        if k not in PHOTO_VISUAL_TOKEN_KEYS
+                    }
+                    if len(cleaned_tokens) != len(target_row.visual_tokens):
+                        target_row.visual_tokens = cleaned_tokens
+                        cleared_photos = True
+
+            if plan.previous_tier is not plan.new_tier or plan.rank_updates or cleared_photos:
                 target_row.tier = plan.new_tier.value
                 target_row.rank = plan.new_rank
                 target_row.version += 1
@@ -546,7 +576,11 @@ class PeopleService:
             await self._container.idempotency.complete(
                 session, idem_row, status_code=200, response_body=body
             )
-            return body, 200
+
+        for obj_key in dict.fromkeys(blobs_to_delete):
+            await self._container.storage.delete_object(object_key=obj_key)
+
+        return body, 200
 
     async def move_person(
         self,
@@ -721,15 +755,8 @@ class PeopleService:
         digest = hashlib.sha256(raw_bytes).hexdigest()
         req_hash = hash_request_payload({"slot": slot.value, "sha256": digest})
 
-        # Verify image and strip EXIF BEFORE mutating DB or blob store
-        processed = await verify_and_strip_exif(
-            raw_bytes, max_bytes=self._container.settings.max_image_bytes
-        )
-
         old_object_key: str | None = None
-        new_object_key = (
-            f"{scope.user_id}/persons/{person_id}/{slot.value}_{new_id()}.{processed.extension}"
-        )
+        new_object_key: str | None = None
 
         async with self._container.db.user_session(scope) as session:
             idem_row, hit = await self._container.idempotency.claim_or_replay(
@@ -744,7 +771,22 @@ class PeopleService:
                 return hit.response_body, hit.status_code
             assert idem_row is not None
 
-            await self._repo.get_person_row(session, scope, person_id, for_update=True)
+            person_row = await self._repo.get_person_row(session, scope, person_id, for_update=True)
+            if Tier.from_any(person_row.tier) is Tier.SILVER:
+                raise ValidationFailedError(
+                    "银箭人物遵循零照片隐私护盾，不可上传照片或人像。",
+                    error_code="silver_tier_photo_forbidden",
+                    extensions={"field": "tier", "slot": slot.value},
+                )
+
+            # Verify image and strip EXIF BEFORE mutating DB or blob store
+            processed = await verify_and_strip_exif(
+                raw_bytes, max_bytes=self._container.settings.max_image_bytes
+            )
+            new_object_key = (
+                f"{scope.user_id}/persons/{person_id}/{slot.value}_{new_id()}.{processed.extension}"
+            )
+
             dek = await self._container.load_user_dek(session, scope)
             await self._container.storage.put_encrypted(
                 user_id=scope.user_id,
@@ -793,14 +835,34 @@ class PeopleService:
         serialize_profile: Any,
     ) -> tuple[dict[str, Any], int]:
         """Promote an existing photo material on this person's journal to their background portrait."""
+        # Validate framing parameters strictly BEFORE any DB or storage write (prevents orphan blobs, MW-088).
+        try:
+            validated_face_zone = (
+                validate_face_zone(face_zone, field_name="faceZone")
+                if face_zone is not None
+                else None
+            )
+            validated_desk_focus = (
+                validate_css_object_position(desk_focus, field_name="deskFocus")
+                if desk_focus is not None
+                else None
+            )
+            validated_phone_focus = (
+                validate_css_object_position(phone_focus, field_name="phoneFocus")
+                if phone_focus is not None
+                else None
+            )
+        except CopyPolicyViolationError as exc:
+            raise _translate_domain_error(exc) from exc
+
         path = f"/v1/persons/{person_id}/background:from-material"
         req_hash = hash_request_payload(
             {
                 "personId": str(person_id),
                 "materialId": str(material_id),
-                "faceZone": face_zone,
-                "deskFocus": desk_focus,
-                "phoneFocus": phone_focus,
+                "faceZone": validated_face_zone,
+                "deskFocus": validated_desk_focus,
+                "phoneFocus": validated_phone_focus,
             }
         )
 
@@ -824,6 +886,7 @@ class PeopleService:
             if Tier.from_any(person_row.tier) is Tier.SILVER:
                 raise ValidationFailedError(
                     "银箭人物遵循零照片隐私护盾，不可设置背景摄影。",
+                    error_code="silver_tier_photo_forbidden",
                     extensions={"field": "tier"},
                 )
 
@@ -864,23 +927,12 @@ class PeopleService:
                 else {}
             )
             token_updates["activeHeroMaterialId"] = str(material_id)
-            if face_zone is not None:
-                token_updates["faceZone"] = face_zone
-            try:
-                if desk_focus is not None:
-                    if "\x00" in desk_focus:
-                        raise ValidationFailedError("Null bytes are not permitted in deskFocus.")
-                    token_updates["deskFocus"] = validate_optional_copy_field(
-                        desk_focus, field_name="deskFocus", max_length=32
-                    )
-                if phone_focus is not None:
-                    if "\x00" in phone_focus:
-                        raise ValidationFailedError("Null bytes are not permitted in phoneFocus.")
-                    token_updates["phoneFocus"] = validate_optional_copy_field(
-                        phone_focus, field_name="phoneFocus", max_length=32
-                    )
-            except CopyPolicyViolationError as exc:
-                raise _translate_domain_error(exc) from exc
+            if validated_face_zone is not None:
+                token_updates["faceZone"] = validated_face_zone
+            if validated_desk_focus is not None:
+                token_updates["deskFocus"] = validated_desk_focus
+            if validated_phone_focus is not None:
+                token_updates["phoneFocus"] = validated_phone_focus
 
             now = self._container.clock.now()
             row, old_object_key = await self._repo.set_photo_object_key(
@@ -911,6 +963,8 @@ class PeopleService:
     ) -> tuple[bytes, str]:
         async with self._container.db.user_session(scope) as session:
             row = await self._repo.get_person_row(session, scope, person_id)
+            if Tier.from_any(row.tier) is Tier.SILVER:
+                raise NotFoundError(f"No '{slot.value}' photo available for silver-shield person.")
             if slot is PhotoSlot.AVATAR:
                 object_key = row.avatar_object_key
             elif slot is PhotoSlot.MAIN:

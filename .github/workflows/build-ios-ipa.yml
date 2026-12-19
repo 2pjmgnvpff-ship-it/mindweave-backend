@@ -28,7 +28,7 @@ on:
       - ".github/workflows/build-ios-ipa.yml"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ios-ipa-${{ github.ref }}
@@ -43,6 +43,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: false
 
       - name: Select Xcode toolchain
         run: |
@@ -60,15 +66,14 @@ jobs:
       - name: Validate project.yml and opaque AppIcon asset
         run: |
           set -euo pipefail
-          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml || python3 -m pip install --quiet pyyaml
-          python3 -c "import yaml; yaml.safe_load(open('ios/project.yml'))"
+          uv run --with pyyaml python -c "import yaml; yaml.safe_load(open('ios/project.yml'))"
           sips -g hasAlpha ios/MindWeave/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png | grep -q "hasAlpha: no"
 
-      - name: Sync v16 Lumina webapp into iOS WebBundle
+      - name: Sync v16 Lumina webapp into iOS WebBundle (Release)
         run: |
           set -euo pipefail
           chmod +x ./scripts/sync_ios_web_bundle.sh
-          ./scripts/sync_ios_web_bundle.sh
+          ./scripts/sync_ios_web_bundle.sh --release
 
       - name: Apply optional build-time Info.plist overrides
         env:
@@ -146,6 +151,7 @@ jobs:
           test -d "${APP_DIR}"
           test -f "${APP_DIR}/MindWeave"
           test -f "${APP_DIR}/Info.plist"
+          test -f "${APP_DIR}/PrivacyInfo.xcprivacy"
           test -f "${APP_DIR}/Assets.car"
           test -f "${APP_DIR}/WebBundle/index.html"
           test -f "${APP_DIR}/WebBundle/styles/app.css"
@@ -153,17 +159,24 @@ jobs:
           test -f "${APP_DIR}/WebBundle/assets/v16/seed_bundle.json"
           test ! -d "${APP_DIR}/WebBundle/tests"
           test ! -d "${APP_DIR}/WebBundle/screenshots"
+          test ! -d "${APP_DIR}/WebBundle/assets/gleb"
+          test ! -d "${APP_DIR}/WebBundle/assets/photos"
 
           BINARY_INFO="$(file "${APP_DIR}/MindWeave")"
           echo "Binary: ${BINARY_INFO}"
           echo "${BINARY_INFO}" | grep -q "Mach-O 64-bit executable arm64"
 
           plutil -lint "${APP_DIR}/Info.plist"
+          plutil -lint "${APP_DIR}/PrivacyInfo.xcprivacy"
+          plutil -lint "ios/MindWeave/MindWeave.entitlements"
+          plutil -lint "ios/MindWeave/Resources/Info-Debug.plist"
+          ! /usr/libexec/PlistBuddy -c "Print :NSAppTransportSecurity:NSAllowsLocalNetworking" "${APP_DIR}/Info.plist" 2>/dev/null | grep -qi true
+          ! /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "${APP_DIR}/Info.plist" >/dev/null 2>&1
           ! strings "${APP_DIR}/MindWeave" | grep -qE "ServerConfigSheet|mwConfig|openServerConfig|127\.0\.0\.1"
 
-          if command -v node >/dev/null 2>&1; then
-            node --check "${APP_DIR}/WebBundle/scripts/app.mjs"
-          fi
+          while IFS= read -r -d '' js_file; do
+            node --check "${js_file}"
+          done < <(find "${APP_DIR}/WebBundle" -type f \( -name '*.js' -o -name '*.mjs' \) -print0)
 
           ls -lh "${IPA_PATH}"
 

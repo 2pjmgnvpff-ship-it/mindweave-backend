@@ -37,9 +37,9 @@
             "target_id": "mom_p1"
           },
           {
-            "kind": "记挂",
+            "kind": "心法",
             "tone": "warm",
-            "text": "周六接她去郊外菜地转转，别忘了带保温杯",
+            "text": "说「不想出门」多是怕折腾孩子，请她掌眼挑菜就会笑盈盈换鞋",
             "target_id": "mom_c1"
           }
         ]
@@ -1050,9 +1050,9 @@
             "target_id": "al_p1"
           },
           {
-            "kind": "记挂",
+            "kind": "心法",
             "tone": "warm",
-            "text": "月底约在老地方喝杯咖啡，聊聊换城市后的近况",
+            "text": "聊工作先听他倒完苦水，再陪跑两圈或约杯燕麦拿铁",
             "target_id": "al_c1"
           }
         ]
@@ -1946,7 +1946,7 @@
       "initial": "陆",
       "tier": "silver",
       "shield": true,
-      "role": "银箭 · 记恨与边界",
+      "role": "银盾 · 边界与留痕",
       "accent": "#4E6375",
       "hero_key": null,
       "polarity": "light",
@@ -2393,7 +2393,7 @@
         "summary": "租房房东 · 锦江区老小区。为人爽气不啰嗦，每季度 5 号前转账发截图即可，物业维修可随时打他电话。",
         "facts": [
           {
-            "kind": "日期",
+            "kind": "习惯",
             "tone": "cool",
             "text": "每季度 5 号前转房租，附带水电表读数照片",
             "target_id": "ul_c1"

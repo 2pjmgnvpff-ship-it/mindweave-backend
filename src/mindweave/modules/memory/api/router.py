@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -12,6 +13,7 @@ from starlette.datastructures import FormData, UploadFile
 
 from mindweave.core.dependencies import (
     AppContainer,
+    enforce_route_rate_limit,
     get_container,
     get_current_user_scope,
     get_media_user_scope,
@@ -21,6 +23,13 @@ from mindweave.core.dependencies import (
 )
 from mindweave.core.dto import CursorPage
 from mindweave.core.errors import ValidationFailedError
+from mindweave.modules.memory.api.media_http import (
+    MULTIPART_FORM_OVERHEAD_BYTES,
+    build_range_media_response,
+    check_content_length_bounded,
+    read_request_body_bounded,
+    read_upload_bounded,
+)
 from mindweave.modules.memory.application.dto import (
     FactCreateRequest,
     FactDto,
@@ -45,6 +54,87 @@ from mindweave.shared.scopes import UserScope
 router = APIRouter(tags=["memory"])
 
 __all__ = ["expire_stale_venting_items", "router"]
+
+
+def _inline_json_schema_defs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Resolve local `#/$defs/...` references so `openapi_extra` schemas stay self-contained."""
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict):
+        return dict(schema)
+
+    def _resolve(node: Any) -> Any:
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                def_name = ref.removeprefix("#/$defs/")
+                target = defs.get(def_name)
+                if isinstance(target, dict):
+                    merged = {k: v for k, v in node.items() if k != "$ref"}
+                    resolved_target = _resolve(target)
+                    if isinstance(resolved_target, dict):
+                        return {**resolved_target, **{k: _resolve(v) for k, v in merged.items()}}
+            return {k: _resolve(v) for k, v in node.items() if k != "$defs"}
+        if isinstance(node, list):
+            return [_resolve(item) for item in node]
+        return node
+
+    resolved = _resolve(schema)
+    return resolved if isinstance(resolved, dict) else dict(schema)
+
+
+def _build_create_material_openapi_extra() -> dict[str, Any]:
+    json_schema = _inline_json_schema_defs(MaterialCreateRequest.model_json_schema(by_alias=True))
+    multipart_schema: dict[str, Any] = {
+        "type": "object",
+        "title": "MaterialCreateMultipartRequest",
+        "properties": {
+            "id": {"type": "string", "format": "uuid"},
+            "kind": {
+                "type": "string",
+                "enum": [k.value for k in RecordKind],
+                "default": RecordKind.NOTE.value,
+            },
+            "title": {"type": "string", "minLength": 1, "maxLength": 160},
+            "body": {"type": "string", "minLength": 1, "maxLength": 10000},
+            "snippet": {"type": "string", "maxLength": 300},
+            "stampCode": {"type": "string", "maxLength": 64},
+            "happenedOn": {"type": "string", "format": "date"},
+            "pinned": {"type": "boolean", "default": True},
+            "isFavorite": {"type": "boolean", "default": False},
+            "cardMeta": {
+                "type": "string",
+                "description": "Optional JSON-encoded metadata object.",
+            },
+            "photo": {
+                "type": "string",
+                "format": "binary",
+                "description": "Optional uploaded photo image file.",
+            },
+            "image": {
+                "type": "string",
+                "format": "binary",
+                "description": "Optional alias field for uploaded photo image file.",
+            },
+            "file": {
+                "type": "string",
+                "format": "binary",
+                "description": "Optional alias field for uploaded photo image file.",
+            },
+        },
+        "required": ["title", "body"],
+    }
+    return {
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {"schema": json_schema},
+                "multipart/form-data": {"schema": multipart_schema},
+            },
+        }
+    }
+
+
+_CREATE_MATERIAL_OPENAPI_EXTRA: dict[str, Any] = _build_create_material_openapi_extra()
 
 
 def _reject_null_bytes_in_form(form: FormData) -> None:
@@ -73,18 +163,29 @@ def _parse_bool_flag(raw: object, *, default: bool = False) -> bool:
 
 async def _parse_material_create_request(
     request: Request,
+    *,
+    max_image_bytes: int,
 ) -> tuple[MaterialCreateRequest, bytes | None]:
     content_type = request.headers.get("content-type", "").lower()
     if content_type.startswith("multipart/form-data") or content_type.startswith(
         "application/x-www-form-urlencoded"
     ):
+        check_content_length_bounded(
+            request,
+            max_bytes=max_image_bytes + MULTIPART_FORM_OVERHEAD_BYTES,
+            label="Material upload",
+        )
         form = await request.form()
         _reject_null_bytes_in_form(form)
         photo_bytes: bytes | None = None
         for field_name in ("photo", "image", "file"):
             upload = form.get(field_name)
             if isinstance(upload, UploadFile):
-                photo_bytes = await upload.read()
+                photo_bytes = await read_upload_bounded(
+                    upload,
+                    max_bytes=max_image_bytes,
+                    label="Uploaded material image",
+                )
                 break
 
         raw_id = form.get("id")
@@ -126,7 +227,12 @@ async def _parse_material_create_request(
             raise ValidationFailedError("Invalid material form parameters") from exc
         return dto, photo_bytes
 
-    json_bytes = await request.body()
+    max_json_bytes = ((max_image_bytes + 2) // 3) * 4 + MULTIPART_FORM_OVERHEAD_BYTES
+    json_bytes = await read_request_body_bounded(
+        request,
+        max_bytes=max_json_bytes,
+        label="Material request body",
+    )
     try:
         dto = MaterialCreateRequest.model_validate_json(json_bytes)
     except ValidationError as exc:
@@ -142,6 +248,7 @@ async def _parse_material_create_request(
 @router.get("/persons/{person_id}/materials", response_model=CursorPage[MaterialDto])
 async def list_person_materials(
     person_id: str,
+    request: Request,
     cursor: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
     include_held: bool = Query(default=False, alias="includeHeld"),
@@ -150,6 +257,7 @@ async def list_person_materials(
     container: AppContainer = Depends(get_container),
 ) -> CursorPage[MaterialDto]:
     pid = parse_uuid_param(person_id, field_name="person_id")
+    query = (request.query_params.get("q") or "").strip() or None
     svc = MemoryService(container)
     return await svc.list_person_materials(
         scope=scope,
@@ -158,6 +266,7 @@ async def list_person_materials(
         limit=limit,
         include_held=include_held,
         kind=kind,
+        query=query,
     )
 
 
@@ -181,6 +290,7 @@ def _resign_material_hit_body(
     "/persons/{person_id}/materials",
     response_model=MaterialDto,
     status_code=201,
+    openapi_extra=_CREATE_MATERIAL_OPENAPI_EXTRA,
 )
 async def create_person_material(
     person_id: str,
@@ -190,7 +300,20 @@ async def create_person_material(
     container: AppContainer = Depends(get_container),
 ) -> Response:
     pid = parse_uuid_param(person_id, field_name="person_id")
-    req_dto, photo_bytes = await _parse_material_create_request(request)
+    enforce_route_rate_limit(
+        container,
+        bucket="person_material_create",
+        user_id=scope.user_id,
+        client_ip=request.client.host if request.client is not None else None,
+        prod_capacity=30,
+        dev_capacity=300,
+        window_seconds=60.0,
+        extras_override_key="material_create_rate_limit_capacity",
+    )
+    req_dto, photo_bytes = await _parse_material_create_request(
+        request,
+        max_image_bytes=container.settings.max_image_bytes,
+    )
     svc = MemoryService(container)
     created, hit = await svc.create_material(
         scope=scope,
@@ -282,19 +405,17 @@ async def delete_material(
 @router.get("/materials/{material_id}/media")
 async def stream_material_media(
     material_id: str,
+    request: Request,
     scope: UserScope = Depends(get_media_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     mid = parse_uuid_param(material_id, field_name="material_id")
     svc = MemoryService(container)
     plaintext, content_type = await svc.get_material_media(scope=scope, material_id=mid)
-    return StreamingResponse(
-        iter([plaintext]),
-        media_type=content_type,
-        headers={
-            "Cache-Control": "private, no-store",
-            "Content-Length": str(len(plaintext)),
-        },
+    return build_range_media_response(
+        request,
+        data=plaintext,
+        content_type=content_type,
     )
 
 
@@ -306,6 +427,7 @@ async def stream_material_media(
 @router.get("/persons/{person_id}/facts", response_model=CursorPage[FactDto])
 async def list_person_facts(
     person_id: str,
+    request: Request,
     status: FactStatus | None = Query(default=None),
     fact_type: FactType | None = Query(default=None, alias="type"),
     include_invalidated: bool = Query(default=False, alias="includeInvalidated"),
@@ -315,6 +437,7 @@ async def list_person_facts(
     container: AppContainer = Depends(get_container),
 ) -> CursorPage[FactDto]:
     pid = parse_uuid_param(person_id, field_name="person_id")
+    query = (request.query_params.get("q") or "").strip() or None
     svc = MemoryService(container)
     return await svc.list_person_facts(
         scope=scope,
@@ -324,6 +447,7 @@ async def list_person_facts(
         include_invalidated=include_invalidated,
         cursor=cursor,
         limit=limit,
+        query=query,
     )
 
 

@@ -1068,6 +1068,16 @@
             "title": "Createdat",
             "type": "string"
           },
+          "crisisCard": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CrisisCardDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "hasUnrecordedGap": {
             "default": false,
             "title": "Hasunrecordedgap",
@@ -1104,6 +1114,16 @@
           "safetyCategory": {
             "$ref": "#/components/schemas/SafetyCategory",
             "default": "normal"
+          },
+          "safetyLevel": {
+            "default": "normal",
+            "enum": [
+              "normal",
+              "boundary",
+              "crisis"
+            ],
+            "title": "Safetylevel",
+            "type": "string"
           },
           "suggestions": {
             "items": {
@@ -4244,6 +4264,7 @@
             "anyOf": [
               {
                 "maxLength": 32,
+                "pattern": "^(?:left|center|right|top|bottom|(?:100|[1-9]?\\d)%)\\s+(?:left|center|right|top|bottom|(?:100|[1-9]?\\d)%)$",
                 "type": "string"
               },
               {
@@ -4273,6 +4294,7 @@
             "anyOf": [
               {
                 "maxLength": 32,
+                "pattern": "^(?:left|center|right|top|bottom|(?:100|[1-9]?\\d)%)\\s+(?:left|center|right|top|bottom|(?:100|[1-9]?\\d)%)$",
                 "type": "string"
               },
               {
@@ -6245,22 +6267,6 @@
         "parameters": [
           {
             "in": "header",
-            "name": "X-Reauth-Token",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Reauth-Token"
-            }
-          },
-          {
-            "in": "header",
             "name": "Idempotency-Key",
             "required": false,
             "schema": {
@@ -6273,6 +6279,22 @@
                 }
               ],
               "title": "Idempotency-Key"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Reauth-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Reauth-Token"
             }
           }
         ],
@@ -6427,22 +6449,6 @@
         "parameters": [
           {
             "in": "header",
-            "name": "X-Reauth-Token",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Reauth-Token"
-            }
-          },
-          {
-            "in": "header",
             "name": "Idempotency-Key",
             "required": false,
             "schema": {
@@ -6455,6 +6461,22 @@
                 }
               ],
               "title": "Idempotency-Key"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Reauth-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Reauth-Token"
             }
           }
         ],
@@ -6598,6 +6620,22 @@
                 }
               ],
               "title": "Token"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Export-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Export-Token"
             }
           }
         ],
@@ -8185,6 +8223,206 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 10000,
+                    "minLength": 1,
+                    "title": "Body",
+                    "type": "string"
+                  },
+                  "cardMeta": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": true,
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Cardmeta"
+                  },
+                  "happenedOn": {
+                    "anyOf": [
+                      {
+                        "format": "date",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Happenedon"
+                  },
+                  "id": {
+                    "anyOf": [
+                      {
+                        "format": "uuid",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Id"
+                  },
+                  "isFavorite": {
+                    "default": false,
+                    "title": "Isfavorite",
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "default": "note",
+                    "description": "Scrapbook material type (exposed as `type` / `kind` in Materials API).",
+                    "enum": [
+                      "photo",
+                      "note",
+                      "voice",
+                      "chat",
+                      "draft"
+                    ],
+                    "title": "RecordKind",
+                    "type": "string"
+                  },
+                  "photoBase64": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Photobase64"
+                  },
+                  "pinned": {
+                    "default": true,
+                    "title": "Pinned",
+                    "type": "boolean"
+                  },
+                  "snippet": {
+                    "anyOf": [
+                      {
+                        "maxLength": 300,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Snippet"
+                  },
+                  "stampCode": {
+                    "anyOf": [
+                      {
+                        "maxLength": 64,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Stampcode"
+                  },
+                  "title": {
+                    "maxLength": 160,
+                    "minLength": 1,
+                    "title": "Title",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title",
+                  "body"
+                ],
+                "title": "MaterialCreateRequest",
+                "type": "object"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "properties": {
+                  "body": {
+                    "maxLength": 10000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "cardMeta": {
+                    "description": "Optional JSON-encoded metadata object.",
+                    "type": "string"
+                  },
+                  "file": {
+                    "description": "Optional alias field for uploaded photo image file.",
+                    "format": "binary",
+                    "type": "string"
+                  },
+                  "happenedOn": {
+                    "format": "date",
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "image": {
+                    "description": "Optional alias field for uploaded photo image file.",
+                    "format": "binary",
+                    "type": "string"
+                  },
+                  "isFavorite": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "default": "note",
+                    "enum": [
+                      "photo",
+                      "note",
+                      "voice",
+                      "chat",
+                      "draft"
+                    ],
+                    "type": "string"
+                  },
+                  "photo": {
+                    "description": "Optional uploaded photo image file.",
+                    "format": "binary",
+                    "type": "string"
+                  },
+                  "pinned": {
+                    "default": true,
+                    "type": "boolean"
+                  },
+                  "snippet": {
+                    "maxLength": 300,
+                    "type": "string"
+                  },
+                  "stampCode": {
+                    "maxLength": 64,
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 160,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title",
+                  "body"
+                ],
+                "title": "MaterialCreateMultipartRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "201": {
             "content": {

@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mindweave.core.crypto import EnvelopeCipher
@@ -457,19 +459,66 @@ class ReminderRepository:
         delivered_at: datetime,
     ) -> UUID | None:
         """Atomically insert `ReminderDeliveryRow` or return `None` if slot already delivered."""
-        stmt = (
-            pg_insert(ReminderDeliveryRow)
-            .values(
-                id=new_id(),
-                user_id=scope.user_id,
-                reminder_id=reminder_id,
-                scheduled_for=scheduled_for,
-                lead_day=lead_day,
-                channel=channel,
-                status=status,
-                delivered_at=delivered_at,
+        values = {
+            "id": new_id(),
+            "user_id": scope.user_id,
+            "reminder_id": reminder_id,
+            "scheduled_for": scheduled_for,
+            "lead_day": lead_day,
+            "channel": channel,
+            "status": status,
+            "delivered_at": delivered_at,
+        }
+        conn = await session.connection()
+        dialect_name = conn.dialect.name
+        if dialect_name == "postgresql":
+            pg_stmt = (
+                pg_insert(ReminderDeliveryRow)
+                .values(**values)
+                .on_conflict_do_nothing(constraint="uq_reminder_delivery_fire_slot")
+                .returning(ReminderDeliveryRow.id)
             )
-            .on_conflict_do_nothing(constraint="uq_reminder_delivery_fire_slot")
-            .returning(ReminderDeliveryRow.id)
+            return await session.scalar(pg_stmt)
+        if dialect_name == "sqlite":
+            sqlite_stmt = (
+                sqlite_insert(ReminderDeliveryRow)
+                .values(**values)
+                .on_conflict_do_nothing(
+                    index_elements=[
+                        ReminderDeliveryRow.reminder_id,
+                        ReminderDeliveryRow.scheduled_for,
+                        ReminderDeliveryRow.lead_day,
+                    ]
+                )
+                .returning(ReminderDeliveryRow.id)
+            )
+            return await session.scalar(sqlite_stmt)
+
+        try:
+            async with session.begin_nested():
+                row = ReminderDeliveryRow(**values)
+                session.add(row)
+                await session.flush()
+            return row.id
+        except IntegrityError:
+            return None
+
+    async def update_delivery_status(
+        self,
+        session: AsyncSession,
+        scope: UserScope,
+        *,
+        delivery_id: UUID,
+        status: str,
+        delivered_at: datetime,
+    ) -> None:
+        """Update status/timestamp of a previously claimed delivery slot in a short transaction."""
+        await session.execute(
+            update(ReminderDeliveryRow)
+            .where(
+                ReminderDeliveryRow.id == delivery_id,
+                ReminderDeliveryRow.user_id == scope.user_id,
+            )
+            .values(status=status, delivered_at=delivered_at)
         )
-        return await session.scalar(stmt)
+        await session.flush()

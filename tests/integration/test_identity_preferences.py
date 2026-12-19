@@ -300,7 +300,7 @@ async def test_email_otp_login_lockout_expiry_ratelimit_and_dev_otp_hiding(
     assert rate_limited.status_code == 429
     assert rate_limited.json()["code"] == "rate_limited"
 
-    # 5. Re-issuing OTP invalidates older unconsumed OTPs (RT-11) & advisory-locked concurrency
+    # 5. Active OTP protection within 120s window (MW-033) + stale invalidation (RT-11) & advisory lock
     db_container.settings.expose_dev_otp_in_response = True
     r1 = await api_client.post(
         "/v1/auth/email/otp:request",
@@ -312,7 +312,7 @@ async def test_email_otp_login_lockout_expiry_ratelimit_and_dev_otp_hiding(
     )
     assert r1.status_code == 200 and r2.status_code == 200
 
-    # OTP #1 MUST now fail with 401 Unauthorized because OTP #2 invalidated it
+    # Within the 120s protection window, OTP #1 stays usable so unauth spam cannot DoS login (MW-033)
     v1 = await api_client.post(
         "/v1/auth/email/otp:verify",
         json={
@@ -321,10 +321,9 @@ async def test_email_otp_login_lockout_expiry_ratelimit_and_dev_otp_hiding(
             "code": r1.json()["devOtpCode"],
         },
     )
-    assert v1.status_code == 401
-    assert v1.json()["code"] == "otp_already_consumed"
+    assert v1.status_code == 200
 
-    # OTP #2 succeeds!
+    # Once OTP #1 is verified, sibling OTP #2 is immediately invalidated!
     v2 = await api_client.post(
         "/v1/auth/email/otp:verify",
         json={
@@ -333,7 +332,42 @@ async def test_email_otp_login_lockout_expiry_ratelimit_and_dev_otp_hiding(
             "code": r2.json()["devOtpCode"],
         },
     )
-    assert v2.status_code == 200
+    assert v2.status_code == 401
+    assert v2.json()["code"] == "otp_already_consumed"
+
+    # Past the 120s protection window, re-issuing invalidates older stale OTPs (RT-11)
+    r_stale = await api_client.post(
+        "/v1/auth/email/otp:request",
+        json={"email": "stale-reissue@example.com", "purpose": "login"},
+    )
+    assert r_stale.status_code == 200
+    manual_clock.advance(seconds=121)
+    r_fresh = await api_client.post(
+        "/v1/auth/email/otp:request",
+        json={"email": "stale-reissue@example.com", "purpose": "login"},
+    )
+    assert r_fresh.status_code == 200
+
+    v_stale = await api_client.post(
+        "/v1/auth/email/otp:verify",
+        json={
+            "challengeId": r_stale.json()["challengeId"],
+            "email": "stale-reissue@example.com",
+            "code": r_stale.json()["devOtpCode"],
+        },
+    )
+    assert v_stale.status_code == 401
+    assert v_stale.json()["code"] == "otp_already_consumed"
+
+    v_fresh = await api_client.post(
+        "/v1/auth/email/otp:verify",
+        json={
+            "challengeId": r_fresh.json()["challengeId"],
+            "email": "stale-reissue@example.com",
+            "code": r_fresh.json()["devOtpCode"],
+        },
+    )
+    assert v_fresh.status_code == 200
 
     # Concurrent burst of 8 OTP requests for the same email is serialized by pg_advisory_xact_lock:
     # exactly 5 succeed (200) and 3 are rate-limited (429)!
@@ -388,11 +422,27 @@ async def test_step_up_reauth_email_and_apple_end_to_end(
     assert no_reauth.status_code == 403
     assert no_reauth.json()["code"] == "reauth_required"
 
-    # Request email reauth challenge for User A
-    reauth_chal = await api_client.post(
+    # Unauthenticated & cross-user reauth OTP requests MUST be rejected (MW-033)
+    unauth_reauth_req = await api_client.post(
         "/v1/auth/email/otp:request",
         json={"email": "user.a@example.com", "purpose": "reauth"},
     )
+    assert unauth_reauth_req.status_code == 401
+
+    cross_reauth_req = await api_client.post(
+        "/v1/auth/email/otp:request",
+        headers={"Authorization": f"Bearer {token_b}"},
+        json={"email": "user.a@example.com", "purpose": "reauth"},
+    )
+    assert cross_reauth_req.status_code == 403
+
+    # Request email reauth challenge for User A with own Bearer token
+    reauth_chal = await api_client.post(
+        "/v1/auth/email/otp:request",
+        headers={"Authorization": f"Bearer {token_a}"},
+        json={"email": "user.a@example.com", "purpose": "reauth"},
+    )
+    assert reauth_chal.status_code == 200
     chal_id = reauth_chal.json()["challengeId"]
     chal_code = reauth_chal.json()["devOtpCode"]
 
@@ -560,6 +610,120 @@ async def test_refresh_token_family_rotation_replay_detection_and_logout(
 
     after_logout = await api_client.post("/v1/auth/refresh", json={"refreshToken": rt_other_2})
     assert after_logout.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_mw005_logout_revocation_bogus_refresh_and_single_use_reauth_postgres(
+    api_client: httpx.AsyncClient,
+    db_container: AppContainer,
+    manual_clock: ManualClock,
+) -> None:
+    # 1. Login, upload custom wallpaper (signed media URL), and obtain step-up reauth token
+    login1 = await api_client.post(
+        "/v1/auth/apple",
+        json={"identityToken": "dev_apple:pg-mw005-user"},
+    )
+    assert login1.status_code == 200
+    access1 = login1.json()["accessToken"]
+    rt1 = login1.json()["refreshToken"]
+    h1 = {"Authorization": f"Bearer {access1}"}
+
+    wp_up = await api_client.post(
+        "/v1/me/wallpaper",
+        headers={**h1, "Idempotency-Key": "mw005-wp-1"},
+        files={"file": ("bg.png", _make_png(), "image/png")},
+    )
+    assert wp_up.status_code == 200
+    signed_wp_1 = wp_up.json()["wallpaperUrl"]
+    assert isinstance(signed_wp_1, str)
+    assert (await api_client.get(signed_wp_1)).status_code == 200
+
+    reauth_1 = (
+        await api_client.post(
+            "/v1/auth/reauth/apple",
+            headers=h1,
+            json={"identityToken": "dev_apple:pg-mw005-user"},
+        )
+    ).json()["reauthToken"]
+
+    # 2. Bogus refreshToken on logout MUST return 401 AND revoke real refresh/access/reauth/media!
+    bogus_logout = await api_client.post(
+        "/v1/auth/logout",
+        headers=h1,
+        json={"refreshToken": "bogus-nonexistent-refresh-token"},
+    )
+    assert bogus_logout.status_code == 401
+    assert bogus_logout.json()["code"] == "invalid_refresh_token"
+    assert (
+        await api_client.post("/v1/auth/refresh", json={"refreshToken": rt1})
+    ).status_code == 401
+    assert (await api_client.get("/v1/me/preferences", headers=h1)).status_code == 401
+    assert (await api_client.get(signed_wp_1)).status_code == 401
+
+    # 3. Re-login immediately -> fresh access2 works, but pre-logout reauth_1 stays 401 revoked!
+    login2 = await api_client.post(
+        "/v1/auth/apple",
+        json={"identityToken": "dev_apple:pg-mw005-user"},
+    )
+    assert login2.status_code == 200
+    access2 = login2.json()["accessToken"]
+    rt2 = login2.json()["refreshToken"]
+    h2 = {"Authorization": f"Bearer {access2}"}
+    assert (await api_client.get("/v1/me/preferences", headers=h2)).status_code == 200
+
+    stale_reauth = await api_client.post(
+        "/v1/_test/sensitive-op",
+        headers={**h2, "X-Reauth-Token": reauth_1},
+    )
+    assert stale_reauth.status_code == 401
+    assert stale_reauth.json()["code"] == "token_revoked"
+
+    # 4. Step-up reauth JWT is strictly single-use on PostgreSQL (replay rejected with 403!)
+    reauth_2 = (
+        await api_client.post(
+            "/v1/auth/reauth/apple",
+            headers=h2,
+            json={"identityToken": "dev_apple:pg-mw005-user"},
+        )
+    ).json()["reauthToken"]
+    first_sensitive = await api_client.post(
+        "/v1/_test/sensitive-op",
+        headers={**h2, "X-Reauth-Token": reauth_2},
+    )
+    assert first_sensitive.status_code == 200
+    replay_sensitive = await api_client.post(
+        "/v1/_test/sensitive-op",
+        headers={**h2, "X-Reauth-Token": reauth_2},
+    )
+    assert replay_sensitive.status_code == 403
+    assert replay_sensitive.json()["code"] == "reauth_required"
+
+    # 5. Normal logout with valid refreshToken returns 200 and revokes access2 + newly signed wallpaper URL!
+    manual_clock.advance(seconds=1)
+    prefs2 = (await api_client.get("/v1/me/preferences", headers=h2)).json()
+    signed_wp_2 = prefs2["wallpaperUrl"]
+    assert isinstance(signed_wp_2, str)
+    assert (await api_client.get(signed_wp_2)).status_code == 200
+
+    ok_logout = await api_client.post(
+        "/v1/auth/logout",
+        headers=h2,
+        json={"refreshToken": rt2},
+    )
+    assert ok_logout.status_code == 200
+    assert ok_logout.json() == {"ok": True}
+    assert (await api_client.get("/v1/me/preferences", headers=h2)).status_code == 401
+    assert (await api_client.get(signed_wp_2)).status_code == 401
+    assert (
+        await api_client.post("/v1/auth/refresh", json={"refreshToken": rt2})
+    ).status_code == 401
+
+    # Verify users.tokens_valid_after was persisted in PostgreSQL
+    user_id = UUID(login2.json()["userId"])
+    async with db_container.db.system_session() as sys_sess:
+        user_row = await sys_sess.get(UserRow, user_id)
+        assert user_row is not None
+        assert user_row.tokens_valid_after is not None
 
 
 @pytest.mark.asyncio

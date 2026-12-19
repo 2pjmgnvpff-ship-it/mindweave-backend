@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -32,7 +33,7 @@ class AppleJwksTokenVerifier:
         allow_dev_mock: bool = False,
         jwks_url: str = APPLE_JWKS_URL,
         expected_issuer: str = APPLE_ISSUER,
-        allowed_audiences: tuple[str, ...] | None = None,
+        allowed_audiences: Sequence[str] | None = None,
         jwks_cache_ttl_seconds: int = 3600,
         request_timeout_seconds: float = 5.0,
         http_client: httpx.AsyncClient | None = None,
@@ -40,7 +41,9 @@ class AppleJwksTokenVerifier:
         self._allow_dev_mock = allow_dev_mock
         self._jwks_url = jwks_url
         self._expected_issuer = expected_issuer
-        self._allowed_audiences = allowed_audiences
+        self._allowed_audiences: tuple[str, ...] = tuple(
+            aud.strip() for aud in (allowed_audiences or ()) if isinstance(aud, str) and aud.strip()
+        )
         self._cache_ttl = jwks_cache_ttl_seconds
         self._request_timeout_seconds = request_timeout_seconds
         self._http_client = http_client
@@ -48,6 +51,10 @@ class AppleJwksTokenVerifier:
         self._lock = asyncio.Lock()
         self._cached_keys: dict[str, dict[str, Any]] = {}
         self._cache_expires_at: float = 0.0
+
+    @property
+    def allowed_audiences(self) -> tuple[str, ...]:
+        return self._allowed_audiences
 
     async def verify_identity_token(
         self,
@@ -67,6 +74,9 @@ class AppleJwksTokenVerifier:
                 raise UnauthorizedError("Invalid dev Apple identity token subject")
             return VerifiedAppleIdentity(subject=apple_sub, email=None, email_verified=False)
 
+        if not self._allowed_audiences:
+            raise UnauthorizedError("Apple Sign-In allowed audiences are not configured")
+
         try:
             header = jwt.get_unverified_header(cleaned)
         except jwt.PyJWTError as exc:
@@ -81,32 +91,19 @@ class AppleJwksTokenVerifier:
         try:
             signing_key = jwt.PyJWK.from_dict(jwk_dict).key
             verify_time = now is None
-            if self._allowed_audiences:
-                claims: dict[str, Any] = jwt.decode(
-                    cleaned,
-                    signing_key,
-                    algorithms=["RS256", "ES256"],
-                    issuer=self._expected_issuer,
-                    audience=list(self._allowed_audiences),
-                    options={
-                        "require": ["sub", "iss", "aud", "exp", "iat"],
-                        "verify_exp": verify_time,
-                        "verify_iat": verify_time,
-                    },
-                )
-            else:
-                claims = jwt.decode(
-                    cleaned,
-                    signing_key,
-                    algorithms=["RS256", "ES256"],
-                    issuer=self._expected_issuer,
-                    options={
-                        "verify_aud": False,
-                        "require": ["sub", "iss", "exp", "iat"],
-                        "verify_exp": verify_time,
-                        "verify_iat": verify_time,
-                    },
-                )
+            claims: dict[str, Any] = jwt.decode(
+                cleaned,
+                signing_key,
+                algorithms=["RS256", "ES256"],
+                issuer=self._expected_issuer,
+                audience=list(self._allowed_audiences),
+                options={
+                    "verify_aud": True,
+                    "require": ["sub", "iss", "aud", "exp", "iat"],
+                    "verify_exp": verify_time,
+                    "verify_iat": verify_time,
+                },
+            )
         except jwt.PyJWTError as exc:
             raise UnauthorizedError("Invalid or expired Apple identity token") from exc
         except Exception as exc:

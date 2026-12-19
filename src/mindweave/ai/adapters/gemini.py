@@ -112,7 +112,7 @@ class GeminiAdapter:
     async def stream(self, request: AdapterCallRequest) -> AsyncIterator[str]:
         client = self._get_client()
         contents = self._build_contents(request)
-        config = types.GenerateContentConfig(temperature=request.temperature)
+        config = self._build_config(request)
 
         try:
             stream_resp = await asyncio.wait_for(

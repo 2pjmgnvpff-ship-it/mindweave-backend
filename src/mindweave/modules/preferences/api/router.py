@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 
 from mindweave.core.dependencies import (
@@ -16,6 +15,10 @@ from mindweave.core.dependencies import (
     parse_if_match_version,
     require_idempotency_key,
 )
+from mindweave.modules.memory.api.media_http import (
+    build_range_media_response,
+    read_upload_bounded,
+)
 from mindweave.modules.preferences.api.schemas import (
     PreferencesResponse,
     UpdatePreferencesRequest,
@@ -25,12 +28,6 @@ from mindweave.modules.preferences.domain.models import UserPreferences
 from mindweave.shared.scopes import UserScope
 
 router = APIRouter(tags=["preferences"])
-_STREAM_CHUNK_BYTES = 64 * 1024
-
-
-def _chunk_bytes(data: bytes) -> Iterator[bytes]:
-    for offset in range(0, len(data), _STREAM_CHUNK_BYTES):
-        yield data[offset : offset + _STREAM_CHUNK_BYTES]
 
 
 def _signed_wallpaper_url(container: AppContainer, scope: UserScope) -> str:
@@ -115,9 +112,11 @@ async def upload_my_wallpaper(
             mode="json",
         )
 
-    # Read at most max_image_bytes + 1 to prevent unbounded memory allocation on oversized uploads
-    raw_bytes = await file.read(container.settings.max_image_bytes + 1)
-    await file.close()
+    raw_bytes = await read_upload_bounded(
+        file,
+        max_bytes=container.settings.max_image_bytes,
+        label="Wallpaper image",
+    )
 
     service = PreferencesService(container)
     saved, hit = await service.upload_wallpaper(
@@ -134,18 +133,16 @@ async def upload_my_wallpaper(
 
 @router.get("/me/wallpaper")
 async def get_my_wallpaper(
+    request: Request,
     scope: UserScope = Depends(get_media_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     service = PreferencesService(container)
     plaintext, content_type = await service.get_wallpaper(scope)
-    return StreamingResponse(
-        _chunk_bytes(plaintext),
-        media_type=content_type,
-        headers={
-            "Cache-Control": "private, no-store",
-            "Content-Length": str(len(plaintext)),
-        },
+    return build_range_media_response(
+        request,
+        data=plaintext,
+        content_type=content_type,
     )
 
 

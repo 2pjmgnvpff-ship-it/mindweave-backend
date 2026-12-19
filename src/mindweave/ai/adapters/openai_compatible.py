@@ -169,6 +169,8 @@ class OpenAICompatibleAdapter:
             "temperature": request.temperature,
             "stream": True,
         }
+        if request.response_schema is not None:
+            body["response_format"] = {"type": "json_object"}
         url = f"{self._base_url}/chat/completions"
 
         try:

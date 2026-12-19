@@ -7,6 +7,10 @@ from mindweave.modules.identity.infra.apple_verifier import (
     AppleJwksTokenVerifier,
     NoopEmailOtpSender,
 )
+from mindweave.modules.identity.infra.email_sender import (
+    OtpDeliveryError,
+    SmtpEmailOtpSender,
+)
 from mindweave.modules.identity.infra.repositories import (
     IdentitySystemRepository,
     IdentityUserRepository,
@@ -20,4 +24,6 @@ __all__ = [
     "IdentitySystemRepository",
     "IdentityUserRepository",
     "NoopEmailOtpSender",
+    "OtpDeliveryError",
+    "SmtpEmailOtpSender",
 ]

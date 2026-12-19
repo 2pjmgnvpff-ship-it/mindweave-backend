@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -402,10 +403,22 @@ def render_markdown_report(
     return "\n".join(lines)
 
 
-def _write_report_file(report_path: Path | None, markdown: str) -> Path:
-    out_path = report_path or (
-        Path(__file__).resolve().parent / "reports" / "latest_eval_report.md"
-    )
+DEFAULT_TEMP_REPORT_PATH = Path(tempfile.gettempdir()) / "mindweave_latest_eval_report.md"
+TRACKED_REPORT_PATH = Path(__file__).resolve().parent / "reports" / "latest_eval_report.md"
+
+
+def _write_report_file(
+    report_path: Path | None,
+    markdown: str,
+    *,
+    write_tracked_report: bool = False,
+) -> Path:
+    if report_path is not None:
+        out_path = report_path
+    elif write_tracked_report:
+        out_path = TRACKED_REPORT_PATH
+    else:
+        out_path = DEFAULT_TEMP_REPORT_PATH
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(markdown, encoding="utf-8")
     return out_path
@@ -416,6 +429,7 @@ async def run_evaluation(
     mode: Literal["offline", "live"] = "offline",
     datasets_dir: Path | None = None,
     report_path: Path | None = None,
+    write_tracked_report: bool = False,
 ) -> EvalRunReport:
     if mode == "live":
         gemini_key = os.environ.get("MINDWEAVE_GEMINI_API_KEY", "").strip()
@@ -465,7 +479,11 @@ async def run_evaluation(
         metrics=metrics,
         results=results,
     )
-    out_path = _write_report_file(report_path, md)
+    out_path = _write_report_file(
+        report_path,
+        md,
+        write_tracked_report=write_tracked_report,
+    )
 
     return EvalRunReport(
         mode=mode,
