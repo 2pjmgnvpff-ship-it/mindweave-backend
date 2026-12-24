@@ -16,3 +16,7 @@ ios/MindWeave.xcodeproj/
 ios/build/
 ios/DerivedData*/
 sim_eval_out/
+
+# Isolated git worktrees & SDD scratch
+.worktrees/
+.superpowers/
