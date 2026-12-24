@@ -1,0 +1,52 @@
+### MindWeave Cupid Soul Organ-2 DPO+RPO LoRA Manifest (LLaMA-Factory >= 0.9.5, Apache-2.0)
+### Target Hardware: Google Colab A100 80GB (~29 GB peak VRAM via Liger-Kernel BSD-2-Clause)
+
+### Model & Quantization
+model_name_or_path: Qwen/Qwen3-32B
+quantization_bit: 4
+quantization_method: bnb
+trust_remote_code: true
+
+### Training Stage & Preference Objective
+stage: dpo
+do_train: true
+finetuning_type: lora
+pref_loss: sigmoid
+pref_beta: 0.1
+rpo_alpha: 0.2
+
+### LoRA & Memory-Fused Kernels (100% Apache-2.0 / BSD-2-Clause)
+lora_rank: 32
+lora_alpha: 64
+lora_dropout: 0.05
+lora_target: all
+use_rslora: true
+use_unsloth_gc: true
+enable_liger_kernel: true
+flash_attn: fa2
+bf16: true
+
+### Template & Dataset
+template: qwen3
+dataset_dir: /tmp/mw_lora_corpus
+dataset: mw_cupid_dpo_train
+eval_dataset: mw_cupid_dpo_val
+cutoff_len: 8192
+overwrite_cache: true
+preprocessing_num_workers: 4
+
+### Optimization & Schedule
+output_dir: /tmp/mw_lora_checkpoints/mw-cupid-dpo-lora
+logging_steps: 10
+save_steps: 100
+eval_strategy: steps
+eval_steps: 100
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 8
+learning_rate: 5.0e-5
+num_train_epochs: 2.0
+lr_scheduler_type: cosine
+warmup_ratio: 0.08
+ddp_timeout: 180000000
+report_to: none

@@ -36,7 +36,9 @@ from mindweave.modules.memory.api.router import router as memory_router
 from mindweave.modules.people.api.router import router as people_router
 from mindweave.modules.preferences.api.router import router as preferences_router
 from mindweave.modules.reminders.api.router import router as reminders_router
+from mindweave.modules.safety.api.router import router as safety_router
 from mindweave.modules.telemetry.api.router import router as telemetry_router
+from mindweave.shared.aigc_provenance import build_aigc_http_headers
 from mindweave.wiring import wire_container_services
 
 logger = get_logger(__name__)
@@ -47,6 +49,10 @@ mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/webp", ".webp")
 
 _SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_AI_DISCLOSURE_PATH_RE = re.compile(
+    r"(?:/chat(?:/|$)|/companion/|/voice/ingest|/captures(?:/|$)|"
+    r"/dispute-ledger(?:/|$)|/ai/|/me/ai-consent(?:/|$)|/me/exports/.+/download$)"
+)
 _SENSITIVE_QUERY_PARAM_RE = re.compile(
     r"([?&](?:token|sig|signature|access_token|refresh_token|reauth_token|export_token|"
     r"api_key|secret|code|otp|uid)=)([^&\s\"']+)",
@@ -112,6 +118,7 @@ _ALL_MODULE_ROUTERS = (
     memory_router,
     companion_router,
     reminders_router,
+    safety_router,
     data_rights_router,
     telemetry_router,
 )
@@ -174,6 +181,8 @@ def _apply_security_headers_to_raw_headers(
     raw_headers: list[tuple[bytes, bytes]],
     *,
     path: str,
+    req_id: str = "",
+    status_code: int = 200,
 ) -> list[tuple[bytes, bytes]]:
     existing = {k.lower() for k, _ in raw_headers}
     updated = list(raw_headers)
@@ -184,6 +193,15 @@ def _apply_security_headers_to_raw_headers(
         path == prefix or path.startswith(f"{prefix}/") for prefix in _CSP_EXEMPT_PREFIXES
     ):
         updated.append((b"content-security-policy", _DEFAULT_CSP.encode("latin-1")))
+    if 200 <= status_code < 300 and _AI_DISCLOSURE_PATH_RE.search(path):
+        for hdr_k, hdr_v in build_aigc_http_headers(
+            content_id=req_id or "mw-turn",
+            model_id="mindweave-cupid",
+        ).items():
+            key_bytes = hdr_k.lower().encode("latin-1")
+            if key_bytes not in existing:
+                updated.append((hdr_k.encode("latin-1"), hdr_v.encode("latin-1")))
+                existing.add(key_bytes)
     return updated
 
 
@@ -220,17 +238,23 @@ class _RequestContextAndAccessLogMiddleware:
             nonlocal response_started
             if message.get("type") == "http.response.start":
                 response_started = True
+                status_code = int(message.get("status", 200))
                 raw_hdrs = list(message.get("headers") or [])
                 filtered_hdrs = [(k, v) for (k, v) in raw_hdrs if k.lower() != b"x-request-id"]
                 filtered_hdrs.append((b"x-request-id", req_id_bytes))
-                filtered_hdrs = _apply_security_headers_to_raw_headers(filtered_hdrs, path=path)
+                filtered_hdrs = _apply_security_headers_to_raw_headers(
+                    filtered_hdrs,
+                    path=path,
+                    req_id=req_id,
+                    status_code=status_code,
+                )
                 message = {**message, "headers": filtered_hdrs}
                 elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
                 logger.info(
                     "http.access",
                     method=method,
                     path=path,
-                    status_code=int(message.get("status", 200)),
+                    status_code=status_code,
                     latency_ms=elapsed_ms,
                 )
             await send(message)
@@ -369,7 +393,13 @@ def create_app(
         allow_credentials=bool(resolved_settings.cors_allow_credentials and not cors_has_wildcard),
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Request-Id", "ETag"],
+        expose_headers=[
+            "X-Request-Id",
+            "ETag",
+            "X-MindWeave-AIGC-Label",
+            "AI-Disclosure",
+            "Content-Usage",
+        ],
     )
 
     app.add_middleware(_RequestContextAndAccessLogMiddleware)

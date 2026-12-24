@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -51,11 +53,19 @@ from mindweave.modules.memory.application.dto import (
     MaterialDto,
     MaterialPatchRequest,
 )
+from mindweave.modules.memory.domain.consolidation import BiTemporalConsolidationPatch
+from mindweave.modules.memory.domain.ephemeral_retriever import (
+    DecryptedMemorySlice,
+    EphemeralHybridRetriever,
+    RankedMemorySlice,
+)
 from mindweave.modules.memory.domain.inbox_policy import (
     InboxDomainError,
     InboxResolutionInput,
     validate_inbox_resolution,
 )
+from mindweave.modules.memory.domain.peer_representation import PeerRepresentationCard
+from mindweave.modules.memory.domain.profile_slots import ProfileSlotEntry
 from mindweave.modules.memory.infra.image_sanitizer import validate_and_strip_image_exif
 from mindweave.modules.memory.infra.reminders_helper import (
     cancel_reminders_for_facts,
@@ -64,6 +74,7 @@ from mindweave.modules.memory.infra.reminders_helper import (
 from mindweave.modules.memory.infra.repository import (
     apply_bitemporal_supersession_for_fact,
     apply_created_cursor_filter,
+    apply_semantic_consolidation_for_fact,
     build_created_cursor,
     create_person_with_primary_alias,
     decrypt_fact_content,
@@ -73,10 +84,13 @@ from mindweave.modules.memory.infra.repository import (
     decrypt_record_card_meta,
     decrypt_record_fields,
     get_user_timezone,
+    load_encrypted_peer_card,
+    load_person_profile_slot_entries,
     merge_provisional_person_into_target,
     next_rank_for_tier,
     require_person_row,
     sanitize_card_meta,
+    save_encrypted_peer_card,
     sync_capture_status_after_inbox_resolution,
 )
 from mindweave.modules.people.domain.copy_policy import derive_monogram
@@ -498,6 +512,7 @@ class MemoryService:
             if existing_rec is not None:
                 raise ConflictError("Material ID already exists")
 
+            effective_kind: RecordKind
             if is_evidence:
                 effective_kind = RecordKind.NOTE if req.kind is RecordKind.PHOTO else req.kind
             else:
@@ -2222,3 +2237,116 @@ class MemoryService:
                     tz_name=tz_name,
                 )
         return all_superseded
+
+    # =========================================================================
+    # Encrypted PeerRepresentationCard, Profile Slots & Ephemeral Retrieval
+    # =========================================================================
+
+    async def save_person_peer_card(
+        self,
+        *,
+        scope: UserScope,
+        person_id: UUID,
+        card: PeerRepresentationCard,
+        allowed_person_record_ids: AbstractSet[str] | None = None,
+    ) -> PeerRepresentationCard:
+        """Validate `>= 2` first-hand citations and persist DEK-encrypted `PeerRepresentationCard`."""
+        async with self.container.db.user_session(scope) as session:
+            dek = await self.container.load_user_dek(session, scope)
+            now = self.container.clock.now()
+            return await save_encrypted_peer_card(
+                session,
+                scope=scope,
+                person_id=person_id,
+                dek=dek,
+                cipher=self.container.cipher,
+                card=card,
+                allowed_person_record_ids=allowed_person_record_ids,
+                now=now,
+            )
+
+    async def get_person_peer_card(
+        self,
+        *,
+        scope: UserScope,
+        person_id: UUID,
+    ) -> PeerRepresentationCard | None:
+        """Load and DEK-decrypt `PeerRepresentationCard` for `person_id`."""
+        async with self.container.db.user_session(scope) as session:
+            dek = await self.container.load_user_dek(session, scope)
+            return await load_encrypted_peer_card(
+                session,
+                scope=scope,
+                person_id=person_id,
+                dek=dek,
+                cipher=self.container.cipher,
+            )
+
+    async def list_person_profile_slots(
+        self,
+        *,
+        scope: UserScope,
+        person_id: UUID,
+        include_superseded: bool = True,
+    ) -> list[ProfileSlotEntry]:
+        """Load confirmed facts projected as `(topic, sub_topic)` `ProfileSlotEntry` items."""
+        async with self.container.db.user_session(scope) as session:
+            await require_person_row(session, scope, person_id)
+            dek = await self.container.load_user_dek(session, scope)
+            return await load_person_profile_slot_entries(
+                session,
+                scope=scope,
+                person_id=person_id,
+                dek=dek,
+                cipher=self.container.cipher,
+                include_superseded=include_superseded,
+            )
+
+    async def consolidate_person_fact_slots(
+        self,
+        *,
+        scope: UserScope,
+        fact_id: UUID,
+        llm_superseded_indices: Sequence[int] = (),
+    ) -> list[BiTemporalConsolidationPatch]:
+        """Run 4-timestamp semantic slot consolidation & `0..K-1` integer supersession on `fact_id`."""
+        async with self.container.db.user_session(scope) as session:
+            fact = await session.scalar(
+                select(FactRow)
+                .where(FactRow.id == fact_id, FactRow.user_id == scope.user_id)
+                .with_for_update()
+            )
+            if fact is None:
+                raise NotFoundError("Fact not found")
+            dek = await self.container.load_user_dek(session, scope)
+            now = self.container.clock.now()
+            content = decrypt_fact_content(self.container.cipher, dek, fact)
+            return await apply_semantic_consolidation_for_fact(
+                session,
+                scope=scope,
+                dek=dek,
+                cipher=self.container.cipher,
+                new_fact=fact,
+                new_fact_content=content,
+                now=now,
+                llm_superseded_indices=llm_superseded_indices,
+            )
+
+    @staticmethod
+    def rank_circle_memories(
+        query: str,
+        decrypted_docs: Sequence[DecryptedMemorySlice],
+        *,
+        person_aliases: Mapping[str, Any] | None = None,
+        token_budget: int = 3500,
+        top_k: int | None = None,
+    ) -> list[RankedMemorySlice]:
+        """Rank per-request decrypted cross-circle memories in RAM (`0` plaintext DB vectors)."""
+        retriever = EphemeralHybridRetriever()
+        return retriever.rank_across_circle(
+            query,
+            decrypted_docs,
+            person_aliases=person_aliases,
+            token_budget=token_budget,
+            top_k=top_k,
+        )

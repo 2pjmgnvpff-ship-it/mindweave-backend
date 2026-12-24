@@ -5,11 +5,13 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mindweave.ai.prompts.registry import PromptRegistry, RenderedPrompt
 from mindweave.ai.schemas.contracts import (
     CompanionChatInput,
     ContextFactItem,
@@ -29,10 +31,19 @@ from mindweave.core.orm import (
     ReminderRow,
     UserPreferenceRow,
 )
+from mindweave.modules.companion.domain.cupid_lorebook import (
+    build_cupid_static_system_instruction,
+    select_situational_exemplars,
+)
 from mindweave.modules.companion.domain.output_guard import sanitize_text
 from mindweave.modules.companion.domain.tier_policy import (
     BudgetCandidateFact,
     trim_facts_to_token_budget,
+)
+from mindweave.modules.companion.domain.turn_director import (
+    ThinkingLevel,
+    compile_depth1_turn_director,
+    infer_emotional_need,
 )
 from mindweave.shared.enums import (
     UNASSIGNED_PERSON_SLUG,
@@ -118,6 +129,95 @@ def _score_global_relevance(query: str, candidate: str) -> int:
     return score
 
 
+_BUCKET_A_TYPES: frozenset[FactType] = frozenset(
+    {FactType.TABOO, FactType.DATE, FactType.PREFERENCE, FactType.WISH}
+)
+
+
+_FACT_SHORT_LABEL: dict[FactType, str] = {
+    FactType.TABOO: "忌",
+    FactType.DATE: "期",
+    FactType.WISH: "愿",
+    FactType.PROMISE: "约",
+    FactType.EVENT: "事",
+}
+
+
+def render_memguard_4bucket_markdown(
+    *,
+    person_name: str,
+    tier: Tier,
+    role_tag: str = "",
+    traits: Sequence[str] = (),
+    confirmed_facts: Sequence[ContextFactItem] = (),
+    referenced_materials: Sequence[ContextMaterialItem] = (),
+    active_reminders: Sequence[str] = (),
+    rolling_summary: str | None = None,
+    peer_card_bullets: Sequence[str] = (),
+    is_global: bool = False,
+) -> str:
+    """Render `MemGuard` 4-bucket + `moeru-ai/airi` (`MIT`) flat Markdown bullets (`-28%+` tokens vs JSON)."""
+    role_suffix = f"/{role_tag}" if role_tag else ""
+    clean_traits = [tr.strip() for tr in traits if tr.strip()]
+    bucket_a: list[str] = ["[Bucket A]"]
+    if not is_global:
+        trait_tail = f" {'；'.join(clean_traits)}" if clean_traits else ""
+        bucket_a.append(f"- {person_name}({tier.value}{role_suffix}){trait_tail}")
+    elif clean_traits:
+        for tr in clean_traits:
+            bucket_a.append(f"- {tr}")
+
+    bucket_c: list[str] = ["[Bucket C]"]
+    for fact in confirmed_facts:
+        tag = _FACT_SHORT_LABEL.get(fact.fact_type, "")
+        meta = " ".join(p for p in (fact.happened_on, tag) if p)
+        prefix = f"{meta} " if meta else ""
+        line = f"- [rec_{fact.record_id}] {prefix}{fact.content}"
+        if fact.fact_type in _BUCKET_A_TYPES:
+            bucket_a.append(line)
+        else:
+            bucket_c.append(line)
+
+    for rem in active_reminders:
+        if rem.strip():
+            bucket_c.append(f"- 醒:{rem.strip()}")
+    if rolling_summary and rolling_summary.strip():
+        bucket_c.append(f"- 摘:{rolling_summary.strip()}")
+
+    bucket_b: list[str] = ["[Bucket B]"]
+    for pb in peer_card_bullets:
+        if pb.strip():
+            bucket_b.append(f"- {pb.strip()}")
+
+    bucket_d: list[str] = ["[Bucket D]"]
+    for mat in referenced_materials:
+        m_date = f"{mat.happened_on} " if mat.happened_on else ""
+        bucket_d.append(f"- [rec_{mat.record_id}] {m_date}{mat.title}:{mat.body}")
+
+    return "\n".join([*bucket_a, *bucket_b, *bucket_c, *bucket_d])
+
+
+def _distill_first_hand_peer_bullets(
+    confirmed_facts: Sequence[ContextFactItem],
+    referenced_materials: Sequence[ContextMaterialItem],
+) -> list[str]:
+    """Derive grounded `people-context` (`MIT`) contrast cues ONLY when `>= 2` distinct first-hand records exist."""
+    distinct_recs: list[tuple[UUID, str]] = []
+    seen_ids: set[UUID] = set()
+    for f in confirmed_facts:
+        if f.record_id not in seen_ids and f.content.strip():
+            seen_ids.add(f.record_id)
+            distinct_recs.append((f.record_id, f.content.strip()[:36]))
+    for m in referenced_materials:
+        if m.record_id not in seen_ids and m.title.strip():
+            seen_ids.add(m.record_id)
+            distinct_recs.append((m.record_id, m.title.strip()[:36]))
+    if len(distinct_recs) < 2:
+        return []
+    (rid_1, snip_1), (rid_2, snip_2) = distinct_recs[0], distinct_recs[1]
+    return [f"一手记录交叉锚点：{snip_1} [rec_{rid_1}]；{snip_2} [rec_{rid_2}]"]
+
+
 @dataclass(frozen=True, slots=True)
 class CitationRecordMeta:
     """Decrypted metadata for a single citable `RecordRow` within this turn's scope."""
@@ -151,6 +251,33 @@ class BuiltCompanionContext:
     active_reminders: list[str] = field(default_factory=list)
     is_global: bool = False
     global_person_aliases: dict[str, tuple[UUID, str]] = field(default_factory=dict)
+    prompt_id: str = "ask_relationship"
+    memguard_markdown: str = ""
+    situational_exemplars: str = ""
+    turn_director: str = ""
+    thinking_level: ThinkingLevel = "medium"
+    emotional_need: str = "subtext_decode"
+    system_instruction: str = ""
+    has_peer_card: bool = False
+
+    def to_prompt_variables(self) -> dict[str, Any]:
+        """Build Jinja2 prompt variables with 4-bucket flat Markdown, CCv3 Lorebook, and @@depth 1 director."""
+        turns_arr = [{"role": t.role, "content": t.content} for t in self.chat_input.recent_turns]
+        return {
+            "tier": self.tier.value,
+            "is_global": self.is_global,
+            "flat_memory_markdown": self.memguard_markdown,
+            "situational_exemplars": self.situational_exemplars,
+            "turn_director": self.turn_director,
+            "rolling_summary": self.chat_input.rolling_summary,
+            "recent_turns_json": turns_arr,
+            "safety_override": self.chat_input.safety_override.value,
+            "user_query": self.chat_input.user_message,
+        }
+
+    def render_prompt(self, registry: PromptRegistry) -> RenderedPrompt:
+        """Render `ask_relationship` or `ask_global_circle` using flat-Markdown MemGuard & @@depth 1 anchor."""
+        return registry.render(self.prompt_id, **self.to_prompt_variables())
 
 
 class ContextBuilder:
@@ -663,6 +790,46 @@ class ContextBuilder:
             safety_override=safety_override,
         )
 
+        peer_bullets = _distill_first_hand_peer_bullets(
+            confirmed_fact_items,
+            referenced_materials,
+        )
+        masked_reminders = [mask_hard_pii(r).masked_text for r in active_reminders]
+        memguard_md = render_memguard_4bucket_markdown(
+            person_name=chat_input.person_name,
+            tier=tier,
+            role_tag=chat_input.role_tag,
+            traits=prompt_traits,
+            confirmed_facts=confirmed_fact_items,
+            referenced_materials=referenced_materials,
+            active_reminders=masked_reminders,
+            rolling_summary=rolling_summary,
+            peer_card_bullets=peer_bullets,
+            is_global=False,
+        )
+        recent_ctx = "\n".join(f"{t.role}: {t.content}" for t in recent_turns[-4:])
+        situational_md = select_situational_exemplars(
+            chat_input.user_message,
+            tier=tier.value,
+            recent_context=recent_ctx,
+            max_entries=2,
+        )
+        emotional_need = infer_emotional_need(
+            chat_input.user_message,
+            tier=tier,
+            is_global=False,
+        )
+        director_block, thinking_lvl = compile_depth1_turn_director(
+            emotional_need=emotional_need,
+            tier=tier.value,
+            person_name=chat_input.person_name,
+            has_peer_card=bool(peer_bullets),
+            turn_count=len(recent_turns),
+            is_global=False,
+            evidence_count=len(record_catalog),
+        )
+        static_sys = build_cupid_static_system_instruction(tier=tier.value, is_global=False)
+
         return BuiltCompanionContext(
             scope=scope,
             person_name=person_name,
@@ -678,6 +845,14 @@ class ContextBuilder:
             short_memo=short_memo,
             context_sub=context_sub,
             active_reminders=active_reminders,
+            prompt_id="ask_relationship",
+            memguard_markdown=memguard_md,
+            situational_exemplars=situational_md,
+            turn_director=director_block,
+            thinking_level=thinking_lvl,
+            emotional_need=emotional_need,
+            system_instruction=static_sys,
+            has_peer_card=bool(peer_bullets),
         )
 
     async def build_global(
@@ -973,10 +1148,10 @@ class ContextBuilder:
             scored_facts.sort(key=lambda item: (item[0], item[1]), reverse=True)
             backing_by_rec: dict[UUID, tuple[UUID, RecordRow]] = {}
             ordered_cands: list[BudgetCandidateFact] = []
-            for _sc, _ni, cand, pid, rrow in scored_facts:
+            for _sc, _ni, cand, pid, opt_rrow in scored_facts:
                 ordered_cands.append(cand)
-                if rrow is not None:
-                    backing_by_rec[rrow.id] = (pid, rrow)
+                if opt_rrow is not None:
+                    backing_by_rec[opt_rrow.id] = (pid, opt_rrow)
 
             # Preserve topical ranking while respecting max_fact_chars budget
             used_fact_chars = 0
@@ -1200,6 +1375,40 @@ class ContextBuilder:
             safety_override=safety_override,
         )
 
+        masked_global_rems = [mask_hard_pii(r).masked_text for r in active_reminders]
+        global_memguard_md = render_memguard_4bucket_markdown(
+            person_name="全部好友",
+            tier=Tier.CRYSTAL,
+            role_tag="全局友圈速览",
+            traits=prompt_traits[:40],
+            confirmed_facts=confirmed_fact_items,
+            referenced_materials=referenced_materials,
+            active_reminders=masked_global_rems,
+            rolling_summary=rolling_summary,
+            peer_card_bullets=(),
+            is_global=True,
+        )
+        global_recent_ctx = "\n".join(f"{t.role}: {t.content}" for t in recent_turns[-4:])
+        global_situational_md = select_situational_exemplars(
+            chat_input.user_message,
+            tier=Tier.CRYSTAL.value,
+            recent_context=global_recent_ctx,
+            max_entries=2,
+        )
+        global_director_block, global_thinking_lvl = compile_depth1_turn_director(
+            emotional_need="circle_matchmaking",
+            tier=Tier.CRYSTAL.value,
+            person_name=None,
+            has_peer_card=False,
+            turn_count=len(recent_turns),
+            is_global=True,
+            evidence_count=len(record_catalog),
+        )
+        global_static_sys = build_cupid_static_system_instruction(
+            tier=Tier.CRYSTAL.value,
+            is_global=True,
+        )
+
         return BuiltCompanionContext(
             scope=global_scope,
             person_name="全部好友",
@@ -1215,4 +1424,12 @@ class ContextBuilder:
             active_reminders=active_reminders,
             is_global=True,
             global_person_aliases=person_aliases,
+            prompt_id="ask_global_circle",
+            memguard_markdown=global_memguard_md,
+            situational_exemplars=global_situational_md,
+            turn_director=global_director_block,
+            thinking_level=global_thinking_lvl,
+            emotional_need="circle_matchmaking",
+            system_instruction=global_static_sys,
+            has_peer_card=False,
         )

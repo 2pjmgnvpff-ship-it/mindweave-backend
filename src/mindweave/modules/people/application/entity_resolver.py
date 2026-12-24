@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from uuid import UUID
 
+import ahocorasick_rs
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +27,7 @@ from mindweave.core.crypto import AliyunKmsStubProvider, EnvelopeCipher, normali
 from mindweave.core.dependencies import AppContainer
 from mindweave.core.ids import new_id
 from mindweave.core.orm import PersonRow
+from mindweave.modules.capture.domain.routing import is_homophone_or_fuzzy_alias_match
 from mindweave.modules.people.domain.copy_policy import (
     MAX_NAME_CN_LEN,
     MAX_ROLE_TAG_LEN,
@@ -113,6 +115,61 @@ def _clause_mentions_known_person(norm_clause: str, kp: KnownPersonRef) -> bool:
         if len(norm_term) >= 2 and norm_term in norm_clause:
             return True
     return False
+
+
+def _find_clause_mentioned_known_persons(
+    norm_clause: str,
+    known: Sequence[KnownPersonRef],
+    *,
+    exclude_person_id: UUID | None = None,
+) -> list[KnownPersonRef]:
+    """Scan normalized clause with `ahocorasick_rs` `LeftmostLongest` across all known persons."""
+    if not norm_clause or not known:
+        return []
+
+    term_to_pids: dict[str, list[UUID]] = {}
+    for kp in known:
+        for raw_term in (kp.display_name, *kp.aliases):
+            norm_term = normalize_alias_for_index(raw_term)
+            if len(norm_term) >= 2:
+                bucket = term_to_pids.setdefault(norm_term, [])
+                if kp.person_id not in bucket:
+                    bucket.append(kp.person_id)
+
+    if not term_to_pids:
+        return []
+
+    patterns = list(term_to_pids.keys())
+    automaton = ahocorasick_rs.AhoCorasick(
+        patterns,
+        matchkind=ahocorasick_rs.MatchKind.LeftmostLongest,
+    )
+    hit_pids: set[UUID] = set()
+    for pat_idx, _start, _end in automaton.find_matches_as_indexes(norm_clause):
+        for pid in term_to_pids[patterns[pat_idx]]:
+            if exclude_person_id is None or pid != exclude_person_id:
+                hit_pids.add(pid)
+
+    return [kp for kp in known if kp.person_id in hit_pids]
+
+
+def _find_homophone_or_fuzzy_known_refs(
+    mention: str,
+    known: Sequence[KnownPersonRef],
+) -> list[KnownPersonRef]:
+    """Find known contacts matching `mention` via Priority-3b exact Pinyin or JaroWinkler >= 0.90."""
+    cleaned = mention.strip()
+    if not cleaned or _is_generic_pronoun(cleaned):
+        return []
+    hits: list[KnownPersonRef] = []
+    for kp in known:
+        if any(
+            is_homophone_or_fuzzy_alias_match(cleaned, term)
+            for term in (kp.display_name, *kp.aliases)
+            if term
+        ):
+            hits.append(kp)
+    return hits
 
 
 @dataclass(frozen=True, slots=True)
@@ -412,12 +469,11 @@ class EntityResolver:
                             )
 
                 if norm_clause and not _clause_mentions_known_person(norm_clause, scoped_kp):
-                    clause_others = [
-                        kp
-                        for kp in known
-                        if kp.person_id != scoped_person_id
-                        and _clause_mentions_known_person(norm_clause, kp)
-                    ]
+                    clause_others = _find_clause_mentioned_known_persons(
+                        norm_clause,
+                        known,
+                        exclude_person_id=scoped_person_id,
+                    )
                     if len(clause_others) == 1:
                         hit_kp = clause_others[0]
                         return EntityResolutionResult(
@@ -525,8 +581,21 @@ class EntityResolver:
                     confidence=0.5,
                 )
 
+            # Priority 3b: Homophone / fuzzy JaroWinkler >= 0.90 disambiguation hold
+            fuzzy_hits = _find_homophone_or_fuzzy_known_refs(cleaned_mention, known)
+            if fuzzy_hits:
+                return EntityResolutionResult(
+                    person_id=None,
+                    candidate_person_ids=[kp.person_id for kp in fuzzy_hits],
+                    ambiguous=True,
+                    is_new_person=False,
+                    scoped_locked=False,
+                    matched_via="homophone_fuzzy",
+                    confidence=0.65,
+                )
+
         if norm_clause:
-            clause_matches = [kp for kp in known if _clause_mentions_known_person(norm_clause, kp)]
+            clause_matches = _find_clause_mentioned_known_persons(norm_clause, known)
             if len(clause_matches) == 1:
                 hit_kp = clause_matches[0]
                 return EntityResolutionResult(

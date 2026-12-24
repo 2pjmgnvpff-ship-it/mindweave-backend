@@ -1,6 +1,143 @@
 {
   "components": {
     "schemas": {
+      "AiConsentStatusResponse": {
+        "additionalProperties": false,
+        "description": "Current user's AI processing consent state & zero-training commitment.",
+        "properties": {
+          "aigcStandard": {
+            "default": "GB 45438-2025",
+            "title": "Aigcstandard",
+            "type": "string"
+          },
+          "consentId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Consentid"
+          },
+          "consentKind": {
+            "$ref": "#/components/schemas/ConsentKind",
+            "default": "ai_processing"
+          },
+          "contentUsagePolicy": {
+            "default": "train-ai=n, ai-use=n",
+            "title": "Contentusagepolicy",
+            "type": "string"
+          },
+          "granted": {
+            "default": false,
+            "title": "Granted",
+            "type": "boolean"
+          },
+          "grantedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Grantedat"
+          },
+          "policyVersion": {
+            "default": "2026.12",
+            "title": "Policyversion",
+            "type": "string"
+          },
+          "revokedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revokedat"
+          },
+          "trainAiOptOut": {
+            "default": true,
+            "title": "Trainaioptout",
+            "type": "boolean"
+          }
+        },
+        "title": "AiConsentStatusResponse",
+        "type": "object"
+      },
+      "AiFeedbackReceiptResponse": {
+        "additionalProperties": false,
+        "description": "Tamper-evident audit receipt returned for `POST /v1/ai/feedback`.",
+        "properties": {
+          "AIGC": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Aigc",
+            "type": "object"
+          },
+          "auditLogId": {
+            "format": "uuid",
+            "title": "Auditlogid",
+            "type": "string"
+          },
+          "category": {
+            "enum": [
+              "hallucination",
+              "inappropriate_tone",
+              "tier_violation",
+              "privacy_concern",
+              "aigc_label_dispute",
+              "other"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "receiptId": {
+            "format": "uuid",
+            "title": "Receiptid",
+            "type": "string"
+          },
+          "status": {
+            "default": "recorded",
+            "title": "Status",
+            "type": "string"
+          },
+          "submittedAt": {
+            "format": "date-time",
+            "title": "Submittedat",
+            "type": "string"
+          },
+          "targetId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Targetid"
+          }
+        },
+        "required": [
+          "receiptId",
+          "auditLogId",
+          "category",
+          "submittedAt"
+        ],
+        "title": "AiFeedbackReceiptResponse",
+        "type": "object"
+      },
       "AliasKind": {
         "enum": [
           "name",
@@ -47,13 +184,14 @@
           "displayEmail": {
             "anyOf": [
               {
-                "maxLength": 320,
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
+            "format": "email",
+            "maxLength": 320,
             "title": "Displayemail"
           },
           "identityToken": {
@@ -1068,6 +1206,20 @@
       "ChatMessageDto": {
         "additionalProperties": false,
         "properties": {
+          "AIGC": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aigc"
+          },
           "citations": {
             "items": {
               "$ref": "#/components/schemas/ChatCitationDto"
@@ -1211,6 +1363,13 @@
         "additionalProperties": false,
         "description": "Non-streaming JSON response for `POST /persons/{person_id}/chat/messages?stream=false`.",
         "properties": {
+          "AIGC": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Aigc",
+            "type": "object"
+          },
           "assistantMessage": {
             "$ref": "#/components/schemas/ChatMessageDto"
           },
@@ -2181,6 +2340,7 @@
         "additionalProperties": false,
         "properties": {
           "email": {
+            "format": "email",
             "maxLength": 254,
             "minLength": 3,
             "title": "Email",
@@ -2212,6 +2372,7 @@
             "type": "string"
           },
           "email": {
+            "format": "email",
             "maxLength": 254,
             "minLength": 3,
             "title": "Email",
@@ -4693,6 +4854,69 @@
         "title": "StreamChatRequest",
         "type": "object"
       },
+      "SubmitAiFeedbackRequest": {
+        "additionalProperties": false,
+        "description": "User complaint / hallucination / AIGC label feedback report (`POST /v1/ai/feedback`).",
+        "properties": {
+          "captureId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Captureid"
+          },
+          "category": {
+            "default": "hallucination",
+            "enum": [
+              "hallucination",
+              "inappropriate_tone",
+              "tier_violation",
+              "privacy_concern",
+              "aigc_label_dispute",
+              "other"
+            ],
+            "title": "Category",
+            "type": "string"
+          },
+          "messageId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Messageid"
+          },
+          "reason": {
+            "default": "",
+            "maxLength": 2000,
+            "title": "Reason",
+            "type": "string"
+          },
+          "targetId": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Targetid"
+          }
+        },
+        "title": "SubmitAiFeedbackRequest",
+        "type": "object"
+      },
       "TelemetryBatchRequest": {
         "additionalProperties": false,
         "properties": {
@@ -4893,6 +5117,26 @@
         ],
         "title": "TimeStatus",
         "type": "string"
+      },
+      "UpdateAiConsentRequest": {
+        "additionalProperties": false,
+        "description": "Idempotent payload for `PUT /v1/me/ai-consent`.",
+        "properties": {
+          "granted": {
+            "default": true,
+            "title": "Granted",
+            "type": "boolean"
+          },
+          "policyVersion": {
+            "default": "2026.12",
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Policyversion",
+            "type": "string"
+          }
+        },
+        "title": "UpdateAiConsentRequest",
+        "type": "object"
       },
       "UpdatePreferencesRequest": {
         "additionalProperties": false,
@@ -5342,6 +5586,52 @@
         "summary": "Readyz",
         "tags": [
           "ops"
+        ]
+      }
+    },
+    "/v1/ai/feedback": {
+      "post": {
+        "operationId": "submit_ai_feedback_v1_ai_feedback_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitAiFeedbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiFeedbackReceiptResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Submit user feedback or complaint on AI-generated output",
+        "tags": [
+          "safety"
         ]
       }
     },
@@ -7095,6 +7385,76 @@
         "summary": "Delete My Account",
         "tags": [
           "data-rights"
+        ]
+      }
+    },
+    "/v1/me/ai-consent": {
+      "get": {
+        "operationId": "get_my_ai_consent_v1_me_ai_consent_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiConsentStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Inspect current user's AI processing consent and zero-training status",
+        "tags": [
+          "safety"
+        ]
+      },
+      "put": {
+        "operationId": "put_my_ai_consent_v1_me_ai_consent_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAiConsentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiConsentStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Grant or revoke AI processing consent with audit trail",
+        "tags": [
+          "safety"
         ]
       }
     },

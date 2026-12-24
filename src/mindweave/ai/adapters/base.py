@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel
+
+from mindweave.ai.schemas.radar import AudioTranscriptSegment
+
+ThinkingLevel = Literal["minimal", "low", "medium", "high"]
 
 
 class AdapterError(Exception):
@@ -34,16 +38,24 @@ class AdapterCallRequest:
     media_bytes: bytes | None = None
     media_mime_type: str | None = None
     structured_context: dict[str, Any] | None = None
+    system_instruction: str | None = None
+    thinking_level: ThinkingLevel | None = None
+    max_output_tokens: int = 16384
+    fallback_models: tuple[str, ...] = ()
+    custom_vocabulary: tuple[str, ...] = ()
+    json_schema: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class AdapterCallResponse:
-    """Raw text/JSON output and token usage returned by a provider adapter."""
+    """Raw text/JSON output, token usage, and optional ASR segments returned by a provider adapter."""
 
     text: str
     model: str
     input_tokens: int
     output_tokens: int
+    thinking_tokens: int = 0
+    transcript_segments: tuple[AudioTranscriptSegment, ...] = ()
 
 
 class ProviderAdapter(Protocol):

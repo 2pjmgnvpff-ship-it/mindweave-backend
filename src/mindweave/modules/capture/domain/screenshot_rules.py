@@ -8,6 +8,9 @@ Prevents subject-object inversion in chat screenshots:
   so the user's own traits are NEVER misattributed to the target person.
 - Unknown bubbles (`SourceSpeaker.UNKNOWN`, e.g. group chat without clear attribution)
   are preserved with `SourceSpeaker.UNKNOWN` so `GatePolicy` routes them to `pending`.
+- WeChat `「引用：...」` / `「昵称：原话」` quoted reply blocks and `- - - - - -` divider lines
+  are stripped so quoted self-statements are never misattributed to the sender.
+- `[转账] ¥...` and colloquial CNY amounts are parsed into `amountCny`.
 """
 
 from __future__ import annotations
@@ -17,9 +20,17 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from mindweave.modules.reminders.domain.chinese_temporal import parse_colloquial_cny_amount
 from mindweave.shared.enums import FactType, SourceSpeaker
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+# WeChat quoted blocks: `「引用：...」`, `「我：...」`, `『引用：...』` + dashed divider lines
+_WECHAT_QUOTED_BLOCK_RE = re.compile(
+    r"「(?:引用\s*[：:]\s*|[^」\n]{1,20}[：:])[\s\S]*?」"
+    r"|『(?:引用\s*[：:]\s*|[^』\n]{1,20}[：:])[\s\S]*?』"
+)
+_WECHAT_QUOTE_DIVIDER_RE = re.compile(r"^(?:[-—─]{3,}|(?:-\s+){3,}-?)$")
 
 _DATE_PREFIX_PAT = (
     r"(?:(?:20\d{2}[-/.年])?\d{1,2}[-/.月]\d{1,2}日?\s+"
@@ -43,11 +54,34 @@ _SYSTEM_NOISE_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _SELF_SPEAKER_LABELS = frozenset({"我", "本人", "自己", "me", "self"})
 _SELF_CONTENT_PREFIX_RE = re.compile(r"^(?:我|本人|自己|me|self)\s*[：:]\s*", re.IGNORECASE)
+_TRANSFER_OR_MONEY_CUE_RE = re.compile(
+    r"(?:\[(?:转账|微信红包|收款|已收款)\]|[¥￥]|转账|红包|借(?:了|给|出)?|欠(?:了|我)?|还(?:了|你|我)?|垫付)"
+)
 
 
 def strip_control_chars(text: str) -> str:
     """Strip null bytes and non-printable ASCII control characters while keeping newlines/tabs."""
     return _CONTROL_CHARS_RE.sub("", text or "")
+
+
+def strip_wechat_quoted_blocks(text: str) -> str:
+    """Remove WeChat `「引用：...」` / `「昵称：原话」` quoted blocks and quote divider lines."""
+    without_quotes = _WECHAT_QUOTED_BLOCK_RE.sub("", strip_control_chars(text or ""))
+    kept_lines = [
+        raw_line
+        for raw_line in without_quotes.splitlines()
+        if not _WECHAT_QUOTE_DIVIDER_RE.match(raw_line.strip())
+    ]
+    return "\n".join(kept_lines)
+
+
+def extract_transfer_amount_cny(text: str) -> float | None:
+    """Extract `[转账] ¥1,850.00` or colloquial CNY transfer/debt amount as a float."""
+    cleaned = strip_control_chars(text or "").strip()
+    if not cleaned or _TRANSFER_OR_MONEY_CUE_RE.search(cleaned) is None:
+        return None
+    dec = parse_colloquial_cny_amount(cleaned)
+    return round(float(dec), 2) if dec is not None and dec > 0 else None
 
 
 def is_self_speaker_label(label: str) -> bool:
@@ -89,7 +123,7 @@ class ScreenshotFilterResult[T]:
 
 def is_system_noise_bubble(text: str) -> bool:
     cleaned = strip_control_chars(text).strip()
-    if not cleaned:
+    if not cleaned or _WECHAT_QUOTE_DIVIDER_RE.match(cleaned):
         return True
     return any(pattern.search(cleaned) is not None for pattern in _SYSTEM_NOISE_PATTERNS)
 
@@ -131,7 +165,7 @@ def format_screenshot_bubbles(
     """Format parsed screenshot bubbles with explicit `[LEFT_BUBBLE/...]` / `[RIGHT_BUBBLE/我]` tags."""
     lines: list[str] = []
     for bubble in bubbles:
-        text = strip_control_chars(bubble.text).strip()
+        text = strip_wechat_quoted_blocks(bubble.text).strip()
         if is_system_noise_bubble(text):
             continue
         label_clean = strip_control_chars(bubble.speaker_label).strip()
@@ -154,9 +188,10 @@ def format_chat_messages_as_bubbles(
     """Convert `extract_chat_card_messages()` output into `[LEFT_BUBBLE/...]` / `[RIGHT_BUBBLE/我]` lines."""
     lines: list[str] = []
     for msg in messages:
-        text = strip_control_chars(str(msg.get("text") or "")).strip()
+        text = strip_wechat_quoted_blocks(str(msg.get("text") or "")).strip()
         if not text or is_system_noise_bubble(text):
             continue
+        flat_text = " ".join(part.strip() for part in text.splitlines() if part.strip())
         sender = str(msg.get("sender") or "").strip()
         from_lbl = strip_control_chars(str(msg.get("from") or "")).strip()
         is_me = (
@@ -166,10 +201,10 @@ def format_chat_messages_as_bubbles(
             or msg.get("is_target") is False
         )
         if is_me:
-            lines.append(f"[RIGHT_BUBBLE/我]: {text}")
+            lines.append(f"[RIGHT_BUBBLE/我]: {flat_text}")
         else:
             target_lbl = from_lbl or default_target_label
-            lines.append(f"[LEFT_BUBBLE/{target_lbl}]: {text}")
+            lines.append(f"[LEFT_BUBBLE/{target_lbl}]: {flat_text}")
     return "\n".join(lines)
 
 
@@ -211,13 +246,27 @@ def _make_chat_message_dict(
     clean_lbl = strip_control_chars(label).strip()
     is_me = force_me if force_me is not None else is_self_speaker_label(clean_lbl)
     resolved_from = "我" if is_me else (clean_lbl or default_target_label)
-    return {
+    cleaned_msg = strip_control_chars(msg_text).strip()[:240]
+    payload: dict[str, Any] = {
         "sender": "me" if is_me else "them",
         "from": resolved_from,
         "time": strip_control_chars(time_str).strip(),
-        "text": strip_control_chars(msg_text).strip()[:240],
+        "text": cleaned_msg,
         "is_target": not is_me,
     }
+    amt = extract_transfer_amount_cny(cleaned_msg)
+    if amt is not None:
+        payload["amountCny"] = amt
+    return payload
+
+
+def _append_continuation_to_last_message(last_msg: dict[str, Any], extra_line: str) -> None:
+    merged = f"{last_msg['text']}\n{extra_line}".strip()[:240]
+    last_msg["text"] = merged
+    if "amountCny" not in last_msg:
+        amt = extract_transfer_amount_cny(merged)
+        if amt is not None:
+            last_msg["amountCny"] = amt
 
 
 def extract_chat_card_messages(
@@ -227,20 +276,23 @@ def extract_chat_card_messages(
     max_messages: int = 24,
 ) -> list[dict[str, Any]]:
     """Parse structured WeChat dialogue (multi-select headers, bracketed OCR, or colon lines)."""
-    cleaned_input = strip_control_chars(text or "")
+    cleaned_input = strip_wechat_quoted_blocks(text or "")
     messages: list[dict[str, Any]] = []
     active_header: tuple[str, str] | None = None  # (speaker_label, timestamp_str)
     pending_standalone_ts = ""
+    can_continue_inline_bubble = False
 
     for raw_line in cleaned_input.splitlines():
         line = raw_line.strip()
         if not line:
+            can_continue_inline_bubble = False
             continue
 
         m_standalone_ts = _STANDALONE_TS_RE.match(line)
         if m_standalone_ts is not None:
             pending_standalone_ts = m_standalone_ts.group("ts").strip()
             active_header = None
+            can_continue_inline_bubble = False
             continue
 
         if is_system_noise_bubble(line):
@@ -265,6 +317,7 @@ def extract_chat_card_messages(
                 )
             )
             pending_standalone_ts = ""
+            can_continue_inline_bubble = True
             if len(messages) >= max_messages:
                 break
             continue
@@ -278,6 +331,7 @@ def extract_chat_card_messages(
             hdr_ts = m_hdr.group("ts").strip()
             active_header = (hdr_label, hdr_ts)
             pending_standalone_ts = ""
+            can_continue_inline_bubble = False
             continue
 
         # 3. Inline timestamp + speaker + colon + message (`[19:05] 老周: ...`, `满子 23:47: ...`)
@@ -300,6 +354,7 @@ def extract_chat_card_messages(
                 )
             )
             pending_standalone_ts = ""
+            can_continue_inline_bubble = True
             if len(messages) >= max_messages:
                 break
             continue
@@ -307,14 +362,22 @@ def extract_chat_card_messages(
         # 4. If we are directly inside a WeChat Multi-Select header block, consume body lines!
         if active_header is not None:
             hdr_label, hdr_ts = active_header
-            messages.append(
-                _make_chat_message_dict(
-                    label=hdr_label,
-                    msg_text=line,
-                    time_str=hdr_ts,
-                    default_target_label=default_target_label,
-                )
+            is_indented_or_list_cont = bool(
+                messages
+                and messages[-1]["time"] == hdr_ts
+                and (raw_line[:1] in (" ", "\t") or messages[-1]["text"].endswith((":", "：")))
             )
+            if is_indented_or_list_cont:
+                _append_continuation_to_last_message(messages[-1], line)
+            else:
+                messages.append(
+                    _make_chat_message_dict(
+                        label=hdr_label,
+                        msg_text=line,
+                        time_str=hdr_ts,
+                        default_target_label=default_target_label,
+                    )
+                )
             if len(messages) >= max_messages:
                 break
             continue
@@ -324,22 +387,26 @@ def extract_chat_card_messages(
         if m_plain is not None:
             label = m_plain.group("label").strip()
             # Guard against false-positive header remnants with embedded digits/dates
-            if re.search(r"\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2}", label):
-                continue
-            msg_text = m_plain.group("text").strip()
-            if not msg_text or is_system_noise_bubble(msg_text):
-                continue
-            messages.append(
-                _make_chat_message_dict(
-                    label=label,
-                    msg_text=msg_text,
-                    time_str=pending_standalone_ts,
-                    default_target_label=default_target_label,
-                )
-            )
-            pending_standalone_ts = ""
-            if len(messages) >= max_messages:
-                break
+            if not re.search(r"\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2}", label):
+                msg_text = m_plain.group("text").strip()
+                if msg_text and not is_system_noise_bubble(msg_text):
+                    messages.append(
+                        _make_chat_message_dict(
+                            label=label,
+                            msg_text=msg_text,
+                            time_str=pending_standalone_ts,
+                            default_target_label=default_target_label,
+                        )
+                    )
+                    pending_standalone_ts = ""
+                    can_continue_inline_bubble = True
+                    if len(messages) >= max_messages:
+                        break
+                    continue
+
+        # 6. Multi-line chat bubble continuation for preceding dialogue bubble
+        if can_continue_inline_bubble and messages:
+            _append_continuation_to_last_message(messages[-1], line)
 
     return messages
 

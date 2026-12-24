@@ -102,12 +102,20 @@ def _parse_capture_source(raw: object, *, fallback: CaptureSource) -> CaptureSou
         raise ValidationFailedError(f"Unsupported capture source: {s!r}") from exc
 
 
+def _extract_prefer_async_query(request: Request) -> bool | None:
+    raw = request.query_params.get("prefer_async")
+    if raw is None:
+        raw = request.query_params.get("preferAsync")
+    return _parse_optional_bool(raw)
+
+
 async def _parse_capture_ingest_request(
     request: Request,
     *,
     scope: UserScope,
     idem_key: str | None,
     sync_query: bool | None,
+    prefer_async_query: bool | None,
     max_audio_bytes: int,
     max_image_bytes: int,
     default_voice_endpoint: bool = False,
@@ -196,7 +204,20 @@ async def _parse_capture_ingest_request(
             card_meta_dict = parsed_cm
 
         form_sync = _parse_optional_bool(form.get("sync"))
-        effective_sync = sync_query if sync_query is not None else form_sync
+        form_prefer_async = _parse_optional_bool(
+            form.get("preferAsync") or form.get("prefer_async")
+        )
+        form_user_edited = _parse_optional_bool(
+            form.get("userEditedTranscript") or form.get("user_edited_transcript")
+        )
+        effective_prefer_async = bool(
+            prefer_async_query if prefer_async_query is not None else form_prefer_async
+        )
+        effective_sync = (
+            False
+            if (effective_prefer_async and sync_query is None and form_sync is None)
+            else (sync_query if sync_query is not None else form_sync)
+        )
 
         return CaptureIngestCommand(
             scope=scope,
@@ -212,6 +233,8 @@ async def _parse_capture_ingest_request(
             evidence_kind=ev_kind or None,
             card_meta=card_meta_dict,
             sync=effective_sync,
+            prefer_async=effective_prefer_async,
+            user_edited_transcript=form_user_edited,
             client_capture_id=client_id,
             idem_key=idem_key,
             route_path=request.url.path,
@@ -227,7 +250,24 @@ async def _parse_capture_ingest_request(
     if not raw_body or not raw_body.strip():
         raise ValidationFailedError("Request body must not be empty")
     try:
-        dto = CaptureCreateJsonRequest.model_validate_json(raw_body)
+        parsed_json = json.loads(raw_body)
+    except ValueError as exc:
+        raise ValidationFailedError("Invalid capture JSON payload") from exc
+    if not isinstance(parsed_json, dict):
+        raise ValidationFailedError("Invalid capture JSON payload")
+
+    raw_user_edited = parsed_json.pop("userEditedTranscript", None)
+    if raw_user_edited is None and "user_edited_transcript" in parsed_json:
+        raw_user_edited = parsed_json.pop("user_edited_transcript")
+    raw_prefer_async = parsed_json.pop("preferAsync", None)
+    if raw_prefer_async is None and "prefer_async" in parsed_json:
+        raw_prefer_async = parsed_json.pop("prefer_async")
+
+    json_user_edited = _parse_optional_bool(raw_user_edited)
+    json_prefer_async = _parse_optional_bool(raw_prefer_async)
+
+    try:
+        dto = CaptureCreateJsonRequest.model_validate(parsed_json)
     except ValidationError as exc:
         raise ValidationFailedError("Invalid capture JSON payload") from exc
 
@@ -250,7 +290,14 @@ async def _parse_capture_ingest_request(
     elif default_voice_endpoint and audio_b is None and not (dto.text and dto.text.strip()):
         source = CaptureSource.VOICE
 
-    effective_sync = sync_query if sync_query is not None else dto.sync
+    effective_prefer_async = bool(
+        prefer_async_query if prefer_async_query is not None else json_prefer_async
+    )
+    effective_sync = (
+        False
+        if (effective_prefer_async and sync_query is None and dto.sync is None)
+        else (sync_query if sync_query is not None else dto.sync)
+    )
     return CaptureIngestCommand(
         scope=scope,
         source=source,
@@ -265,6 +312,8 @@ async def _parse_capture_ingest_request(
         evidence_kind=dto.evidence_kind,
         card_meta=dto.card_meta,
         sync=effective_sync,
+        prefer_async=effective_prefer_async,
+        user_edited_transcript=json_user_edited,
         client_capture_id=dto.id,
         idem_key=idem_key,
         route_path=request.url.path,
@@ -292,11 +341,13 @@ async def create_capture(
     scope: UserScope = Depends(get_current_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> Response:
+    prefer_async_q = _extract_prefer_async_query(request)
     cmd = await _parse_capture_ingest_request(
         request,
         scope=scope,
         idem_key=idem_key,
         sync_query=sync,
+        prefer_async_query=prefer_async_q,
         max_audio_bytes=container.settings.max_audio_bytes,
         max_image_bytes=container.settings.max_image_bytes,
         default_voice_endpoint=False,
@@ -319,11 +370,13 @@ async def ingest_voice(
     scope: UserScope = Depends(get_current_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> Response:
+    prefer_async_q = _extract_prefer_async_query(request)
     cmd = await _parse_capture_ingest_request(
         request,
         scope=scope,
         idem_key=idem_key,
-        sync_query=True,
+        sync_query=None if prefer_async_q else True,
+        prefer_async_query=prefer_async_q,
         max_audio_bytes=container.settings.max_audio_bytes,
         max_image_bytes=container.settings.max_image_bytes,
         default_voice_endpoint=True,
@@ -333,8 +386,9 @@ async def ingest_voice(
     if hit is not None:
         return JSONResponse(status_code=hit.status_code, content=hit.response_body)
     assert resp is not None
+    http_status = 202 if (cmd.prefer_async and cmd.sync is not True) else 200
     return JSONResponse(
-        status_code=200,
+        status_code=http_status,
         content=resp.model_dump(mode="json", by_alias=True),
     )
 

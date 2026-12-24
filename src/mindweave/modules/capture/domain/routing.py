@@ -7,6 +7,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from uuid import UUID
 
+import ahocorasick_rs
+import pypinyin
+from rapidfuzz.distance import JaroWinkler
+
 from mindweave.shared.enums import PersonState, RouteMode, Tier
 
 _NON_PERSON_STOPWORDS = frozenset(
@@ -195,19 +199,86 @@ def derive_monogram(display_name: str) -> str:
     return "记"
 
 
+def is_homophone_or_fuzzy_alias_match(
+    mention: str,
+    candidate_surface: str,
+    *,
+    jaro_winkler_threshold: float = 0.90,
+) -> bool:
+    """Return True if `mention` matches `candidate_surface` via exact toneless Pinyin or JaroWinkler >= 0.90."""
+    norm_m = normalize_mention(mention)
+    norm_s = normalize_mention(candidate_surface)
+    if len(norm_m) < 2 or len(norm_s) < 2 or norm_m == norm_s:
+        return False
+
+    if JaroWinkler.normalized_similarity(norm_m, norm_s) >= jaro_winkler_threshold:
+        return True
+
+    has_cjk_m = any("\u4e00" <= ch <= "\u9fff" for ch in norm_m)
+    has_cjk_s = any("\u4e00" <= ch <= "\u9fff" for ch in norm_s)
+    if has_cjk_m and has_cjk_s and len(norm_m) == len(norm_s):
+        py_m = pypinyin.lazy_pinyin(norm_m, style=pypinyin.Style.NORMAL)
+        py_s = pypinyin.lazy_pinyin(norm_s, style=pypinyin.Style.NORMAL)
+        if len(py_m) >= 2 and py_m == py_s:
+            return True
+
+    return False
+
+
+def find_homophone_or_fuzzy_profiles(
+    mention: str,
+    known_people: Sequence[KnownPersonProfile],
+    *,
+    jaro_winkler_threshold: float = 0.90,
+) -> list[KnownPersonProfile]:
+    """Find known profiles matching `mention` via Priority-3b homophone/fuzzy similarity."""
+    if not mention or is_non_person_stopword_mention(mention):
+        return []
+    matches: list[KnownPersonProfile] = []
+    for person in known_people:
+        if any(
+            is_homophone_or_fuzzy_alias_match(
+                mention,
+                surf,
+                jaro_winkler_threshold=jaro_winkler_threshold,
+            )
+            for surf in person.all_surface_forms()
+        ):
+            matches.append(person)
+    return matches
+
+
 def clause_mentions_multiple_known_people(
     clause_text: str,
     known_people: Sequence[KnownPersonProfile],
 ) -> bool:
-    """Detect whether a single fact/clause text explicitly names 2+ distinct known people."""
+    """Detect whether a single fact/clause text explicitly names 2+ distinct known people.
+
+    Uses per-request `ahocorasick_rs.AhoCorasick(..., MatchKind.LeftmostLongest)` so overlapping
+    prefix names (`"林晓"` vs `"林晓涵"`) never falsely count `"林晓涵"` as 2 distinct people.
+    """
     if not clause_text or len(known_people) < 2:
         return False
-    hit_ids: set[UUID] = set()
+
+    surface_to_pids: dict[str, set[UUID]] = {}
     for person in known_people:
         for surface in person.all_surface_forms():
-            if len(surface) >= 2 and surface in clause_text:
-                hit_ids.add(person.person_id)
-                break
+            if len(surface) >= 2:
+                surface_to_pids.setdefault(surface, set()).add(person.person_id)
+
+    if not surface_to_pids:
+        return False
+
+    patterns = list(surface_to_pids.keys())
+    automaton = ahocorasick_rs.AhoCorasick(
+        patterns,
+        matchkind=ahocorasick_rs.MatchKind.LeftmostLongest,
+    )
+    hit_ids: set[UUID] = set()
+    for pat_idx, _start, _end in automaton.find_matches_as_indexes(clause_text):
+        hit_ids.update(surface_to_pids[patterns[pat_idx]])
+        if len(hit_ids) >= 2:
+            return True
     return len(hit_ids) >= 2
 
 
@@ -403,7 +474,20 @@ def resolve_mention_for_fact(
             clause_person_unambiguous=False,
         )
 
-    # Non-pronoun mention that did NOT exact-match any known name/alias:
+    # Priority 3b: Homophone / fuzzy JaroWinkler >= 0.90 disambiguation hold
+    # (e.g. ASR "林筱" vs existing "林晓" holds in PERSON_DISAMBIGUATION instead of minting duplicate provisional!)
+    fuzzy_matches = find_homophone_or_fuzzy_profiles(mention, known_people)
+    if fuzzy_matches:
+        return MentionResolution(
+            mention=mention.strip(),
+            matched_person_id=None,
+            candidate_person_ids=tuple(p.person_id for p in fuzzy_matches),
+            is_new_person=False,
+            scoped_locked=False,
+            clause_person_unambiguous=False,
+        )
+
+    # Non-pronoun mention that did NOT exact-match or homophone-match any known name/alias:
     # Check if hint explicitly flagged new person OR no valid known candidate matched
     if hint is not None and hint.is_new_person:
         return MentionResolution(

@@ -1,0 +1,50 @@
+### MindWeave Organ-1 Extraction & L2 Safety SFT LoRA Manifest (LLaMA-Factory >= 0.9.5, Apache-2.0)
+### Target Hardware: Google Colab A100 80GB (~16 GB peak VRAM via Liger-Kernel BSD-2-Clause)
+
+### Model & Quantization
+model_name_or_path: Qwen/Qwen3-14B
+quantization_bit: 4
+quantization_method: bnb
+trust_remote_code: true
+
+### Training Stage
+stage: sft
+do_train: true
+finetuning_type: lora
+
+### LoRA & Memory-Fused Kernels (100% Apache-2.0 / BSD-2-Clause)
+lora_rank: 32
+lora_alpha: 64
+lora_dropout: 0.05
+lora_target: all
+use_rslora: true
+use_unsloth_gc: true
+enable_liger_kernel: true
+flash_attn: fa2
+bf16: true
+
+### Low-Latency Non-Thinking JSON Template & Dataset
+template: qwen3_nothink
+dataset_dir: /tmp/mw_lora_corpus
+dataset: mw_extract_safety_sft_train
+eval_dataset: mw_extract_safety_sft_val
+cutoff_len: 4096
+packing: false
+overwrite_cache: true
+preprocessing_num_workers: 4
+
+### Optimization & Schedule
+output_dir: /tmp/mw_lora_checkpoints/mw-extract-safety-lora
+logging_steps: 10
+save_steps: 150
+eval_strategy: steps
+eval_steps: 150
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-4
+num_train_epochs: 2.0
+lr_scheduler_type: cosine
+warmup_ratio: 0.05
+ddp_timeout: 180000000
+report_to: none

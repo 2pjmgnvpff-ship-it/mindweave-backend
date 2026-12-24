@@ -1,12 +1,15 @@
-"""M6-ready async OpenAI-compatible adapter for Alibaba Bailian (DashScope), Volcengine Ark, and DeepSeek.
+"""M6-ready async OpenAI-compatible adapter for Alibaba Bailian (`qwen3-asr-flash` / `qwen-vl-max` / `qwen-plus`),
+Volcengine Ark, DeepSeek, and self-hosted `vLLM xgrammar` Qwen3 DPO/SFT LoRA endpoints.
 
-Explicitly forbids reasoning models (`deepseek-reasoner` / `*-r1`) per ADR-001 due to first-token latency.
+Explicitly forbids DeepSeek-R1 / `*-reasoner` models per ADR-001 due to uncontrolled first-token latency,
+while cleanly stripping bounded Qwen3 `<think>...</think>` blocks from self-hosted LoRA outputs.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -19,8 +22,14 @@ from mindweave.ai.adapters.base import (
     AdapterTransientError,
 )
 from mindweave.ai.metering import estimate_token_count
+from mindweave.ai.schemas.radar import AudioTranscriptSegment
 
 _TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_LEADING_THINK_BLOCK_RE = re.compile(r"^\s*<think>([\s\S]*?)</think>\s*", re.IGNORECASE)
+_INLINE_EMOTION_TAG_RE = re.compile(
+    r"<\|(?P<tag>HAPPY|SAD|ANGRY|NEUTRAL|FEARFUL|DISGUSTED|SURPRISED|Cry|Laughter|Breath)\|>",
+    re.IGNORECASE,
+)
 
 
 def validate_non_reasoning_model(model: str) -> None:
@@ -32,8 +41,145 @@ def validate_non_reasoning_model(model: str) -> None:
         )
 
 
+def _extract_hotwords(request: AdapterCallRequest) -> list[str]:
+    seen: set[str] = set()
+    vocab: list[str] = []
+    candidates: list[str] = list(request.custom_vocabulary)
+    ctx = request.structured_context or {}
+    for container in (ctx, ctx.get("payload") if isinstance(ctx.get("payload"), dict) else {}):
+        if isinstance(container, dict):
+            names = container.get("known_person_names")
+            if isinstance(names, list | tuple):
+                candidates.extend(str(n) for n in names)
+    for raw in candidates:
+        term = raw.strip()
+        if term and term not in seen:
+            seen.add(term)
+            vocab.append(term)
+            if len(vocab) >= 1000:
+                break
+    return vocab
+
+
+def _strip_leading_think_block(content: str) -> tuple[str, str]:
+    """Strip leading `<think>...</think>` block(s) from Qwen3 output; returns `(clean_text, think_text)`."""
+    think_parts: list[str] = []
+    remaining = content
+    while True:
+        match = _LEADING_THINK_BLOCK_RE.match(remaining)
+        if match is None:
+            break
+        think_parts.append(match.group(1).strip())
+        remaining = remaining[match.end() :]
+    return remaining, "\n".join(p for p in think_parts if p)
+
+
+def _build_response_format(request: AdapterCallRequest) -> dict[str, Any] | None:
+    if request.json_schema is not None:
+        raw_schema = request.json_schema
+        schema_name = str(raw_schema.get("title") or request.task or "mindweave_output")
+        if "schema" in raw_schema and isinstance(raw_schema.get("schema"), dict):
+            spec = dict(raw_schema)
+            spec.setdefault("name", schema_name)
+            spec.setdefault("strict", True)
+        else:
+            spec = {
+                "name": schema_name,
+                "schema": raw_schema,
+                "strict": True,
+            }
+        return {"type": "json_schema", "json_schema": spec}
+    if request.response_schema is not None:
+        return {"type": "json_object"}
+    return None
+
+
+def _parse_oai_audio_segments(
+    *,
+    message: dict[str, Any],
+    data: dict[str, Any],
+    clean_text: str,
+    is_audio_request: bool,
+) -> tuple[AudioTranscriptSegment, ...]:
+    annotations = message.get("annotations")
+    segments: list[AudioTranscriptSegment] = []
+    top_emotion: str | None = None
+
+    if isinstance(annotations, list):
+        for ann in annotations:
+            if not isinstance(ann, dict):
+                continue
+            emo_val = ann.get("emotion")
+            if emo_val is None and isinstance(ann.get("audio_info"), dict):
+                emo_val = ann["audio_info"].get("emotion")
+            if emo_val is None and isinstance(ann.get("audio_emotion"), dict):
+                emo_val = ann["audio_emotion"].get("emotion")
+            emo = str(emo_val).strip().lower() if emo_val else None
+            if emo and top_emotion is None:
+                top_emotion = emo
+
+            if any(k in ann for k in ("start_ms", "end_ms", "text", "transcript")):
+                s_ms = max(0, int(ann.get("start_ms") or 0))
+                e_ms = max(s_ms, int(ann.get("end_ms") or s_ms))
+                seg_text = str(ann.get("text") or ann.get("transcript") or clean_text).strip()
+                spk = ann.get("speaker")
+                if seg_text:
+                    segments.append(
+                        AudioTranscriptSegment(
+                            start_ms=s_ms,
+                            end_ms=e_ms,
+                            speaker=str(spk).strip() if spk else None,
+                            text=seg_text,
+                            emotion=emo or top_emotion,
+                        )
+                    )
+
+    if segments:
+        return tuple(segments)
+
+    raw_segs = data.get("segments")
+    if isinstance(raw_segs, list):
+        for item in raw_segs:
+            if isinstance(item, dict):
+                seg_text = str(item.get("text") or "").strip()
+                if seg_text:
+                    s_ms = max(0, round(float(item.get("start_ms", item.get("start", 0) * 1000))))
+                    e_ms = max(s_ms, round(float(item.get("end_ms", item.get("end", 0) * 1000))))
+                    emo_raw = item.get("emotion")
+                    segments.append(
+                        AudioTranscriptSegment(
+                            start_ms=s_ms,
+                            end_ms=e_ms,
+                            speaker=str(item["speaker"]).strip() if item.get("speaker") else None,
+                            text=seg_text,
+                            emotion=str(emo_raw).strip().lower() if emo_raw else top_emotion,
+                        )
+                    )
+        if segments:
+            return tuple(segments)
+
+    if top_emotion is None:
+        tag_match = _INLINE_EMOTION_TAG_RE.search(clean_text)
+        if tag_match is not None:
+            top_emotion = tag_match.group("tag").lower()
+
+    if (is_audio_request or top_emotion is not None) and clean_text.strip():
+        stripped_text = _INLINE_EMOTION_TAG_RE.sub("", clean_text).strip()
+        if stripped_text:
+            return (
+                AudioTranscriptSegment(
+                    start_ms=0,
+                    end_ms=0,
+                    speaker=None,
+                    text=stripped_text,
+                    emotion=top_emotion,
+                ),
+            )
+    return ()
+
+
 class OpenAICompatibleAdapter:
-    """Async `httpx` OpenAI-compatible chat/vision adapter for domestic M6 providers."""
+    """Async `httpx` OpenAI-compatible chat/vision/audio/LoRA adapter for domestic M6 providers."""
 
     def __init__(
         self,
@@ -58,50 +204,79 @@ class OpenAICompatibleAdapter:
 
     def _build_messages(self, request: AdapterCallRequest) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
-        if request.response_schema is not None:
+        system_parts: list[str] = []
+
+        if request.system_instruction and request.system_instruction.strip():
+            system_parts.append(request.system_instruction.strip())
+
+        is_audio = bool(request.media_mime_type and request.media_mime_type.startswith("audio/"))
+        if is_audio:
+            hotwords = _extract_hotwords(request)
+            if hotwords:
+                system_parts.append(
+                    f"语音识别联系人与专有热词表（请优先匹配，严防同音字误写）：{'、'.join(hotwords)}"
+                )
+
+        if request.response_schema is not None and request.json_schema is None:
             schema_str = json.dumps(
                 request.response_schema.model_json_schema(),
                 ensure_ascii=False,
             )
-            messages.append(
-                {
-                    "role": "system",
-                    "content": (
-                        "请严格输出符合以下 JSON Schema 的合法 JSON 对象，严禁输出额外文字：\n"
-                        f"{schema_str}"
-                    ),
-                }
+            system_parts.append(
+                f"请严格输出符合以下 JSON Schema 的合法 JSON 对象，严禁输出额外文字：\n{schema_str}"
             )
 
+        if system_parts:
+            messages.append({"role": "system", "content": "\n\n".join(system_parts)})
+
         if request.media_bytes is not None and request.media_mime_type:
-            if not request.media_mime_type.startswith("image/"):
+            mime = request.media_mime_type.strip().lower()
+            if mime.startswith("image/"):
+                b64 = base64.b64encode(request.media_bytes).decode("ascii")
+                data_uri = f"data:{request.media_mime_type};base64,{b64}"
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": data_uri}},
+                            {"type": "text", "text": request.prompt},
+                        ],
+                    }
+                )
+            elif mime.startswith("audio/"):
+                # ADR-009: 100% in-memory Base64 Data URI — ZERO public audio URLs!
+                b64 = base64.b64encode(request.media_bytes).decode("ascii")
+                data_uri = f"data:{request.media_mime_type};base64,{b64}"
+                audio_fmt = mime.split("/", 1)[1].split(";", 1)[0].strip() or "webm"
+                content_parts: list[dict[str, Any]] = [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": data_uri,
+                            "format": audio_fmt,
+                        },
+                    }
+                ]
+                if request.prompt:
+                    content_parts.append({"type": "text", "text": request.prompt})
+                messages.append({"role": "user", "content": content_parts})
+            else:
                 raise AdapterPermanentError(
-                    f"Provider '{self._provider_name}' chat endpoint only accepts image/* media; "
+                    f"Provider '{self._provider_name}' chat endpoint only accepts image/* or audio/* media; "
                     f"got '{request.media_mime_type}'"
                 )
-            b64 = base64.b64encode(request.media_bytes).decode("ascii")
-            data_uri = f"data:{request.media_mime_type};base64,{b64}"
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": data_uri}},
-                        {"type": "text", "text": request.prompt},
-                    ],
-                }
-            )
         else:
             messages.append({"role": "user", "content": request.prompt})
 
         return messages
 
     def _headers(self) -> dict[str, str]:
-        if not self._api_key:
+        if not self._api_key and self._provider_name != "lora":
             raise AdapterPermanentError(f"API key for provider '{self._provider_name}' is missing")
-        return {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
 
     async def complete(self, request: AdapterCallRequest) -> AdapterCallResponse:
         model = request.model or self._default_model or ""
@@ -116,8 +291,9 @@ class OpenAICompatibleAdapter:
             "temperature": request.temperature,
             "stream": False,
         }
-        if request.response_schema is not None:
-            body["response_format"] = {"type": "json_object"}
+        resp_fmt = _build_response_format(request)
+        if resp_fmt is not None:
+            body["response_format"] = resp_fmt
 
         url = f"{self._base_url}/chat/completions"
         try:
@@ -139,21 +315,45 @@ class OpenAICompatibleAdapter:
         try:
             data = resp.json()
             choices = data.get("choices") or []
-            message = choices[0].get("message") if choices else {}
-            content = str((message or {}).get("content") or "")
+            message = (choices[0].get("message") if choices else None) or {}
+            raw_content = str(message.get("content") or "")
+            reasoning_content = str(message.get("reasoning_content") or "")
+            clean_content, inline_think = _strip_leading_think_block(raw_content)
+
             usage = data.get("usage") or {}
             in_tok = int(usage.get("prompt_tokens") or 0) or estimate_token_count(request.prompt)
-            out_tok = int(usage.get("completion_tokens") or 0) or estimate_token_count(content)
+            out_tok = int(usage.get("completion_tokens") or 0) or estimate_token_count(
+                clean_content
+            )
+            details = usage.get("completion_tokens_details") or {}
+            reasoning_tok = int(details.get("reasoning_tokens") or 0)
+            if reasoning_tok <= 0:
+                combined_think = "\n".join(
+                    part for part in (reasoning_content.strip(), inline_think) if part
+                )
+                reasoning_tok = estimate_token_count(combined_think) if combined_think else 0
+
+            is_audio = bool(
+                request.media_mime_type and request.media_mime_type.startswith("audio/")
+            )
+            segments = _parse_oai_audio_segments(
+                message=message,
+                data=data,
+                clean_text=clean_content,
+                is_audio_request=is_audio,
+            )
         except Exception as exc:
             raise AdapterPermanentError(
                 f"{self._provider_name} malformed response envelope"
             ) from exc
 
         return AdapterCallResponse(
-            text=content,
+            text=clean_content,
             model=model,
             input_tokens=in_tok,
             output_tokens=out_tok,
+            thinking_tokens=reasoning_tok,
+            transcript_segments=segments,
         )
 
     async def stream(self, request: AdapterCallRequest) -> AsyncIterator[str]:
@@ -169,9 +369,14 @@ class OpenAICompatibleAdapter:
             "temperature": request.temperature,
             "stream": True,
         }
-        if request.response_schema is not None:
-            body["response_format"] = {"type": "json_object"}
+        resp_fmt = _build_response_format(request)
+        if resp_fmt is not None:
+            body["response_format"] = resp_fmt
         url = f"{self._base_url}/chat/completions"
+
+        # State machine to suppress leading `<think>...</think>` blocks in Qwen3 SSE streams
+        think_state = "detect"
+        think_buf = ""
 
         try:
             async with (
@@ -206,8 +411,40 @@ class OpenAICompatibleAdapter:
                         continue
                     delta = choices[0].get("delta") or {}
                     piece = delta.get("content")
-                    if piece:
-                        yield str(piece)
+                    if not piece:
+                        continue
+                    text_piece = str(piece)
+
+                    if think_state == "passthrough":
+                        yield text_piece
+                        continue
+
+                    think_buf += text_piece
+                    if think_state == "detect":
+                        lstripped = think_buf.lstrip()
+                        if not lstripped:
+                            continue
+                        lower_head = lstripped.lower()
+                        if len(lower_head) < 7 and "<think>".startswith(lower_head):
+                            continue
+                        if lower_head.startswith("<think>"):
+                            think_state = "in_think"
+                            think_buf = lstripped[7:]
+                        else:
+                            think_state = "passthrough"
+                            out_piece = think_buf
+                            think_buf = ""
+                            yield out_piece
+                            continue
+
+                    if think_state == "in_think":
+                        close_idx = think_buf.lower().find("</think>")
+                        if close_idx != -1:
+                            after_think = think_buf[close_idx + 8 :].lstrip()
+                            think_buf = ""
+                            think_state = "passthrough"
+                            if after_think:
+                                yield after_think
         except (TimeoutError, httpx.TimeoutException, httpx.TransportError) as exc:
             raise AdapterTransientError(
                 f"{self._provider_name} stream transport/timeout error: {type(exc).__name__}"

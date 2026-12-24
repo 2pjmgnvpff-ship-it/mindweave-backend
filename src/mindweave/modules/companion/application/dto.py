@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, model_validator
 
 from mindweave.ai.schemas.contracts import CrisisCardPayload
 from mindweave.core.dto import CamelModel, CursorPage
@@ -17,6 +17,7 @@ from mindweave.modules.safety.domain.templates import (
     normalize_hotline_dict,
     safety_level_for,
 )
+from mindweave.shared.aigc_provenance import build_gb45438_aigc_envelope
 from mindweave.shared.enums import ChatRole, SafetyCategory, Tier
 
 
@@ -127,6 +128,13 @@ class ChatMessageDto(CamelModel):
     has_unrecorded_gap: bool = False
     client_message_id: str | None = None
     created_at: datetime
+    aigc: dict[str, str] | None = Field(default=None, alias="AIGC")
+
+    @model_validator(mode="after")
+    def _ensure_assistant_aigc_envelope(self) -> ChatMessageDto:
+        if self.role is ChatRole.ASSISTANT and self.aigc is None:
+            self.aigc = build_gb45438_aigc_envelope(content_id=str(self.id))
+        return self
 
     @classmethod
     def from_hydrated(cls, msg: HydratedChatMessage) -> ChatMessageDto:
@@ -138,6 +146,11 @@ class ChatMessageDto(CamelModel):
             CrisisCardDto.from_payload(resolved_card) if resolved_card is not None else None
         )
         is_crisis_assistant = crisis_dto is not None
+        aigc_env = (
+            build_gb45438_aigc_envelope(content_id=str(msg.id))
+            if msg.role is ChatRole.ASSISTANT
+            else None
+        )
         return cls(
             id=msg.id,
             person_id=msg.person_id,
@@ -161,6 +174,7 @@ class ChatMessageDto(CamelModel):
             has_unrecorded_gap=msg.has_unrecorded_gap,
             client_message_id=msg.client_message_id,
             created_at=msg.created_at,
+            aigc=aigc_env,
         )
 
 
@@ -175,6 +189,15 @@ class ChatTurnResponse(CamelModel):
     cited_material_ids: list[UUID] = Field(default_factory=list)
     crisis_card: CrisisCardDto | None = None
     writeback_facts: list[WritebackFactItemDto] = Field(default_factory=list)
+    aigc: dict[str, str] = Field(default_factory=dict, alias="AIGC")
+
+    @model_validator(mode="after")
+    def _populate_turn_aigc_envelope(self) -> ChatTurnResponse:
+        if not self.aigc:
+            self.aigc = self.assistant_message.aigc or build_gb45438_aigc_envelope(
+                content_id=str(self.message_id)
+            )
+        return self
 
     def to_idempotency_payload(self) -> dict[str, Any]:
         return self.model_dump(mode="json", by_alias=True)
@@ -184,6 +207,7 @@ class ChatTurnResponse(CamelModel):
         wire_wb = [item.to_wire_dict() for item in self.writeback_facts]
         payload["writebackFacts"] = wire_wb
         payload["writeback_facts"] = wire_wb
+        payload["AIGC"] = self.aigc
         return payload
 
 

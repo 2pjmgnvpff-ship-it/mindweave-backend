@@ -29,7 +29,12 @@ from mindweave.ai.metering import estimate_token_count
 from mindweave.ai.schemas.contracts import (
     CompanionChatInput,
     CompanionChatOutput,
+    ConsolidateMemoryInput,
+    ConsolidateMemoryOutput,
     ConversationTurn,
+    DreamPeerCardInput,
+    DreamPeerCardOutput,
+    DreamTraitClaimDto,
     ExtractedFactItem,
     ExtractedPersonCandidate,
     ExtractRecordInput,
@@ -360,8 +365,17 @@ class FakeAdapter:
         elif request.task == "extract_record":
             out_model = self._handle_extract_record(ctx)
             text = out_model.model_dump_json()
-        elif request.task == "ask_relationship":
-            out_model = self._handle_companion_reply(ctx)
+        elif request.task in ("ask_relationship", "ask_global_circle"):
+            out_model = self._handle_companion_reply(
+                ctx,
+                force_global=(request.task == "ask_global_circle"),
+            )
+            text = out_model.model_dump_json()
+        elif request.task == "consolidate_memory":
+            out_model = self._handle_consolidate_memory(ctx)
+            text = out_model.model_dump_json()
+        elif request.task == "dream_peer_card":
+            out_model = self._handle_dream_peer_card(ctx)
             text = out_model.model_dump_json()
         elif request.task == "summarize_thread":
             text = self._handle_summarize_thread(ctx)
@@ -378,7 +392,10 @@ class FakeAdapter:
     async def stream(self, request: AdapterCallRequest) -> AsyncIterator[str]:
         await self._check_faults(request)
         ctx = request.structured_context or {}
-        reply_out = self._handle_companion_reply(ctx)
+        reply_out = self._handle_companion_reply(
+            ctx,
+            force_global=(request.task == "ask_global_circle"),
+        )
         full_json = json.dumps(reply_out.model_dump(mode="json"), ensure_ascii=False)
         step = 18
         for idx in range(0, len(full_json), step):
@@ -1908,7 +1925,12 @@ class FakeAdapter:
     # Grounded Companion Reply (`ask_relationship`)
     # -----------------------------------------------------------------------
 
-    def _handle_companion_reply(self, ctx: dict[str, Any]) -> CompanionChatOutput:
+    def _handle_companion_reply(
+        self,
+        ctx: dict[str, Any],
+        *,
+        force_global: bool = False,
+    ) -> CompanionChatOutput:
         payload = CompanionChatInput.model_validate(ctx["payload"])
         clean_query = strip_prompt_injections(payload.user_message)
         person_name = payload.person_name
@@ -2034,7 +2056,9 @@ class FakeAdapter:
             )
 
         is_global_scope = bool(
-            re.search(r"(?:全局|全部好友|全友圈|所有朋友|友圈)", person_name)
+            force_global
+            or payload.is_global_scope
+            or re.search(r"(?:全局|全部好友|全友圈|所有朋友|友圈)", person_name)
             or "global" in payload.role_tag.lower()
             or "cross_friend" in payload.role_tag.lower()
         )
@@ -2769,3 +2793,93 @@ class FakeAdapter:
         else:
             combined = f"围绕{person_name}的近期对话记录：{snippet}"
         return combined[:240]
+
+    @staticmethod
+    def _handle_consolidate_memory(ctx: dict[str, Any]) -> ConsolidateMemoryOutput:
+        from mindweave.modules.memory.domain.profile_slots import (
+            classify_fact_profile_slot,
+            has_dietary_contraindication_conflict,
+        )
+
+        payload = ConsolidateMemoryInput.model_validate(ctx["payload"])
+        new_text = strip_prompt_injections(payload.new_fact_candidate)
+        cand_slot_spec = classify_fact_profile_slot(
+            new_text,
+            fact_type=FactType.NOTE,
+            polarity=Polarity.NEUTRAL,
+        )
+        slot_key = payload.candidate_slot_key or (
+            cand_slot_spec.slot_key if cand_slot_spec is not None else None
+        )
+        is_exclusive_slot = slot_key in ("career::employer", "location::city")
+
+        superseded: list[int] = []
+        dietary_conflicts: list[int] = []
+        is_duplicate = False
+        idx_line_re = re.compile(r"^\s*\[(\d+)\]\s*(?:\(([^)]+)\))?\s*(.+?)\s*$")
+
+        for raw_line in payload.indexed_existing_facts.splitlines():
+            m = idx_line_re.match(raw_line)
+            if m is None:
+                continue
+            idx = int(m.group(1))
+            line_slot = (m.group(2) or "").strip()
+            line_body = m.group(3).strip()
+            if line_body == new_text:
+                is_duplicate = True
+                break
+            if is_exclusive_slot and slot_key and line_slot == slot_key:
+                superseded.append(idx)
+                continue
+            if has_dietary_contraindication_conflict(line_body, new_text):
+                dietary_conflicts.append(idx)
+                superseded.append(idx)
+
+        if is_duplicate:
+            return ConsolidateMemoryOutput(
+                action="noop_duplicate",
+                slot_key=slot_key,
+                superseded_indices=[],
+                dietary_conflict_indices=[],
+                reason="与既有记录内容一致，无需重复新增。",
+            )
+        if superseded:
+            return ConsolidateMemoryOutput(
+                action="supersede",
+                slot_key=slot_key,
+                superseded_indices=sorted(set(superseded)),
+                dietary_conflict_indices=sorted(set(dietary_conflicts)),
+                reason="已按最新状态归并并保留历史脉络。",
+            )
+        return ConsolidateMemoryOutput(
+            action="add",
+            slot_key=slot_key,
+            superseded_indices=[],
+            dietary_conflict_indices=[],
+            reason="新增互补事实记录。",
+        )
+
+    @staticmethod
+    def _handle_dream_peer_card(ctx: dict[str, Any]) -> DreamPeerCardOutput:
+        payload = DreamPeerCardInput.model_validate(ctx["payload"])
+        rec_matches = re.findall(
+            r"rec_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+            payload.first_hand_records,
+        )
+        distinct_recs = list(dict.fromkeys(rec_matches))
+        contrasts: list[DreamTraitClaimDto] = []
+        if len(distinct_recs) >= 2:
+            contrasts.append(
+                DreamTraitClaimDto(
+                    claim=f"{payload.person_name}在日常表达与关键时刻行动细节上呈现出鲜明而稳定的一致性线索。",
+                    evidence_record_ids=distinct_recs[:2],
+                    confidence=0.88,
+                )
+            )
+        return DreamPeerCardOutput(
+            surface_persona=f"{payload.person_name}在手帐记录中的真实相处速写。",
+            behavioral_contrasts=contrasts,
+            unspoken_needs=[],
+            landmines=[],
+            source_cursor_seq=payload.source_cursor_seq,
+        )

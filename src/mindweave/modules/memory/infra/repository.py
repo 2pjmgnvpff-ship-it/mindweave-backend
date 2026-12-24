@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -29,6 +31,18 @@ from mindweave.modules.memory.domain.bitemporal import (
     NewFactCandidate,
     detect_polarity_flip,
     find_facts_to_supersede,
+)
+from mindweave.modules.memory.domain.consolidation import (
+    BiTemporalConsolidationPatch,
+    plan_semantic_consolidation,
+)
+from mindweave.modules.memory.domain.peer_representation import (
+    PeerRepresentationCard,
+    validate_first_hand_peer_card,
+)
+from mindweave.modules.memory.domain.profile_slots import (
+    ProfileSlotEntry,
+    classify_fact_profile_slot,
 )
 from mindweave.modules.memory.infra.reminders_helper import cancel_reminders_for_facts
 from mindweave.shared.enums import (
@@ -701,3 +715,240 @@ def apply_created_cursor_filter(
         return stmt
     cursor_dt, cursor_id = parse_created_cursor(cursor)
     return stmt.where(tuple_(model.created_at, model.id) < (cursor_dt, cursor_id))
+
+
+# ============================================================================
+# Encrypted PeerRepresentationCard & 4-Timestamp Profile Slot Helpers
+# ============================================================================
+
+PEER_CARD_FIELD_NAME = "_peer_card_enc"
+
+
+def encrypt_peer_representation_card(
+    cipher: EnvelopeCipher,
+    dek: bytes,
+    *,
+    user_id: UUID,
+    person_id: UUID,
+    card: PeerRepresentationCard,
+) -> bytes:
+    """Encrypt a `PeerRepresentationCard` using user DEK with person-bound AAD."""
+    payload = card.model_dump(mode="json")
+    return cipher.encrypt_json(
+        dek,
+        payload,
+        user_id=user_id,
+        table="persons",
+        column=PEER_CARD_FIELD_NAME,
+        row_id=person_id,
+    )
+
+
+def decrypt_peer_representation_card(
+    cipher: EnvelopeCipher,
+    dek: bytes,
+    ciphertext: bytes,
+    *,
+    user_id: UUID,
+    person_id: UUID,
+) -> PeerRepresentationCard:
+    """Decrypt and validate a `PeerRepresentationCard` bound to `(user_id, person_id)` AAD."""
+    raw = cipher.decrypt_json(
+        dek,
+        ciphertext,
+        user_id=user_id,
+        table="persons",
+        column=PEER_CARD_FIELD_NAME,
+        row_id=person_id,
+    )
+    return PeerRepresentationCard.model_validate(raw)
+
+
+async def load_confirmed_person_record_ids(
+    session: AsyncSession,
+    *,
+    scope: UserScope,
+    person_id: UUID,
+) -> set[str]:
+    """Load confirmed, non-deleted, non-held first-hand `RecordRow` IDs for `person_id`."""
+    rows = (
+        await session.scalars(
+            select(RecordRow.id).where(
+                RecordRow.user_id == scope.user_id,
+                RecordRow.person_id == person_id,
+                RecordRow.deleted_at.is_(None),
+                RecordRow.review_state != RecordReviewState.HELD.value,
+            )
+        )
+    ).all()
+    return {f"rec_{rid}" for rid in rows}
+
+
+async def save_encrypted_peer_card(
+    session: AsyncSession,
+    *,
+    scope: UserScope,
+    person_id: UUID,
+    dek: bytes,
+    cipher: EnvelopeCipher,
+    card: PeerRepresentationCard,
+    allowed_person_record_ids: AbstractSet[str] | None = None,
+    now: datetime | None = None,
+) -> PeerRepresentationCard:
+    """Validate `>= 2` first-hand citations and persist DEK-encrypted `PeerRepresentationCard`."""
+    person = await require_person_row(session, scope, person_id)
+    allowed_ids = (
+        set(allowed_person_record_ids)
+        if allowed_person_record_ids is not None
+        else await load_confirmed_person_record_ids(session, scope=scope, person_id=person_id)
+    )
+    verified = validate_first_hand_peer_card(card, allowed_person_record_ids=allowed_ids)
+    ct = encrypt_peer_representation_card(
+        cipher,
+        dek,
+        user_id=scope.user_id,
+        person_id=person_id,
+        card=verified,
+    )
+    b64_ct = base64.b64encode(ct).decode("ascii")
+    merged_tokens = dict(person.visual_tokens or {})
+    merged_tokens[PEER_CARD_FIELD_NAME] = b64_ct
+    person.visual_tokens = merged_tokens
+    if now is not None:
+        person.updated_at = now
+    await session.flush()
+    return verified
+
+
+async def load_encrypted_peer_card(
+    session: AsyncSession,
+    *,
+    scope: UserScope,
+    person_id: UUID,
+    dek: bytes,
+    cipher: EnvelopeCipher,
+) -> PeerRepresentationCard | None:
+    """Load and decrypt `PeerRepresentationCard` from `PersonRow` private metadata, if present."""
+    person = await require_person_row(session, scope, person_id)
+    b64_ct = (person.visual_tokens or {}).get(PEER_CARD_FIELD_NAME)
+    if not isinstance(b64_ct, str) or not b64_ct:
+        return None
+    ct = base64.b64decode(b64_ct.encode("ascii"))
+    return decrypt_peer_representation_card(
+        cipher,
+        dek,
+        ct,
+        user_id=scope.user_id,
+        person_id=person_id,
+    )
+
+
+async def load_person_profile_slot_entries(
+    session: AsyncSession,
+    *,
+    scope: UserScope,
+    person_id: UUID,
+    dek: bytes,
+    cipher: EnvelopeCipher,
+    include_superseded: bool = True,
+) -> list[ProfileSlotEntry]:
+    """Project confirmed `FactRow`s (active + historical) into typed `ProfileSlotEntry` items."""
+    stmt = select(FactRow).where(
+        FactRow.user_id == scope.user_id,
+        FactRow.person_id == person_id,
+        FactRow.status == FactStatus.CONFIRMED.value,
+    )
+    if not include_superseded:
+        stmt = stmt.where(FactRow.invalid_at.is_(None))
+    stmt = stmt.order_by(FactRow.created_at.desc(), FactRow.id.desc())
+
+    rows = (await session.scalars(stmt)).all()
+    entries: list[ProfileSlotEntry] = []
+    for row in rows:
+        content = decrypt_fact_content(cipher, dek, row)
+        spec = classify_fact_profile_slot(
+            content,
+            fact_type=FactType(row.type),
+            polarity=Polarity(row.polarity),
+        )
+        topic = spec.topic if spec is not None else "note"
+        sub_topic = spec.sub_topic if spec is not None else row.type
+        entries.append(
+            ProfileSlotEntry(
+                fact_id=row.id,
+                person_id=person_id,
+                topic=topic,
+                sub_topic=sub_topic,
+                value=content,
+                valid_at=row.valid_at,
+                invalid_at=row.invalid_at,
+                created_at=row.created_at,
+                expired_at=row.invalid_at,
+                ttl_days=spec.ttl_days if spec is not None else None,
+                source_record_id=row.record_id,
+            )
+        )
+    return entries
+
+
+async def apply_semantic_consolidation_for_fact(
+    session: AsyncSession,
+    *,
+    scope: UserScope,
+    dek: bytes,
+    cipher: EnvelopeCipher,
+    new_fact: FactRow,
+    new_fact_content: str,
+    now: datetime,
+    llm_superseded_indices: Sequence[int] = (),
+) -> list[BiTemporalConsolidationPatch]:
+    """Apply 4-timestamp semantic slot consolidation & integer-index supersession to `FactRow`s."""
+    if new_fact.person_id is None or new_fact.status != FactStatus.CONFIRMED.value:
+        return []
+
+    snapshots, rows_by_id = await load_active_confirmed_fact_snapshots(
+        session,
+        scope=scope,
+        person_id=new_fact.person_id,
+        dek=dek,
+        cipher=cipher,
+        exclude_fact_id=new_fact.id,
+    )
+    if not snapshots:
+        return []
+
+    valid_map = {fid: frow.valid_at for fid, frow in rows_by_id.items()}
+    created_map = {fid: frow.created_at for fid, frow in rows_by_id.items()}
+    candidate = NewFactCandidate(
+        user_id=scope.user_id,
+        person_id=new_fact.person_id,
+        fact_type=FactType(new_fact.type),
+        polarity=Polarity(new_fact.polarity),
+        content=new_fact_content,
+        new_fact_id=new_fact.id,
+        trigger_date=new_fact.trigger_date,
+    )
+    patches = plan_semantic_consolidation(
+        snapshots,
+        candidate,
+        now=now,
+        llm_superseded_indices=llm_superseded_indices,
+        effective_valid_at=new_fact.valid_at,
+        existing_valid_at_map=valid_map,
+        existing_created_at_map=created_map,
+    )
+    applied: list[BiTemporalConsolidationPatch] = []
+    for patch in patches:
+        old_row = rows_by_id.get(patch.superseded_fact_id)
+        if old_row is None:
+            continue
+        old_row.invalid_at = patch.invalid_at
+        old_row.time_status = patch.time_status.value
+        old_row.superseded_by_id = patch.superseded_by_id
+        old_row.updated_at = patch.expired_at
+        old_row.version += 1
+        applied.append(patch)
+
+    if applied:
+        await session.flush()
+    return applied

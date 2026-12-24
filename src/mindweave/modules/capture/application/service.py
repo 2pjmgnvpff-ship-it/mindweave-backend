@@ -8,7 +8,7 @@ import json
 from collections import OrderedDict, defaultdict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -49,6 +49,8 @@ from mindweave.modules.capture.application.dto import (
     CrisisCardDto,
     VoiceIngestResponse,
 )
+from mindweave.modules.capture.domain.audio_duration import probe_audio_duration_ms
+from mindweave.modules.capture.domain.calibration import RuntimeConfidenceCalibrator
 from mindweave.modules.capture.domain.gate_policy import GateConfig, GateInput, decide_gate
 from mindweave.modules.capture.domain.highlighter import (
     build_natural_slip_tag,
@@ -74,11 +76,17 @@ from mindweave.modules.capture.domain.routing import (
 )
 from mindweave.modules.capture.domain.screenshot_rules import (
     extract_chat_card_messages,
+    extract_transfer_amount_cny,
     filter_screenshot_facts,
     format_chat_messages_as_bubbles,
     format_screenshot_bubbles,
     split_voice_segments,
     strip_control_chars,
+)
+from mindweave.modules.capture.domain.voice_fusion import (
+    correct_contact_homophones,
+    decide_voice_fusion_mode,
+    is_actionable_commitment,
 )
 from mindweave.modules.capture.infra.image_sanitizer import (
     SanitizedImage,
@@ -97,6 +105,7 @@ from mindweave.modules.memory.infra.repository import (
     get_user_timezone,
     require_person_row,
 )
+from mindweave.modules.reminders.domain.chinese_temporal import resolve_chinese_colloquial_time
 from mindweave.shared.enums import (
     CaptureSource,
     CaptureStatus,
@@ -120,6 +129,10 @@ from mindweave.shared.scopes import UserScope
 from mindweave.workers.ports import TASK_PROCESS_CAPTURE, JobQueuePort
 
 logger = structlog.get_logger(__name__)
+
+_DEFAULT_CALIBRATOR = RuntimeConfidenceCalibrator()
+_DETACHED_BG_TASKS: set[asyncio.Task[Any]] = set()
+_ACTIVE_DETACHED_CAPTURES: set[UUID] = set()
 
 _TERMINAL_CAPTURE_STATUSES = frozenset(
     {
@@ -166,6 +179,8 @@ class CaptureIngestCommand:
     evidence_kind: str | None = None
     card_meta: dict[str, Any] | None = None
     sync: bool | None = None
+    prefer_async: bool = False
+    user_edited_transcript: bool | None = None
     client_capture_id: UUID | None = None
     idem_key: str | None = None
     route_path: str = "/v1/captures"
@@ -175,9 +190,26 @@ class CaptureIngestCommand:
 class CapturePipelineService:
     container: AppContainer
 
+    def _calibrator(self) -> RuntimeConfidenceCalibrator:
+        global _DEFAULT_CALIBRATOR
+        custom = self.container.extras.get("calibrator")
+        if isinstance(custom, RuntimeConfidenceCalibrator):
+            return custom
+        if not _DEFAULT_CALIBRATOR.has_fitted_params:
+            refreshed = RuntimeConfidenceCalibrator()
+            if refreshed.has_fitted_params:
+                _DEFAULT_CALIBRATOR = refreshed
+        return _DEFAULT_CALIBRATOR
+
     def _gate_config(self) -> GateConfig:
+        cal = self._calibrator()
+        raw_hold = self.container.settings.gate_confidence_threshold
+        effective_hold = (
+            cal.hold_threshold(raw_hold) if abs(raw_hold - 0.80) < 1e-6 else cal.calibrate(raw_hold)
+        )
         return GateConfig(
-            confidence_threshold=self.container.settings.gate_confidence_threshold,
+            confidence_threshold=effective_hold,
+            auto_commit_threshold=cal.threshold_for_fdr(0.05),
             undo_window_seconds=self.container.settings.undo_window_seconds,
         )
 
@@ -244,7 +276,9 @@ class CapturePipelineService:
                 raise ValidationFailedError("Text capture requires non-empty text")
 
         job_queue = self._get_job_queue()
-        if force_sync or cmd.sync is True or job_queue is None:
+        if cmd.prefer_async and cmd.sync is not True:
+            run_inline = False
+        elif force_sync or cmd.sync is True or job_queue is None:
             run_inline = True
         elif cmd.sync is False:
             run_inline = False
@@ -290,6 +324,8 @@ class CapturePipelineService:
         idem_row_id: UUID | None = None
         ephemeral_image_key: str | None = None
         evidence_meta_dict: dict[str, Any] | None = None
+        queued_dto: CaptureResponse | None = None
+        spawn_detached_task = False
 
         async with self.container.db.user_session(cmd.scope) as session:
             if cmd.idem_key is not None:
@@ -418,19 +454,24 @@ class CapturePipelineService:
             await session.flush()
 
             if not run_inline:
-                assert job_queue is not None
-                await job_queue.enqueue(
-                    session,
-                    task_name=TASK_PROCESS_CAPTURE,
-                    payload={
-                        "capture_id": str(capture_id),
-                        "user_id": str(cmd.scope.user_id),
-                        "ephemeral_image_key": ephemeral_image_key,
-                        "evidence_meta": evidence_meta_dict,
-                    },
-                    user_id=cmd.scope.user_id,
-                    idempotency_key=f"capture:{capture_id}",
-                )
+                if job_queue is not None:
+                    await job_queue.enqueue(
+                        session,
+                        task_name=TASK_PROCESS_CAPTURE,
+                        payload={
+                            "capture_id": str(capture_id),
+                            "user_id": str(cmd.scope.user_id),
+                            "ephemeral_image_key": ephemeral_image_key,
+                            "evidence_meta": evidence_meta_dict,
+                            "user_edited_transcript": cmd.user_edited_transcript,
+                        },
+                        user_id=cmd.scope.user_id,
+                        idempotency_key=f"capture:{capture_id}",
+                    )
+                else:
+                    spawn_detached_task = True
+                    _ACTIVE_DETACHED_CAPTURES.add(capture_id)
+
                 queued_dto = CaptureResponse(
                     capture_id=capture_id,
                     source=cmd.source,
@@ -453,7 +494,18 @@ class CapturePipelineService:
                             status_code=202,
                             response_body=body,
                         )
-                return queued_dto, None, 202
+
+        if not run_inline:
+            assert queued_dto is not None
+            if spawn_detached_task:
+                self._launch_detached_capture_worker(
+                    scope=cmd.scope,
+                    capture_id=capture_id,
+                    ephemeral_image_key=ephemeral_image_key,
+                    evidence_meta=evidence_meta_dict,
+                    user_edited_transcript=cmd.user_edited_transcript,
+                )
+            return queued_dto, None, 202
 
         # ---------------------------------------------------------------------
         # Inline Synchronous Execution (Transaction 1 is already committed!)
@@ -468,11 +520,43 @@ class CapturePipelineService:
             capture_id=capture_id,
             in_memory_ephemeral_image=inline_ephemeral_img,
             evidence_meta=evidence_meta_dict,
+            user_edited_transcript=cmd.user_edited_transcript,
             idem_row_id=idem_row_id,
             idem_status_code=200 if force_sync else 201,
             response_serializer=response_serializer,
         )
         return result_dto, None, (200 if force_sync else 201)
+
+    def _launch_detached_capture_worker(
+        self,
+        *,
+        scope: UserScope,
+        capture_id: UUID,
+        ephemeral_image_key: str | None,
+        evidence_meta: dict[str, Any] | None,
+        user_edited_transcript: bool | None,
+    ) -> None:
+        async def _runner() -> None:
+            try:
+                await self.process_capture_by_id(
+                    scope=scope,
+                    capture_id=capture_id,
+                    ephemeral_image_key=ephemeral_image_key,
+                    evidence_meta=evidence_meta,
+                    user_edited_transcript=user_edited_transcript,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "detached_capture_worker_error",
+                    capture_id=str(capture_id),
+                    exc_type=type(exc).__name__,
+                )
+            finally:
+                _ACTIVE_DETACHED_CAPTURES.discard(capture_id)
+
+        task = asyncio.create_task(_runner())
+        _DETACHED_BG_TASKS.add(task)
+        task.add_done_callback(_DETACHED_BG_TASKS.discard)
 
     @staticmethod
     def _to_v10_voice_response(cap_resp: CaptureResponse) -> VoiceIngestResponse:
@@ -490,10 +574,10 @@ class CapturePipelineService:
         self,
         cmd: CaptureIngestCommand,
     ) -> tuple[VoiceIngestResponse | None, IdempotencyHit | None]:
-        """Execute synchronous V10 `/voice/ingest` flow and format as `VoiceIngestResponse`."""
+        """Execute synchronous V10 `/voice/ingest` flow (or fast 202 when `prefer_async=True`)."""
         cap_resp, hit, _ = await self.submit_capture(
             cmd,
-            force_sync=True,
+            force_sync=not cmd.prefer_async,
             response_serializer=lambda resp: self._to_v10_voice_response(resp).model_dump(
                 mode="json", by_alias=True
             ),
@@ -515,6 +599,7 @@ class CapturePipelineService:
         ephemeral_image_key: str | None = None,
         in_memory_ephemeral_image: tuple[bytes, str] | None = None,
         evidence_meta: dict[str, Any] | None = None,
+        user_edited_transcript: bool | None = None,
         idem_row_id: UUID | None = None,
         idem_status_code: int = 201,
         response_serializer: Callable[[CaptureResponse], dict[str, Any]] | None = None,
@@ -575,6 +660,9 @@ class CapturePipelineService:
 
         profiles_by_id = {p.person_id: p for p in known_profiles}
         scoped_profile = profiles_by_id.get(scoped_person_id) if scoped_person_id else None
+        known_names: list[str] = [
+            surf for p in known_profiles for surf in p.all_surface_forms() if surf
+        ]
 
         gateway = self._get_gateway()
         safety_svc = self._get_safety()
@@ -590,8 +678,6 @@ class CapturePipelineService:
         try:
             # 2a. Modality ingestion (ASR or Screenshot Bubble OCR)
             if source is CaptureSource.VOICE:
-                if gateway is None:
-                    raise RuntimeError("AI ModelGatewayPort is not configured")
                 if not audio_object_key:
                     raise RuntimeError("Missing audio_object_key on voice capture")
                 audio_bytes, audio_mime = await self.container.storage.get_decrypted(
@@ -599,24 +685,45 @@ class CapturePipelineService:
                     dek=dek,
                     object_key=audio_object_key,
                 )
-                known_names: list[str] = []
-                for p in known_profiles:
-                    known_names.extend(p.all_surface_forms())
-                trans_out = await gateway.transcribe(
-                    scope=scope,
-                    payload=TranscribeInput(
-                        audio_bytes=audio_bytes,
-                        mime_type=audio_mime,
-                        known_person_names=known_names[:60],
-                    ),
+                probed_duration_ms = probe_audio_duration_ms(audio_bytes, audio_mime)
+                is_user_edited = (
+                    user_edited_transcript
+                    if user_edited_transcript is not None
+                    else bool(raw_text.strip())
                 )
-                # UX-P0-03: Prioritize explicit user-edited/confirmed composer text over server ASR!
-                effective_text = strip_control_chars(
-                    raw_text.strip()
-                    or trans_out.corrected_transcript.strip()
-                    or trans_out.raw_transcript.strip()
+                fusion_mode = decide_voice_fusion_mode(
+                    client_transcript=raw_text,
+                    user_edited_transcript=is_user_edited,
+                    has_audio_bytes=bool(audio_bytes),
                 )
-                duration_ms = trans_out.duration_ms if trans_out.duration_ms is not None else 4000
+                if fusion_mode == "skip_cloud_asr_keep_edited":
+                    # UX-P0-03 & Task 5: Never overwrite hand-edited text with cloud ASR,
+                    # while keeping real container duration_ms probed via TinyTag/ebmlite!
+                    effective_text = strip_control_chars(raw_text.strip())
+                    duration_ms = probed_duration_ms if probed_duration_ms > 0 else None
+                else:
+                    if gateway is None:
+                        raise RuntimeError("AI ModelGatewayPort is not configured")
+                    trans_out = await gateway.transcribe(
+                        scope=scope,
+                        payload=TranscribeInput(
+                            audio_bytes=audio_bytes,
+                            mime_type=audio_mime,
+                            known_person_names=known_names[:1000],
+                        ),
+                    )
+                    asr_text = strip_control_chars(
+                        trans_out.corrected_transcript.strip()
+                        or trans_out.raw_transcript.strip()
+                        or raw_text.strip()
+                    )
+                    effective_text = correct_contact_homophones(asr_text, known_names)
+                    if probed_duration_ms > 0:
+                        duration_ms = probed_duration_ms
+                    elif trans_out.duration_ms is not None and trans_out.duration_ms > 0:
+                        duration_ms = trans_out.duration_ms
+                    else:
+                        duration_ms = 0
 
             elif source is CaptureSource.IMAGE:
                 try:
@@ -677,18 +784,10 @@ class CapturePipelineService:
                     in_memory_ephemeral_image = None
                     if ephemeral_image_key is not None:
                         await self.container.storage.delete_object(object_key=ephemeral_image_key)
+            elif user_edited_transcript is False and known_names and effective_text.strip():
+                effective_text = correct_contact_homophones(effective_text, known_names)
 
-            # 2b. Independent Safety Channel (Invariant I5)
-            if safety_svc is not None and effective_text.strip():
-                try:
-                    safety_decision = await safety_svc.evaluate(
-                        scope=scope,
-                        text=effective_text,
-                    )
-                except Exception:
-                    logger.warning("safety_evaluate_failed", capture_id=str(capture_id))
-
-            # 2c. Structured Record & Fact Extraction (with pre-LLM hard PII masking!)
+            # 2b & 2c. Parallel Independent Safety Channel (Invariant I5) + Structured Extraction
             if gateway is None:
                 raise RuntimeError("AI ModelGatewayPort is not configured")
             if not effective_text.strip():
@@ -742,10 +841,22 @@ class CapturePipelineService:
                     for p in known_profiles
                 ],
             )
-            extract_out, prompt_version, model_profile = await gateway.extract_record(
-                scope=scope,
-                payload=extract_in,
+
+            async def _eval_safety() -> SafetyDecision:
+                if safety_svc is None or not effective_text.strip():
+                    return SafetyDecision(category=SafetyCategory.NORMAL)
+                try:
+                    return await safety_svc.evaluate(scope=scope, text=effective_text)
+                except Exception:
+                    logger.warning("safety_evaluate_failed", capture_id=str(capture_id))
+                    return SafetyDecision(category=SafetyCategory.NORMAL)
+
+            safety_task = asyncio.create_task(_eval_safety())
+            extract_task = asyncio.create_task(
+                gateway.extract_record(scope=scope, payload=extract_in)
             )
+            safety_decision = await safety_task
+            extract_out, prompt_version, model_profile = await extract_task
 
             return await self._persist_extracted_capture(
                 scope=scope,
@@ -1062,7 +1173,8 @@ class CapturePipelineService:
                 )
 
                 # Evaluate GatePolicy for every fact of this person first so we know RecordReviewState
-                evaluated_facts: list[tuple[ExtractedFactItem, Any, bool]] = []
+                calibrator = self._calibrator()
+                evaluated_facts: list[tuple[ExtractedFactItem, Any, bool, float]] = []
                 for f_item, res in fact_entries:
                     matched_highlight_names.update(
                         [f_item.person_mention]
@@ -1082,11 +1194,12 @@ class CapturePipelineService:
                             cipher=self.container.cipher,
                         )
 
+                    calibrated_conf = calibrator.calibrate(f_item.confidence)
                     if res.is_cross_person_in_scoped_mode:
                         # Cross-person mention inside `route_mode == "current"` MUST go pending!
                         gate_in = GateInput(
                             fact_type=f_item.fact_type,
-                            confidence=f_item.confidence,
+                            confidence=calibrated_conf,
                             candidate_count=1,
                             multi_person=True,
                             scoped_locked=False,
@@ -1101,7 +1214,7 @@ class CapturePipelineService:
                     else:
                         gate_in = GateInput(
                             fact_type=f_item.fact_type,
-                            confidence=f_item.confidence,
+                            confidence=calibrated_conf,
                             candidate_count=1,
                             multi_person=utterance_multi_person
                             or (not res.clause_person_unambiguous),
@@ -1115,14 +1228,14 @@ class CapturePipelineService:
                             extraction_ok=True,
                         )
                     decision = decide_gate(gate_in, gate_cfg, now=now)
-                    evaluated_facts.append((f_item, decision, pol_flip))
+                    evaluated_facts.append((f_item, decision, pol_flip, calibrated_conf))
 
                 # Determine RecordReviewState
                 if is_cross_in_current:
                     rec_review_state = RecordReviewState.HELD
                 elif evaluated_facts and all(
                     dec.record_review_state is RecordReviewState.HELD
-                    for _, dec, _ in evaluated_facts
+                    for _, dec, _, _ in evaluated_facts
                 ):
                     rec_review_state = RecordReviewState.HELD
                 elif (
@@ -1137,7 +1250,7 @@ class CapturePipelineService:
                 # Build natural slip title & body
                 raw_contents = [
                     strip_forbidden_dev_jargon(f_item.content)
-                    for f_item, _, _ in evaluated_facts
+                    for f_item, _, _, _ in evaluated_facts
                     if f_item.content.strip()
                 ]
                 person_msgs = (
@@ -1162,7 +1275,7 @@ class CapturePipelineService:
                 first_title = next(
                     (
                         strip_forbidden_dev_jargon(f_item.title)
-                        for f_item, _, _ in evaluated_facts
+                        for f_item, _, _, _ in evaluated_facts
                         if f_item.title.strip()
                     ),
                     "",
@@ -1224,12 +1337,26 @@ class CapturePipelineService:
                         if ticket_meta is not None:
                             person_card_meta = ticket_meta.to_card_meta_dict()
 
+                active_msgs = person_msgs or parsed_chat_messages
+                detected_amount = next(
+                    (
+                        float(m["amountCny"])
+                        for m in active_msgs
+                        if isinstance(m.get("amountCny"), int | float)
+                    ),
+                    None,
+                )
+                if detected_amount is None:
+                    detected_amount = extract_transfer_amount_cny(slip_body)
+                if detected_amount is not None and detected_amount > 0:
+                    person_card_meta.setdefault("amountCny", detected_amount)
+
                 if evidence_meta is not None and (
                     is_silver_doc_evidence or evidence_meta.get("isEvidence")
                 ):
                     person_card_meta.update(evidence_meta)
 
-                if any(dec.inline_review_hint for _, dec, _ in evaluated_facts):
+                if any(dec.inline_review_hint for _, dec, _, _ in evaluated_facts):
                     person_card_meta.setdefault("horvitzBand", "silent_annotate")
 
                 card_meta_enc = (
@@ -1306,13 +1433,33 @@ class CapturePipelineService:
                     )
 
                 pending_by_inbox_kind: dict[InboxItemKind, list[FactRow]] = defaultdict(list)
+                tz_obj = ZoneInfo(tz_name)
+                local_now = now.astimezone(tz_obj)
 
-                for f_item, decision, _ in evaluated_facts:
+                for f_item, decision, _, calibrated_conf in evaluated_facts:
                     clean_fact_content = strip_forbidden_dev_jargon(f_item.content)
                     if not clean_fact_content:
                         continue
                     fact_id = new_id()
                     parsed_tdate = _safe_parse_iso_date(f_item.trigger_date)
+                    colloquial_dt: datetime | None = None
+                    if f_item.fact_type in (FactType.DATE, FactType.PROMISE):
+                        colloquial_dt = resolve_chinese_colloquial_time(
+                            clean_fact_content,
+                            reference_now=local_now,
+                        )
+                        if colloquial_dt is None and len(evaluated_facts) == 1:
+                            colloquial_dt = resolve_chinese_colloquial_time(
+                                effective_text,
+                                reference_now=local_now,
+                            )
+                        if (
+                            parsed_tdate is None
+                            and not f_item.is_lunar
+                            and colloquial_dt is not None
+                        ):
+                            parsed_tdate = colloquial_dt.date()
+
                     fact_row = FactRow(
                         id=fact_id,
                         user_id=scope.user_id,
@@ -1340,7 +1487,7 @@ class CapturePipelineService:
                         pending_reason=(
                             decision.pending_reason.value if decision.pending_reason else None
                         ),
-                        confidence=f_item.confidence,
+                        confidence=calibrated_conf,
                         created_by=CreatedBy.AI.value,
                         valid_at=now,
                         prompt_version=prompt_version,
@@ -1366,23 +1513,48 @@ class CapturePipelineService:
                         ikind = decision.inbox_kind or InboxItemKind.FACT_CONFIRM
                         pending_by_inbox_kind[ikind].append(fact_row)
 
-                    # Proposed reminder when date/promise has trigger_date or lunar date
+                    # Omi due_certainty pleasantry gate: only concrete temporal anchors spawn ReminderRow!
                     if f_item.fact_type in (FactType.DATE, FactType.PROMISE):
-                        await upsert_reminder_for_fact(
-                            session,
-                            scope=scope,
-                            dek=dek,
-                            cipher=self.container.cipher,
-                            fact=fact_row,
-                            fact_content=clean_fact_content,
-                            desired_status=(
-                                ReminderStatus.ACTIVE
-                                if decision.is_confirmed
-                                else ReminderStatus.PROPOSED
-                            ),
-                            now=now,
-                            tz_name=tz_name,
+                        has_lunar_anchor = bool(
+                            f_item.is_lunar
+                            and f_item.lunar_month is not None
+                            and f_item.lunar_day is not None
                         )
+                        parsed_due_at: datetime | None = (
+                            colloquial_dt
+                            if colloquial_dt is not None
+                            else (
+                                datetime(
+                                    parsed_tdate.year,
+                                    parsed_tdate.month,
+                                    parsed_tdate.day,
+                                    9,
+                                    0,
+                                    tzinfo=tz_obj,
+                                )
+                                if parsed_tdate is not None
+                                else (local_now if has_lunar_anchor else None)
+                            )
+                        )
+                        if is_actionable_commitment(
+                            clean_fact_content,
+                            parsed_due_at=parsed_due_at,
+                        ):
+                            await upsert_reminder_for_fact(
+                                session,
+                                scope=scope,
+                                dek=dek,
+                                cipher=self.container.cipher,
+                                fact=fact_row,
+                                fact_content=clean_fact_content,
+                                desired_status=(
+                                    ReminderStatus.ACTIVE
+                                    if decision.is_confirmed
+                                    else ReminderStatus.PROPOSED
+                                ),
+                                now=now,
+                                tz_name=tz_name,
+                            )
 
                 # Create InboxItemRow(s) for pending facts (or new provisional person with 0 facts / venting note)
                 if (
@@ -2047,16 +2219,29 @@ class CapturePipelineService:
         scope: UserScope,
         capture_id: UUID,
     ) -> AsyncIterator[dict[str, str]]:
-        """Yield SSE events (`transcript`, `splits`, optional `needs_review`, and `done`)."""
+        """Yield SSE events (`status`, `transcript`, `splits`, optional `needs_review`, and `done`)."""
         snap = await self.get_capture(scope=scope, capture_id=capture_id)
 
-        # Wait passively while a background worker is running or has already claimed the capture
-        # (`transcribing` / `extracting` / `routed`) so SSE never races the worker (MW-032).
+        # Wait passively while a background worker or detached async task is running or has claimed
+        # the capture (`transcribing` / `extracting` / `routed`) so SSE never races the worker (MW-032).
         if snap.status.value not in _TERMINAL_CAPTURE_STATUSES:
+            last_emitted_status = snap.status.value
+            yield {
+                "event": "status",
+                "data": json.dumps(
+                    {"captureId": str(capture_id), "status": last_emitted_status},
+                    ensure_ascii=False,
+                ),
+            }
             has_bg_worker = bool(
-                self._get_job_queue() is not None and self.container.settings.embed_worker_in_api
+                (self._get_job_queue() is not None and self.container.settings.embed_worker_in_api)
+                or capture_id in _ACTIVE_DETACHED_CAPTURES
             )
-            poll_interval = 0.05 if not has_bg_worker else 0.1
+            poll_interval = (
+                0.03
+                if capture_id in _ACTIVE_DETACHED_CAPTURES
+                else (0.05 if not has_bg_worker else 0.1)
+            )
             max_wait_s = (
                 max(float(self.container.settings.ai_timeout_seconds), 10.0)
                 if (has_bg_worker or snap.status.value in _IN_PROGRESS_CAPTURE_STATUSES)
@@ -2067,16 +2252,32 @@ class CapturePipelineService:
                 await asyncio.sleep(poll_interval)
                 elapsed += poll_interval
                 snap = await self.get_capture(scope=scope, capture_id=capture_id)
+                if (
+                    snap.status.value != last_emitted_status
+                    and snap.status.value not in _TERMINAL_CAPTURE_STATUSES
+                ):
+                    last_emitted_status = snap.status.value
+                    yield {
+                        "event": "status",
+                        "data": json.dumps(
+                            {"captureId": str(capture_id), "status": last_emitted_status},
+                            ensure_ascii=False,
+                        ),
+                    }
                 if snap.status.value in _TERMINAL_CAPTURE_STATUSES:
                     break
                 # Extend wait if a background worker just claimed the capture while polling
-                if snap.status.value in _IN_PROGRESS_CAPTURE_STATUSES and max_wait_s < 10.0:
+                if (
+                    snap.status.value in _IN_PROGRESS_CAPTURE_STATUSES
+                    or capture_id in _ACTIVE_DETACHED_CAPTURES
+                ) and max_wait_s < 10.0:
                     max_wait_s = max(float(self.container.settings.ai_timeout_seconds), 10.0)
 
-            # Fallback inline processing ONLY if still unclaimed `received` with no embedded worker.
+            # Fallback inline processing ONLY if still unclaimed `received` with no worker/detached task.
             if (
                 snap.status is CaptureStatus.RECEIVED
                 and not has_bg_worker
+                and capture_id not in _ACTIVE_DETACHED_CAPTURES
                 and snap.status.value not in _TERMINAL_CAPTURE_STATUSES
             ):
                 ephemeral_key: str | None = None
@@ -2340,12 +2541,15 @@ async def handle_process_capture_job(
     ephemeral_key = str(ephemeral_key_raw) if ephemeral_key_raw else None
     raw_ev_meta = payload.get("evidence_meta") if hasattr(payload, "get") else None
     ev_meta = dict(raw_ev_meta) if isinstance(raw_ev_meta, dict) else None
+    raw_user_edited = payload.get("user_edited_transcript") if hasattr(payload, "get") else None
+    user_edited = raw_user_edited if isinstance(raw_user_edited, bool) else None
     svc = CapturePipelineService(container)
     return await svc.process_capture_by_id(
         scope=UserScope(user_id=user_id),
         capture_id=capture_id,
         ephemeral_image_key=ephemeral_key,
         evidence_meta=ev_meta,
+        user_edited_transcript=user_edited,
     )
 
 

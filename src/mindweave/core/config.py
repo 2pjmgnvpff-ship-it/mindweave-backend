@@ -97,18 +97,26 @@ class Settings(BaseSettings):
     max_audio_duration_sec: int = 120
     max_image_bytes: int = 10 * 1024 * 1024  # 10 MB
 
-    # AI Model Gateway
-    ai_primary_provider: Literal["fake", "gemini", "dashscope", "ark", "deepseek"] = "fake"
-    ai_fallback_provider: Literal["none", "fake", "gemini", "dashscope", "ark", "deepseek"] = "none"
+    # AI Model Gateway (2026 4-Organ Matrix + 3-Bucket Waterfall + Self-Hosted LoRA)
+    ai_primary_provider: Literal["fake", "gemini", "dashscope", "ark", "deepseek", "lora"] = "fake"
+    ai_fallback_provider: Literal[
+        "none", "fake", "gemini", "dashscope", "ark", "deepseek", "lora"
+    ] = "none"
     gemini_api_key: str = ""
-    gemini_model_fast: str = "gemini-2.5-flash"
-    gemini_model_chat: str = "gemini-2.5-flash"
+    gemini_model_fast: str = "gemini-3.5-flash-lite"
+    gemini_model_chat: str = "gemini-helium"
+    gemini_fallback_models: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["gemini-4-helium", "gemini-4-hydrogen", "gemini-3.8-flash"]
+    )
+    gemini_decision_model: str = "gemini-decision-2"
+    gemini_transcribe_model: str = "gemini-transcribe-1"
     gemini_paid_tier_acknowledged: bool = False
 
     dashscope_api_key: str = ""
     dashscope_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     dashscope_extract_model: str = "qwen-plus"
     dashscope_vision_model: str = "qwen-vl-max"
+    dashscope_asr_model: str = "qwen3-asr-flash"
 
     ark_api_key: str = ""
     ark_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
@@ -117,6 +125,11 @@ class Settings(BaseSettings):
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com/v1"
     deepseek_chat_model: str = "deepseek-chat"  # deepseek-reasoner/R1 is explicitly forbidden
+
+    lora_base_url: str = ""
+    lora_api_key: str = ""
+    lora_cupid_model: str = "mw-cupid-dpo-lora"
+    lora_extract_model: str = "mw-extract-safety-lora"
 
     ai_timeout_seconds: float = 18.0
     safety_timeout_seconds: float = 5.0
@@ -143,9 +156,9 @@ class Settings(BaseSettings):
     )
     cors_allow_credentials: bool = True
 
-    @field_validator("apple_allowed_audiences", mode="before")
+    @field_validator("apple_allowed_audiences", "gemini_fallback_models", mode="before")
     @classmethod
-    def _normalize_apple_audiences(cls, value: Any) -> list[str]:
+    def _normalize_str_lists(cls, value: Any) -> list[str]:
         return _parse_str_list(value)
 
     @model_validator(mode="after")
@@ -177,11 +190,17 @@ class Settings(BaseSettings):
             if self.ai_primary_provider == "gemini" or self.ai_fallback_provider == "gemini":
                 raise ValueError(
                     "Compliance Gate M6: Gemini provider is strictly forbidden in prod_cn; "
-                    "switch to a domestic filed model (dashscope / ark / deepseek)."
+                    "switch to a domestic filed model (dashscope / ark / deepseek / lora)."
                 )
         if is_deployed:
             if self.ai_primary_provider == "fake" or self.ai_fallback_provider == "fake":
                 raise ValueError(f"{self.environment} must not use fake AI provider")
+            if (
+                self.ai_primary_provider == "lora" or self.ai_fallback_provider == "lora"
+            ) and not self.lora_base_url.strip():
+                raise ValueError(
+                    f"Compliance Gate M6: lora provider requires a non-empty lora_base_url in {self.environment}"
+                )
             if self.kek_hex == DEFAULT_DEV_KEK_HEX:
                 raise ValueError(f"{self.environment} must not use DEFAULT_DEV_KEK_HEX")
             if self.jwt_secret == DEFAULT_DEV_JWT_SECRET:

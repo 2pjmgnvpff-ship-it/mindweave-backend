@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from mindweave.ai.schemas.radar import (
+    AudioTranscriptSegment as AudioTranscriptSegment,
+)
+from mindweave.ai.schemas.radar import (
+    EmotionalNeed as EmotionalNeed,
+)
+from mindweave.ai.schemas.radar import (
+    RecommendedThinkingLevel as RecommendedThinkingLevel,
+)
+from mindweave.ai.schemas.radar import (
+    SocialRadarAssessment as SocialRadarAssessment,
+)
 from mindweave.shared.enums import (
     FactType,
     Polarity,
@@ -14,6 +27,14 @@ from mindweave.shared.enums import (
     Tier,
     TimeStatus,
 )
+
+ConsolidationActionLiteral = Literal[
+    "add",
+    "supersede",
+    "conflict_hold",
+    "noop_duplicate",
+    "expire",
+]
 
 
 class KnownPersonRef(BaseModel):
@@ -41,6 +62,7 @@ class TranscribeOutput(BaseModel):
     raw_transcript: str
     corrected_transcript: str
     duration_ms: int | None = None
+    segments: list[AudioTranscriptSegment] = Field(default_factory=list)
 
 
 class ScreenshotBubble(BaseModel):
@@ -153,6 +175,7 @@ class CompanionChatInput(BaseModel):
     recent_turns: list[ConversationTurn] = Field(default_factory=list)
     user_message: str
     safety_override: SafetyCategory = SafetyCategory.NORMAL
+    is_global_scope: bool = False
 
 
 class CompanionChatOutput(BaseModel):
@@ -166,6 +189,54 @@ class CompanionChatOutput(BaseModel):
     alternative_perspectives: list[str] = Field(default_factory=list)
     actionable_suggestions: list[str] = Field(default_factory=list)
     disclaimer: str | None = None
+
+
+class ConsolidateMemoryInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    person_name: str
+    current_timestamp: str
+    candidate_slot_key: str | None = None
+    indexed_existing_facts: str
+    new_fact_candidate: str
+
+
+class ConsolidateMemoryOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: ConsolidationActionLiteral = "add"
+    slot_key: str | None = None
+    superseded_indices: list[int] = Field(default_factory=list)
+    dietary_conflict_indices: list[int] = Field(default_factory=list)
+    valid_at_iso: str | None = None
+    reason: str = ""
+
+
+class DreamTraitClaimDto(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim: str = Field(min_length=1, max_length=320)
+    evidence_record_ids: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.85, ge=0.0, le=1.0)
+
+
+class DreamPeerCardInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    person_name: str
+    tier: Tier = Tier.GOLD
+    source_cursor_seq: int = Field(default=0, ge=0)
+    first_hand_records: str
+
+
+class DreamPeerCardOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    surface_persona: str = Field(min_length=1, max_length=240)
+    behavioral_contrasts: list[DreamTraitClaimDto] = Field(default_factory=list)
+    unspoken_needs: list[DreamTraitClaimDto] = Field(default_factory=list)
+    landmines: list[DreamTraitClaimDto] = Field(default_factory=list)
+    source_cursor_seq: int = Field(default=0, ge=0)
 
 
 class SafetyClassifyOutput(BaseModel):

@@ -1,17 +1,28 @@
 """Pure domain currency extraction, countermeasure parsing, and Markdown/text synthesis for Silver Dispute Ledgers.
 
+Upgraded with:
+1. `cn2an` colloquial spoken CNY amount fallback (`"欠了一千八百五" -> Decimal("1850.00")`,
+   `"转了三千二" -> Decimal("3200.00")`, `"三百一十二块五" -> Decimal("312.50")`).
+2. Strict `GB 45438-2025` Appendix E 7-field ASCII `"AIGC"` provenance envelope on synthesized
+   ledger exports while leaving raw user-uploaded documentary evidence SHA-256 digests 100% untouched.
+
 Zero framework, database, HTTP, or vendor SDK imports (enforced by `.importlinter`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
+import cn2an
+
+from mindweave.shared.aigc_provenance import build_gb45438_aigc_envelope
 from mindweave.shared.enums import Tier
 
 DOCUMENTARY_EVIDENCE_KINDS: frozenset[str] = frozenset(
@@ -26,13 +37,21 @@ DOCUMENTARY_EVIDENCE_KINDS: frozenset[str] = frozenset(
     }
 )
 
+_TWO_PLACES = Decimal("0.01")
+
 _CURRENCY_SYMBOL_RE = re.compile(r"[¥￥]\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?")
+# Supports both `312元` / `312.50块` and spoken trailing tenths like `312块5` / `312元5角`
 _CURRENCY_UNIT_RE = re.compile(
-    r"(?<![0-9.-])([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?\s*(?:元|块钱|块)(?![/月年天时])"
+    r"(?<![0-9.-])([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?\s*(?:元|块钱|块)"
+    r"(?:\s*([1-9])(?:\s*(?:角|毛))?(?![0-9]))?(?![/月年天时])"
 )
 _DEBT_CONTEXT_RE = re.compile(
-    r"(?:借了|借给|借款|欠我|欠款|少转|差额|押金|垫付|转账)\s*([0-9]{2,6}(?:\.[0-9]{1,2})?)(?![0-9年月日号:-])"
+    r"(?:借了|借给|借我|借款|欠了|欠我|欠他|欠她|欠款|转了|转给|转我|转账|"
+    r"少转(?:了)?|差额|押金|垫付(?:了)?|房租|水电(?:费)?|还了|付了|赔了)"
+    r"\s*([0-9]{2,7}(?:\.[0-9]{1,2})?)(?![0-9年月日号点时分秒:-])"
 )
+_BARE_CN_SPOKEN_AMOUNT_RE = re.compile(r"^[零一二两三四五六七八九十百千万亿点元块角毛\s]+$")
+_CN_NUMERAL_TRIGGER_RE = re.compile(r"[一二两三四五六七八九十百千万亿]")
 _COUNTERMEASURE_CLAUSE_RE = re.compile(
     r"([^。；;\n]*(?:已存|已截存|已留痕|电子回单|书面|录音|合同|凭证|催还|结清|拒绝|退租|报修|账单)[^。；;\n]*)"
 )
@@ -51,40 +70,104 @@ def is_documentary_evidence_card_meta(card_meta: Mapping[str, Any] | None) -> bo
     return ev_kind in DOCUMENTARY_EVIDENCE_KINDS
 
 
-def extract_cny_amounts(text: str, card_meta: Mapping[str, Any] | None = None) -> list[float]:
-    """Extract deduplicated positive CNY amounts (`¥1,800`, `312元`, `借款 1800`) from an entry."""
+def _quantize_cny(raw_str: str) -> Decimal | None:
+    try:
+        dec = Decimal(raw_str).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError):
+        return None
+    return dec if dec > Decimal("0.00") else None
+
+
+def _scan_numeric_cny_decimals(candidate_text: str) -> list[Decimal]:
+    found: list[Decimal] = []
+    covered_spans: list[tuple[int, int]] = []
+
+    def _overlaps(span: tuple[int, int]) -> bool:
+        s0, e0 = span
+        return any(s0 < e1 and s1 < e0 for s1, e1 in covered_spans)
+
+    def _append_parts(
+        span: tuple[int, int],
+        whole: str,
+        frac: str | None,
+        spoken_tenth: str | None = None,
+    ) -> None:
+        if _overlaps(span):
+            return
+        cleaned = whole.replace(",", "")
+        if frac:
+            val_str = f"{cleaned}.{frac}"
+        elif spoken_tenth:
+            val_str = f"{cleaned}.{spoken_tenth}0"
+        else:
+            val_str = cleaned
+        dec = _quantize_cny(val_str)
+        if dec is not None:
+            covered_spans.append(span)
+            if dec not in found:
+                found.append(dec)
+
+    for m in _CURRENCY_SYMBOL_RE.finditer(candidate_text):
+        _append_parts(m.span(), m.group(1), m.group(2))
+
+    for m in _CURRENCY_UNIT_RE.finditer(candidate_text):
+        _append_parts(m.span(), m.group(1), m.group(2), m.group(3))
+
+    for m in _DEBT_CONTEXT_RE.finditer(candidate_text):
+        _append_parts(m.span(1), m.group(1), None)
+
+    return found
+
+
+def extract_cny_decimals(
+    text: str,
+    card_meta: Mapping[str, Any] | None = None,
+) -> list[Decimal]:
+    """Extract deduplicated positive CNY `Decimal('0.00')` amounts, including `cn2an` colloquial speech."""
     if card_meta:
         for key in ("amountCny", "amount"):
             raw_val = card_meta.get(key)
-            if isinstance(raw_val, int | float) and not isinstance(raw_val, bool) and raw_val > 0:
-                return [round(float(raw_val), 2)]
+            if isinstance(raw_val, int | float | Decimal) and not isinstance(raw_val, bool):
+                dec = _quantize_cny(str(raw_val))
+                if dec is not None:
+                    return [dec]
 
     if not text:
         return []
 
-    found: list[float] = []
+    direct = _scan_numeric_cny_decimals(text)
+    if not _CN_NUMERAL_TRIGGER_RE.search(text):
+        return direct
 
-    def _append_num(whole: str, frac: str | None) -> None:
-        cleaned = whole.replace(",", "")
-        val_str = f"{cleaned}.{frac}" if frac else cleaned
-        try:
-            num = round(float(val_str), 2)
-        except ValueError:
-            return
-        if num > 0 and num not in found:
-            found.append(num)
+    try:
+        transformed = str(cn2an.transform(text, "cn2an"))
+    except Exception:
+        return direct
 
-    for m in _CURRENCY_SYMBOL_RE.finditer(text):
-        _append_num(m.group(1), m.group(2))
+    merged = list(direct)
+    for dec in _scan_numeric_cny_decimals(transformed):
+        if dec not in merged:
+            merged.append(dec)
 
-    for m in _CURRENCY_UNIT_RE.finditer(text):
-        _append_num(m.group(1), m.group(2))
+    if not merged and _BARE_CN_SPOKEN_AMOUNT_RE.fullmatch(text.strip()):
+        bare = transformed.strip()
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", bare):
+            dec = _quantize_cny(bare)
+            if dec is not None:
+                merged.append(dec)
 
-    if not found:
-        for m in _DEBT_CONTEXT_RE.finditer(text):
-            _append_num(m.group(1), None)
+    return merged
 
-    return found
+
+def parse_colloquial_cny_amount(text: str) -> Decimal | None:
+    """Parse the primary colloquial Chinese CNY amount (e.g. `'欠了一千八百五' -> Decimal('1850.00')`)."""
+    extracted = extract_cny_decimals(text)
+    return extracted[0] if extracted else None
+
+
+def extract_cny_amounts(text: str, card_meta: Mapping[str, Any] | None = None) -> list[float]:
+    """Extract deduplicated positive CNY amounts (`¥1,800`, `312元`, `欠了一千八百五`) as rounded floats."""
+    return [round(float(d), 2) for d in extract_cny_decimals(text, card_meta=card_meta)]
 
 
 def format_cny_amount(amount: float) -> str:
@@ -153,6 +236,7 @@ class BuiltDisputeLedger:
     countermeasures: list[str]
     markdown: str
     plain_text: str
+    aigc: dict[str, str] = field(default_factory=dict)
 
 
 def build_dispute_ledger_export(
@@ -164,7 +248,7 @@ def build_dispute_ledger_export(
     generated_at: datetime,
     entries: Sequence[DisputeLedgerEntry],
 ) -> BuiltDisputeLedger:
-    """Assemble chronological entries, summed CNY total, SHA-256 manifest, Markdown, and plain text."""
+    """Assemble chronological entries, summed CNY total, SHA-256 manifest, Markdown, and GB 45438 AIGC label."""
     ordered = sorted(entries, key=lambda e: (e.happened_on, e.recorded_at.isoformat(), str(e.id)))
     total_amount = round(sum(e.amount_total for e in ordered), 2)
     formatted_total = format_cny_amount(total_amount)
@@ -238,6 +322,14 @@ def build_dispute_ledger_export(
                 f"- 附件 {m_idx}：{mf.happened_on} {mf.title} ({mf.evidence_kind}) SHA-256={sha_label}"
             )
 
+    rendered_markdown = "\n".join(md_lines).strip() + "\n"
+    rendered_plain = "\n".join(txt_lines).strip()
+    md_sha256 = hashlib.sha256(rendered_markdown.encode("utf-8")).hexdigest()[:32]
+    aigc_envelope = build_gb45438_aigc_envelope(
+        content_id=f"ledger-{person_id}",
+        content_sha256=md_sha256,
+    )
+
     return BuiltDisputeLedger(
         person_id=person_id,
         person_name=person_name,
@@ -252,6 +344,7 @@ def build_dispute_ledger_export(
         entries=ordered,
         evidence_manifest=manifest,
         countermeasures=countermeasures,
-        markdown="\n".join(md_lines).strip() + "\n",
-        plain_text="\n".join(txt_lines).strip(),
+        markdown=rendered_markdown,
+        plain_text=rendered_plain,
+        aigc=aigc_envelope,
     )

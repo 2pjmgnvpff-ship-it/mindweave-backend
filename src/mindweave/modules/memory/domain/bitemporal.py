@@ -2,11 +2,15 @@
 
 Enforces history preservation: when a newly confirmed fact contradicts or updates
 an existing active `confirmed` fact on the same `(user_id, person_id, fact_type)`
-(or across `preference` <-> `taboo` polarity reversal), the old fact is NEVER
+(or across `preference` <-> `taboo` polarity reversal or single-valued exclusive
+profile slots like `career::employer` / `location::city`), the old fact is NEVER
 overwritten in place. Instead it receives:
 - `invalid_at = now`
 - `time_status = TimeStatus.PAST` ("past")
 - `superseded_by_id = new_fact_id`
+
+Uses a static read-only `rjieba.Jieba()` POS tagger (`tag()`) with ZERO global
+dictionary mutation (`rjieba.add_word` is strictly forbidden to prevent tenant bleed).
 """
 
 from __future__ import annotations
@@ -15,160 +19,105 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+from typing import Final
 from uuid import UUID
 
+import rjieba
+
+from mindweave.modules.memory.domain.profile_slots import (
+    classify_fact_profile_slot,
+    has_dietary_contraindication_conflict,
+)
 from mindweave.shared.enums import FactStatus, FactType, Polarity, TimeStatus
 
-_ADVERB_AND_TEMPORAL_MODIFIERS: tuple[str, ...] = (
-    "千万别让她",
-    "千万别让他",
-    "千万别",
-    "更正为",
-    "更新为",
-    "改成了",
-    "换成了",
-    "戒掉了",
-    "超级",
-    "非常",
-    "特别",
-    "尤其",
-    "极其",
-    "实在",
-    "真的",
-    "完全",
-    "一点",
-    "比较",
-    "现在",
-    "目前",
-    "最近",
-    "平时",
-    "以前",
-    "曾经",
-    "原来",
-    "其实",
-    "已经",
-    "不再",
-    "总是",
-    "一直",
-)
+# Static read-only Rust Jieba instance: NEVER call `.add_word(...)` with tenant data!
+_STATIC_TAGGER: Final[rjieba.Jieba] = rjieba.Jieba()
 
-_PREDICATE_PHRASES: tuple[str, ...] = tuple(
-    sorted(
-        (
-            "不喜欢吃",
-            "不喜欢喝",
-            "不爱吃",
-            "不爱喝",
-            "不能吃",
-            "不能喝",
-            "不能碰",
-            "不能闻",
-            "喜欢吃",
-            "喜欢喝",
-            "偏爱吃",
-            "偏爱喝",
-            "讨厌吃",
-            "讨厌喝",
-            "最喜欢",
-            "超喜欢",
-            "最讨厌",
-            "最恨吃",
-            "最爱吃",
-            "最爱喝",
-            "超爱吃",
-            "超爱喝",
-            "严重过敏",
-            "忌口是",
-            "不喜欢",
-            "喜欢",
-            "偏爱",
-            "超爱",
-            "最爱",
-            "爱吃",
-            "爱喝",
-            "想吃",
-            "想喝",
-            "想要",
-            "讨厌",
-            "最恨",
-            "厌恶",
-            "反感",
-            "害怕",
-            "忌口",
-            "严禁",
-            "禁止",
-            "过敏",
-            "严重",
-            "不能",
-            "能吃",
-            "能喝",
-            "不吃",
-            "不喝",
-            "戒掉",
-            "戒了",
-            "改喝",
-            "改吃",
-            "改成",
-            "换成",
-            "更正",
-            "更新",
-        ),
-        key=len,
-        reverse=True,
-    )
-)
+_MEANINGFUL_POS_PREFIXES: tuple[str, ...] = ("n", "vn", "eng")
 
-_STOPWORD_TOPIC_TOKENS: frozenset[str] = frozenset(
+# Compact carrier/auxiliary verbs & sentiment predicates excluded from topic noun tokens
+_CARRIER_PREDICATES: frozenset[str] = frozenset(
     {
         "喜欢",
-        "欢吃",
-        "欢喝",
         "不喜欢",
-        "不喜",
-        "爱吃",
-        "爱喝",
-        "不能",
-        "能吃",
-        "能喝",
-        "过敏",
-        "严重",
-        "讨厌",
-        "厌吃",
-        "厌喝",
-        "忌口",
-        "超级",
-        "非常",
-        "特别",
-        "现在",
-        "目前",
-        "最近",
-        "平时",
-        "以前",
-        "曾经",
-        "原来",
-        "其实",
-        "已经",
-        "不再",
-        "总是",
-        "一直",
-        "完全",
-        "一点",
-        "真的",
-        "比较",
         "偏爱",
         "超爱",
         "最爱",
+        "讨厌",
+        "最讨厌",
         "最恨",
-        "害怕",
-        "反感",
         "厌恶",
+        "反感",
+        "害怕",
+        "过敏",
+        "忌口",
         "严禁",
         "禁止",
+        "爱",
+        "吃",
+        "喝",
+        "点",
+        "碰",
+        "闻",
+        "沾",
+        "爱吃",
+        "爱喝",
+        "不吃",
+        "不喝",
+        "不能",
+        "能",
+        "能吃",
+        "能喝",
+        "想",
+        "要",
+        "想要",
+        "想吃",
+        "想喝",
+        "是",
+        "有",
+        "在",
+        "去",
+        "到",
+        "做",
+        "当",
+        "改",
+        "改喝",
+        "改吃",
+        "改成",
+        "换",
+        "换成",
+        "戒",
+        "戒了",
+        "戒掉",
+        "更正",
+        "更新",
+        "变",
+        "变了",
+        "查出",
+        "禁高",
+        "跳槽",
+        "入职",
+        "搬去",
+        "搬到",
+        "常驻",
+        "定居",
     }
 )
 
-_SINGLE_CHAR_PARTICLES = frozenset("的了呀呢吧嘛哦啊哈很太最都也还又在把被给对和与及或且不忌无非")
-_LEADING_ACTION_VERBS = "吃喝点碰闻沾"
+_CARRIER_PREFIXES: tuple[str, ...] = (
+    "不喜欢吃",
+    "不喜欢喝",
+    "喜欢吃",
+    "喜欢喝",
+    "不爱吃",
+    "不爱喝",
+    "爱吃",
+    "爱喝",
+    "不吃",
+    "不喝",
+    "改吃",
+    "改喝",
+)
 
 _EXPLICIT_UPDATE_MARKERS: tuple[str, ...] = (
     "不再",
@@ -188,9 +137,13 @@ _EXPLICIT_UPDATE_MARKERS: tuple[str, ...] = (
     "推迟",
     "改期",
     "改到",
+    "跳槽",
+    "搬去",
+    "搬到",
 )
 
-_WORD_OR_CJK_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+", re.IGNORECASE)
+_ASCII_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]+")
+_CJK_ONLY_RE: Final[re.Pattern[str]] = re.compile(r"^[\u4e00-\u9fff]+$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,35 +189,77 @@ class FactSupersessionPatch:
     superseded_by_id: UUID
 
 
+def _normalize_tagged_cjk_token(word: str, pos: str) -> str:
+    if word in _CARRIER_PREDICATES:
+        return ""
+    is_meaningful = pos.startswith(_MEANINGFUL_POS_PREFIXES) or pos == "v"
+    if not is_meaningful:
+        return ""
+    cleaned = word
+    for prefix in _CARRIER_PREFIXES:
+        if cleaned.startswith(prefix) and len(cleaned) > len(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    if cleaned in _CARRIER_PREDICATES or not _CJK_ONLY_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
 def extract_topic_tokens(text: str) -> set[str]:
-    """Extract normalized CJK 2-grams (with 1-char fallback) and Latin word tokens."""
+    """Extract meaningful topic tokens via GIL-free `rjieba` POS tagging (`n*`, `vn`, `nz`, `eng`, `v`)."""
     cleaned = text.strip().lower()
     if not cleaned:
         return set()
 
-    for mod in _ADVERB_AND_TEMPORAL_MODIFIERS:
-        cleaned = cleaned.replace(mod, " ")
-    for phrase in _PREDICATE_PHRASES:
-        cleaned = cleaned.replace(phrase, " ")
+    tokens: set[str] = set(_ASCII_WORD_RE.findall(cleaned))
+    single_cjk_buf: list[tuple[str, str]] = []
+    fallback_single_nouns: set[str] = set()
 
-    tokens: set[str] = set()
-    for chunk in _WORD_OR_CJK_RE.findall(cleaned):
-        if chunk.isascii():
-            if len(chunk) >= 2:
-                tokens.add(chunk)
-            continue
-        # Strip filler particles and leading action verbs (e.g. stranded '吃' before noun)
-        core = "".join(ch for ch in chunk if ch not in _SINGLE_CHAR_PARTICLES)
-        while len(core) >= 2 and core[0] in _LEADING_ACTION_VERBS:
-            core = core[1:]
-        if not core or core in _LEADING_ACTION_VERBS:
-            continue
-        if len(core) == 1:
-            tokens.add(core)
+    def _flush_single_buf() -> None:
+        if not single_cjk_buf:
+            return
+        chars = [ch for ch, _ in single_cjk_buf]
+        first_pos = single_cjk_buf[0][1]
+        single_cjk_buf.clear()
+        joined = "".join(chars)
+        if joined in _CARRIER_PREDICATES:
+            return
+        if len(joined) == 1:
+            if first_pos.startswith("n") and joined not in "哈啊呢吧呀嘛哦":
+                fallback_single_nouns.add(joined)
+        elif len(joined) == 2:
+            tokens.add(joined)
         else:
-            for idx in range(len(core) - 1):
-                tokens.add(core[idx : idx + 2])
-    tokens -= _STOPWORD_TOPIC_TOKENS
+            for idx in range(len(joined) - 1):
+                bg = joined[idx : idx + 2]
+                if bg not in _CARRIER_PREDICATES:
+                    tokens.add(bg)
+
+    for raw_word, pos in _STATIC_TAGGER.tag(cleaned):
+        word = raw_word.strip()
+        if not word:
+            _flush_single_buf()
+            continue
+        if word.isascii():
+            _flush_single_buf()
+            if len(word) >= 2 and any(ch.isalpha() for ch in word):
+                tokens.add(word)
+            continue
+
+        norm_cjk = _normalize_tagged_cjk_token(word, pos)
+        if not norm_cjk:
+            _flush_single_buf()
+            continue
+
+        if len(norm_cjk) == 1:
+            single_cjk_buf.append((norm_cjk, pos))
+        else:
+            _flush_single_buf()
+            tokens.add(norm_cjk)
+
+    _flush_single_buf()
+    if not tokens and fallback_single_nouns:
+        return fallback_single_nouns
     return tokens
 
 
@@ -283,7 +278,20 @@ def _effective_polarity(fact_type: FactType, polarity: Polarity, content: str) -
         return Polarity.NEGATIVE
     if polarity is not Polarity.NEUTRAL:
         return polarity
-    neg_cues = ("不吃", "不喝", "不喜欢", "讨厌", "过敏", "忌", "严禁", "最恨", "不再", "戒")
+    neg_cues = (
+        "不吃",
+        "不喝",
+        "不喜欢",
+        "讨厌",
+        "过敏",
+        "痛风",
+        "禁",
+        "忌",
+        "严禁",
+        "最恨",
+        "不再",
+        "戒",
+    )
     if any(cue in content for cue in neg_cues):
         return Polarity.NEGATIVE
     pos_cues = ("喜欢", "偏爱", "超爱", "最爱", "爱吃", "爱喝", "想要", "想吃")
@@ -296,7 +304,7 @@ def is_polar_opposite(
     existing: ExistingFactSnapshot,
     candidate: NewFactCandidate,
 ) -> bool:
-    """Return True when candidate reverses sentiment/taboo polarity on the same topic."""
+    """Return True when candidate reverses sentiment/taboo polarity or triggers dietary contraindication."""
     if existing.user_id != candidate.user_id or existing.person_id != candidate.person_id:
         return False
     if not existing.is_active_confirmed:
@@ -304,13 +312,18 @@ def is_polar_opposite(
     if not _types_can_contradict(existing.fact_type, candidate.fact_type):
         return False
 
+    pol_old = _effective_polarity(existing.fact_type, existing.polarity, existing.content)
+    pol_new = _effective_polarity(candidate.fact_type, candidate.polarity, candidate.content)
+
+    # Check zero-overlap medical/dietary contraindications (e.g., "爱吃生腌海鲜" -> "查出痛风禁高嘌呤")
+    if pol_old is Polarity.POSITIVE and pol_new is Polarity.NEGATIVE:
+        if has_dietary_contraindication_conflict(existing.content, candidate.content):
+            return True
+
     tokens_old = extract_topic_tokens(existing.content)
     tokens_new = extract_topic_tokens(candidate.content)
     if not tokens_old or not tokens_new or tokens_old.isdisjoint(tokens_new):
         return False
-
-    pol_old = _effective_polarity(existing.fact_type, existing.polarity, existing.content)
-    pol_new = _effective_polarity(candidate.fact_type, candidate.polarity, candidate.content)
 
     if {existing.fact_type, candidate.fact_type} == {FactType.PREFERENCE, FactType.TABOO}:
         return True
@@ -339,6 +352,11 @@ def find_facts_to_supersede(
 
     tokens_new = extract_topic_tokens(candidate.content)
     explicit_update = has_explicit_update_marker(candidate.content)
+    cand_slot = classify_fact_profile_slot(
+        candidate.content,
+        fact_type=candidate.fact_type,
+        polarity=candidate.polarity,
+    )
     patches: list[FactSupersessionPatch] = []
 
     for existing in existing_facts:
@@ -357,7 +375,20 @@ def find_facts_to_supersede(
             should_supersede = True
         elif is_polar_opposite(existing, candidate):
             should_supersede = True
-        elif existing.fact_type == candidate.fact_type:
+        elif cand_slot is not None and cand_slot.is_single_valued_exclusive:
+            existing_slot = classify_fact_profile_slot(
+                existing.content,
+                fact_type=existing.fact_type,
+                polarity=existing.polarity,
+            )
+            if (
+                existing_slot is not None
+                and existing_slot.slot_key == cand_slot.slot_key
+                and existing.content.strip() != candidate.content.strip()
+            ):
+                should_supersede = True
+
+        if not should_supersede and existing.fact_type == candidate.fact_type:
             tokens_old = extract_topic_tokens(existing.content)
             has_topic_overlap = bool(tokens_old and tokens_new and (tokens_old & tokens_new))
             if has_topic_overlap:

@@ -279,6 +279,12 @@ class DataRightsService:
             job_row.completed_at = now
             await user_sess.flush()
 
+            from mindweave.shared.aigc_provenance import validate_gb45438_aigc_label
+
+            aigc_errors = validate_gb45438_aigc_label(bundle.data_json.get("AIGC", {}))
+            if aigc_errors:
+                raise RuntimeError(f"GB 45438-2025 Appendix E export label invalid: {aigc_errors}")
+
             audit = AuditService(
                 clock=self._container.clock,
                 secret=self._container.settings.jwt_secret,
@@ -294,6 +300,7 @@ class DataRightsService:
                     "sha256Hex": bundle.zip_sha256_hex,
                     "mediaCount": len(media_items),
                     "aigcStandard": "GB 45438-2025",
+                    "aigcLabelValid": True,
                 },
                 client_ip=client_ip,
             )

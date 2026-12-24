@@ -787,11 +787,65 @@ async def writeback_facts_from_chat_message(
         )
 
 
+async def schedule_debounced_thread_reflection(
+    container: AppContainer,
+    *,
+    scope: PersonScope,
+    thread_id: UUID,
+    last_message_id: UUID | None = None,
+    after_seconds: int = 600,
+) -> None:
+    """Enqueue or push forward (`langmem` MIT idle-debounce pattern) a queued thread reflection job."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from mindweave.core.orm import BackgroundJobRow
+
+    now = container.clock.now()
+    run_at = now + timedelta(seconds=max(0, after_seconds))
+    idem_key = f"chat-reflect-debounce:{thread_id}"
+    payload: dict[str, Any] = {
+        "user_id": str(scope.user_id),
+        "person_id": str(scope.person_id),
+        "thread_id": str(thread_id),
+    }
+    if last_message_id is not None:
+        payload["last_message_id"] = str(last_message_id)
+
+    async with container.db.system_session() as sys_sess:
+        stmt = (
+            pg_insert(BackgroundJobRow)
+            .values(
+                id=new_id(),
+                user_id=scope.user_id,
+                task_name=TASK_SUMMARIZE_THREAD,
+                payload_json=payload,
+                idempotency_key=idem_key,
+                status="queued",
+                attempts=0,
+                max_attempts=5,
+                run_at=run_at,
+                created_at=now,
+                updated_at=now,
+            )
+            .on_conflict_do_update(
+                index_elements=["idempotency_key"],
+                set_={
+                    "run_at": run_at,
+                    "payload_json": payload,
+                    "updated_at": now,
+                },
+                where=BackgroundJobRow.status == "queued",
+            )
+        )
+        await sys_sess.execute(stmt)
+
+
 async def summarize_chat_thread(
     container: AppContainer,
     *,
     scope: PersonScope,
     model_gateway: ModelGatewayPort | None = None,
+    expected_last_message_id: UUID | None = None,
 ) -> str | None:
     """Update `ChatThreadRow.rolling_summary_enc` from recent conversation turns."""
     gateway = _resolve_gateway(container, model_gateway)
@@ -854,6 +908,11 @@ async def summarize_chat_thread(
             ).all()
         )
         if not recent_rows:
+            return prev_summary
+
+        latest_msg_id = recent_rows[0].id
+        if expected_last_message_id is not None and latest_msg_id != expected_last_message_id:
+            # Newer turns arrived after the debounced job watermark; let newer job consolidate
             return prev_summary
 
         recent_rows.reverse()
@@ -935,10 +994,13 @@ async def handle_summarize_thread_job(
         user_id=UUID(str(data["user_id"])),
         person_id=UUID(str(data["person_id"])),
     )
+    raw_last_id = data.get("last_message_id")
+    expected_last_id = UUID(str(raw_last_id)) if raw_last_id else None
     return await summarize_chat_thread(
         container,
         scope=scope,
         model_gateway=model_gateway,
+        expected_last_message_id=expected_last_id,
     )
 
 

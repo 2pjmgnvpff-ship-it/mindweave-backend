@@ -866,7 +866,7 @@ def _build_grounded_cupid(
         if st.temporal_updates:
             prompts[1] = f"对比一下{name}半年前立的 flag 和现在的饮食/喝酒变化，别踩坑"
 
-    cupid = {
+    cupid: dict[str, Any] = {
         "sub": f"已读完 {total_cards} 条原始手帐 · 记住 {len(deduped_facts)} 项线索",
         "trace_summary": f"核对了{name}的 {total_cards} 条已归档原始记录",
         "traces": traces,
@@ -912,7 +912,10 @@ async def _run_fake_extract(
 
 
 def _read_json_sync(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return loaded
 
 
 def _write_json_sync(path: Path, payload: dict[str, Any]) -> None:

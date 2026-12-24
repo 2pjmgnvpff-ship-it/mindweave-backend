@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Any
 
+from mindweave.shared.aigc_provenance import build_gb45438_aigc_envelope
 from mindweave.shared.enums import UNASSIGNED_PERSON_SLUG, Tier
 
 EXPORT_SCHEMA_VERSION = "1.0"
@@ -335,10 +336,16 @@ def build_export_manifest(
     export_id: str,
     exported_at_iso: str,
     entries: Sequence[tuple[str, bytes]],
+    content_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build standalone top-level `manifest.json` describing every exported file & SHA-256."""
+    aigc_envelope = build_gb45438_aigc_envelope(
+        content_id=export_id,
+        content_sha256=content_sha256,
+    )
     return {
         "schemaVersion": EXPORT_SCHEMA_VERSION,
+        "AIGC": aigc_envelope,
         "exportId": export_id,
         "exportedAt": exported_at_iso,
         "archiveStandard": ARCHIVE_STANDARD_GBT45438,
@@ -395,9 +402,15 @@ def package_export_zip(
         exported_at_iso=exported_at_iso,
         canonical_payload_bytes=canonical_bytes,
     )
+    content_sha256 = str(aigc_meta["contentSha256"])
+    gb45438_aigc = build_gb45438_aigc_envelope(
+        content_id=export_id,
+        content_sha256=content_sha256,
+    )
 
     data_json_doc: dict[str, Any] = {
         "schemaVersion": EXPORT_SCHEMA_VERSION,
+        "AIGC": gb45438_aigc,
         "_aigcMetadata": aigc_meta,
         "exportId": export_id,
         "userId": user_id,
@@ -432,6 +445,7 @@ def package_export_zip(
             export_id=export_id,
             exported_at_iso=exported_at_iso,
             entries=manifest_entries,
+            content_sha256=content_sha256,
         )
         manifest_bytes = json.dumps(
             manifest_doc,
@@ -442,12 +456,13 @@ def package_export_zip(
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.comment = json.dumps(
-            {"_aigcMetadata": aigc_meta},
+            {"AIGC": gb45438_aigc, "_aigcMetadata": aigc_meta},
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
         zf.writestr("data.json", data_json_bytes)
         zf.writestr("journal.md", journal_bytes)
+        # Never mutate raw user-uploaded photo/audio/screenshot evidence bytes!
         for item in media_items:
             zf.writestr(item.archive_path, item.data)
         if manifest_bytes is not None:
@@ -458,7 +473,7 @@ def package_export_zip(
     return ExportArchiveBundle(
         zip_bytes=zip_bytes,
         zip_sha256_hex=zip_sha256_hex,
-        content_sha256_hex=str(aigc_meta["contentSha256"]),
+        content_sha256_hex=content_sha256,
         data_json=data_json_doc,
         journal_markdown=journal_md,
     )

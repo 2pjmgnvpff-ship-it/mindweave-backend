@@ -1388,9 +1388,10 @@ class CompanionService:
             buffered_cit_frames: list[str] = []
             is_illegal_intent = prepared.safety_decision.category is SafetyCategory.ILLEGAL_INTENT
             reply_stream_finalized = False
+            already_extracted_stream = False
             stream_completed = False
             stream_released = False
-            prompt_ver: str | None = "ask_relationship_stream"
+            prompt_ver: str | None = f"{ctx.prompt_id}_stream"
             sidecar_output: CompanionChatOutput | None = None
 
             def _citation_sse(cit: VerifiedCitation) -> str | None:
@@ -1428,11 +1429,20 @@ class CompanionService:
                     stream_iter: AsyncIterator[str] = (
                         await maybe_iter if inspect.isawaitable(maybe_iter) else maybe_iter
                     )
+                    # `ModelGateway.stream_companion_reply` returns `CompanionStreamIterator`
+                    # (with `.companion_output`), which has ALREADY decoded JSON at the gateway boundary.
+                    # Never run a second JSON extractor on an already-decoded stream!
+                    already_extracted_stream = hasattr(stream_iter, "companion_output")
+
                     async for raw_chunk in stream_iter:
                         if not raw_chunk:
                             continue
 
-                        decoded_body = reply_extractor.feed(raw_chunk)
+                        decoded_body = (
+                            raw_chunk
+                            if already_extracted_stream
+                            else reply_extractor.feed(raw_chunk)
+                        )
                         if decoded_body:
                             step = citation_proc.feed(decoded_body)
                             safe_delta = sentence_guard.feed(step.delta_text)
@@ -1449,7 +1459,11 @@ class CompanionService:
                                     else:
                                         yield cit_frame
 
-                        if reply_extractor.reply_closed and not reply_stream_finalized:
+                        if (
+                            not already_extracted_stream
+                            and reply_extractor.reply_closed
+                            and not reply_stream_finalized
+                        ):
                             reply_stream_finalized = True
                             fin_cit = citation_proc.finalize()
                             tail_safe = (
@@ -1518,7 +1532,7 @@ class CompanionService:
 
                 if not reply_stream_finalized:
                     reply_stream_finalized = True
-                    rem_body = reply_extractor.finalize()
+                    rem_body = "" if already_extracted_stream else reply_extractor.finalize()
                     step_rem = citation_proc.feed(rem_body)
                     fin_step = citation_proc.finalize()
                     tail_delta = (
@@ -1556,8 +1570,10 @@ class CompanionService:
                     )
                     yield format_sse_event("delta", {"text": assembled_reply})
 
-                if sidecar_output is None and (
-                    reply_extractor.used_json or reply_extractor.used_xml_tags
+                if (
+                    sidecar_output is None
+                    and not already_extracted_stream
+                    and (reply_extractor.used_json or reply_extractor.used_xml_tags)
                 ):
                     parsed_sidecar = reply_extractor.parse_structured_output(
                         default_safety=prepared.safety_decision.category,

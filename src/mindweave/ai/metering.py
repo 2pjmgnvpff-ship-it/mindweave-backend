@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import dataclass
 from uuid import UUID
 
+import genai_prices
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from mindweave.core.ids import new_id
@@ -20,17 +21,28 @@ from mindweave.shared.scopes import UserScope
 
 logger = get_logger(__name__)
 
+_USD_TO_CNY_RATE: float = 7.25
+
 # Reference unit prices in CNY per 1,000,000 tokens (1 CNY = 1,000,000 micros_cny, so
 # price_cny_per_1m_tokens == cost_micros_cny per single token!).
-# Marked per A-08 cost transparency rule; offline `fake` adapter costs 0.
+# Used as fallback for domestic/ASR/LoRA models not present in `genai_prices` offline snapshot.
 _MODEL_PRICE_CNY_PER_1M: dict[str, tuple[float, float]] = {
     "fake": (0.0, 0.0),
+    "gemini-helium": (14.50, 43.50),
+    "gemini-4-hydrogen": (14.50, 43.50),
+    "gemini-3.8-flash": (7.25, 21.75),
+    "gemini-3.5-flash-lite": (1.81, 10.88),
+    "gemini-decision-2": (0.725, 0.0),
+    "gemini-transcribe-1": (2.20, 8.70),
     "gemini-2.5-flash": (2.20, 18.00),
     "gemini-2.5-pro": (9.00, 72.00),
     "qwen-plus": (0.80, 2.00),
     "qwen-vl-max": (3.00, 9.00),
+    "qwen3-asr-flash": (0.72, 2.16),
     "doubao-1-5-pro-32k": (0.80, 2.00),
     "deepseek-chat": (2.00, 8.00),
+    "mw-cupid-dpo-lora": (1.20, 3.60),
+    "mw-extract-safety-lora": (0.60, 1.80),
 }
 
 
@@ -59,13 +71,36 @@ def estimate_cost_micros_cny(
     model: str,
     input_tokens: int,
     output_tokens: int,
+    thinking_tokens: int = 0,
 ) -> int:
-    """Estimate call cost in micro-CNY (`1 CNY = 1_000_000 micros`) from token counts."""
+    """Estimate call cost in micro-CNY (`1 CNY = 1_000_000 micros`) via `genai_prices` + CNY fallback."""
     if provider == "fake":
         return 0
-    in_tok = max(0, input_tokens)
-    out_tok = max(0, output_tokens)
-    in_rate, out_rate = _MODEL_PRICE_CNY_PER_1M.get(model, (1.50, 6.00))
+    in_tok = max(0, int(input_tokens))
+    out_tok = max(0, int(output_tokens)) + max(0, int(thinking_tokens))
+    if in_tok == 0 and out_tok == 0:
+        return 0
+
+    normalized_model = model.removeprefix("models/").strip()
+    provider_hint: str | None = None
+    if provider == "gemini" or normalized_model.startswith("gemini-"):
+        provider_hint = "google"
+    elif provider == "deepseek":
+        provider_hint = "deepseek"
+
+    try:
+        calc = genai_prices.calc_price(
+            genai_prices.Usage(input_tokens=in_tok, output_tokens=out_tok),
+            normalized_model,
+            provider_id=provider_hint,
+        )
+        usd_total = float(calc.total_price)
+        if usd_total > 0.0:
+            return max(1, round(usd_total * _USD_TO_CNY_RATE * 1_000_000))
+    except LookupError:
+        pass
+
+    in_rate, out_rate = _MODEL_PRICE_CNY_PER_1M.get(normalized_model, (1.50, 6.00))
     # Since 1 CNY = 1e6 micros and rates are CNY per 1e6 tokens, micros = tokens * rate!
     micros = round(in_tok * in_rate + out_tok * out_rate)
     return max(0, int(micros))

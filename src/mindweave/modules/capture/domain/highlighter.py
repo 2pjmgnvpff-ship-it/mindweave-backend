@@ -6,9 +6,15 @@ import html
 import re
 from collections.abc import Iterable
 
+import ahocorasick_rs
+
 
 def build_transcript_html(raw_transcript: str, matched_names: Iterable[str]) -> str:
     """Generate XSS-safe `transcriptHtml` wrapping matched person names in `<mark>...</mark>`.
+
+    Uses a per-request `ahocorasick_rs.AhoCorasick(..., MatchKind.LeftmostLongest)` SIMD
+    automaton so overlapping names (`"林晓"` vs `"林晓涵"`) always wrap the longest match
+    in a single linear pass without compiling per-request regexes.
 
     All `<`, `>`, `&`, `"`, and `'` characters in BOTH the raw transcript and any matched
     names are HTML-escaped so arbitrary user/ASR text can never inject HTML or scripts.
@@ -16,23 +22,21 @@ def build_transcript_html(raw_transcript: str, matched_names: Iterable[str]) -> 
     if not raw_transcript:
         return ""
 
-    unique_names = sorted(
-        {name.strip() for name in matched_names if name and name.strip()},
-        key=len,
-        reverse=True,
-    )
+    unique_names = list({name.strip() for name in matched_names if name and name.strip()})
     if not unique_names:
         return html.escape(raw_transcript, quote=True)
 
-    pattern = re.compile("|".join(re.escape(name) for name in unique_names))
+    automaton = ahocorasick_rs.AhoCorasick(
+        unique_names,
+        matchkind=ahocorasick_rs.MatchKind.LeftmostLongest,
+    )
     chunks: list[str] = []
     cursor = 0
 
-    for match in pattern.finditer(raw_transcript):
-        start, end = match.span()
+    for _pat_idx, start, end in automaton.find_matches_as_indexes(raw_transcript):
         if start > cursor:
             chunks.append(html.escape(raw_transcript[cursor:start], quote=True))
-        escaped_name = html.escape(match.group(0), quote=True)
+        escaped_name = html.escape(raw_transcript[start:end], quote=True)
         chunks.append(f"<mark>{escaped_name}</mark>")
         cursor = end
 

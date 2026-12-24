@@ -3,19 +3,48 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
 from mindweave.core.dto import CamelModel
 from mindweave.modules.identity.domain.models import ConsentRecord, OtpPurpose
 from mindweave.shared.enums import ConsentKind
+from mindweave.shared.pii import validate_rfc_or_local_email
+
+
+def _coerce_and_validate_email(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Email must be a string")
+    return validate_rfc_or_local_email(value)
+
+
+def _coerce_optional_email(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return _coerce_and_validate_email(value)
+
+
+ValidatedEmailField = Annotated[
+    str,
+    BeforeValidator(_coerce_and_validate_email),
+    Field(min_length=3, max_length=254, json_schema_extra={"format": "email"}),
+]
+
+OptionalValidatedEmailField = Annotated[
+    str | None,
+    BeforeValidator(_coerce_optional_email),
+    Field(default=None, max_length=320, json_schema_extra={"format": "email"}),
+]
 
 
 class AppleAuthRequest(CamelModel):
     identity_token: str = Field(min_length=1, max_length=8192)
     authorization_code: str | None = Field(default=None, max_length=4096)
-    display_email: str | None = Field(default=None, max_length=320)
+    display_email: OptionalValidatedEmailField = None
 
 
 class AuthTokensResponse(CamelModel):
@@ -27,7 +56,7 @@ class AuthTokensResponse(CamelModel):
 
 
 class EmailOtpRequest(CamelModel):
-    email: str = Field(min_length=3, max_length=254)
+    email: ValidatedEmailField
     purpose: OtpPurpose = OtpPurpose.LOGIN
 
 
@@ -39,7 +68,7 @@ class EmailOtpChallengeResponse(CamelModel):
 
 class EmailOtpVerifyRequest(CamelModel):
     challenge_id: UUID
-    email: str = Field(min_length=3, max_length=254)
+    email: ValidatedEmailField
     code: str = Field(min_length=1, max_length=32)
 
 

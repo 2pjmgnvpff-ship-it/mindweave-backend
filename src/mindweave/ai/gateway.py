@@ -1,9 +1,12 @@
-"""AI Model Gateway implementing `ModelGatewayPort` with PII masking, retries, circuit breaker, fallback, JSON repair, and zero-PII metering."""
+"""AI Model Gateway implementing `ModelGatewayPort` with Organ-0 Decision Radar, Cupid 7-Layer Soul,
+reversible PII Vault v2, NeMo pre-SSE streaming guard, 3-bucket Gemini waterfall, vLLM LoRA xgrammar
+routing, retries, circuit breaker, fallback, JSON repair, and zero-PII metering.
+"""
 
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
@@ -23,11 +26,17 @@ from mindweave.ai.adapters.base import (
     AdapterCallRequest,
     AdapterCallResponse,
     AdapterError,
+    AdapterPermanentError,
     AdapterTransientError,
     ProviderAdapter,
+    ThinkingLevel,
 )
 from mindweave.ai.adapters.fake import FakeAdapter
 from mindweave.ai.adapters.gemini import GeminiAdapter
+from mindweave.ai.adapters.gemini_decision import (
+    GeminiDecisionAdapter,
+    HeuristicSocialRadar,
+)
 from mindweave.ai.adapters.openai_compatible import OpenAICompatibleAdapter
 from mindweave.ai.metering import AiCallMeter, estimate_token_count
 from mindweave.ai.ports import ModelGatewayPort
@@ -35,11 +44,16 @@ from mindweave.ai.prompts.registry import PromptRegistry, RenderedPrompt
 from mindweave.ai.schemas.contracts import (
     CompanionChatInput,
     CompanionChatOutput,
+    ConsolidateMemoryInput,
+    ConsolidateMemoryOutput,
     ConversationTurn,
+    DreamPeerCardInput,
+    DreamPeerCardOutput,
     ExtractRecordInput,
     ExtractRecordOutput,
     SafetyClassifyOutput,
     ScreenshotParseOutput,
+    SocialRadarAssessment,
     TranscribeInput,
     TranscribeOutput,
 )
@@ -53,17 +67,45 @@ from mindweave.ai.validators.json_repair import (
     parse_and_validate_json,
 )
 from mindweave.ai.validators.output_guard import enforce_companion_output_guard
+from mindweave.ai.validators.stream_guard import StreamingSentenceGuard
 from mindweave.ai.validators.stream_reply import StreamingReplyExtractor
 from mindweave.core.clock import Clock, SystemClock
 from mindweave.core.config import Settings
 from mindweave.core.errors import UpstreamAIError
 from mindweave.core.logging import get_logger
-from mindweave.shared.pii import mask_hard_pii
+from mindweave.modules.companion.domain.cupid_lorebook import (
+    build_cupid_static_system_instruction,
+    select_situational_exemplars,
+)
+from mindweave.modules.companion.domain.turn_director import (
+    compile_depth1_turn_director,
+)
+from mindweave.shared.enums import FactType, Tier
+from mindweave.shared.pii import (
+    PiiVaultMap,
+    mask_hard_pii,
+    mask_pii_with_vault,
+    redact_pii,
+    rehydrate_pii_tokens,
+)
 from mindweave.shared.scopes import UserScope
 
 logger = get_logger(__name__)
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+_PROD_CN_FORBIDDEN_PROVIDERS: frozenset[str] = frozenset({"gemini", "fake"})
+_PII_FIELD_BOUNDARY: str = "\n\u2063||MW:BOUNDARY||\u2063\n"
+_BUCKET_A_FACT_TYPES: frozenset[FactType] = frozenset(
+    {FactType.TABOO, FactType.DATE, FactType.PREFERENCE, FactType.WISH}
+)
+_FACT_SHORT_LABELS: dict[FactType, str] = {
+    FactType.TABOO: "忌",
+    FactType.DATE: "期",
+    FactType.WISH: "愿",
+    FactType.PROMISE: "约",
+    FactType.EVENT: "事",
+}
 
 
 class CompanionStreamIterator(AsyncIterator[str]):
@@ -121,9 +163,6 @@ class TaskRouteSpec:
     models: dict[str, str]
 
 
-_PROD_CN_FORBIDDEN_PROVIDERS: frozenset[str] = frozenset({"gemini", "fake"})
-
-
 @dataclass(frozen=True, slots=True)
 class RoutingConfig:
     semantic_cache_enabled: bool
@@ -135,6 +174,18 @@ class RoutingConfig:
     retry_jitter_seconds: float
     tasks: dict[str, TaskRouteSpec]
     fallback_providers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedCompanionExecution:
+    task_name: str
+    is_global: bool
+    masked_payload: CompanionChatInput
+    pii_vault: PiiVaultMap
+    rendered_prompt: RenderedPrompt
+    system_instruction: str
+    thinking_level: ThinkingLevel
+    radar: SocialRadarAssessment
 
 
 def load_routing_config(routing_path: Path | None = None) -> RoutingConfig:
@@ -176,60 +227,291 @@ def load_routing_config(routing_path: Path | None = None) -> RoutingConfig:
     )
 
 
-def _mask_extract_payload(payload: ExtractRecordInput) -> ExtractRecordInput:
+def _mask_fields_with_shared_vault(fields: Sequence[str]) -> tuple[list[str], PiiVaultMap]:
+    """Mask multiple strings in one shared `PiiVaultMap` pass so `[PHONE_k]` indices never collide."""
+    if not fields:
+        return [], {}
+    if all(not f for f in fields):
+        return list(fields), {}
+    if any(_PII_FIELD_BOUNDARY in f for f in fields):
+        # Defensive fallback if a synthetic input literally contains the boundary token
+        combined_vault: PiiVaultMap = {}
+        out_fields: list[str] = []
+        for item in fields:
+            m_text, sub_vault = mask_pii_with_vault(item)
+            out_fields.append(m_text)
+            for k, v in sub_vault.items():
+                combined_vault.setdefault(k, v)
+        return out_fields, combined_vault
+
+    joined = _PII_FIELD_BOUNDARY.join(fields)
+    masked_joined, vault = mask_pii_with_vault(joined)
+    split_fields = masked_joined.split(_PII_FIELD_BOUNDARY)
+    if len(split_fields) != len(fields):
+        return [redact_pii(f) for f in fields], {}
+    return split_fields, vault
+
+
+def _mask_extract_payload_with_vault(
+    payload: ExtractRecordInput,
+) -> tuple[ExtractRecordInput, PiiVaultMap]:
+    raw_fields: list[str] = [payload.text, *[p.role_tag for p in payload.known_persons]]
+    masked_fields, vault = _mask_fields_with_shared_vault(raw_fields)
+    masked_text = masked_fields[0]
     masked_persons = [
-        p.model_copy(
+        person.model_copy(update={"role_tag": masked_fields[idx + 1]})
+        for idx, person in enumerate(payload.known_persons)
+    ]
+    return (
+        payload.model_copy(
             update={
-                "role_tag": mask_hard_pii(p.role_tag).masked_text,
+                "text": masked_text,
+                "known_persons": masked_persons,
+            }
+        ),
+        vault,
+    )
+
+
+def _rehydrate_extract_output(
+    output: ExtractRecordOutput,
+    vault: Mapping[str, str],
+) -> ExtractRecordOutput:
+    if not vault or not output.facts:
+        return output
+    rehydrated_facts = [
+        fact.model_copy(
+            update={
+                "title": rehydrate_pii_tokens(fact.title, vault),
+                "content": rehydrate_pii_tokens(fact.content, vault),
             }
         )
-        for p in payload.known_persons
+        for fact in output.facts
     ]
-    return payload.model_copy(
-        update={
-            "text": mask_hard_pii(payload.text).masked_text,
-            "known_persons": masked_persons,
-        }
+    return output.model_copy(update={"facts": rehydrated_facts})
+
+
+def _is_global_companion_payload(
+    payload: CompanionChatInput,
+    *,
+    is_global_scope: bool = False,
+) -> bool:
+    role_lower = payload.role_tag.lower()
+    return (
+        bool(is_global_scope)
+        or bool(payload.is_global_scope)
+        or payload.person_name in ("全部好友", "全局友圈", "所有朋友")
+        or "全局友圈" in payload.role_tag
+        or "global" in role_lower
+        or "cross_friend" in role_lower
     )
 
 
-def _mask_companion_payload(payload: CompanionChatInput) -> CompanionChatInput:
-    return payload.model_copy(
+def _mask_companion_payload_with_vault(
+    payload: CompanionChatInput,
+    *,
+    is_global: bool,
+) -> tuple[CompanionChatInput, PiiVaultMap]:
+    raw_fields: list[str] = [
+        payload.person_name,
+        payload.role_tag,
+        payload.rolling_summary or "",
+        payload.user_message,
+    ]
+    traits_start = len(raw_fields)
+    raw_fields.extend(payload.traits)
+
+    facts_start = len(raw_fields)
+    raw_fields.extend(f.content for f in payload.confirmed_facts)
+
+    mats_start = len(raw_fields)
+    for m in payload.referenced_materials:
+        raw_fields.append(m.title)
+        raw_fields.append(m.body)
+
+    turns_start = len(raw_fields)
+    raw_fields.extend(t.content for t in payload.recent_turns)
+
+    masked_fields, vault = _mask_fields_with_shared_vault(raw_fields)
+
+    masked_person_name = masked_fields[0]
+    masked_role_tag = masked_fields[1]
+    if is_global and not masked_role_tag.strip():
+        masked_role_tag = "全局友圈速览"
+    masked_rolling = masked_fields[2] if payload.rolling_summary else None
+    masked_user_msg = masked_fields[3]
+
+    masked_traits = masked_fields[traits_start:facts_start]
+    masked_facts = [
+        fact.model_copy(update={"content": masked_fields[facts_start + idx]})
+        for idx, fact in enumerate(payload.confirmed_facts)
+    ]
+    masked_mats = [
+        mat.model_copy(
+            update={
+                "title": masked_fields[mats_start + idx * 2],
+                "body": masked_fields[mats_start + idx * 2 + 1],
+            }
+        )
+        for idx, mat in enumerate(payload.referenced_materials)
+    ]
+    masked_turns = [
+        ConversationTurn(
+            role=turn.role,
+            content=masked_fields[turns_start + idx],
+        )
+        for idx, turn in enumerate(payload.recent_turns)
+    ]
+
+    return (
+        payload.model_copy(
+            update={
+                "person_name": masked_person_name,
+                "role_tag": masked_role_tag,
+                "traits": masked_traits,
+                "confirmed_facts": masked_facts,
+                "referenced_materials": masked_mats,
+                "rolling_summary": masked_rolling,
+                "recent_turns": masked_turns,
+                "user_message": masked_user_msg,
+                "is_global_scope": is_global,
+            }
+        ),
+        vault,
+    )
+
+
+def _format_companion_memguard_markdown(
+    payload: CompanionChatInput,
+    *,
+    is_global: bool,
+) -> tuple[str, bool]:
+    """Render 4-bucket flat-Markdown memory context (`MemGuard` + `Airi` MIT, zero ORM coupling)."""
+    role_suffix = f"/{payload.role_tag}" if payload.role_tag else ""
+    clean_traits = [tr.strip() for tr in payload.traits if tr.strip()]
+
+    bucket_a: list[str] = ["[Bucket A]"]
+    if not is_global:
+        trait_tail = f" {'；'.join(clean_traits)}" if clean_traits else ""
+        bucket_a.append(f"- {payload.person_name}({payload.tier.value}{role_suffix}){trait_tail}")
+    else:
+        for tr in clean_traits:
+            bucket_a.append(f"- {tr}")
+
+    bucket_c: list[str] = ["[Bucket C]"]
+    for fact in payload.confirmed_facts:
+        tag = _FACT_SHORT_LABELS.get(fact.fact_type, "")
+        meta = " ".join(part for part in (fact.happened_on, tag) if part)
+        prefix = f"{meta} " if meta else ""
+        line = f"- [rec_{fact.record_id}] {prefix}{fact.content}"
+        if fact.fact_type in _BUCKET_A_FACT_TYPES:
+            bucket_a.append(line)
+        else:
+            bucket_c.append(line)
+
+    if payload.rolling_summary and payload.rolling_summary.strip():
+        bucket_c.append(f"- 摘:{payload.rolling_summary.strip()}")
+
+    distinct_recs: list[tuple[UUID, str]] = []
+    seen_rec_ids: set[UUID] = set()
+    if not is_global:
+        for fact in payload.confirmed_facts:
+            if fact.record_id not in seen_rec_ids and fact.content.strip():
+                seen_rec_ids.add(fact.record_id)
+                distinct_recs.append((fact.record_id, fact.content.strip()[:36]))
+        for mat in payload.referenced_materials:
+            if mat.record_id not in seen_rec_ids and mat.title.strip():
+                seen_rec_ids.add(mat.record_id)
+                distinct_recs.append((mat.record_id, mat.title.strip()[:36]))
+
+    has_peer_card = len(distinct_recs) >= 2
+    bucket_b: list[str] = ["[Bucket B]"]
+    if has_peer_card:
+        (rid_1, snip_1), (rid_2, snip_2) = distinct_recs[0], distinct_recs[1]
+        bucket_b.append(f"- 一手记录交叉锚点：{snip_1} [rec_{rid_1}]；{snip_2} [rec_{rid_2}]")
+
+    bucket_d: list[str] = ["[Bucket D]"]
+    for mat in payload.referenced_materials:
+        m_date = f"{mat.happened_on} " if mat.happened_on else ""
+        bucket_d.append(f"- [rec_{mat.record_id}] {m_date}{mat.title}:{mat.body}")
+
+    return "\n".join([*bucket_a, *bucket_b, *bucket_c, *bucket_d]), has_peer_card
+
+
+def _scrub_and_rehydrate_short_field(
+    text: str,
+    *,
+    tier: Tier,
+    vault: Mapping[str, str],
+) -> str:
+    if not text or not text.strip():
+        return ""
+    guard = StreamingSentenceGuard(
+        tier=tier,
+        pii_vault=vault,
+        fallback_on_empty=False,
+    )
+    cleaned = (guard.push(text) + guard.flush()).strip()
+    if vault and cleaned:
+        cleaned = rehydrate_pii_tokens(cleaned, vault)
+    return cleaned
+
+
+def _finalize_companion_output(
+    output: CompanionChatOutput,
+    *,
+    allowed_ids: set[UUID],
+    tier: Tier,
+    is_global: bool,
+    vault: Mapping[str, str],
+    streamed_reply_text: str | None = None,
+) -> CompanionChatOutput:
+    verified = enforce_companion_citations(output, allowed_ids)
+    if streamed_reply_text is not None and streamed_reply_text.strip():
+        guarded_reply = streamed_reply_text.strip()
+    else:
+        reply_guard = StreamingSentenceGuard(
+            tier=tier,
+            pii_vault=vault,
+            fallback_on_empty=True,
+        )
+        guarded_reply = (reply_guard.push(verified.reply_text) + reply_guard.flush()).strip()
+        if vault and guarded_reply:
+            guarded_reply = rehydrate_pii_tokens(guarded_reply, vault)
+
+    raw_perspectives = [] if is_global else verified.alternative_perspectives
+    cleaned_perspectives = [
+        cleaned
+        for item in raw_perspectives
+        if (cleaned := _scrub_and_rehydrate_short_field(item, tier=tier, vault=vault))
+    ]
+    cleaned_suggestions = [
+        cleaned
+        for item in verified.actionable_suggestions
+        if (cleaned := _scrub_and_rehydrate_short_field(item, tier=tier, vault=vault))
+    ]
+    cleaned_whisper = (
+        _scrub_and_rehydrate_short_field(verified.whisper_note, tier=tier, vault=vault) or None
+        if verified.whisper_note
+        else None
+    )
+
+    rehydrated = verified.model_copy(
         update={
-            "role_tag": mask_hard_pii(payload.role_tag).masked_text,
-            "traits": [mask_hard_pii(t).masked_text for t in payload.traits],
-            "confirmed_facts": [
-                f.model_copy(update={"content": mask_hard_pii(f.content).masked_text})
-                for f in payload.confirmed_facts
-            ],
-            "referenced_materials": [
-                m.model_copy(
-                    update={
-                        "title": mask_hard_pii(m.title).masked_text,
-                        "body": mask_hard_pii(m.body).masked_text,
-                    }
-                )
-                for m in payload.referenced_materials
-            ],
-            "rolling_summary": (
-                mask_hard_pii(payload.rolling_summary).masked_text
-                if payload.rolling_summary
-                else None
-            ),
-            "recent_turns": [
-                ConversationTurn(
-                    role=turn.role,
-                    content=mask_hard_pii(turn.content).masked_text,
-                )
-                for turn in payload.recent_turns
-            ],
-            "user_message": mask_hard_pii(payload.user_message).masked_text,
+            "reply_text": guarded_reply,
+            "whisper_note": cleaned_whisper,
+            "alternative_perspectives": cleaned_perspectives,
+            "actionable_suggestions": cleaned_suggestions,
         }
     )
+    guarded = enforce_companion_output_guard(rehydrated, tier=tier)
+    if is_global and guarded.alternative_perspectives:
+        guarded = guarded.model_copy(update={"alternative_perspectives": []})
+    return guarded
 
 
 class ModelGateway(ModelGatewayPort):
-    """Vendor-neutral AI Model Gateway with PII shield, resilience, and zero-PII metering."""
+    """Vendor-neutral AI Model Gateway with PII Vault v2, Cupid 7-Layer Soul, and zero-PII metering."""
 
     def __init__(
         self,
@@ -239,6 +521,7 @@ class ModelGateway(ModelGatewayPort):
         meter: AiCallMeter | None = None,
         clock: Clock | None = None,
         adapters: dict[str, ProviderAdapter] | None = None,
+        decision_adapter: GeminiDecisionAdapter | None = None,
         routing_path: Path | None = None,
     ) -> None:
         self._settings = settings
@@ -247,9 +530,22 @@ class ModelGateway(ModelGatewayPort):
         self._meter = meter or AiCallMeter()
         self._routing = load_routing_config(routing_path)
 
+        self._heuristic_radar = HeuristicSocialRadar()
+        self._has_custom_decision_adapter = decision_adapter is not None
+        self._has_custom_gemini_adapter = bool(adapters and "gemini" in adapters)
+        self._has_custom_lora_adapter = bool(adapters and "lora" in adapters)
+        self._decision_adapter = decision_adapter or GeminiDecisionAdapter(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_decision_model,
+            environment=settings.environment,
+        )
+
         default_adapters: dict[str, ProviderAdapter] = {
             "fake": FakeAdapter(),
-            "gemini": GeminiAdapter(api_key=settings.gemini_api_key),
+            "gemini": GeminiAdapter(
+                api_key=settings.gemini_api_key,
+                fallback_models=settings.gemini_fallback_models,
+            ),
             "dashscope": OpenAICompatibleAdapter(
                 provider_name="dashscope",
                 api_key=settings.dashscope_api_key,
@@ -267,6 +563,12 @@ class ModelGateway(ModelGatewayPort):
                 api_key=settings.deepseek_api_key,
                 base_url=settings.deepseek_base_url,
                 default_model=settings.deepseek_chat_model,
+            ),
+            "lora": OpenAICompatibleAdapter(
+                provider_name="lora",
+                api_key=settings.lora_api_key,
+                base_url=settings.lora_base_url,
+                default_model=settings.lora_extract_model,
             ),
         }
         if adapters:
@@ -298,6 +600,45 @@ class ModelGateway(ModelGatewayPort):
     def get_circuit_breaker(self, provider: str) -> CircuitBreaker:
         return self._breakers[provider]
 
+    async def assess_social_radar(
+        self,
+        text: str,
+        *,
+        tier: Tier | str = "crystal",
+        is_global: bool = False,
+    ) -> SocialRadarAssessment:
+        """Run Organ-0 `GeminiDecisionAdapter` (`0` output tokens) with offline `HeuristicSocialRadar` fallback."""
+        masked_text = mask_hard_pii(text or "").masked_text
+        use_live_decision = (
+            self._settings.environment != "prod_cn"
+            and self._settings.ai_primary_provider == "gemini"
+            and (
+                self._has_custom_decision_adapter
+                or (
+                    bool(self._settings.gemini_api_key.strip())
+                    and not self._has_custom_gemini_adapter
+                )
+            )
+        )
+        if use_live_decision:
+            try:
+                return await self._decision_adapter.assess_turn(
+                    masked_text,
+                    tier=tier,
+                    is_global=is_global,
+                )
+            except Exception:
+                return self._heuristic_radar.assess_turn(
+                    masked_text,
+                    tier=tier,
+                    is_global=is_global,
+                )
+        return self._heuristic_radar.assess_turn(
+            masked_text,
+            tier=tier,
+            is_global=is_global,
+        )
+
     def _assert_provider_allowed(self, provider_name: str) -> None:
         normalized = provider_name.strip().lower()
         if self._settings.environment == "prod_cn" and normalized in _PROD_CN_FORBIDDEN_PROVIDERS:
@@ -305,6 +646,14 @@ class ModelGateway(ModelGatewayPort):
                 f"Compliance Gate M6: provider '{provider_name}' is prohibited in prod_cn",
                 extensions={"provider": provider_name, "environment": "prod_cn"},
             )
+
+    def _assert_provider_configured(self, provider_name: str) -> None:
+        if (
+            provider_name == "lora"
+            and not self._has_custom_lora_adapter
+            and not self._settings.lora_base_url.strip()
+        ):
+            raise AdapterPermanentError("LoRA base_url is not configured")
 
     def _provider_chain(self) -> list[str]:
         chain: list[str] = [self._settings.ai_primary_provider]
@@ -320,20 +669,46 @@ class ModelGateway(ModelGatewayPort):
 
     def _resolve_model(self, task: str, provider: str) -> str:
         s = self._settings
+        spec = self._routing.tasks.get(task)
         if provider == "gemini":
-            return s.gemini_model_chat if task == "ask_relationship" else s.gemini_model_fast
+            if task in ("ask_relationship", "ask_global_circle"):
+                return s.gemini_model_chat
+            if task == "transcribe":
+                return s.gemini_transcribe_model
+            if task == "parse_screenshot" and spec and "gemini" in spec.models:
+                return spec.models["gemini"]
+            return s.gemini_model_fast
         if provider == "dashscope":
-            return (
-                s.dashscope_vision_model
-                if task == "parse_screenshot"
-                else s.dashscope_extract_model
-            )
+            if task == "transcribe":
+                return s.dashscope_asr_model
+            if task == "parse_screenshot":
+                return s.dashscope_vision_model
+            return s.dashscope_extract_model
+        if provider == "lora":
+            if task in ("ask_relationship", "ask_global_circle", "dream_peer_card"):
+                return s.lora_cupid_model
+            if task in (
+                "extract_record",
+                "safety_classify",
+                "summarize_thread",
+                "consolidate_memory",
+            ):
+                return s.lora_extract_model
+            if task == "transcribe":
+                return (
+                    spec.models["lora"] if spec and "lora" in spec.models else s.dashscope_asr_model
+                )
+            if task == "parse_screenshot":
+                return (
+                    spec.models["lora"]
+                    if spec and "lora" in spec.models
+                    else s.dashscope_vision_model
+                )
         if provider == "ark":
             return s.ark_chat_model
         if provider == "deepseek":
             return s.deepseek_chat_model
 
-        spec = self._routing.tasks.get(task)
         if spec and provider in spec.models:
             return spec.models[provider]
         return f"{provider}-default"
@@ -343,6 +718,20 @@ class ModelGateway(ModelGatewayPort):
             return self._settings.safety_timeout_seconds
         return self._settings.ai_timeout_seconds
 
+    def _fallback_models_for(self, task: str, provider_name: str) -> tuple[str, ...]:
+        if provider_name == "gemini" and task in ("ask_relationship", "ask_global_circle"):
+            return tuple(self._settings.gemini_fallback_models)
+        return ()
+
+    @staticmethod
+    def _json_schema_for(
+        provider_name: str,
+        schema_cls: type[BaseModel] | None,
+    ) -> dict[str, Any] | None:
+        if provider_name == "lora" and schema_cls is not None:
+            return schema_cls.model_json_schema()
+        return None
+
     async def _call_adapter_with_retries(
         self,
         adapter: ProviderAdapter,
@@ -350,12 +739,17 @@ class ModelGateway(ModelGatewayPort):
         request: AdapterCallRequest,
     ) -> AdapterCallResponse:
         self._assert_provider_allowed(adapter.provider_name)
+        self._assert_provider_configured(adapter.provider_name)
+
+        # Self-hosted vLLM LoRA endpoints use 1-shot fast failover (<50ms) without sleep backoff
+        is_fast_fail_lora = adapter.provider_name == "lora"
+        max_attempts = 1 if is_fast_fail_lora else max(1, self._routing.retry_max_attempts)
 
         def _on_before_sleep(_retry_state: Any) -> None:
             breaker.record_failure()
 
         retrying = AsyncRetrying(
-            stop=stop_after_attempt(max(1, self._routing.retry_max_attempts)),
+            stop=stop_after_attempt(max_attempts),
             wait=wait_exponential_jitter(
                 initial=self._routing.retry_initial_wait_seconds,
                 max=self._routing.retry_max_wait_seconds,
@@ -373,7 +767,6 @@ class ModelGateway(ModelGatewayPort):
                     breaker.record_success()
                     return resp
         except AdapterTransientError:
-            # Final exhausted attempt
             breaker.record_failure()
             raise
 
@@ -389,6 +782,9 @@ class ModelGateway(ModelGatewayPort):
         structured_context: dict[str, Any],
         media_bytes: bytes | None = None,
         media_mime_type: str | None = None,
+        system_instruction: str | None = None,
+        thinking_level: ThinkingLevel | None = None,
+        custom_vocabulary: tuple[str, ...] = (),
         session: AsyncSession | None = None,
     ) -> tuple[SchemaT, str, str]:
         spec = self._routing.tasks[task]
@@ -430,6 +826,11 @@ class ModelGateway(ModelGatewayPort):
                 media_bytes=media_bytes,
                 media_mime_type=media_mime_type,
                 structured_context=structured_context,
+                system_instruction=system_instruction,
+                thinking_level=thinking_level,
+                fallback_models=self._fallback_models_for(task, provider_name),
+                custom_vocabulary=custom_vocabulary,
+                json_schema=self._json_schema_for(provider_name, schema_cls),
             )
 
             t0 = time.perf_counter()
@@ -466,6 +867,12 @@ class ModelGateway(ModelGatewayPort):
             lat_ms = int((time.perf_counter() - t0) * 1000)
             try:
                 parsed = parse_and_validate_json(resp.text, schema_cls)
+                if (
+                    isinstance(parsed, TranscribeOutput)
+                    and resp.transcript_segments
+                    and not parsed.segments
+                ):
+                    parsed = parsed.model_copy(update={"segments": list(resp.transcript_segments)})
                 await self._meter.record(
                     scope=scope,
                     task=task,
@@ -515,12 +922,22 @@ class ModelGateway(ModelGatewayPort):
                     timeout_seconds=timeout_sec,
                     response_schema=schema_cls,
                     structured_context=structured_context,
+                    fallback_models=self._fallback_models_for(task, provider_name),
+                    json_schema=self._json_schema_for(provider_name, schema_cls),
                 )
                 t_rep = time.perf_counter()
                 try:
                     rep_resp = await self._call_adapter_with_retries(adapter, breaker, repair_req)
                     rep_lat = int((time.perf_counter() - t_rep) * 1000)
                     repaired = parse_and_validate_json(rep_resp.text, schema_cls)
+                    if (
+                        isinstance(repaired, TranscribeOutput)
+                        and rep_resp.transcript_segments
+                        and not repaired.segments
+                    ):
+                        repaired = repaired.model_copy(
+                            update={"segments": list(rep_resp.transcript_segments)}
+                        )
                     await self._meter.record(
                         scope=scope,
                         task=task,
@@ -584,7 +1001,9 @@ class ModelGateway(ModelGatewayPort):
         payload: TranscribeInput,
         session: AsyncSession | None = None,
     ) -> TranscribeOutput:
-        masked_names = [mask_hard_pii(n).masked_text for n in payload.known_person_names]
+        masked_names = [
+            cleaned for n in payload.known_person_names if (cleaned := redact_pii(n).strip())
+        ]
         masked_payload = payload.model_copy(update={"known_person_names": masked_names})
         rendered = self._prompts.render(
             "transcribe_audio",
@@ -599,6 +1018,7 @@ class ModelGateway(ModelGatewayPort):
             structured_context={"payload": masked_payload.model_dump()},
             media_bytes=masked_payload.audio_bytes,
             media_mime_type=masked_payload.mime_type,
+            custom_vocabulary=tuple(masked_names),
             session=session,
         )
         return out
@@ -612,9 +1032,7 @@ class ModelGateway(ModelGatewayPort):
         target_person_name: str | None = None,
         session: AsyncSession | None = None,
     ) -> ScreenshotParseOutput:
-        masked_target = (
-            mask_hard_pii(target_person_name).masked_text if target_person_name else None
-        )
+        masked_target = redact_pii(target_person_name).strip() if target_person_name else None
         rendered = self._prompts.render(
             "parse_screenshot",
             target_person_name=masked_target,
@@ -638,7 +1056,7 @@ class ModelGateway(ModelGatewayPort):
         payload: ExtractRecordInput,
         session: AsyncSession | None = None,
     ) -> tuple[ExtractRecordOutput, str, str]:
-        masked_payload = _mask_extract_payload(payload)
+        masked_payload, vault = _mask_extract_payload_with_vault(payload)
         known_json = [
             {
                 "person_id": str(p.person_id),
@@ -667,13 +1085,80 @@ class ModelGateway(ModelGatewayPort):
             known_persons_json=known_json,
             user_input=masked_payload.text,
         )
-        return await self._execute_structured(
+        out, prompt_ver, model_profile = await self._execute_structured(
             scope=scope,
             task="extract_record",
             rendered_prompt=rendered,
             schema_cls=ExtractRecordOutput,
             structured_context={"payload": masked_payload.model_dump(mode="json")},
             session=session,
+        )
+        return _rehydrate_extract_output(out, vault), prompt_ver, model_profile
+
+    async def _prepare_companion_execution(
+        self,
+        payload: CompanionChatInput,
+        *,
+        is_global_scope: bool = False,
+        turn_director: str | None = None,
+    ) -> _PreparedCompanionExecution:
+        is_global = _is_global_companion_payload(payload, is_global_scope=is_global_scope)
+        task_name = "ask_global_circle" if is_global else "ask_relationship"
+        masked_payload, vault = _mask_companion_payload_with_vault(payload, is_global=is_global)
+        tier_str = masked_payload.tier.value
+
+        radar = await self.assess_social_radar(
+            masked_payload.user_message,
+            tier=tier_str,
+            is_global=is_global,
+        )
+        memguard_md, has_peer_card = _format_companion_memguard_markdown(
+            masked_payload,
+            is_global=is_global,
+        )
+        evidence_count = len(self._allowed_record_ids(masked_payload))
+
+        compiled_director, dir_thinking_level = compile_depth1_turn_director(
+            emotional_need=radar.emotional_need,
+            tier=tier_str,
+            person_name=None if is_global else masked_payload.person_name,
+            has_peer_card=has_peer_card,
+            turn_count=len(masked_payload.recent_turns),
+            is_global=is_global,
+            evidence_count=evidence_count,
+        )
+        if turn_director and "<cupid_turn_director>" in turn_director:
+            effective_director = turn_director
+        elif "<cupid_turn_director>" in masked_payload.user_message:
+            effective_director = ""
+        else:
+            effective_director = compiled_director
+
+        locked_thinking: ThinkingLevel = (
+            "high"
+            if (dir_thinking_level == "high" or radar.recommended_thinking_level == "high")
+            else dir_thinking_level
+        )
+
+        rendered = self._render_companion_prompt(
+            masked_payload,
+            is_global=is_global,
+            memguard_markdown=memguard_md,
+            turn_director=effective_director,
+        )
+        static_sys = build_cupid_static_system_instruction(
+            tier=tier_str,
+            is_global=is_global,
+        )
+        return _PreparedCompanionExecution(
+            task_name=task_name,
+            is_global=is_global,
+            masked_payload=masked_payload,
+            pii_vault=vault,
+            rendered_prompt=rendered,
+            system_instruction=static_sys,
+            thinking_level=locked_thinking,
+            radar=radar,
         )
 
     async def generate_companion_reply(
@@ -682,21 +1167,31 @@ class ModelGateway(ModelGatewayPort):
         scope: UserScope,
         payload: CompanionChatInput,
         session: AsyncSession | None = None,
+        is_global_scope: bool = False,
     ) -> tuple[CompanionChatOutput, str, str]:
-        masked_payload = _mask_companion_payload(payload)
-        rendered = self._render_companion_prompt(masked_payload)
+        prep = await self._prepare_companion_execution(
+            payload,
+            is_global_scope=is_global_scope,
+        )
         raw_out, prompt_ver, model_profile = await self._execute_structured(
             scope=scope,
-            task="ask_relationship",
-            rendered_prompt=rendered,
+            task=prep.task_name,
+            rendered_prompt=prep.rendered_prompt,
             schema_cls=CompanionChatOutput,
-            structured_context={"payload": masked_payload.model_dump(mode="json")},
+            structured_context={"payload": prep.masked_payload.model_dump(mode="json")},
+            system_instruction=prep.system_instruction,
+            thinking_level=prep.thinking_level,
             session=session,
         )
-        allowed_ids = self._allowed_record_ids(masked_payload)
-        verified_out = enforce_companion_citations(raw_out, allowed_ids)
-        guarded_out = enforce_companion_output_guard(verified_out, tier=masked_payload.tier)
-        return guarded_out, prompt_ver, model_profile
+        allowed_ids = self._allowed_record_ids(prep.masked_payload)
+        final_out = _finalize_companion_output(
+            raw_out,
+            allowed_ids=allowed_ids,
+            tier=prep.masked_payload.tier,
+            is_global=prep.is_global,
+            vault=prep.pii_vault,
+        )
+        return final_out, prompt_ver, model_profile
 
     def stream_companion_reply(
         self,
@@ -704,14 +1199,20 @@ class ModelGateway(ModelGatewayPort):
         scope: UserScope,
         payload: CompanionChatInput,
         session: AsyncSession | None = None,
+        is_global_scope: bool = False,
     ) -> CompanionStreamIterator:
         holder: list[CompanionStreamIterator] = []
 
         async def _gen() -> AsyncIterator[str]:
-            masked_payload = _mask_companion_payload(payload)
-            rendered = self._render_companion_prompt(masked_payload)
-            spec = self._routing.tasks["ask_relationship"]
-            timeout_sec = self._resolve_timeout("ask_relationship")
+            prep = await self._prepare_companion_execution(
+                payload,
+                is_global_scope=is_global_scope,
+            )
+            task_name = prep.task_name
+            masked_payload = prep.masked_payload
+            rendered = prep.rendered_prompt
+            spec = self._routing.tasks[task_name]
+            timeout_sec = self._resolve_timeout(task_name)
             allowed_ids = self._allowed_record_ids(masked_payload)
 
             last_err: Exception | None = None
@@ -722,45 +1223,65 @@ class ModelGateway(ModelGatewayPort):
                     continue
                 self._assert_provider_allowed(adapter.provider_name)
                 breaker = self._breakers[provider_name]
-                model_name = self._resolve_model("ask_relationship", provider_name)
+                model_name = self._resolve_model(task_name, provider_name)
                 if not breaker.allow_request():
                     continue
 
                 req = AdapterCallRequest(
-                    task="ask_relationship",
+                    task=task_name,
                     model=model_name,
                     prompt=rendered.rendered_text,
                     temperature=spec.temperature,
                     timeout_seconds=timeout_sec,
                     response_schema=CompanionChatOutput,
                     structured_context={"payload": masked_payload.model_dump(mode="json")},
+                    system_instruction=prep.system_instruction,
+                    thinking_level=prep.thinking_level,
+                    fallback_models=self._fallback_models_for(task_name, provider_name),
+                    json_schema=self._json_schema_for(provider_name, CompanionChatOutput),
                 )
                 extractor = StreamingReplyExtractor()
                 processor = StreamingCitationProcessor(allowed_record_ids=allowed_ids)
+                sentence_guard = StreamingSentenceGuard(
+                    tier=masked_payload.tier,
+                    pii_vault=prep.pii_vault,
+                )
+                emitted_parts: list[str] = []
                 emitted_chars = 0
                 t0 = time.perf_counter()
                 try:
+                    self._assert_provider_configured(adapter.provider_name)
                     async for raw_chunk in adapter.stream(req):
                         body_chunk = extractor.feed(raw_chunk)
                         if body_chunk:
-                            safe_chunk = processor.feed(body_chunk)
-                            if safe_chunk:
-                                emitted_chars += len(safe_chunk)
-                                yield safe_chunk
+                            cit_chunk = processor.feed(body_chunk)
+                            if cit_chunk:
+                                safe_chunk = sentence_guard.push(cit_chunk)
+                                if safe_chunk:
+                                    emitted_parts.append(safe_chunk)
+                                    emitted_chars += len(safe_chunk)
+                                    yield safe_chunk
                     rem_body = extractor.finalize()
-                    tail = (processor.feed(rem_body) if rem_body else "") + processor.flush()
-                    if tail:
-                        emitted_chars += len(tail)
-                        yield tail
+                    cit_tail = (processor.feed(rem_body) if rem_body else "") + processor.flush()
+                    safe_tail = (
+                        sentence_guard.push(cit_tail) if cit_tail else ""
+                    ) + sentence_guard.flush()
+                    if safe_tail:
+                        emitted_parts.append(safe_tail)
+                        emitted_chars += len(safe_tail)
+                        yield safe_tail
 
                     parsed = extractor.parse_structured_output(
                         default_safety=masked_payload.safety_override,
                     )
                     if parsed is not None:
-                        verified_out = enforce_companion_citations(parsed, allowed_ids)
-                        guarded_out = enforce_companion_output_guard(
-                            verified_out,
+                        guarded_out = _finalize_companion_output(
+                            parsed,
+                            allowed_ids=allowed_ids,
                             tier=masked_payload.tier,
+                            is_global=prep.is_global,
+                            vault=prep.pii_vault,
+                            streamed_reply_text="".join(emitted_parts),
                         )
                         if holder:
                             holder[0].companion_output = guarded_out
@@ -769,7 +1290,7 @@ class ModelGateway(ModelGatewayPort):
                     lat_ms = int((time.perf_counter() - t0) * 1000)
                     await self._meter.record(
                         scope=scope,
-                        task="ask_relationship",
+                        task=task_name,
                         provider=provider_name,
                         model=model_name,
                         prompt_id=rendered.prompt_id,
@@ -790,7 +1311,7 @@ class ModelGateway(ModelGatewayPort):
                     lat_ms = int((time.perf_counter() - t0) * 1000)
                     await self._meter.record(
                         scope=scope,
-                        task="ask_relationship",
+                        task=task_name,
                         provider=provider_name,
                         model=model_name,
                         prompt_id=rendered.prompt_id,
@@ -821,7 +1342,7 @@ class ModelGateway(ModelGatewayPort):
         text: str,
         session: AsyncSession | None = None,
     ) -> SafetyClassifyOutput:
-        masked_text = mask_hard_pii(text).masked_text
+        masked_text = redact_pii(text)
         rendered = self._prompts.render("safety_classify", user_text=masked_text)
         out, _, _ = await self._execute_structured(
             scope=scope,
@@ -842,11 +1363,15 @@ class ModelGateway(ModelGatewayPort):
         turns_text: str,
         session: AsyncSession | None = None,
     ) -> str:
-        masked_prev = mask_hard_pii(previous_summary).masked_text if previous_summary else None
-        masked_turns = mask_hard_pii(turns_text).masked_text
+        masked_fields, vault = _mask_fields_with_shared_vault(
+            [person_name, previous_summary or "", turns_text]
+        )
+        masked_person = masked_fields[0]
+        masked_prev = masked_fields[1] if previous_summary else None
+        masked_turns = masked_fields[2]
         rendered = self._prompts.render(
             "summarize_thread",
-            person_name=person_name,
+            person_name=masked_person,
             previous_summary=masked_prev,
             turns_text=masked_turns,
         )
@@ -870,7 +1395,7 @@ class ModelGateway(ModelGatewayPort):
                 temperature=spec.temperature,
                 timeout_seconds=timeout_sec,
                 structured_context={
-                    "person_name": person_name,
+                    "person_name": masked_person,
                     "previous_summary": masked_prev,
                     "turns_text": masked_turns,
                 },
@@ -893,7 +1418,7 @@ class ModelGateway(ModelGatewayPort):
                     outcome="ok",
                     session=session,
                 )
-                return resp.text.strip()
+                return rehydrate_pii_tokens(resp.text.strip(), vault)
             except UpstreamAIError:
                 raise
             except Exception as exc:
@@ -922,40 +1447,136 @@ class ModelGateway(ModelGatewayPort):
 
         raise UpstreamAIError("Thread summarization failed across configured providers")
 
-    def _render_companion_prompt(self, masked_payload: CompanionChatInput) -> RenderedPrompt:
-        person_obj = {
-            "person_id": str(masked_payload.person_id),
-            "display_name": masked_payload.person_name,
-            "tier": masked_payload.tier.value,
-            "role_tag": masked_payload.role_tag,
-            "traits": masked_payload.traits,
-        }
-        facts_arr = [
-            {
-                "record_id": str(f.record_id),
-                "fact_id": str(f.fact_id),
-                "fact_type": f.fact_type.value,
-                "content": f.content,
-                "happened_on": f.happened_on,
+    async def consolidate_memory(
+        self,
+        *,
+        scope: UserScope,
+        payload: ConsolidateMemoryInput,
+        session: AsyncSession | None = None,
+    ) -> tuple[ConsolidateMemoryOutput, str, str]:
+        masked_fields, vault = _mask_fields_with_shared_vault(
+            [
+                payload.person_name,
+                payload.indexed_existing_facts,
+                payload.new_fact_candidate,
+            ]
+        )
+        masked_payload = payload.model_copy(
+            update={
+                "person_name": masked_fields[0],
+                "indexed_existing_facts": masked_fields[1],
+                "new_fact_candidate": masked_fields[2],
             }
-            for f in masked_payload.confirmed_facts
-        ]
-        mats_arr = [
-            {
-                "record_id": str(m.record_id),
-                "kind": m.kind,
-                "title": m.title,
-                "body": m.body,
-                "happened_on": m.happened_on,
+        )
+        rendered = self._prompts.render(
+            "consolidate_memory",
+            current_timestamp=masked_payload.current_timestamp,
+            person_name=masked_payload.person_name,
+            candidate_slot_key=masked_payload.candidate_slot_key or "auto",
+            indexed_existing_facts=masked_payload.indexed_existing_facts,
+            new_fact_candidate=masked_payload.new_fact_candidate,
+        )
+        out, prompt_ver, model_profile = await self._execute_structured(
+            scope=scope,
+            task="consolidate_memory",
+            rendered_prompt=rendered,
+            schema_cls=ConsolidateMemoryOutput,
+            structured_context={"payload": masked_payload.model_dump(mode="json")},
+            session=session,
+        )
+        if vault and out.reason:
+            out = out.model_copy(update={"reason": rehydrate_pii_tokens(out.reason, vault)})
+        return out, prompt_ver, model_profile
+
+    async def dream_peer_card(
+        self,
+        *,
+        scope: UserScope,
+        payload: DreamPeerCardInput,
+        session: AsyncSession | None = None,
+    ) -> tuple[DreamPeerCardOutput, str, str]:
+        masked_fields, vault = _mask_fields_with_shared_vault(
+            [payload.person_name, payload.first_hand_records]
+        )
+        masked_payload = payload.model_copy(
+            update={
+                "person_name": masked_fields[0],
+                "first_hand_records": masked_fields[1],
             }
-            for m in masked_payload.referenced_materials
-        ]
+        )
+        rendered = self._prompts.render(
+            "dream_peer_card",
+            person_name=masked_payload.person_name,
+            tier=masked_payload.tier.value,
+            source_cursor_seq=masked_payload.source_cursor_seq,
+            first_hand_records=masked_payload.first_hand_records,
+        )
+        out, prompt_ver, model_profile = await self._execute_structured(
+            scope=scope,
+            task="dream_peer_card",
+            rendered_prompt=rendered,
+            schema_cls=DreamPeerCardOutput,
+            structured_context={"payload": masked_payload.model_dump(mode="json")},
+            session=session,
+        )
+        if vault:
+            out = out.model_copy(
+                update={
+                    "surface_persona": rehydrate_pii_tokens(out.surface_persona, vault),
+                    "behavioral_contrasts": [
+                        c.model_copy(update={"claim": rehydrate_pii_tokens(c.claim, vault)})
+                        for c in out.behavioral_contrasts
+                    ],
+                    "unspoken_needs": [
+                        c.model_copy(update={"claim": rehydrate_pii_tokens(c.claim, vault)})
+                        for c in out.unspoken_needs
+                    ],
+                    "landmines": [
+                        c.model_copy(update={"claim": rehydrate_pii_tokens(c.claim, vault)})
+                        for c in out.landmines
+                    ],
+                }
+            )
+        return out, prompt_ver, model_profile
+
+    def _render_companion_prompt(
+        self,
+        masked_payload: CompanionChatInput,
+        *,
+        is_global: bool | None = None,
+        memguard_markdown: str | None = None,
+        turn_director: str | None = None,
+    ) -> RenderedPrompt:
+        resolved_global = (
+            _is_global_companion_payload(masked_payload) if is_global is None else is_global
+        )
+        prompt_id = "ask_global_circle" if resolved_global else "ask_relationship"
+        tier_str = masked_payload.tier.value
+
+        flat_md = (
+            memguard_markdown
+            if memguard_markdown is not None
+            else _format_companion_memguard_markdown(
+                masked_payload,
+                is_global=resolved_global,
+            )[0]
+        )
+        recent_ctx = "\n".join(f"{t.role}: {t.content}" for t in masked_payload.recent_turns[-4:])
+        situational_md = select_situational_exemplars(
+            masked_payload.user_message,
+            tier=tier_str,
+            recent_context=recent_ctx,
+            max_entries=2,
+        )
         turns_arr = [{"role": t.role, "content": t.content} for t in masked_payload.recent_turns]
+
         return self._prompts.render(
-            "ask_relationship",
-            person_json=person_obj,
-            confirmed_facts_json=facts_arr,
-            referenced_materials_json=mats_arr,
+            prompt_id,
+            tier=tier_str,
+            is_global=resolved_global,
+            flat_memory_markdown=flat_md,
+            situational_exemplars=situational_md,
+            turn_director=turn_director or "",
             rolling_summary=masked_payload.rolling_summary,
             recent_turns_json=turns_arr,
             safety_override=masked_payload.safety_override.value,

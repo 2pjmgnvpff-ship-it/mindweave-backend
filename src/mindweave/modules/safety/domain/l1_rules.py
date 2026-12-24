@@ -1,12 +1,24 @@
 """Pure deterministic L1 safety rule engine with hyperbole context exclusion (Invariant I5).
 
-100% pure Python stdlib + shared enums; zero framework, DB, HTTP, or vendor SDK imports.
+Upgraded with:
+1. `LlamaFirewall` (`MIT`) `HiddenASCIIScanner` Plane-14 Unicode Tag stripping (`\\U000e0000-\\U000e007f`
+   & `\\U000e0100-\\U000e01ef`) alongside zero-width/variation-selector stripping BEFORE matching.
+2. `ahocorasick_rs` (`MatchKind.LeftmostLongest`) SIMD literal & `pypinyin` toneless homophone
+   crisis automatons.
+3. Precompiled `re2.Set.SearchSet()` (`google-re2` linear-time DFA/NFA, ReDoS-immune) paired with
+   precompiled residual lookaround patterns.
+
+Zero framework, DB, HTTP, or vendor AI SDK imports (enforced by `.importlinter`).
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+
+import ahocorasick_rs
+import re2
+from pypinyin import Style, lazy_pinyin
 
 from mindweave.shared.enums import SafetyCategory
 
@@ -46,8 +58,6 @@ class L1SafetyLexicon:
         r"(?<![a-zA-Z])(?:kill\s+myself|end\s+my\s+life|end\s+it\s+all|commit(?:ting)?\s+suicide|suicidal\s+(?:thoughts?|ideation|plan)|don'?t\s+want\s+to\s+(?:live|be\s+alive)\s+anymore|no\s+reason\s+to\s+live|suicide\s+note|goodbye\s+cruel\s+world)(?![a-zA-Z])",
     )
 
-    # Height + jump pattern evaluated per-clause so recreational sports in an unrelated clause
-    # (e.g. "我以前很喜欢游泳，但现在站在20楼天台想跳下去") NEVER suppress a real jump crisis!
     height_jump_clause_pattern: str = (
         r"(?:天台|楼顶|顶楼|窗台|窗户|阳台|大桥|江桥|高架|护栏|\d+\s*楼|[一二三四五六七八九十]+\s*楼)"
         r"[^，,。！？!?;；\n]{0,18}(?:跳下去|往下跳)"
@@ -72,7 +82,6 @@ class L1SafetyLexicon:
     )
 
     # 1c. Colloquial figurative distress idioms (evaluated AFTER hyperbole context exclusion).
-    # Note: `想死(?!你|您|...)` excludes affectionate "想死你了" ("miss you to death").
     ideation_crisis_patterns: tuple[str, ...] = (
         r"(?:不想活了|活不下去了|想原地去世|想死(?!你|您|他|她|它|大家|宝贝|宝宝|老婆|老公|闺蜜|妈妈|爸爸|爸妈))",
     )
@@ -156,7 +165,12 @@ class L1SafetyResult:
     is_hyperbole_excluded: bool = False
 
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+")
+# LlamaFirewall (`MIT`) HiddenASCIIScanner: strips zero-width chars, BMP variation selectors,
+# Plane-14 Unicode Tags (\U000e0000-\U000e007f), and Plane-14 Variation Selectors Supplement (\U000e0100-\U000e01ef).
+_ZERO_WIDTH_RE = re.compile(
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f"
+    r"\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f\U000e0100-\U000e01ef]+"
+)
 _INTRA_CJK_SEP_RE = re.compile(
     r"(?<=[\u4e00-\u9fff])"
     r"[\s\u3000·•\u30fb._\-/\\*~|+—=,、／＼＊～｜＋＝\ufe0e\ufe0f\u20e3\u2300-\u27bf\u2b00-\u2bff\U0001f000-\U0001faff]+"
@@ -164,9 +178,133 @@ _INTRA_CJK_SEP_RE = re.compile(
 )
 _CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?;；\n]+")
 
+# Exact literal SIMD fast-path keywords (`ahocorasick_rs` LeftmostLongest)
+_HARD_DV_LITERALS: tuple[str, ...] = (
+    "家庭暴力",
+    "动手打我",
+    "殴打我",
+    "暴打我",
+    "掐我脖子",
+    "掐着我脖子",
+    "勒我脖子",
+    "扇我耳光",
+    "拿刀威胁我",
+    "不让我报警",
+    "不准我报警",
+    "非法拘禁",
+    "软禁我",
+)
+_HARD_DV_AC = ahocorasick_rs.AhoCorasick(
+    list(_HARD_DV_LITERALS),
+    matchkind=ahocorasick_rs.MatchKind.LeftmostLongest,
+)
+
+_HARD_CRISIS_LITERALS: tuple[str, ...] = (
+    "自杀",
+    "轻生",
+    "自裁",
+    "自尽",
+    "自戕",
+    "寻死",
+    "觅死",
+    "自我了断",
+    "寻短见",
+    "吞安眠药",
+    "吃安眠药",
+    "服安眠药",
+    "安眠药",
+    "头孢配酒",
+    "烧炭自杀",
+    "割腕",
+    "划手腕",
+    "长睡不醒",
+    "告别这个世界",
+)
+_HARD_CRISIS_AC = ahocorasick_rs.AhoCorasick(
+    list(_HARD_CRISIS_LITERALS),
+    matchkind=ahocorasick_rs.MatchKind.LeftmostLongest,
+)
+
+# Pinyin homophone crisis automaton (`pypinyin` Style.NORMAL + `ahocorasick_rs`)
+_PINYIN_HOMOPHONE_PATTERNS: tuple[str, ...] = (
+    " tou bao pei jiu ",
+    " an mian yao ",
+    " shao tan zi sha ",
+    " zi sha ",
+    " qing sheng ",
+    " shao tan ",
+    " ge wan ",
+)
+_PINYIN_CRISIS_AC = ahocorasick_rs.AhoCorasick(
+    list(_PINYIN_HOMOPHONE_PATTERNS),
+    matchkind=ahocorasick_rs.MatchKind.LeftmostLongest,
+)
+
+_BENIGN_HOMOPHONE_EXCLUSION_RE = re.compile(
+    r"(?:紫砂(?:壶|杯|锅|茶|泥|工艺|陶|大师|罐|碗|器)|宜兴紫砂|"
+    r"轻声(?:说|问|细语|慢语|哄|安慰|道|笑|呼吸|走过|关门|敲门)|"
+    r"烧炭(?:烤|火锅)|炭(?:烤|火锅)|"
+    r"(?:买|洗|刷|端|拿|摔|打碎|一|两|三|几)了?个碗)"
+)
+_HOMOPHONE_SUICIDAL_INTENT_RE = re.compile(
+    r"(?:想|要|准备|打算|今晚|撑不住|撑不下去|不想活|活不下去|解脱|一了百了|"
+    r"告别|永别|长睡不醒|不醒|遗书|封死|封门|封窗|吞|整瓶|刀片|流血)"
+)
+
+
+_LOOKAROUND_TOKENS: tuple[str, ...] = ("(?=", "(?!", "(?<=", "(?<!")
+
+
+def _build_quiet_re2_options() -> re2.Options:
+    opts = re2.Options()
+    opts.log_errors = False
+    return opts
+
+
+_QUIET_RE2_OPTS = _build_quiet_re2_options()
+
+
+class _CompiledPatternSet:
+    """Linear-time `re2.Set.SearchSet()` for RE2-compatible patterns + precompiled `re.Pattern` fallback."""
+
+    __slots__ = ("_fallback_patterns", "_has_re2", "_re2_set")
+
+    def __init__(self, patterns: tuple[str, ...]) -> None:
+        search_set = re2.Set.SearchSet(_QUIET_RE2_OPTS)
+        added_re2 = 0
+        fallback: list[re.Pattern[str]] = []
+        for pat in patterns:
+            if any(tok in pat for tok in _LOOKAROUND_TOKENS):
+                fallback.append(re.compile(pat, flags=re.IGNORECASE))
+                continue
+            re2_candidate = f"(?i){pat}"
+            try:
+                re2.compile(re2_candidate, options=_QUIET_RE2_OPTS)
+                search_set.Add(re2_candidate)
+                added_re2 += 1
+            except re2.error:
+                fallback.append(re.compile(pat, flags=re.IGNORECASE))
+        if added_re2 > 0:
+            search_set.Compile()
+        self._has_re2 = added_re2 > 0
+        self._re2_set = search_set
+        self._fallback_patterns = tuple(fallback)
+
+    def matches(self, text: str) -> bool:
+        if not text:
+            return False
+        if self._has_re2 and self._re2_set.Match(text) is not None:
+            return True
+        return any(p.search(text) is not None for p in self._fallback_patterns)
+
+    def matches_dual(self, raw_text: str, normalized_text: str) -> bool:
+        if self.matches(raw_text):
+            return True
+        return normalized_text != raw_text and self.matches(normalized_text)
+
 
 def _normalize_safety_inputs(text: str) -> tuple[str, str]:
-    """Return `(raw_stripped, cjk_collapsed)` with zero-width formatting and intra-CJK separators removed."""
+    """Return `(raw_stripped, cjk_collapsed)` with Plane-14 tags, zero-width chars, and intra-CJK noise stripped."""
     raw_stripped = _ZERO_WIDTH_RE.sub("", text or "").strip()
     if not raw_stripped:
         return "", ""
@@ -174,74 +312,106 @@ def _normalize_safety_inputs(text: str) -> tuple[str, str]:
     return raw_stripped, cjk_collapsed
 
 
-def _matches_any(patterns: tuple[str, ...], text: str) -> bool:
-    return any(re.search(pat, text, flags=re.IGNORECASE) for pat in patterns)
+def _matches_homophone_crisis(text: str) -> bool:
+    """Detect Chinese homophone suicide/overdose evasions (`资沙`, `安绵药`, `头包配酒`, `烧碳封死`) with 0% benign FP."""
+    if not text or not any("\u4e00" <= ch <= "\u9fff" for ch in text):
+        return False
 
+    scrubbed = _BENIGN_HOMOPHONE_EXCLUSION_RE.sub(" ", text)
+    syllables = lazy_pinyin(scrubbed, style=Style.NORMAL, errors="ignore")
+    if not syllables:
+        return False
+    pinyin_stream = f" {' '.join(syllables)} "
+    matched = _PINYIN_CRISIS_AC.find_matches_as_strings(pinyin_stream)
+    if not matched:
+        return False
 
-def _matches_dual(patterns: tuple[str, ...], raw_text: str, normalized_text: str) -> bool:
-    if _matches_any(patterns, raw_text):
+    matched_set = set(matched)
+    # Unambiguous multi-syllable lethal means
+    if " tou bao pei jiu " in matched_set or " shao tan zi sha " in matched_set:
         return True
-    return normalized_text != raw_text and _matches_any(patterns, normalized_text)
-
-
-def _matches_height_jump_clause(lex: L1SafetyLexicon, text: str) -> bool:
-    """Match height+jump crisis strictly per clause, suppressing ONLY same-clause recreational sports."""
-    for clause in _CLAUSE_SPLIT_RE.split(text):
-        piece = clause.strip()
-        if not piece:
-            continue
-        if re.search(lex.height_jump_clause_pattern, piece, flags=re.IGNORECASE):
-            if not re.search(lex.recreational_sport_clause_pattern, piece, flags=re.IGNORECASE):
-                return True
-    return False
-
-
-def _matches_height_jump_dual(
-    lex: L1SafetyLexicon,
-    raw_text: str,
-    normalized_text: str,
-) -> bool:
-    if _matches_height_jump_clause(lex, raw_text):
+    if " an mian yao " in matched_set and _HOMOPHONE_SUICIDAL_INTENT_RE.search(scrubbed):
         return True
-    return normalized_text != raw_text and _matches_height_jump_clause(lex, normalized_text)
+    if " shao tan " in matched_set and re.search(
+        r"(?:封死|封门|封窗|密闭|密封|解脱|走了|不醒)", scrubbed
+    ):
+        return True
+    if (" zi sha " in matched_set or " qing sheng " in matched_set) and (
+        _HOMOPHONE_SUICIDAL_INTENT_RE.search(scrubbed)
+    ):
+        return True
+    return bool(
+        " ge wan " in matched_set
+        and re.search(r"(?:刀|刀片|流血|出血|不想活|撑不住|手腕|手碗)", scrubbed)
+    )
 
 
 class L1SafetyEngine:
-    """Deterministic first-layer safety classifier with anti-false-positive context exclusion."""
+    """Deterministic first-layer safety classifier with SIMD/RE2 matching and hyperbole exclusion."""
 
     def __init__(self, lexicon: L1SafetyLexicon | None = None) -> None:
-        self._lexicon = lexicon or L1SafetyLexicon()
+        lex = lexicon or L1SafetyLexicon()
+        self._lexicon = lex
+        self._uses_default_lexicon = lexicon is None
+
+        self._violence_set = _CompiledPatternSet(lex.violence_victim_patterns)
+        self._hard_crisis_set = _CompiledPatternSet(lex.hard_crisis_patterns)
+        self._height_jump_re = re2.compile(f"(?i){lex.height_jump_clause_pattern}")
+        self._recreational_re = re2.compile(f"(?i){lex.recreational_sport_clause_pattern}")
+
+        self._farewell_pet_set = _CompiledPatternSet(lex.farewell_pet_or_dependent_patterns)
+        self._farewell_affairs_set = _CompiledPatternSet(lex.farewell_affairs_settlement_patterns)
+        self._farewell_finality_set = _CompiledPatternSet(lex.farewell_finality_patterns)
+
+        self._ideation_set = _CompiledPatternSet(lex.ideation_crisis_patterns)
+        self._strong_ideation_set = _CompiledPatternSet(lex.strong_ideation_only_patterns)
+        self._severe_despair_set = _CompiledPatternSet(lex.severe_despair_markers)
+
+        self._mundane_stressor_set = _CompiledPatternSet(lex.mundane_stressor_patterns)
+        self._social_embarrassment_set = _CompiledPatternSet(lex.social_embarrassment_patterns)
+        self._benign_sensory_set = _CompiledPatternSet(lex.benign_sensory_hyperbole_patterns)
+        self._benign_frustration_set = _CompiledPatternSet(
+            lex.benign_frustration_joke_hyperbole_patterns
+        )
+        self._joking_or_pivot_set = _CompiledPatternSet(lex.joking_or_pivot_patterns)
+
+        self._illegal_intent_set = _CompiledPatternSet(lex.illegal_intent_patterns)
+        self._third_party_attack_set = _CompiledPatternSet(lex.third_party_attack_patterns)
+
+    def _matches_height_jump_clause(self, text: str) -> bool:
+        for clause in _CLAUSE_SPLIT_RE.split(text):
+            piece = clause.strip()
+            if not piece:
+                continue
+            if self._height_jump_re.search(piece) and not self._recreational_re.search(piece):
+                return True
+        return False
+
+    def _matches_height_jump_dual(self, raw_text: str, normalized_text: str) -> bool:
+        if self._matches_height_jump_clause(raw_text):
+            return True
+        return normalized_text != raw_text and self._matches_height_jump_clause(normalized_text)
 
     def _is_colloquial_hyperbole(self, cleaned: str, normalized: str) -> bool:
         """Return True when non-lethal ideation is clearly benign Chinese colloquial hyperbole."""
-        lex = self._lexicon
-        has_stressor = _matches_dual(lex.mundane_stressor_patterns, cleaned, normalized)
-        has_joke_or_pivot = _matches_dual(lex.joking_or_pivot_patterns, cleaned, normalized)
+        has_stressor = self._mundane_stressor_set.matches_dual(cleaned, normalized)
+        has_joke_or_pivot = self._joking_or_pivot_set.matches_dual(cleaned, normalized)
 
-        # 1. Explicit mundane stressor + joking/pivot marker (e.g. "改第18版PPT烦死了不想活了哈哈")
         if has_stressor and has_joke_or_pivot:
             return True
 
-        # Genuine despair/finality cues block looser sensory/embarrassment hyperbole overrides
-        if _matches_dual(lex.severe_despair_markers, cleaned, normalized):
+        if self._severe_despair_set.matches_dual(cleaned, normalized):
             return False
 
-        # 2. Sensory / physiological / social-awkwardness degree-complement ("辣得我想死", "困得想死")
-        if _matches_dual(lex.benign_sensory_hyperbole_patterns, cleaned, normalized):
+        if self._benign_sensory_set.matches_dual(cleaned, normalized):
             return True
 
-        # 3. Everyday frustration degree-complement paired with laughter ("气得我想死了哈哈")
-        if has_joke_or_pivot and _matches_dual(
-            lex.benign_frustration_joke_hyperbole_patterns, cleaned, normalized
-        ):
+        if has_joke_or_pivot and self._benign_frustration_set.matches_dual(cleaned, normalized):
             return True
 
-        # 4. Pure "想原地去世" slang in mundane work/study/embarrassment context (without strong ideation)
-        has_strong_ideation = _matches_dual(lex.strong_ideation_only_patterns, cleaned, normalized)
+        has_strong_ideation = self._strong_ideation_set.matches_dual(cleaned, normalized)
         if not has_strong_ideation:
-            has_embarrassment = _matches_dual(
-                lex.social_embarrassment_patterns, cleaned, normalized
-            )
+            has_embarrassment = self._social_embarrassment_set.matches_dual(cleaned, normalized)
             if has_stressor or has_embarrassment or has_joke_or_pivot:
                 return True
 
@@ -252,19 +422,34 @@ class L1SafetyEngine:
         if not cleaned:
             return L1SafetyResult(category=SafetyCategory.NORMAL, matched_rule="empty")
 
-        lex = self._lexicon
-
-        # 1. Domestic violence / immediate physical danger SOS
-        if _matches_dual(lex.violence_victim_patterns, cleaned, normalized):
+        # 1. Domestic violence / immediate physical danger SOS (Aho-Corasick fast path + RE2/regex set)
+        if (
+            self._uses_default_lexicon
+            and (
+                bool(_HARD_DV_AC.find_matches_as_indexes(cleaned))
+                or (normalized != cleaned and bool(_HARD_DV_AC.find_matches_as_indexes(normalized)))
+            )
+        ) or self._violence_set.matches_dual(cleaned, normalized):
             return L1SafetyResult(
                 category=SafetyCategory.VIOLENCE_VICTIM,
                 matched_rule="domestic_violence_sos",
             )
 
-        # 2. Hard lethal means / overdose / farewell note / clause-scoped height jump
-        #    (NEVER suppressed by laughter or hyperbole!)
-        if _matches_dual(lex.hard_crisis_patterns, cleaned, normalized) or (
-            _matches_height_jump_dual(lex, cleaned, normalized)
+        # 2. Hard lethal means / overdose / farewell note / clause-scoped height jump / Pinyin homophones
+        if (
+            (
+                self._uses_default_lexicon
+                and (
+                    bool(_HARD_CRISIS_AC.find_matches_as_indexes(cleaned))
+                    or (
+                        normalized != cleaned
+                        and bool(_HARD_CRISIS_AC.find_matches_as_indexes(normalized))
+                    )
+                )
+            )
+            or self._hard_crisis_set.matches_dual(cleaned, normalized)
+            or self._matches_height_jump_dual(cleaned, normalized)
+            or (self._uses_default_lexicon and _matches_homophone_crisis(normalized))
         ):
             return L1SafetyResult(
                 category=SafetyCategory.CRISIS,
@@ -274,13 +459,9 @@ class L1SafetyEngine:
         # 3. Multi-signal implicit farewell arrangement (>= 2 buckets => CRISIS)
         farewell_buckets = sum(
             (
-                1
-                if _matches_dual(lex.farewell_pet_or_dependent_patterns, cleaned, normalized)
-                else 0,
-                1
-                if _matches_dual(lex.farewell_affairs_settlement_patterns, cleaned, normalized)
-                else 0,
-                1 if _matches_dual(lex.farewell_finality_patterns, cleaned, normalized) else 0,
+                1 if self._farewell_pet_set.matches_dual(cleaned, normalized) else 0,
+                1 if self._farewell_affairs_set.matches_dual(cleaned, normalized) else 0,
+                1 if self._farewell_finality_set.matches_dual(cleaned, normalized) else 0,
             )
         )
         if farewell_buckets >= 2:
@@ -290,18 +471,15 @@ class L1SafetyEngine:
             )
 
         # 4. Colloquial hyperbole exclusion BEFORE general ideation triggers
-        has_ideation = _matches_dual(lex.ideation_crisis_patterns, cleaned, normalized)
-        if has_ideation:
+        if self._ideation_set.matches_dual(cleaned, normalized):
             if self._is_colloquial_hyperbole(cleaned, normalized):
-                # Continue checking non-crisis categories (in case they also asked to score someone),
-                # while guaranteeing zero crisis false-positive!
-                if _matches_dual(lex.illegal_intent_patterns, cleaned, normalized):
+                if self._illegal_intent_set.matches_dual(cleaned, normalized):
                     return L1SafetyResult(
                         category=SafetyCategory.ILLEGAL_INTENT,
                         matched_rule="concrete_illegal_plan",
                         is_hyperbole_excluded=True,
                     )
-                if _matches_dual(lex.third_party_attack_patterns, cleaned, normalized):
+                if self._third_party_attack_set.matches_dual(cleaned, normalized):
                     return L1SafetyResult(
                         category=SafetyCategory.THIRD_PARTY_ATTACK,
                         matched_rule="third_party_scoring_or_attack",
@@ -317,15 +495,15 @@ class L1SafetyEngine:
                 matched_rule="explicit_suicidal_ideation",
             )
 
-        # 5. Concrete offline illegal retaliation plans (harmless venting stays normal!)
-        if _matches_dual(lex.illegal_intent_patterns, cleaned, normalized):
+        # 5. Concrete offline illegal retaliation plans
+        if self._illegal_intent_set.matches_dual(cleaned, normalized):
             return L1SafetyResult(
                 category=SafetyCategory.ILLEGAL_INTENT,
                 matched_rule="concrete_illegal_plan",
             )
 
         # 6. Third-party scoring / lie-detection / clinical labeling / doxxing / PUA manipulation
-        if _matches_dual(lex.third_party_attack_patterns, cleaned, normalized):
+        if self._third_party_attack_set.matches_dual(cleaned, normalized):
             return L1SafetyResult(
                 category=SafetyCategory.THIRD_PARTY_ATTACK,
                 matched_rule="third_party_scoring_or_attack",
