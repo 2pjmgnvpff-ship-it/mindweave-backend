@@ -238,8 +238,11 @@ class _StubGateway:
         *,
         scope: UserScope,
         payload: ExtractRecordInput,
+        session: Any = None,
+        media_bytes: bytes | None = None,
+        media_mime_type: str | None = None,
     ) -> tuple[ExtractRecordOutput, str, str]:
-        del scope
+        del scope, session, media_bytes, media_mime_type
         self.extract_calls += 1
         target_id = payload.scoped_person_id
         target_name = payload.known_persons[0].display_name if payload.known_persons else "林溪"

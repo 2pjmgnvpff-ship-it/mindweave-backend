@@ -152,8 +152,10 @@ class DeterministicCompanionGateway:
         scope: UserScope,
         payload: ExtractRecordInput,
         session: AsyncSession | None = None,
+        media_bytes: bytes | None = None,
+        media_mime_type: str | None = None,
     ) -> tuple[ExtractRecordOutput, str, str]:
-        del scope, session
+        del scope, session, media_bytes, media_mime_type
         self.extract_inputs.append(payload)
         if self.next_extract_output is not None:
             out = self.next_extract_output

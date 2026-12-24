@@ -351,8 +351,15 @@ async def test_context_builder_global_routing_and_service_no_double_json_extract
             return ScreenshotParseOutput()
 
         async def extract_record(
-            self, *, scope: UserScope, payload: ExtractRecordInput, session: Any = None
+            self,
+            *,
+            scope: UserScope,
+            payload: ExtractRecordInput,
+            session: Any = None,
+            media_bytes: bytes | None = None,
+            media_mime_type: str | None = None,
         ) -> tuple[ExtractRecordOutput, str, str]:
+            del scope, payload, session, media_bytes, media_mime_type
             return ExtractRecordOutput(), "extract_record@1.1.0", "fake"
 
         async def classify_safety(

@@ -36,7 +36,7 @@ tasks:
       dashscope: qwen-vl-max
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat
-      lora: qwen-vl-max
+      lora: mw-extract-safety-lora
 
   extract_record:
     prompt_id: extract_record

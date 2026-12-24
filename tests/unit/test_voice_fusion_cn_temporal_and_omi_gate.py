@@ -366,12 +366,22 @@ async def test_pipeline_edited_voice_duration_homophone_omi_gate_and_prefer_asyn
                 )
 
             async def extract_record(
-                self, *, scope: UserScope, payload: ExtractRecordInput, session: Any = None
+                self,
+                *,
+                scope: UserScope,
+                payload: ExtractRecordInput,
+                session: Any = None,
+                media_bytes: bytes | None = None,
+                media_mime_type: str | None = None,
             ) -> tuple[ExtractRecordOutput, str, str]:
                 if self.custom_extract is not None:
                     return self.custom_extract(payload), "v2", "stub"
                 res = await self._inner.extract_record(
-                    scope=scope, payload=payload, session=session
+                    scope=scope,
+                    payload=payload,
+                    session=session,
+                    media_bytes=media_bytes,
+                    media_mime_type=media_mime_type,
                 )
                 return cast(tuple[ExtractRecordOutput, str, str], res)
 

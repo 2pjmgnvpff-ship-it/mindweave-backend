@@ -65,6 +65,14 @@ class TranscribeOutput(BaseModel):
     segments: list[AudioTranscriptSegment] = Field(default_factory=list)
 
 
+ImageKindLiteral = Literal[
+    "chat_screenshot",
+    "lifestyle_photo",
+    "documentary_receipt",
+    "ticket_stub",
+]
+
+
 class ScreenshotBubble(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -79,6 +87,11 @@ class ScreenshotParseOutput(BaseModel):
     is_group_chat: bool = False
     bubbles: list[ScreenshotBubble] = Field(default_factory=list)
     formatted_transcript: str = ""
+    image_kind: ImageKindLiteral = "chat_screenshot"
+    visual_summary: str = ""
+    ocr_text: str = ""
+    detected_date: str | None = None
+    detected_location: str | None = None
 
 
 class ExtractedPersonCandidate(BaseModel):

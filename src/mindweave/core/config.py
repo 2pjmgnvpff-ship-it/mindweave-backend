@@ -127,6 +127,7 @@ class Settings(BaseSettings):
     deepseek_chat_model: str = "deepseek-chat"  # deepseek-reasoner/R1 is explicitly forbidden
 
     lora_base_url: str = ""
+    lora_extract_base_url: str = ""
     lora_api_key: str = ""
     lora_cupid_model: str = "mw-cupid-dpo-lora"
     lora_extract_model: str = "mw-extract-safety-lora"

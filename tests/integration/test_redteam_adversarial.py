@@ -314,7 +314,10 @@ async def test_rt06_chat_writeback_contradiction_and_blank_inbox_summary(
                 scope: UserScope,
                 payload: ExtractRecordInput,
                 session: Any = None,
+                media_bytes: bytes | None = None,
+                media_mime_type: str | None = None,
             ) -> tuple[ExtractRecordOutput, str, str]:
+                del scope, payload, session, media_bytes, media_mime_type
                 out = ExtractRecordOutput(
                     facts=[
                         ExtractedFactItem(

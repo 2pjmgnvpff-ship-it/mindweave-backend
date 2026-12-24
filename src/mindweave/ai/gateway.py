@@ -95,6 +95,15 @@ logger = get_logger(__name__)
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 _PROD_CN_FORBIDDEN_PROVIDERS: frozenset[str] = frozenset({"gemini", "fake"})
+_ORGAN1_LORA_EXTRACT_TASKS: frozenset[str] = frozenset(
+    {
+        "parse_screenshot",
+        "extract_record",
+        "consolidate_memory",
+        "safety_classify",
+        "summarize_thread",
+    }
+)
 _PII_FIELD_BOUNDARY: str = "\n\u2063||MW:BOUNDARY||\u2063\n"
 _BUCKET_A_FACT_TYPES: frozenset[FactType] = frozenset(
     {FactType.TABOO, FactType.DATE, FactType.PREFERENCE, FactType.WISH}
@@ -534,6 +543,7 @@ class ModelGateway(ModelGatewayPort):
         self._has_custom_decision_adapter = decision_adapter is not None
         self._has_custom_gemini_adapter = bool(adapters and "gemini" in adapters)
         self._has_custom_lora_adapter = bool(adapters and "lora" in adapters)
+        self._has_custom_lora_extract_adapter = bool(adapters and "lora_extract" in adapters)
         self._decision_adapter = decision_adapter or GeminiDecisionAdapter(
             api_key=settings.gemini_api_key,
             model=settings.gemini_decision_model,
@@ -571,6 +581,13 @@ class ModelGateway(ModelGatewayPort):
                 default_model=settings.lora_extract_model,
             ),
         }
+        if settings.lora_extract_base_url.strip():
+            default_adapters["lora_extract"] = OpenAICompatibleAdapter(
+                provider_name="lora",
+                api_key=settings.lora_api_key,
+                base_url=settings.lora_extract_base_url,
+                default_model=settings.lora_extract_model,
+            )
         if adapters:
             default_adapters.update(adapters)
         self._adapters = default_adapters
@@ -647,13 +664,31 @@ class ModelGateway(ModelGatewayPort):
                 extensions={"provider": provider_name, "environment": "prod_cn"},
             )
 
-    def _assert_provider_configured(self, provider_name: str) -> None:
+    def _adapter_key_for_task(self, task: str, provider_name: str) -> str:
         if (
             provider_name == "lora"
-            and not self._has_custom_lora_adapter
-            and not self._settings.lora_base_url.strip()
+            and task in _ORGAN1_LORA_EXTRACT_TASKS
+            and "lora_extract" in self._adapters
         ):
-            raise AdapterPermanentError("LoRA base_url is not configured")
+            return "lora_extract"
+        return provider_name
+
+    def _assert_provider_configured(
+        self,
+        provider_name: str,
+        *,
+        adapter_key: str | None = None,
+    ) -> None:
+        if provider_name == "lora":
+            if adapter_key == "lora_extract":
+                if (
+                    not self._has_custom_lora_extract_adapter
+                    and not self._settings.lora_extract_base_url.strip()
+                ):
+                    raise AdapterPermanentError("LoRA extract base_url is not configured")
+                return
+            if not self._has_custom_lora_adapter and not self._settings.lora_base_url.strip():
+                raise AdapterPermanentError("LoRA base_url is not configured")
 
     def _provider_chain(self) -> list[str]:
         chain: list[str] = [self._settings.ai_primary_provider]
@@ -687,22 +722,18 @@ class ModelGateway(ModelGatewayPort):
         if provider == "lora":
             if task in ("ask_relationship", "ask_global_circle", "dream_peer_card"):
                 return s.lora_cupid_model
-            if task in (
-                "extract_record",
-                "safety_classify",
-                "summarize_thread",
-                "consolidate_memory",
-            ):
+            if task in _ORGAN1_LORA_EXTRACT_TASKS:
+                if (
+                    task == "parse_screenshot"
+                    and spec
+                    and "lora" in spec.models
+                    and spec.models["lora"] != "mw-extract-safety-lora"
+                ):
+                    return spec.models["lora"]
                 return s.lora_extract_model
             if task == "transcribe":
                 return (
                     spec.models["lora"] if spec and "lora" in spec.models else s.dashscope_asr_model
-                )
-            if task == "parse_screenshot":
-                return (
-                    spec.models["lora"]
-                    if spec and "lora" in spec.models
-                    else s.dashscope_vision_model
                 )
         if provider == "ark":
             return s.ark_chat_model
@@ -739,7 +770,10 @@ class ModelGateway(ModelGatewayPort):
         request: AdapterCallRequest,
     ) -> AdapterCallResponse:
         self._assert_provider_allowed(adapter.provider_name)
-        self._assert_provider_configured(adapter.provider_name)
+        self._assert_provider_configured(
+            adapter.provider_name,
+            adapter_key=breaker.provider_name,
+        )
 
         # Self-hosted vLLM LoRA endpoints use 1-shot fast failover (<50ms) without sleep backoff
         is_fast_fail_lora = adapter.provider_name == "lora"
@@ -792,10 +826,11 @@ class ModelGateway(ModelGatewayPort):
         last_error_code = "all_providers_failed"
 
         for provider_name in self._provider_chain():
-            adapter = self._adapters.get(provider_name)
+            adapter_key = self._adapter_key_for_task(task, provider_name)
+            adapter = self._adapters.get(adapter_key)
             if adapter is None:
                 continue
-            breaker = self._breakers[provider_name]
+            breaker = self._breakers[adapter_key]
             model_name = self._resolve_model(task, provider_name)
 
             if not breaker.allow_request():
@@ -1055,6 +1090,8 @@ class ModelGateway(ModelGatewayPort):
         scope: UserScope,
         payload: ExtractRecordInput,
         session: AsyncSession | None = None,
+        media_bytes: bytes | None = None,
+        media_mime_type: str | None = None,
     ) -> tuple[ExtractRecordOutput, str, str]:
         masked_payload, vault = _mask_extract_payload_with_vault(payload)
         known_json = [
@@ -1091,6 +1128,8 @@ class ModelGateway(ModelGatewayPort):
             rendered_prompt=rendered,
             schema_cls=ExtractRecordOutput,
             structured_context={"payload": masked_payload.model_dump(mode="json")},
+            media_bytes=media_bytes,
+            media_mime_type=media_mime_type,
             session=session,
         )
         return _rehydrate_extract_output(out, vault), prompt_ver, model_profile
@@ -1218,11 +1257,12 @@ class ModelGateway(ModelGatewayPort):
             last_err: Exception | None = None
             for provider_name in self._provider_chain():
                 self._assert_provider_allowed(provider_name)
-                adapter = self._adapters.get(provider_name)
+                adapter_key = self._adapter_key_for_task(task_name, provider_name)
+                adapter = self._adapters.get(adapter_key)
                 if adapter is None:
                     continue
                 self._assert_provider_allowed(adapter.provider_name)
-                breaker = self._breakers[provider_name]
+                breaker = self._breakers[adapter_key]
                 model_name = self._resolve_model(task_name, provider_name)
                 if not breaker.allow_request():
                     continue
@@ -1250,7 +1290,10 @@ class ModelGateway(ModelGatewayPort):
                 emitted_chars = 0
                 t0 = time.perf_counter()
                 try:
-                    self._assert_provider_configured(adapter.provider_name)
+                    self._assert_provider_configured(
+                        adapter.provider_name,
+                        adapter_key=adapter_key,
+                    )
                     async for raw_chunk in adapter.stream(req):
                         body_chunk = extractor.feed(raw_chunk)
                         if body_chunk:
@@ -1380,11 +1423,12 @@ class ModelGateway(ModelGatewayPort):
 
         for provider_name in self._provider_chain():
             self._assert_provider_allowed(provider_name)
-            adapter = self._adapters.get(provider_name)
+            adapter_key = self._adapter_key_for_task("summarize_thread", provider_name)
+            adapter = self._adapters.get(adapter_key)
             if adapter is None:
                 continue
             self._assert_provider_allowed(adapter.provider_name)
-            breaker = self._breakers[provider_name]
+            breaker = self._breakers[adapter_key]
             model_name = self._resolve_model("summarize_thread", provider_name)
             if not breaker.allow_request():
                 continue

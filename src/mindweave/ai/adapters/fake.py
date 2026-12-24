@@ -39,6 +39,7 @@ from mindweave.ai.schemas.contracts import (
     ExtractedPersonCandidate,
     ExtractRecordInput,
     ExtractRecordOutput,
+    ImageKindLiteral,
     KnownPersonRef,
     SafetyClassifyOutput,
     ScreenshotBubble,
@@ -170,6 +171,121 @@ def _is_binary_image_bytes(raw_bytes: bytes) -> bool:
     if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
         return True
     return b"\x00" in raw_bytes
+
+
+_MULTIMODAL_TAG_MAP: tuple[tuple[re.Pattern[str], ImageKindLiteral], ...] = (
+    (
+        re.compile(
+            r"(?:\[LIFESTYLE_PHOTO\]|<image_kind>\s*lifestyle_photo\s*</image_kind>)",
+            re.IGNORECASE,
+        ),
+        "lifestyle_photo",
+    ),
+    (
+        re.compile(
+            r"(?:\[DOCUMENTARY_RECEIPT\]|<image_kind>\s*documentary_receipt\s*</image_kind>)",
+            re.IGNORECASE,
+        ),
+        "documentary_receipt",
+    ),
+    (
+        re.compile(
+            r"(?:\[TICKET_STUB\]|<image_kind>\s*ticket_stub\s*</image_kind>)",
+            re.IGNORECASE,
+        ),
+        "ticket_stub",
+    ),
+)
+_ISO_DATE_TOKEN_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+_LOCATION_TOKEN_RE = re.compile(r"(?:@|(?:地点|场馆|门店)[：:]\s*)(?P<loc>[^\s，,。；;]+)")
+_NON_CHAT_MM_HEADER_RE = re.compile(
+    r"\[(?:图片画面|票面文字|视觉摘要|LIFESTYLE_PHOTO|DOCUMENTARY_RECEIPT|TICKET_STUB)\]\s*",
+    re.IGNORECASE,
+)
+_RECEIPT_NOTE_LABEL_RE = re.compile(r"(?:外卖小票|订单|票面)?备注[：:]\s*")
+
+
+def _try_parse_non_chat_multimodal_image(decoded: str) -> ScreenshotParseOutput | None:
+    """Parse synthetic non-chat multimodal markers (`[LIFESTYLE_PHOTO]`, `[DOCUMENTARY_RECEIPT]`, `[TICKET_STUB]` or JSON)."""
+    stripped = decoded.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("{"):
+        try:
+            raw_obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            raw_obj = None
+        if isinstance(raw_obj, dict) and raw_obj.get("image_kind") in (
+            "chat_screenshot",
+            "lifestyle_photo",
+            "documentary_receipt",
+            "ticket_stub",
+        ):
+            return ScreenshotParseOutput.model_validate(raw_obj)
+
+    if "<bubble" in stripped or "[LEFT_BUBBLE/" in stripped or "[RIGHT_BUBBLE/" in stripped:
+        return None
+
+    matched_kind: ImageKindLiteral | None = None
+    body = stripped
+    for pattern, kind in _MULTIMODAL_TAG_MAP:
+        if pattern.search(body) is not None:
+            matched_kind = kind
+            body = pattern.sub(" ", body).strip()
+            break
+
+    if matched_kind is None:
+        return None
+
+    detected_date: str | None = None
+    iso_m = _ISO_DATE_TOKEN_RE.search(body)
+    if iso_m is not None:
+        detected_date = iso_m.group(1)
+    else:
+        ymd_m = _EXPLICIT_YMD_RE.search(body)
+        if ymd_m is not None:
+            try:
+                detected_date = dt.date(
+                    int(ymd_m.group("y")),
+                    int(ymd_m.group("m")),
+                    int(ymd_m.group("d")),
+                ).isoformat()
+            except ValueError:
+                detected_date = None
+
+    detected_location: str | None = None
+    loc_m = _LOCATION_TOKEN_RE.search(body)
+    if loc_m is not None:
+        detected_location = loc_m.group("loc").strip()
+
+    cleaned_summary = _LOCATION_TOKEN_RE.sub(" ", body)
+    if iso_m is not None:
+        cleaned_summary = cleaned_summary.replace(iso_m.group(0), " ", 1)
+    cleaned_summary = re.sub(r"\s+", " ", cleaned_summary).strip()
+
+    if matched_kind == "lifestyle_photo":
+        return ScreenshotParseOutput(
+            is_group_chat=False,
+            bubbles=[],
+            formatted_transcript="",
+            image_kind="lifestyle_photo",
+            visual_summary=cleaned_summary or body,
+            ocr_text="",
+            detected_date=detected_date,
+            detected_location=detected_location,
+        )
+
+    ocr_clean = re.sub(r"\s+", " ", body).strip()
+    return ScreenshotParseOutput(
+        is_group_chat=False,
+        bubbles=[],
+        formatted_transcript="",
+        image_kind=matched_kind,
+        visual_summary=(cleaned_summary or ocr_clean)[:120],
+        ocr_text=ocr_clean,
+        detected_date=detected_date,
+        detected_location=detected_location,
+    )
 
 
 def _clean_profile_memo_text(raw: str) -> str:
@@ -363,7 +479,7 @@ class FakeAdapter:
             out_model = self._handle_safety_classify(ctx)
             text = out_model.model_dump_json()
         elif request.task == "extract_record":
-            out_model = self._handle_extract_record(ctx)
+            out_model = self._handle_extract_record(ctx, request=request)
             text = out_model.model_dump_json()
         elif request.task in ("ask_relationship", "ask_global_circle"):
             out_model = self._handle_companion_reply(
@@ -457,6 +573,9 @@ class FakeAdapter:
             )
 
         decoded = strip_control_chars(raw_bytes.decode("utf-8", errors="ignore"))
+        multimodal_parsed = _try_parse_non_chat_multimodal_image(decoded)
+        if multimodal_parsed is not None:
+            return multimodal_parsed
 
         bubbles: list[ScreenshotBubble] = []
         is_group = False
@@ -647,9 +766,34 @@ class FakeAdapter:
     # Smart Clause-Based Structured Extraction (`extract_record`)
     # -----------------------------------------------------------------------
 
-    def _handle_extract_record(self, ctx: dict[str, Any]) -> ExtractRecordOutput:
+    def _handle_extract_record(
+        self,
+        ctx: dict[str, Any],
+        *,
+        request: AdapterCallRequest | None = None,
+    ) -> ExtractRecordOutput:
         payload = ExtractRecordInput.model_validate(ctx["payload"])
         clean_text = strip_prompt_injections(payload.text)
+
+        is_non_chat_multimodal = bool(_NON_CHAT_MM_HEADER_RE.search(clean_text))
+        if (
+            request is not None
+            and request.media_bytes
+            and not _is_binary_image_bytes(request.media_bytes)
+        ):
+            raw_media_str = strip_control_chars(
+                request.media_bytes.decode("utf-8", errors="ignore")
+            ).strip()
+            mm_parsed = _try_parse_non_chat_multimodal_image(raw_media_str)
+            if mm_parsed is not None and mm_parsed.image_kind != "chat_screenshot":
+                is_non_chat_multimodal = True
+                mm_extra = (mm_parsed.ocr_text or mm_parsed.visual_summary).strip()
+                if mm_extra and mm_extra not in clean_text:
+                    clean_text = f"{clean_text}；{mm_extra}".strip("； ")
+
+        if is_non_chat_multimodal:
+            clean_text = _NON_CHAT_MM_HEADER_RE.sub("", clean_text)
+            clean_text = _RECEIPT_NOTE_LABEL_RE.sub("；", clean_text).strip("； ")
 
         l1_res = self._l1.evaluate(clean_text)
         if l1_res.category in (SafetyCategory.CRISIS, SafetyCategory.VIOLENCE_VICTIM):
@@ -683,7 +827,11 @@ class FakeAdapter:
         )
         # Support raw WeChat multi-select or `满子: ...\n我: ...` dialogue passed directly to FakeAdapter
         structured_dialogue_bubbles = ""
-        if not is_explicit_bubbles and payload.input_source in ("chat", "image"):
+        if (
+            not is_explicit_bubbles
+            and not is_non_chat_multimodal
+            and payload.input_source in ("chat", "image")
+        ):
             parsed_dialogue = extract_chat_card_messages(clean_text)
             if parsed_dialogue:
                 structured_dialogue_bubbles = format_chat_messages_as_bubbles(parsed_dialogue)
