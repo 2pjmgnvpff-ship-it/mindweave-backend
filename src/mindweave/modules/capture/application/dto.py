@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from pydantic import Field
@@ -58,6 +59,10 @@ class CaptureCreateJsonRequest(CamelModel):
     route_mode: RouteMode = RouteMode.GLOBAL
     active_person_id: UUID | None = None
     keep_original_media: bool = False
+    is_evidence: bool = False
+    record_kind: str | None = Field(default=None, max_length=32)
+    evidence_kind: str | None = Field(default=None, max_length=64)
+    card_meta: dict[str, Any] | None = None
     sync: bool | None = None
 
 

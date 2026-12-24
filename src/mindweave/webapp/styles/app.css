@@ -270,9 +270,10 @@ html.v15-iphone-sim .ios-status-bar {
 }
 .ios-dynamic-island {
   position: absolute;
-  left: 50%;
+  left: 0;
+  right: 0;
+  margin-inline: auto;
   top: 11px;
-  transform: translateX(-50%);
   width: 122px;
   height: 35px;
   border-radius: 22px;
@@ -283,8 +284,9 @@ html.v15-iphone-sim .ios-status-bar {
   display: none;
   position: fixed;
   bottom: 8px;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  margin-inline: auto;
   width: 134px;
   height: 5px;
   border-radius: 999px;
@@ -6284,12 +6286,6 @@ html[data-has-photo="false"]:not([data-lighting="evening"]) .slip-foot span {
     min-height: 44px;
     margin-block: -8px;
   }
-  .slip-fav-btn::after,
-  .star-btn::after {
-    content: "";
-    position: absolute;
-    inset: -4px;
-  }
   .fact-action-btn,
   .dossier-mini-btn,
   .slip-del-btn,
@@ -6314,26 +6310,8 @@ html[data-has-photo="false"]:not([data-lighting="evening"]) .slip-foot span {
     position: absolute;
     inset: -6px 0;
   }
-  .dock-seal-btn {
-    overflow: visible;
-  }
   .dock-seal-btn img {
     border-radius: 50%;
-  }
-  .dock-seal-btn::after {
-    content: "";
-    position: absolute;
-    inset: -8px -4px;
-  }
-  .dock-quick-add-btn,
-  .dock-dir-btn {
-    position: relative;
-  }
-  .dock-quick-add-btn::after,
-  .dock-dir-btn::after {
-    content: "";
-    position: absolute;
-    inset: -8px -6px;
   }
   .rings-node,
   svg.rings-svg g[data-ring-id] {
@@ -8162,3 +8140,1779 @@ html.v15-iphone-sim .mw-ticket-nav-next { right: -8px; }
     transition-delay: 0s !important;
   }
 }
+
+/* ============================================================================
+   WAVE 4 UX ARCHITECTURE REFACTOR:
+   1. Collapsible Lumina Hero (236pt -> 64pt / 420pt), High-Contrast Top Orbs,
+      0pt Tab Jump Lock, Sticky 5-Second Pre-Meet Strip & Global Moments Stream
+   2. Hybrid Liquid Glass Bottom Dock (#glebTriDock v2, Zero ::after Overlap, <=373pt)
+   3. Full-Width Mobile Cards, `⋯` Overflow CRUD, Chat Expand & Sonner Receipt
+   4. #mwTicketModal 44x44pt HIG Compliance, Real <video> Player & Title Input
+   5. cmdk Instant Directory, <=52px Inbox Banner, Dual-Scope Cupid & Silver Vault 2.0
+   (iOS 26 36-Redlines: ZERO translateX(-50%), >=16px inputs, tabular-nums Undo)
+   ============================================================================ */
+
+/* -------- 1. HIGH-CONTRAST TOP ORBS, COLLAPSIBLE HERO (236pt -> 64pt / 420pt) & PRE-MEET STRIP -------- */
+/* Guarantee >= 4.8:1 WCAG contrast on top-bar orbs & tier pin even over bright white sky photos (UX-P0-08) */
+html[data-has-photo="true"]:not([data-tier="silver"]) .top-bar .lg-orb-btn,
+html[data-has-photo="true"]:not([data-tier="silver"]) .top-bar .arrow-pin-btn,
+html[data-has-photo="true"]:not([data-tier="silver"]) .top-bar .top-brand-pill {
+  background: rgba(15, 18, 24, 0.56) !important;
+  color: #FAF7F2 !important;
+  border: 0.75px solid rgba(255, 255, 255, 0.28) !important;
+  box-shadow:
+    0 6px 20px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22) !important;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.68);
+}
+html[data-has-photo="true"]:not([data-tier="silver"]) .top-bar .lg-orb-btn svg {
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.62));
+}
+
+/* Retire `年轮` (rings) tab cleanly */
+.scale-tab[data-scale="rings"] {
+  display: none !important;
+}
+
+/* Stabilized 236pt Mobile Hero Window with 0pt Vertical Jump across Photo vs No-Photo / Silver (UX-P0-08) */
+@media (max-width: 1079px) {
+  html:not([data-scale="moments"]) .portrait-window,
+  html[data-tier="silver"]:not([data-scale="moments"]) .portrait-window,
+  html[data-has-photo="false"]:not([data-scale="moments"]) .portrait-window,
+  html[data-scale="season"] .portrait-window {
+    min-height: 236px;
+    padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 68px);
+    padding-bottom: 10px;
+    justify-content: flex-start;
+    gap: 8px;
+    transition:
+      padding 240ms var(--ease-spring),
+      background-color 220ms ease,
+      box-shadow 220ms ease;
+  }
+}
+html.v15-iphone-sim:not([data-scale="moments"]) .portrait-window,
+html.v15-iphone-sim[data-tier="silver"]:not([data-scale="moments"]) .portrait-window,
+html.v15-iphone-sim[data-has-photo="false"]:not([data-scale="moments"]) .portrait-window,
+html.v15-iphone-sim[data-scale="season"] .portrait-window {
+  min-height: 236px;
+  padding-top: 104px;
+  padding-bottom: 10px;
+  justify-content: flex-start;
+  gap: 8px;
+  transition:
+    padding 240ms var(--ease-spring),
+    background-color 220ms ease,
+    box-shadow 220ms ease;
+}
+.person-masthead,
+.hero-masthead {
+  min-height: 44px;
+  align-items: center;
+}
+.scale-bar-row {
+  margin-top: 0;
+  min-height: 44px;
+}
+.care-ribbon-btn {
+  margin-top: 0;
+}
+
+/* Optional Hero Expand / Collapse Toggle Orb (`#btnHeroExpandToggle`) */
+#btnHeroExpandToggle,
+.hero-expand-btn {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 11px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: rgba(15, 18, 24, 0.46);
+  color: #FAF7F2;
+  border: 0.75px solid rgba(255, 255, 255, 0.24);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  flex-shrink: 0;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) #btnHeroExpandToggle,
+html[data-has-photo="false"]:not([data-lighting="evening"]) #btnHeroExpandToggle,
+html[data-tier="silver"]:not([data-lighting="evening"]) .hero-expand-btn,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .hero-expand-btn {
+  background: rgba(24, 36, 50, 0.08);
+  color: #1A242F;
+  border-color: rgba(24, 36, 50, 0.16);
+}
+
+/* Full-Bleed Pull-Down Expanded Hero State (`.is-hero-expanded` -> 420pt) */
+html.is-hero-expanded:not([data-tier="silver"]):not([data-scale="moments"]) .portrait-window,
+.portrait-window.is-hero-expanded {
+  min-height: 420px !important;
+  justify-content: flex-end !important;
+}
+
+/* Downward-Scroll Sticky Frosted Collapsed Hero Bar (`.is-hero-collapsed` -> ~64pt) */
+html.is-hero-collapsed:not([data-scale="moments"]) .portrait-window,
+html.is-hero-collapsed .portrait-window,
+.portrait-window.is-hero-collapsed {
+  position: sticky;
+  top: calc(max(12px, env(safe-area-inset-top, 12px)) + 48px);
+  z-index: 34;
+  min-height: 64px !important;
+  height: 64px !important;
+  padding: 6px 12px !important;
+  margin-top: 6px;
+  border-radius: 20px;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  background: rgba(15, 18, 24, 0.80);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.28),
+    inset 0 0 0 0.75px rgba(255, 255, 255, 0.20);
+  transition: none !important;
+}
+html.v15-iphone-sim.is-hero-collapsed:not([data-scale="moments"]) .portrait-window,
+html.v15-iphone-sim .portrait-window.is-hero-collapsed {
+  top: 96px;
+}
+html.is-hero-collapsed[data-tier="silver"]:not([data-lighting="evening"]) .portrait-window,
+html.is-hero-collapsed[data-has-photo="false"]:not([data-lighting="evening"]) .portrait-window,
+html[data-tier="silver"]:not([data-lighting="evening"]) .portrait-window.is-hero-collapsed,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .portrait-window.is-hero-collapsed {
+  background: rgba(248, 251, 254, 0.92);
+  box-shadow:
+    0 10px 24px rgba(18, 28, 40, 0.10),
+    inset 0 0 0 0.75px rgba(24, 36, 50, 0.14);
+}
+html.is-hero-collapsed .portrait-window .person-masthead,
+.portrait-window.is-hero-collapsed .person-masthead {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+html.is-hero-collapsed .portrait-window .person-masthead::before,
+.portrait-window.is-hero-collapsed .person-masthead::before {
+  display: none;
+}
+html.is-hero-collapsed .portrait-window .person-name-h1,
+.portrait-window.is-hero-collapsed .person-name-h1 {
+  font-size: 18px !important;
+  -webkit-line-clamp: 1;
+  white-space: nowrap;
+  text-shadow: none;
+}
+html.is-hero-collapsed .portrait-window .dossier-entry-btn,
+html.is-hero-collapsed .portrait-window .scale-meta-pill,
+html.is-hero-collapsed .portrait-window .care-ribbon-btn,
+html.is-hero-collapsed .portrait-window .mw-premeet-strip,
+.portrait-window.is-hero-collapsed .dossier-entry-btn,
+.portrait-window.is-hero-collapsed .scale-meta-pill,
+.portrait-window.is-hero-collapsed .care-ribbon-btn,
+.portrait-window.is-hero-collapsed .mw-premeet-strip {
+  display: none !important;
+}
+html.is-hero-collapsed .portrait-window .scale-bar-row,
+.portrait-window.is-hero-collapsed .scale-bar-row {
+  flex-shrink: 0;
+  min-height: 0;
+  margin-top: 0;
+}
+
+/* Sticky Above-the-Fold 5-Second Pre-Meet Glance Strip (`.mw-premeet-strip`) */
+.mw-premeet-strip {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 16px;
+  background: rgba(15, 18, 24, 0.56);
+  border: 0.75px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22);
+}
+.mw-premeet-strip[hidden],
+.mw-premeet-strip:empty {
+  display: none !important;
+}
+.journal-column > .mw-premeet-strip {
+  position: sticky;
+  top: calc(max(12px, env(safe-area-inset-top, 12px)) + 52px);
+  z-index: 31;
+  margin-top: 6px;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-premeet-strip,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-premeet-strip,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .mw-premeet-strip {
+  background: rgba(255, 255, 255, 0.90);
+  border-color: rgba(24, 36, 50, 0.14);
+  box-shadow: 0 8px 22px rgba(18, 28, 40, 0.08);
+}
+.mw-premeet-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: #FAF6F0;
+  background: rgba(255, 255, 255, 0.12);
+  border: 0.75px solid rgba(255, 255, 255, 0.20);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+/* Taboo / Allergy Accent (`🚫 忌口/雷区` — High-Salience Crimson/Rose) */
+.mw-premeet-pill.is-taboo {
+  background: rgba(196, 54, 66, 0.34);
+  border-color: rgba(255, 152, 160, 0.56);
+  color: #FFE9EC;
+  font-weight: 600;
+}
+/* Recent Unfinished Thread (`💬 近期话头` — Warm Amber) */
+.mw-premeet-pill.is-topic {
+  background: rgba(214, 158, 78, 0.26);
+  border-color: rgba(245, 206, 144, 0.46);
+  color: #FFF5E4;
+}
+/* Upcoming Promise / Birthday (`🗓 记挂/约定` — Calm Sky/Teal) */
+.mw-premeet-pill.is-care {
+  background: rgba(64, 142, 178, 0.28);
+  border-color: rgba(154, 216, 244, 0.46);
+  color: #EAF8FF;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-premeet-pill,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-premeet-pill,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .mw-premeet-pill {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.14);
+  color: #1A242F;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-premeet-pill.is-taboo,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-premeet-pill.is-taboo,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .mw-premeet-pill.is-taboo {
+  background: rgba(196, 44, 58, 0.12);
+  border-color: rgba(186, 38, 52, 0.36);
+  color: #8E1B26;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-premeet-pill.is-topic,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-premeet-pill.is-topic,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .mw-premeet-pill.is-topic {
+  background: rgba(184, 118, 34, 0.11);
+  border-color: rgba(168, 104, 24, 0.30);
+  color: #6E410C;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-premeet-pill.is-care,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-premeet-pill.is-care,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .mw-premeet-pill.is-care {
+  background: rgba(34, 110, 152, 0.11);
+  border-color: rgba(30, 98, 138, 0.30);
+  color: #164B6A;
+}
+
+/* Folio Quick Filter Row (`全部 | 喜好忌口 | 对话语音 | 票根留影`) */
+.mw-folio-filters,
+.mw-folio-filter-bar,
+.folio-filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 0;
+}
+.mw-folio-filters::-webkit-scrollbar,
+.mw-folio-filter-bar::-webkit-scrollbar,
+.folio-filter-pills::-webkit-scrollbar {
+  display: none;
+}
+.mw-folio-filter-pill {
+  min-height: 36px;
+  padding: 0 13px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: rgba(15, 18, 24, 0.44);
+  color: rgba(250, 246, 240, 0.88);
+  border: 0.75px solid rgba(255, 255, 255, 0.20);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+@media (pointer: coarse), (max-width: 768px) {
+  .mw-folio-filter-pill {
+    min-height: 40px;
+  }
+}
+.mw-folio-filter-pill.is-active {
+  background: rgba(252, 248, 242, 0.96);
+  color: #161D26;
+  border-color: transparent;
+  font-weight: 600;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.20);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-folio-filter-pill,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-folio-filter-pill,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .mw-folio-filter-pill {
+  background: rgba(255, 255, 255, 0.76);
+  color: #243445;
+  border-color: rgba(24, 36, 50, 0.14);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-folio-filter-pill.is-active,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-folio-filter-pill.is-active,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .mw-folio-filter-pill.is-active {
+  background: #203042;
+  color: #FFFFFF;
+}
+
+/* Global Cross-Friend `🌐 近况` Stream & Upcoming 30-Day Care Strip */
+html[data-scale="moments"] .portrait-window {
+  min-height: 0 !important;
+  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 58px);
+  padding-bottom: 8px;
+}
+html.v15-iphone-sim[data-scale="moments"] .portrait-window {
+  padding-top: 98px;
+}
+.mw-moments-view,
+.mw-moments-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+.mw-moments-care-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 20px;
+  background: var(--lg-surface-strong);
+  border: 0.75px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  box-shadow: var(--lg-shadow);
+}
+.mw-moments-care-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  padding: 7px 11px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.10);
+  border: 0.75px solid rgba(255, 255, 255, 0.16);
+  font-size: 12.5px;
+  text-align: left;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-moments-care-chip,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-moments-care-chip {
+  background: rgba(24, 36, 50, 0.05);
+  border-color: rgba(24, 36, 50, 0.12);
+}
+.mw-moment-card,
+.mw-moments-card {
+  width: 100%;
+}
+.mw-moments-person-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.14);
+  border: 0.75px solid rgba(255, 255, 255, 0.22);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-moments-person-badge,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-moments-person-badge {
+  background: rgba(24, 36, 50, 0.07);
+  border-color: rgba(24, 36, 50, 0.14);
+}
+
+/* -------- 2. HYBRID LIQUID GLASS BOTTOM DOCK (`#glebTriDock` v2 — ZERO OVERLAP, <=373pt) -------- */
+#glebTriDock,
+.tri-dock-wrap {
+  position: fixed;
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  width: fit-content;
+  max-width: min(373px, calc(100% - 20px));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  z-index: 48;
+}
+#dockCenterCapsule,
+.dock-center-capsule {
+  flex: 0 1 auto;
+  height: 50px;
+  padding: 3px 4px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  overflow: visible;
+}
+/* Strictly eliminate all pseudo-element hitbox bleed inside #glebTriDock */
+#glebTriDock button::after,
+.tri-dock-wrap button::after {
+  content: none !important;
+  display: none !important;
+}
+
+/* `[🌐 近况]` Global Moments Trigger (`>= 42x44pt`) */
+#btnDockMoments,
+.dock-moments-btn {
+  min-width: 42px;
+  height: 44px;
+  padding: 0 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.05;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  color: var(--lg-ink);
+  background: rgba(255, 255, 255, 0.12);
+  border: 0.75px solid rgba(255, 255, 255, 0.20);
+  transition: background 160ms ease, border-color 160ms ease, transform 160ms var(--ease-spring);
+}
+#btnDockMoments:active,
+.dock-moments-btn:active {
+  transform: scale(0.94);
+}
+#btnDockMoments.is-active,
+.dock-moments-btn.is-active,
+html[data-scale="moments"] #btnDockMoments,
+html[data-scale="moments"] .dock-moments-btn {
+  background: rgba(252, 248, 242, 0.96);
+  color: #161D26;
+  border-color: transparent;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .dock-moments-btn,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dock-moments-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dock-moments-btn {
+  background: rgba(24, 36, 50, 0.07);
+  border-color: rgba(24, 36, 50, 0.15);
+  color: #1A242F;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .dock-moments-btn.is-active,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dock-moments-btn.is-active,
+html[data-scale="moments"][data-has-photo="false"]:not([data-lighting="evening"]) .dock-moments-btn {
+  background: #203042;
+  color: #FFFFFF;
+}
+
+/* Recent Non-Silver Friend Seals (0..3 items, exact `40x44pt` real touch boxes, `3px` physical gap) */
+#dockSealsCluster,
+.dock-seals-cluster {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 0;
+  height: 44px;
+  overflow: visible;
+}
+#dockSealsCluster:empty,
+.dock-seals-cluster:empty {
+  display: none !important;
+}
+.dock-seal-btn {
+  width: 40px;
+  min-width: 40px;
+  height: 44px;
+  min-height: 44px;
+  padding: 2px;
+  border-radius: 14px;
+  flex-shrink: 0;
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.10);
+  border: 1.25px solid transparent;
+  transform: none !important;
+  transition: background 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+/* Never show Silver contacts in dock even if stale DOM node appears */
+.dock-seal-btn.is-silver-seal,
+.dock-seal-btn[data-tier="silver"] {
+  display: none !important;
+}
+.dock-seal-btn > img,
+.dock-seal-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  object-fit: cover;
+  object-position: 50% 22%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  font-family: var(--font-serif);
+  font-size: 12px;
+  font-weight: 600;
+}
+.dock-seal-avatar > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 22%;
+  border-radius: 50%;
+  display: block;
+}
+/* When .dock-seal-btn has only an <img> without a label span, render crisp 32px circular avatar */
+.dock-seal-btn > img:only-child {
+  width: 32px;
+  height: 32px;
+}
+.dock-seal-label {
+  max-width: 36px;
+  font-family: var(--font-sans);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1.05;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.90;
+}
+.dock-seal-btn.is-active {
+  transform: none !important;
+  background: color-mix(in srgb, var(--real-warm, #E6BE86) 24%, rgba(255, 255, 255, 0.18));
+  border-color: var(--real-warm, #F3D2A2);
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.55);
+}
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dock-seal-btn {
+  background: rgba(24, 36, 50, 0.06);
+  color: #1A242F;
+}
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dock-seal-btn.is-active {
+  background: rgba(186, 134, 68, 0.16);
+  border-color: #9A6728;
+}
+
+/* `[👥 名册]` (`#btnOpenDirectory`) & `[＋]` (`#dockQuickAddBtn`) (`>= 42x44pt`) */
+#btnOpenDirectory,
+.dock-dir-btn,
+#dockQuickAddBtn,
+.dock-quick-add-btn {
+  width: 42px;
+  min-width: 42px;
+  height: 44px;
+  min-height: 44px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+#dockInboxBadge,
+.dock-inbox-badge {
+  top: -2px;
+  right: -2px;
+  pointer-events: none;
+}
+
+/* `[🎙]` (`#dockVoiceOrb`, `44x44pt`) & `[✦]` (`#dockCupidOrb`, `48x48pt`) */
+#dockVoiceOrb,
+.dock-voice-orb {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+#dockCupidOrb,
+.dock-cupid-orb {
+  width: 48px;
+  min-width: 48px;
+  height: 48px;
+  min-height: 48px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+#dockCupidOrb .dock-cupid-canvas,
+.dock-cupid-orb .dock-cupid-canvas {
+  width: 40px;
+  height: 40px;
+}
+
+/* Compact 360-380px screens (iPhone SE / mini): keep zero overlap & zero horizontal overflow */
+@media (max-width: 382px) {
+  #glebTriDock,
+  .tri-dock-wrap {
+    max-width: calc(100% - 12px);
+    gap: 3px;
+  }
+  #dockCenterCapsule,
+  .dock-center-capsule {
+    padding: 3px 3px;
+    gap: 3px;
+  }
+  .dock-seal-btn {
+    width: 37px;
+    min-width: 37px;
+  }
+  #btnDockMoments,
+  .dock-moments-btn,
+  #btnOpenDirectory,
+  .dock-dir-btn,
+  #dockQuickAddBtn,
+  .dock-quick-add-btn {
+    width: 40px;
+    min-width: 40px;
+    padding: 0 4px;
+  }
+  #dockCupidOrb,
+  .dock-cupid-orb {
+    width: 46px;
+    min-width: 46px;
+    height: 46px;
+    min-height: 46px;
+  }
+}
+
+/* -------- 3. FULL-WIDTH MOBILE CARDS, `⋯` OVERFLOW CRUD, CHAT EXPAND & SONNER RECEIPT -------- */
+/* Reclaim 21.1% wasted zig-zag horizontal gutter on mobile (<768px) & iPhone simulator (UX-P3-01) */
+@media (max-width: 768px) {
+  .feed-viewport > .slip-shell,
+  .feed-viewport > .slip-shell.is-stagger-left,
+  .feed-viewport > .slip-shell.is-stagger-right,
+  .feed-viewport > .slip-shell.kind-fact,
+  .feed-viewport > .slip-shell.kind-photo,
+  .feed-viewport > .slip-shell.kind-photo-ticket {
+    width: 100% !important;
+    max-width: 100% !important;
+    align-self: stretch !important;
+  }
+}
+html.v15-iphone-sim .feed-viewport > .slip-shell,
+html.v15-iphone-sim .feed-viewport > .slip-shell.is-stagger-left,
+html.v15-iphone-sim .feed-viewport > .slip-shell.is-stagger-right,
+html.v15-iphone-sim .feed-viewport > .slip-shell.kind-fact,
+html.v15-iphone-sim .feed-viewport > .slip-shell.kind-photo,
+html.v15-iphone-sim .feed-viewport > .slip-shell.kind-photo-ticket {
+  width: 100% !important;
+  max-width: 100% !important;
+  align-self: stretch !important;
+}
+
+/* Discreet `44x44pt` `⋯` Overflow Trigger & Popover Menu (`.mw-card-more-btn` / `.mw-card-menu`) */
+.slip-shell:has(.mw-card-menu.is-open),
+.slip-shell.is-menu-open {
+  z-index: 38 !important;
+  overflow: visible !important;
+}
+.slip-shell:has(.mw-card-menu.is-open) .slip-inner,
+.slip-shell.is-menu-open .slip-inner {
+  overflow: visible !important;
+}
+.mw-card-more-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.mw-card-more-btn {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  margin-block: -8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  color: inherit;
+  opacity: 0.82;
+  background: transparent;
+  transition: background 150ms ease, opacity 150ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .mw-card-more-btn:hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.12);
+  }
+}
+.mw-card-more-btn:active {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.mw-card-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  min-width: 184px;
+  padding: 6px;
+  border-radius: 18px;
+  background: rgba(18, 21, 28, 0.96);
+  border: 0.75px solid rgba(255, 255, 255, 0.24);
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  color: #FAF6F0;
+  z-index: 84;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  visibility: hidden;
+  pointer-events: none;
+}
+.mw-card-menu[hidden] {
+  display: none !important;
+}
+.mw-card-menu.is-open {
+  display: flex;
+  visibility: visible;
+  pointer-events: auto;
+}
+/* Support body/screen-mounted global action-sheet topology as well */
+.v15-app-screen > .mw-card-menu,
+body > .mw-card-menu {
+  position: fixed;
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  bottom: calc(max(14px, env(safe-area-inset-bottom, 14px)) + 76px);
+  width: min(352px, calc(100% - 28px));
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-card-menu,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-card-menu {
+  background: rgba(252, 254, 255, 0.98);
+  border-color: rgba(24, 36, 50, 0.16);
+  color: #1A242F;
+  box-shadow: 0 18px 42px rgba(18, 28, 40, 0.20);
+}
+.mw-card-menu-item {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  color: inherit;
+  transition: background 140ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .mw-card-menu-item:hover {
+    background: rgba(255, 255, 255, 0.12);
+  }
+  html[data-tier="silver"]:not([data-lighting="evening"]) .mw-card-menu-item:hover,
+  html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-card-menu-item:hover {
+    background: rgba(24, 36, 50, 0.06);
+  }
+}
+.mw-card-menu-item.is-danger {
+  color: #FF8E88;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-card-menu-item.is-danger,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-card-menu-item.is-danger {
+  color: #C42B2B;
+}
+
+/* Inline Card Edit & Reassign Picker inside Feed Cards */
+.mw-card-edit-box,
+.mw-card-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.mw-card-edit-box textarea,
+.mw-card-edit-box input,
+.mw-card-inline-editor textarea,
+.mw-card-inline-editor input {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(10, 12, 16, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  color: inherit;
+  font-size: 16px !important;
+  line-height: 1.55;
+  resize: vertical;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-card-edit-box textarea,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-card-edit-box textarea,
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-card-inline-editor textarea,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-card-inline-editor textarea {
+  background: #FFFFFF;
+  border-color: rgba(24, 36, 50, 0.24);
+  color: #1A242F;
+}
+.mw-card-reassign-list,
+.mw-card-reassign-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+/* Chat >6 Bubbles Expand Pill (`.mw-chat-expand-btn`) */
+.mw-chat-expand-btn {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  margin-top: 4px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.12);
+  border: 0.75px solid rgba(255, 255, 255, 0.20);
+  transition: background 150ms ease;
+}
+@media (pointer: coarse), (max-width: 768px) {
+  .mw-chat-expand-btn {
+    min-height: 44px;
+  }
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .mw-chat-expand-btn,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .mw-chat-expand-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .mw-chat-expand-btn {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.14);
+}
+
+/* Capture Target Switcher (`✦ 智能识别人物` vs `📌 锁定当前`) & Multi-Photo Batch Strip */
+.cap-target-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cap-target-pill {
+  min-height: 44px;
+  padding: 0 13px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: rgba(230, 190, 134, 0.18);
+  border: 1px solid rgba(230, 190, 134, 0.44);
+  color: inherit;
+}
+.cap-photo-batch-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+.cap-photo-thumb {
+  width: 56px;
+  height: 56px;
+  border-radius: 11px;
+  object-fit: cover;
+  border: 0.75px solid rgba(255, 255, 255, 0.28);
+}
+
+/* Interactive `Sonner` Receipt (`#dispatchReceipt` / `.mw-sonner-toast`, Redline #12 & #14) */
+#dispatchReceipt,
+.dispatch-receipt,
+.mw-sonner-toast {
+  pointer-events: auto;
+}
+#dispatchReceipt.dispatch-receipt {
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  bottom: calc(max(12px, env(safe-area-inset-bottom, 12px)) + 74px);
+  width: min(368px, calc(100% - 24px));
+  z-index: 64;
+}
+html.v15-iphone-sim #dispatchReceipt.dispatch-receipt {
+  bottom: 84px;
+}
+.mw-sonner-row,
+.receipt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.receipt-actions,
+.mw-sonner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.receipt-reassign-btn,
+.mw-sonner-reassign-btn {
+  min-height: 36px;
+  padding: 0 11px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.14);
+  border: 0.75px solid rgba(255, 255, 255, 0.26);
+  color: inherit;
+  white-space: nowrap;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .receipt-reassign-btn,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .receipt-reassign-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .receipt-reassign-btn {
+  background: rgba(24, 36, 50, 0.08);
+  border-color: rgba(24, 36, 50, 0.18);
+}
+.receipt-undo-btn,
+#btnUndoDispatch,
+.mw-sonner-undo-btn {
+  min-width: 68px !important;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums !important;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--real-warm, #E6BE86);
+  color: #1A1512;
+  border: none;
+}
+.receipt-undo-btn:disabled,
+#btnUndoDispatch:disabled,
+.mw-sonner-undo-btn:disabled {
+  opacity: 0.56;
+  cursor: default;
+  background: rgba(255, 255, 255, 0.16);
+  color: inherit;
+}
+.mw-sonner-reassign-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 8px;
+  margin-top: 6px;
+  border-top: 0.75px solid rgba(255, 255, 255, 0.14);
+}
+
+/* Vaul Drag-to-Dismiss Handle Touch Zone & Zero-Lag Dragging State */
+.sheet-handle {
+  position: relative;
+  cursor: grab;
+  touch-action: none;
+}
+.sheet-handle::before {
+  content: "";
+  position: absolute;
+  inset: -12px -40px;
+}
+.glass-sheet.is-dragging {
+  transition: none !important;
+}
+
+/* Upgrade Remaining Sub-44pt Action Buttons from Red-Team FC-02 */
+@media (pointer: coarse), (max-width: 768px) {
+  html:not(.is-kb-open) .cap-submit-btn,
+  html:not(.is-kb-open) #btnCapAutoRoute,
+  html:not(.is-kb-open) #btnCapSaveDirect,
+  .voice-cancel-link,
+  #btnRouteCancel,
+  .mw-confirm-btn {
+    min-height: 44px;
+  }
+}
+html.v15-iphone-sim:not(.is-kb-open) .cap-submit-btn,
+html.v15-iphone-sim:not(.is-kb-open) #btnCapAutoRoute,
+html.v15-iphone-sim:not(.is-kb-open) #btnCapSaveDirect,
+html.v15-iphone-sim .voice-cancel-link,
+html.v15-iphone-sim #btnRouteCancel,
+html.v15-iphone-sim .mw-confirm-btn {
+  min-height: 44px;
+}
+
+/* -------- 4. `#mwTicketModal` 44x44pt HIG, REAL `<video>` PLAYER & FRONT-TITLE INPUT -------- */
+#mwTicketModal .mw-ticket-icon-btn,
+#mwTicketModal .mw-ticket-close,
+#btnTicketFav,
+#btnTicketSetBg,
+#btnTicketDelete,
+#btnTicketClose {
+  min-width: 44px !important;
+  width: 44px;
+  min-height: 44px !important;
+  height: 44px !important;
+  padding: 0 !important;
+  border-radius: 50%;
+}
+/* >= 14pt physical safety buffer between destructive Delete and Close `✕` (8px gap + 10px margin = 18px) */
+#btnTicketDelete,
+#mwTicketModal .mw-ticket-icon-btn.is-danger {
+  margin-right: 10px;
+}
+#btnTicketPrev,
+#btnTicketNext,
+#mwTicketModal .mw-ticket-nav {
+  min-width: 44px !important;
+  width: 44px !important;
+  min-height: 44px !important;
+  height: 44px !important;
+  margin-top: -22px;
+  border-radius: 50% !important;
+  font-size: 22px;
+}
+@media (max-width: 560px) {
+  #mwTicketModal .mw-ticket-nav-prev { left: -4px; }
+  #mwTicketModal .mw-ticket-nav-next { right: -4px; }
+}
+html.v15-iphone-sim #mwTicketModal .mw-ticket-nav-prev { left: -4px; }
+html.v15-iphone-sim #mwTicketModal .mw-ticket-nav-next { right: -4px; }
+
+#btnTicketEditBack,
+#mwTicketModal .mw-ticket-edit-btn {
+  min-width: 44px;
+  min-height: 44px !important;
+  padding: 0 14px;
+  font-size: 12.5px;
+}
+#btnTicketEditSave,
+#btnTicketEditCancel,
+#mwTicketModal .mw-ticket-edit-save,
+#mwTicketModal .mw-ticket-edit-cancel {
+  min-width: 68px;
+  min-height: 44px !important;
+  padding: 0 16px;
+  font-size: 13px;
+}
+
+/* `24x44pt` Pager Dot Hit Area with Sleek Centered Pill Visual */
+#mwTicketModal .mw-ticket-dots {
+  gap: 2px;
+  min-height: 44px;
+}
+#mwTicketModal .mw-ticket-dot {
+  min-width: 24px;
+  width: 24px;
+  min-height: 44px;
+  height: 44px;
+  background: transparent !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+#mwTicketModal .mw-ticket-dot::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(249, 244, 235, 0.28);
+  transition: width 220ms var(--ease-spring), background 220ms ease;
+}
+#mwTicketModal .mw-ticket-dot.is-active {
+  width: 28px;
+}
+#mwTicketModal .mw-ticket-dot.is-active::before {
+  width: 18px;
+  background: rgba(249, 244, 235, 0.90);
+}
+
+/* Interactive Video Pill & Real `<video class="mw-ticket-video">` Player */
+#btnTicketVideoToggle,
+#mwTicketModal .mw-ticket-face-front .mw-ticket-video-pill,
+button.mw-ticket-video-pill {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  pointer-events: auto;
+  cursor: pointer;
+  z-index: 6;
+}
+#mwTicketVideo[hidden],
+video.mw-ticket-video[hidden],
+#btnTicketVideoToggle[hidden],
+.mw-ticket-video-pill[hidden] {
+  display: none !important;
+}
+video.mw-ticket-video {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  width: 100%;
+  height: var(--ticket-notch-y, 76%);
+  object-fit: cover;
+  background: #07070A;
+  border-radius: 28px 28px 0 0;
+  z-index: 5;
+  pointer-events: auto;
+}
+@keyframes mwTicketPosterMotion {
+  0% { transform: scale(1) translate3d(0, 0, 0); }
+  50% { transform: scale(1.06) translate3d(-1.5%, -1%, 0); }
+  100% { transform: scale(1) translate3d(0, 0, 0); }
+}
+.mw-ticket-face-front.is-video-playing .mw-ticket-img {
+  animation: mwTicketPosterMotion 6.5s ease-in-out infinite;
+}
+
+/* Editable Front-Title `<input class="mw-ticket-edit-title">` (16px prevents iOS zoom) */
+input.mw-ticket-edit-title,
+#mwTicketEditTitleInput {
+  width: 100%;
+  min-height: 44px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: rgba(10, 8, 7, 0.28);
+  border: 1px solid rgba(249, 244, 235, 0.38);
+  color: var(--ticket-ink, #f9f4eb);
+  font-family: var(--font-serif);
+  font-size: 16px !important;
+  font-weight: 600;
+  line-height: 1.35;
+  -webkit-user-select: text;
+  user-select: text;
+}
+input.mw-ticket-edit-title::placeholder,
+#mwTicketEditTitleInput::placeholder {
+  color: rgba(249, 244, 235, 0.52);
+  font-weight: 400;
+}
+input.mw-ticket-edit-title:focus-visible,
+#mwTicketEditTitleInput:focus-visible {
+  outline: 2px solid var(--focus-ring, #D4A359);
+  outline-offset: 2px;
+}
+
+/* -------- 5. `cmdk` DIRECTORY, <=52px INBOX BANNER, DUAL-SCOPE CUPID & SILVER VAULT 2.0 -------- */
+/* Sticky `16px` Search Bar & Filter Chips inside `#directorySheet` */
+.dir-search-bar,
+.dir-search-wrap {
+  position: sticky;
+  top: 0;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  min-height: 46px;
+  padding: 6px 12px;
+  border-radius: 16px;
+  background: rgba(24, 28, 36, 0.92);
+  border: 0.9px solid rgba(255, 255, 255, 0.22);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .dir-search-bar,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dir-search-bar,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dir-search-bar,
+html[data-tier="silver"]:not([data-lighting="evening"]) .dir-search-wrap,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dir-search-wrap {
+  background: rgba(255, 255, 255, 0.95);
+  border-color: rgba(24, 36, 50, 0.18);
+  color: #1A242F;
+}
+#dirSearchInput,
+.dir-search-input,
+.dir-search-bar input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 36px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 16px !important;
+  line-height: 1.35;
+  -webkit-appearance: none;
+}
+#dirSearchInput:focus:not(:focus-visible),
+.dir-search-input:focus:not(:focus-visible),
+.dir-search-bar input:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.dir-filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  min-height: 40px;
+  min-width: 0;
+  overflow-x: auto;
+  flex-wrap: nowrap;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 0;
+}
+.dir-filter-chips::-webkit-scrollbar {
+  display: none;
+}
+.dir-filter-chip {
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.10);
+  border: 0.75px solid rgba(255, 255, 255, 0.18);
+  color: inherit;
+}
+@media (pointer: coarse), (max-width: 768px) {
+  .dir-filter-chip {
+    min-height: 40px;
+  }
+}
+.dir-filter-chip.is-active {
+  background: rgba(255, 255, 255, 0.92);
+  color: #191612;
+  border-color: transparent;
+  font-weight: 600;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .dir-filter-chip,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dir-filter-chip,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dir-filter-chip {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.14);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .dir-filter-chip.is-active,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dir-filter-chip.is-active,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dir-filter-chip.is-active {
+  background: #203042;
+  color: #FFFFFF;
+}
+
+/* Compact `<=52px` Collapsed Pending Inbox Banner (`UX-P0-06`) */
+.dir-inbox-compact-banner {
+  width: 100%;
+  flex-shrink: 0;
+  min-height: 44px;
+  max-height: 52px;
+  padding: 8px 13px;
+  border-radius: 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  background: rgba(214, 158, 78, 0.16);
+  border: 0.9px solid rgba(230, 184, 114, 0.40);
+  color: inherit;
+}
+.dir-inbox-compact-banner.is-expanded {
+  max-height: none;
+  overflow: visible;
+  flex-direction: column;
+  align-items: stretch;
+}
+.dir-inbox-drawer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dir-inbox-drawer[hidden] {
+  display: none !important;
+}
+
+.dir-person-list,
+.dir-az-group {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dir-az-heading {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  opacity: 0.72;
+  padding: 4px 6px 0;
+}
+
+/* Discreet Bottom `🔒 边界档案夹` Stealth Vault 2.0 (`.dir-silver-vault-folder`) */
+.dir-silver-vault-folder {
+  flex-shrink: 0;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 0.75px dashed rgba(255, 255, 255, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .dir-silver-vault-folder,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dir-silver-vault-folder,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .dir-silver-vault-folder {
+  border-top-color: rgba(24, 36, 50, 0.16);
+}
+#btnToggleSilverVault,
+.dir-silver-vault-toggle {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  background: rgba(66, 92, 118, 0.16);
+  border: 0.75px solid rgba(132, 164, 196, 0.28);
+  color: inherit;
+}
+.silver-pin-box,
+.dir-silver-pin-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 15px;
+  background: rgba(16, 22, 30, 0.42);
+  border: 0.75px solid rgba(132, 164, 196, 0.30);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .silver-pin-box,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .silver-pin-box,
+html[data-tier="silver"]:not([data-lighting="evening"]) .dir-silver-pin-box,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .dir-silver-pin-box {
+  background: rgba(236, 242, 248, 0.92);
+  border-color: rgba(34, 56, 80, 0.20);
+}
+input.silver-pin-input,
+.dir-silver-pin-input {
+  flex: 1 1 110px;
+  min-width: 96px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.10);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: inherit;
+  font-family: var(--font-mono);
+  font-size: 16px !important;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.28em;
+  text-align: center;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) input.silver-pin-input,
+html[data-has-photo="false"]:not([data-lighting="evening"]) input.silver-pin-input {
+  background: #FFFFFF;
+  border-color: rgba(24, 36, 50, 0.22);
+  color: #1A242F;
+}
+.dir-silver-pin-pad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+}
+.dir-silver-pin-pad button,
+#btnLockSilverVault,
+.dir-silver-lock-btn {
+  min-height: 44px;
+  border-radius: 12px;
+  font-weight: 600;
+}
+.dir-silver-vault-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Silver Shield Documentary Receipt Evidence & 1-Tap Dispute Ledger (`UX-P0-05`) */
+.mw-silver-actions-bar,
+.mw-silver-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.mw-silver-actions-bar button,
+.mw-silver-actions-bar label,
+.mw-evidence-upload-btn,
+.mw-ledger-open-btn {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  background: rgba(34, 54, 76, 0.09);
+  border: 0.9px solid rgba(34, 54, 76, 0.22);
+  color: inherit;
+}
+html[data-lighting="evening"] .mw-silver-actions-bar button,
+html[data-lighting="evening"] .mw-silver-actions-bar label,
+html[data-lighting="evening"] .mw-evidence-upload-btn,
+html[data-lighting="evening"] .mw-ledger-open-btn {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(196, 216, 236, 0.26);
+}
+
+.mw-evidence-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+.mw-evidence-thumb,
+.mw-evidence-card {
+  position: relative;
+  border-radius: 14px;
+  overflow: hidden;
+  background: rgba(236, 242, 248, 0.92);
+  border: 1px solid rgba(34, 54, 76, 0.18);
+  color: #1A242F;
+  display: flex;
+  flex-direction: column;
+}
+html[data-lighting="evening"] .mw-evidence-thumb,
+html[data-lighting="evening"] .mw-evidence-card {
+  background: rgba(18, 26, 36, 0.92);
+  border-color: rgba(196, 216, 236, 0.22);
+  color: #E8EFF6;
+}
+.mw-evidence-thumb img,
+.mw-evidence-card img {
+  width: 100%;
+  height: 124px;
+  object-fit: cover;
+  display: block;
+  transition: filter 220ms ease;
+}
+.mw-evidence-thumb.is-veiled img,
+.mw-evidence-card.is-veiled img {
+  filter: blur(11px) grayscale(0.24);
+}
+.mw-evidence-sha,
+.mw-evidence-sha-badge,
+.mw-evidence-ts-badge {
+  padding: 5px 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  background: rgba(24, 36, 50, 0.06);
+}
+html[data-lighting="evening"] .mw-evidence-sha,
+html[data-lighting="evening"] .mw-evidence-sha-badge {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+/* Dispute Timeline & Debt Ledger Modal (`#mwDisputeLedgerModal` / `.mw-dispute-ledger-modal`) */
+.mw-dispute-ledger-modal:not(.glass-sheet) {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  margin-inline: auto;
+  width: min(560px, 100%);
+  max-height: 86dvh;
+  padding: 16px 18px calc(24px + env(safe-area-inset-bottom, 0px));
+  border-radius: 28px 28px 0 0;
+  background: rgba(246, 250, 254, 0.98);
+  color: #1A242F;
+  box-shadow: 0 -18px 54px rgba(12, 20, 30, 0.28);
+  z-index: 84;
+  display: none;
+  flex-direction: column;
+  gap: 12px;
+}
+.mw-dispute-ledger-modal.is-open {
+  display: flex;
+}
+.mw-dispute-total-bar {
+  padding: 12px 14px;
+  border-radius: 15px;
+  background: rgba(34, 54, 76, 0.08);
+  border: 1px solid rgba(34, 54, 76, 0.18);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.mw-dispute-total-bar strong {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 700;
+}
+.mw-dispute-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mw-dispute-row {
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: rgba(24, 36, 50, 0.045);
+  border: 0.75px solid rgba(24, 36, 50, 0.14);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.mw-dispute-markdown-preview {
+  padding: 12px;
+  border-radius: 13px;
+  background: rgba(16, 24, 34, 0.06);
+  border: 0.75px solid rgba(24, 36, 50, 0.16);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.mw-dispute-export-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.mw-dispute-export-actions button {
+  flex: 1 1 140px;
+  min-height: 44px;
+}
+
+/* Dual-Scope Cupid Toggle (`当前好友 | 🌐 全局友圈`), Inline Writeback Pill & Citation Peek Drawer */
+.cupid-scope-bar {
+  display: flex;
+  justify-content: center;
+  padding: 0 16px 6px;
+  flex-shrink: 0;
+}
+.cupid-scope-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  border: 0.75px solid rgba(255, 255, 255, 0.20);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-scope-switch,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-scope-switch,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-scope-switch,
+html:not([data-lighting="evening"]) #cupidFullscreen[data-arrow="crystal"] .cupid-scope-switch {
+  background: rgba(24, 36, 50, 0.07);
+  border-color: rgba(24, 36, 50, 0.15);
+}
+.cupid-scope-btn {
+  min-height: 36px;
+  padding: 0 13px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: inherit;
+  opacity: 0.78;
+  transition: background 160ms ease, opacity 160ms ease;
+}
+@media (pointer: coarse), (max-width: 768px) {
+  .cupid-scope-btn {
+    min-height: 40px;
+  }
+}
+.cupid-scope-btn.is-active {
+  opacity: 1;
+  background: rgba(252, 248, 242, 0.96);
+  color: #161D26;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.20);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-scope-btn.is-active,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-scope-btn.is-active,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-scope-btn.is-active,
+html:not([data-lighting="evening"]) #cupidFullscreen[data-arrow="crystal"] .cupid-scope-btn.is-active {
+  background: #203042;
+  color: #FFFFFF;
+}
+
+.cupid-writeback-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  background: rgba(230, 190, 134, 0.20);
+  border: 0.75px solid rgba(230, 190, 134, 0.48);
+  color: #FFF3DE;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-writeback-pill,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-writeback-pill,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-writeback-pill,
+html:not([data-lighting="evening"]) #cupidFullscreen[data-arrow="crystal"] .cupid-writeback-pill {
+  background: rgba(168, 114, 38, 0.12);
+  border-color: rgba(154, 103, 40, 0.34);
+  color: #5E3A0E;
+}
+
+/* In-Chat Citation Source Peek Drawer (`#cupidCitePeekDrawer` — Zero Cupid Self-Destruct!) */
+.cupid-cite-peek-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 76;
+  background: rgba(6, 8, 12, 0.50);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 120ms ease, visibility 0s linear 120ms;
+}
+.cupid-cite-peek-scrim.is-open,
+#cupidCitePeekScrim.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 120ms ease, visibility 0s linear 0s;
+}
+#cupidCitePeekDrawer,
+.cupid-cite-peek-drawer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  margin-inline: auto;
+  width: min(560px, 100%);
+  max-height: 68%;
+  padding: 16px 18px calc(22px + env(safe-area-inset-bottom, 0px));
+  border-radius: 26px 26px 0 0;
+  background: rgba(18, 21, 28, 0.97);
+  border-top: 0.75px solid rgba(255, 255, 255, 0.24);
+  backdrop-filter: blur(30px) saturate(185%);
+  -webkit-backdrop-filter: blur(30px) saturate(185%);
+  box-shadow: 0 -18px 52px rgba(0, 0, 0, 0.48);
+  color: #FAF6F0;
+  z-index: 78;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(18px);
+  transition:
+    opacity 120ms ease,
+    transform 160ms ease-out,
+    visibility 0s linear 120ms;
+}
+#cupidCitePeekDrawer.is-open,
+.cupid-cite-peek-drawer.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0);
+  transition:
+    opacity 120ms ease,
+    transform 160ms ease-out,
+    visibility 0s linear 0s;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) #cupidCitePeekDrawer,
+html[data-has-photo="false"]:not([data-lighting="evening"]) #cupidCitePeekDrawer,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) #cupidCitePeekDrawer,
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-cite-peek-drawer,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-cite-peek-drawer,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-cite-peek-drawer,
+html:not([data-lighting="evening"]) #cupidFullscreen[data-arrow="crystal"] #cupidCitePeekDrawer,
+html:not([data-lighting="evening"]) #cupidFullscreen[data-arrow="crystal"] .cupid-cite-peek-drawer {
+  background: rgba(250, 252, 255, 0.98);
+  border-top-color: rgba(24, 36, 50, 0.16);
+  color: #1A242F;
+  box-shadow: 0 -16px 46px rgba(18, 28, 40, 0.18);
+}
+

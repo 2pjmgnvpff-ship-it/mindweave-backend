@@ -24,6 +24,9 @@ from mindweave.modules.memory.api.media_http import (
 )
 from mindweave.modules.people.api.schemas import (
     AliasSeedItem,
+    DisputeEvidenceManifestItemDTO,
+    DisputeLedgerEntryDTO,
+    DisputeLedgerResponse,
     PersonAliasCreateRequest,
     PersonAliasDTO,
     PersonAliasListResponse,
@@ -305,9 +308,72 @@ async def transition_person_tier(
         target_tier=payload.tier,
         idem_key=idem_key,
         serialize_outcome=_serialize,
+        purge_media=payload.purge_media,
     )
     response.status_code = code
     return TierTransitionResponse.model_validate(body)
+
+
+@router.get(
+    "/persons/{person_id}/dispute-ledger",
+    response_model=DisputeLedgerResponse,
+    response_model_by_alias=True,
+    summary="Export chronological boundary timeline and receipt ledger for a person",
+)
+async def get_person_dispute_ledger(
+    person_id: UUID,
+    scope: UserScope = Depends(get_current_user_scope),
+    container: AppContainer = Depends(get_container),
+) -> DisputeLedgerResponse:
+    service = PeopleService(container)
+    ledger = await service.get_dispute_ledger(scope, person_id)
+    return DisputeLedgerResponse(
+        person_id=ledger.person_id,
+        person_name=ledger.person_name,
+        role_tag=ledger.role_tag,
+        tier=ledger.tier,
+        generated_at=ledger.generated_at,
+        currency=ledger.currency,
+        total_amount=ledger.total_amount,
+        formatted_total_amount=ledger.formatted_total_amount,
+        entry_count=ledger.entry_count,
+        evidence_count=ledger.evidence_count,
+        entries=[
+            DisputeLedgerEntryDTO(
+                id=e.id,
+                record_id=e.record_id,
+                kind=e.kind,
+                happened_on=e.happened_on,
+                recorded_at=e.recorded_at,
+                title=e.title,
+                summary=e.summary,
+                amounts=e.amounts,
+                amount_total=e.amount_total,
+                countermeasure=e.countermeasure,
+                is_evidence=e.is_evidence,
+                evidence_kind=e.evidence_kind,
+                evidence_sha256=e.evidence_sha256,
+                evidence_ingested_at=e.evidence_ingested_at,
+                media_url=e.media_url,
+            )
+            for e in ledger.entries
+        ],
+        evidence_manifest=[
+            DisputeEvidenceManifestItemDTO(
+                material_id=m.material_id,
+                title=m.title,
+                happened_on=m.happened_on,
+                evidence_kind=m.evidence_kind,
+                evidence_sha256=m.evidence_sha256,
+                evidence_ingested_at=m.evidence_ingested_at,
+                media_url=m.media_url,
+            )
+            for m in ledger.evidence_manifest
+        ],
+        countermeasures=ledger.countermeasures,
+        markdown=ledger.markdown,
+        plain_text=ledger.plain_text,
+    )
 
 
 @router.post(

@@ -6,7 +6,7 @@ from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, model_validator
 
 from mindweave.core.dto import CamelModel
 from mindweave.shared.enums import (
@@ -63,9 +63,32 @@ class MaterialCreateRequest(CamelModel):
     is_favorite: bool = False
     card_meta: dict[str, Any] | None = None
     photo_base64: str | None = None
+    is_evidence: bool = False
+    record_kind: str | None = Field(default=None, max_length=32)
+    evidence_kind: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_evidence_kind(cls, data: Any) -> Any:
+        if isinstance(data, dict) and str(data.get("kind") or "").strip().lower() == "evidence":
+            patched = dict(data)
+            patched["kind"] = RecordKind.NOTE.value
+            patched.setdefault("isEvidence", True)
+            patched.setdefault("recordKind", "evidence")
+            raw_meta = patched.get("cardMeta") or patched.get("card_meta")
+            meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+            meta.setdefault("isEvidence", True)
+            meta.setdefault("recordKind", "evidence")
+            patched["cardMeta"] = meta
+            return patched
+        return data
 
 
 class MaterialPatchRequest(CamelModel):
+    person_id: UUID | None = Field(
+        default=None,
+        validation_alias=AliasChoices("personId", "targetPersonId", "person_id"),
+    )
     title: str | None = Field(default=None, min_length=1, max_length=160)
     body: str | None = Field(default=None, min_length=1, max_length=10000)
     snippet: str | None = Field(default=None, max_length=300)

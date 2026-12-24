@@ -9,6 +9,7 @@ from mindweave.modules.companion.application.dto import (
     CrisisCardDto,
     SendChatMessageRequest,
     StreamChatRequest,
+    WritebackFactItemDto,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "CrisisCardDto",
     "SendChatMessageRequest",
     "StreamChatRequest",
+    "WritebackFactItemDto",
 ]

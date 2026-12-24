@@ -60,7 +60,11 @@ from mindweave.modules.capture.domain.media_sniffer import (
     MediaTooLargeError,
     validate_and_sniff_audio,
 )
-from mindweave.modules.capture.domain.photo_ticket import build_photo_ticket_metadata
+from mindweave.modules.capture.domain.photo_ticket import (
+    build_documentary_evidence_card_meta,
+    build_photo_ticket_metadata,
+    is_documentary_evidence_flag,
+)
 from mindweave.modules.capture.domain.routing import (
     CandidateHint,
     KnownPersonProfile,
@@ -71,8 +75,10 @@ from mindweave.modules.capture.domain.routing import (
 from mindweave.modules.capture.domain.screenshot_rules import (
     extract_chat_card_messages,
     filter_screenshot_facts,
+    format_chat_messages_as_bubbles,
     format_screenshot_bubbles,
     split_voice_segments,
+    strip_control_chars,
 )
 from mindweave.modules.capture.infra.image_sanitizer import (
     SanitizedImage,
@@ -155,6 +161,10 @@ class CaptureIngestCommand:
     audio_bytes: bytes | None = None
     image_bytes: bytes | None = None
     keep_original_media: bool = False
+    is_evidence: bool = False
+    record_kind: str | None = None
+    evidence_kind: str | None = None
+    card_meta: dict[str, Any] | None = None
     sync: bool | None = None
     client_capture_id: UUID | None = None
     idem_key: str | None = None
@@ -242,6 +252,13 @@ class CapturePipelineService:
             # Default when job_queue is wired and sync not specified: async queue
             run_inline = False
 
+        explicit_evidence_flag = is_documentary_evidence_flag(
+            is_evidence=cmd.is_evidence,
+            record_kind=cmd.record_kind,
+            evidence_kind=cmd.evidence_kind,
+            card_meta=cmd.card_meta,
+        )
+
         effective_idem_key = cmd.idem_key or str(new_id())
         req_hash = hash_request_payload(
             {
@@ -250,6 +267,7 @@ class CapturePipelineService:
                 "routeMode": cmd.route_mode.value,
                 "activePersonId": str(cmd.active_person_id) if cmd.active_person_id else None,
                 "keepOriginalMedia": cmd.keep_original_media,
+                "isEvidence": explicit_evidence_flag,
                 "text": cmd.text or "",
                 "audioLen": len(cmd.audio_bytes) if cmd.audio_bytes else 0,
                 "imageLen": len(cmd.image_bytes) if cmd.image_bytes else 0,
@@ -257,9 +275,12 @@ class CapturePipelineService:
             }
         )
 
-        keep_image = bool(cmd.keep_original_media) or (
-            not self.container.settings.ephemeral_screenshot_by_default
+        keep_image = (
+            bool(cmd.keep_original_media)
+            or explicit_evidence_flag
+            or (not self.container.settings.ephemeral_screenshot_by_default)
         )
+        is_doc_evidence = explicit_evidence_flag
 
         # ---------------------------------------------------------------------
         # TRANSACTION 1 (Invariant I2): Persist CaptureRow(status="received")
@@ -268,6 +289,7 @@ class CapturePipelineService:
         capture_id = cmd.client_capture_id or new_id()
         idem_row_id: UUID | None = None
         ephemeral_image_key: str | None = None
+        evidence_meta_dict: dict[str, Any] | None = None
 
         async with self.container.db.user_session(cmd.scope) as session:
             if cmd.idem_key is not None:
@@ -298,7 +320,11 @@ class CapturePipelineService:
                     cmd.source is CaptureSource.IMAGE
                     and Tier.from_any(active_person.tier) is Tier.SILVER
                 ):
-                    keep_image = False
+                    if explicit_evidence_flag or cmd.keep_original_media:
+                        is_doc_evidence = True
+                        keep_image = True
+                    else:
+                        keep_image = False
 
             tz_name = await get_user_timezone(session, cmd.scope)
             if cmd.source is CaptureSource.VOICE:
@@ -306,6 +332,24 @@ class CapturePipelineService:
 
             dek = await self.container.load_user_dek(session, cmd.scope)
             now = self.container.clock.now()
+
+            if (
+                cmd.source is CaptureSource.IMAGE
+                and cmd.image_bytes
+                and sanitized_img is not None
+                and is_doc_evidence
+            ):
+                ev_kind_hint = cmd.evidence_kind or (
+                    str((cmd.card_meta or {}).get("evidenceKind") or "") if cmd.card_meta else None
+                )
+                evidence_meta_dict = build_documentary_evidence_card_meta(
+                    cmd.image_bytes,
+                    ingested_at=now,
+                    evidence_kind=ev_kind_hint,
+                    mime_type=sanitized_img.mime_type,
+                    width=sanitized_img.width,
+                    height=sanitized_img.height,
+                ).to_card_meta_dict()
 
             audio_key: str | None = None
             image_key: str | None = None
@@ -382,6 +426,7 @@ class CapturePipelineService:
                         "capture_id": str(capture_id),
                         "user_id": str(cmd.scope.user_id),
                         "ephemeral_image_key": ephemeral_image_key,
+                        "evidence_meta": evidence_meta_dict,
                     },
                     user_id=cmd.scope.user_id,
                     idempotency_key=f"capture:{capture_id}",
@@ -422,6 +467,7 @@ class CapturePipelineService:
             scope=cmd.scope,
             capture_id=capture_id,
             in_memory_ephemeral_image=inline_ephemeral_img,
+            evidence_meta=evidence_meta_dict,
             idem_row_id=idem_row_id,
             idem_status_code=200 if force_sync else 201,
             response_serializer=response_serializer,
@@ -468,6 +514,7 @@ class CapturePipelineService:
         capture_id: UUID,
         ephemeral_image_key: str | None = None,
         in_memory_ephemeral_image: tuple[bytes, str] | None = None,
+        evidence_meta: dict[str, Any] | None = None,
         idem_row_id: UUID | None = None,
         idem_status_code: int = 201,
         response_serializer: Callable[[CaptureResponse], dict[str, Any]] | None = None,
@@ -511,7 +558,9 @@ class CapturePipelineService:
             scoped_person_id = capture.scoped_person_id
             audio_object_key = capture.audio_object_key
             image_object_key = capture.image_object_key
-            raw_text = (
+            keep_original_media = bool(capture.keep_original_media)
+            capture_created_at = capture.created_at
+            raw_text = strip_control_chars(
                 self.container.cipher.decrypt_str(
                     dek,
                     capture.raw_text_enc,
@@ -534,6 +583,9 @@ class CapturePipelineService:
         duration_ms: int | None = None
         screenshot_is_group = False
         safety_decision = SafetyDecision(category=SafetyCategory.NORMAL)
+        resolved_evidence_meta: dict[str, Any] | None = (
+            dict(evidence_meta) if evidence_meta is not None else None
+        )
 
         try:
             # 2a. Modality ingestion (ASR or Screenshot Bubble OCR)
@@ -558,10 +610,11 @@ class CapturePipelineService:
                         known_person_names=known_names[:60],
                     ),
                 )
-                effective_text = (
-                    trans_out.corrected_transcript.strip()
+                # UX-P0-03: Prioritize explicit user-edited/confirmed composer text over server ASR!
+                effective_text = strip_control_chars(
+                    raw_text.strip()
+                    or trans_out.corrected_transcript.strip()
                     or trans_out.raw_transcript.strip()
-                    or raw_text.strip()
                 )
                 duration_ms = trans_out.duration_ms if trans_out.duration_ms is not None else 4000
 
@@ -586,6 +639,19 @@ class CapturePipelineService:
                     else:
                         raise RuntimeError("No screenshot image bytes available")
 
+                    if (
+                        resolved_evidence_meta is None
+                        and keep_original_media
+                        and image_object_key is not None
+                        and scoped_profile is not None
+                        and scoped_profile.tier is Tier.SILVER
+                    ):
+                        resolved_evidence_meta = build_documentary_evidence_card_meta(
+                            img_bytes,
+                            ingested_at=capture_created_at,
+                            mime_type=img_mime,
+                        ).to_card_meta_dict()
+
                     parsed_shot = await gateway.parse_screenshot(
                         scope=scope,
                         image_bytes=img_bytes,
@@ -599,7 +665,9 @@ class CapturePipelineService:
                             scoped_profile.display_name if scoped_profile else "对方"
                         ),
                     )
-                    shot_text = formatted or parsed_shot.formatted_transcript.strip()
+                    shot_text = strip_control_chars(
+                        formatted or parsed_shot.formatted_transcript.strip()
+                    )
                     if raw_text.strip() and shot_text:
                         effective_text = f"{shot_text}\n{raw_text.strip()}"
                     else:
@@ -626,7 +694,29 @@ class CapturePipelineService:
             if not effective_text.strip():
                 raise ValueError("Empty transcript after modality ingestion")
 
-            masked_for_llm = mask_hard_pii(effective_text).masked_text
+            llm_input_text = effective_text
+            if source is CaptureSource.CHAT and "[LEFT_BUBBLE/" not in effective_text:
+                structured_chat_msgs = extract_chat_card_messages(
+                    effective_text,
+                    default_target_label=(
+                        scoped_profile.display_name
+                        if (route_mode is RouteMode.CURRENT and scoped_profile is not None)
+                        else "对方"
+                    ),
+                )
+                if structured_chat_msgs:
+                    bubble_text = format_chat_messages_as_bubbles(
+                        structured_chat_msgs,
+                        default_target_label=(
+                            scoped_profile.display_name
+                            if (route_mode is RouteMode.CURRENT and scoped_profile is not None)
+                            else "对方"
+                        ),
+                    )
+                    if bubble_text:
+                        llm_input_text = bubble_text
+
+            masked_for_llm = mask_hard_pii(llm_input_text).masked_text
             now_utc = self.container.clock.now()
             local_today = now_utc.astimezone(ZoneInfo(tz_name)).date()
 
@@ -670,6 +760,7 @@ class CapturePipelineService:
                 extract_out=extract_out,
                 prompt_version=prompt_version,
                 model_profile=model_profile,
+                evidence_meta=resolved_evidence_meta,
                 idem_row_id=idem_row_id,
                 idem_status_code=idem_status_code,
                 response_serializer=response_serializer,
@@ -690,6 +781,7 @@ class CapturePipelineService:
                 fallback_text=effective_text or raw_text,
                 duration_ms=duration_ms,
                 safety_decision=safety_decision,
+                evidence_meta=resolved_evidence_meta,
                 idem_row_id=idem_row_id,
                 idem_status_code=idem_status_code,
                 response_serializer=response_serializer,
@@ -716,6 +808,7 @@ class CapturePipelineService:
         model_profile: str,
         idem_row_id: UUID | None,
         idem_status_code: int,
+        evidence_meta: dict[str, Any] | None = None,
         response_serializer: Callable[[CaptureResponse], dict[str, Any]] | None = None,
     ) -> CaptureResponse:
         gate_cfg = self._gate_config()
@@ -745,9 +838,13 @@ class CapturePipelineService:
                 p.person_id: p for p in known_profiles
             }
 
+            effective_text = strip_control_chars(effective_text)
             raw_facts: list[ExtractedFactItem] = list(extract_out.facts)
-            # Apply deterministic right-bubble filter on screenshots or bubble-tagged inputs
-            if source is CaptureSource.IMAGE or "[RIGHT_BUBBLE/" in effective_text:
+            # Apply deterministic right-bubble / self-speaker (`我:`) filter on IMAGE, CHAT, or bubble inputs
+            if (
+                source in (CaptureSource.IMAGE, CaptureSource.CHAT)
+                or "[RIGHT_BUBBLE/" in effective_text
+            ):
                 raw_facts = filter_screenshot_facts(raw_facts)
 
             # In group chat screenshots, speakers without explicit target verification become UNKNOWN
@@ -830,7 +927,11 @@ class CapturePipelineService:
 
             # Also handle global note with 0 extracted facts where suggest_new_person or 1 person was mentioned
             if not resolved_pairs:
-                if scoped_person_id is not None and scoped_person_id in profiles_by_id:
+                if (
+                    route_mode is RouteMode.CURRENT
+                    and scoped_person_id is not None
+                    and scoped_person_id in profiles_by_id
+                ):
                     pass  # handled below as pure note slip on scoped_person_id
                 elif extract_out.suggest_new_person and route_mode is RouteMode.GLOBAL:
                     s_name = str(extract_out.suggest_new_person).strip()
@@ -875,9 +976,11 @@ class CapturePipelineService:
                     amb_key = (res.mention or "", res.candidate_person_ids)
                     ambiguous_groups.setdefault(amb_key, []).append(f_item)
 
-            # Ensure scoped_person gets a slip even when 0 facts were extracted for them
+            # UX-P0-01: Ensure scoped_person gets a 0-fact slip ONLY in `RouteMode.CURRENT`
+            # (NEVER inject phantom duplicates onto activePersonId during `RouteMode.GLOBAL`!)
             if (
-                scoped_person_id is not None
+                route_mode is RouteMode.CURRENT
+                and scoped_person_id is not None
                 and scoped_person_id in profiles_by_id
                 and scoped_person_id not in person_groups
                 and not ambiguous_groups
@@ -887,7 +990,7 @@ class CapturePipelineService:
                 for pid in newly_created_person_ids:
                     person_groups[pid] = []
             elif not person_groups and not ambiguous_groups:
-                # Global casual note without structured facts: match single mentioned known person if any
+                # Global casual note without structured facts: match mentioned known people cleanly
                 hit_known = [
                     p
                     for p in known_profiles
@@ -895,8 +998,36 @@ class CapturePipelineService:
                 ]
                 if len(hit_known) == 1:
                     person_groups[hit_known[0].person_id] = []
+                elif len(hit_known) >= 2:
+                    # Distinguish 2+ distinct unambiguously named friends ("今晚和老周、大壮、阿宁吃火锅")
+                    # from a single shared homonym alias ("老陈" matching 陈明 + 陈叔)
+                    unambig_hits = [
+                        p
+                        for p in hit_known
+                        if any(
+                            s in effective_text
+                            and sum(
+                                1
+                                for other in known_profiles
+                                if normalize_mention(s)
+                                in {normalize_mention(os) for os in other.all_surface_forms()}
+                            )
+                            == 1
+                            for s in p.all_surface_forms()
+                            if len(s) >= 2
+                        )
+                    ]
+                    if len(unambig_hits) >= 2:
+                        for p in unambig_hits:
+                            person_groups[p.person_id] = []
+                    else:
+                        cand_tuple = tuple(p.person_id for p in hit_known)
+                        ambiguous_groups[("", cand_tuple)] = []
                 elif effective_text.strip() or capture.audio_object_key or capture.image_object_key:
-                    cand_tuple = tuple(p.person_id for p in (hit_known or known_profiles))
+                    non_silver_cands = tuple(
+                        p.person_id for p in known_profiles if p.tier is not Tier.SILVER
+                    )
+                    cand_tuple = non_silver_cands or tuple(p.person_id for p in known_profiles)
                     ambiguous_groups[("", cand_tuple)] = []
 
             parsed_chat_messages = (
@@ -1009,11 +1140,25 @@ class CapturePipelineService:
                     for f_item, _, _ in evaluated_facts
                     if f_item.content.strip()
                 ]
-                slip_body = (
-                    "；".join(raw_contents)
-                    if raw_contents
-                    else strip_forbidden_dev_jargon(effective_text)
+                person_msgs = (
+                    extract_chat_card_messages(
+                        effective_text,
+                        default_target_label=p_prof.display_name,
+                    )
+                    if source in (CaptureSource.CHAT, CaptureSource.IMAGE)
+                    else []
                 )
+                if raw_contents:
+                    slip_body = "；".join(raw_contents)
+                elif person_msgs:
+                    slip_body = "；".join(
+                        f"{m['from']}：{strip_forbidden_dev_jargon(str(m['text']))}"
+                        for m in person_msgs[:6]
+                        if str(m.get("text") or "").strip()
+                    ) or strip_forbidden_dev_jargon(effective_text)
+                else:
+                    slip_body = strip_forbidden_dev_jargon(effective_text)
+
                 first_title = next(
                     (
                         strip_forbidden_dev_jargon(f_item.title)
@@ -1027,21 +1172,30 @@ class CapturePipelineService:
                 rec_id = new_id()
                 person_record_kind = record_kind
                 person_media_key = media_key
+                is_silver_doc_evidence = bool(
+                    p_prof.tier is Tier.SILVER
+                    and (
+                        evidence_meta is not None
+                        or (
+                            source is CaptureSource.IMAGE
+                            and capture.keep_original_media
+                            and capture.image_object_key
+                        )
+                    )
+                )
                 if p_prof.tier is Tier.SILVER and person_record_kind is RecordKind.PHOTO:
                     person_record_kind = (
                         RecordKind.CHAT if parsed_chat_messages else RecordKind.NOTE
                     )
-                    person_media_key = None
+                    if not is_silver_doc_evidence:
+                        person_media_key = None
 
                 person_card_meta: dict[str, Any] = {}
                 if person_record_kind is RecordKind.CHAT:
-                    person_msgs = extract_chat_card_messages(
-                        effective_text,
-                        default_target_label=p_prof.display_name,
-                    )
+                    chat_summary = ("；".join(raw_contents)[:160]) if raw_contents else ""
                     person_card_meta = {
                         "sourceApp": "wechat",
-                        "summary": slip_body[:160],
+                        "summary": chat_summary,
                         "messages": person_msgs or parsed_chat_messages,
                     }
                 elif person_record_kind is RecordKind.VOICE:
@@ -1050,9 +1204,10 @@ class CapturePipelineService:
                         person_card_meta = {"segments": segs}
                 elif person_record_kind is RecordKind.PHOTO:
                     if parsed_chat_messages:
+                        chat_summary = ("；".join(raw_contents)[:160]) if raw_contents else ""
                         person_card_meta = {
                             "sourceApp": "wechat",
-                            "summary": slip_body[:160],
+                            "summary": chat_summary,
                             "messages": parsed_chat_messages,
                         }
                     else:
@@ -1068,6 +1223,14 @@ class CapturePipelineService:
                         )
                         if ticket_meta is not None:
                             person_card_meta = ticket_meta.to_card_meta_dict()
+
+                if evidence_meta is not None and (
+                    is_silver_doc_evidence or evidence_meta.get("isEvidence")
+                ):
+                    person_card_meta.update(evidence_meta)
+
+                if any(dec.inline_review_hint for _, dec, _ in evaluated_facts):
+                    person_card_meta.setdefault("horvitzBand", "silent_annotate")
 
                 card_meta_enc = (
                     self.container.cipher.encrypt_json(
@@ -1537,8 +1700,10 @@ class CapturePipelineService:
         safety_decision: SafetyDecision,
         idem_row_id: UUID | None,
         idem_status_code: int,
+        evidence_meta: dict[str, Any] | None = None,
         response_serializer: Callable[[CaptureResponse], dict[str, Any]] | None = None,
     ) -> CaptureResponse:
+        fallback_text = strip_control_chars(fallback_text or "")
         gate_cfg = self._gate_config()
         async with self.container.db.user_session(scope) as session:
             capture = await session.scalar(
@@ -1567,7 +1732,11 @@ class CapturePipelineService:
             resolved_person_name = "待归档"
             resolved_tier = Tier.CRYSTAL
 
-            if scoped_person_id is not None and scoped_person_id in profiles_by_id:
+            if (
+                route_mode is RouteMode.CURRENT
+                and scoped_person_id is not None
+                and scoped_person_id in profiles_by_id
+            ):
                 resolved_person_id = scoped_person_id
                 resolved_person_name = profiles_by_id[scoped_person_id].display_name
                 resolved_tier = profiles_by_id[scoped_person_id].tier
@@ -1604,9 +1773,21 @@ class CapturePipelineService:
                     if known_profiles
                     else InboxItemKind.FACT_CONFIRM
                 )
-                candidate_ids = [p.person_id for p in known_profiles]
+                non_silver = [p.person_id for p in known_profiles if p.tier is not Tier.SILVER]
+                candidate_ids = non_silver or [p.person_id for p in known_profiles]
 
             is_silver_target = resolved_tier is Tier.SILVER
+            is_silver_doc_evidence = bool(
+                is_silver_target
+                and (
+                    evidence_meta is not None
+                    or (
+                        source is CaptureSource.IMAGE
+                        and capture.keep_original_media
+                        and capture.image_object_key
+                    )
+                )
+            )
             record_kind = (
                 RecordKind.VOICE
                 if source is CaptureSource.VOICE
@@ -1617,9 +1798,9 @@ class CapturePipelineService:
                 )
             )
             fallback_media_key = (
-                capture.audio_object_key
-                if is_silver_target
-                else (capture.audio_object_key or capture.image_object_key)
+                (capture.audio_object_key or capture.image_object_key)
+                if (not is_silver_target or is_silver_doc_evidence)
+                else capture.audio_object_key
             )
             body_text = strip_forbidden_dev_jargon(fallback_text.strip()) or (
                 "原声录音已妥善保存，稍后可补充归类。"
@@ -1632,6 +1813,18 @@ class CapturePipelineService:
             )
 
             rec_id = new_id()
+            fallback_card_meta_enc = (
+                self.container.cipher.encrypt_json(
+                    dek,
+                    evidence_meta,
+                    user_id=scope.user_id,
+                    table="records",
+                    column="card_meta_enc",
+                    row_id=rec_id,
+                )
+                if evidence_meta
+                else None
+            )
             rec_row = RecordRow(
                 id=rec_id,
                 user_id=scope.user_id,
@@ -1662,6 +1855,7 @@ class CapturePipelineService:
                     column="snippet_enc",
                     row_id=rec_id,
                 ),
+                card_meta_enc=fallback_card_meta_enc,
                 media_object_key=fallback_media_key,
                 audio_duration_ms=duration_ms if record_kind is RecordKind.VOICE else None,
                 happened_on=now.astimezone(ZoneInfo(tz_name)).date(),
@@ -2142,13 +2336,16 @@ async def handle_process_capture_job(
         raw_user_id = payload.user_id
     user_id = UUID(str(raw_user_id))
     capture_id = UUID(str(payload["capture_id"]))
-    ephemeral_key_raw = payload.get("ephemeral_image_key")
+    ephemeral_key_raw = payload.get("ephemeral_image_key") if hasattr(payload, "get") else None
     ephemeral_key = str(ephemeral_key_raw) if ephemeral_key_raw else None
+    raw_ev_meta = payload.get("evidence_meta") if hasattr(payload, "get") else None
+    ev_meta = dict(raw_ev_meta) if isinstance(raw_ev_meta, dict) else None
     svc = CapturePipelineService(container)
     return await svc.process_capture_by_id(
         scope=UserScope(user_id=user_id),
         capture_id=capture_id,
         ephemeral_image_key=ephemeral_key,
+        evidence_meta=ev_meta,
     )
 
 

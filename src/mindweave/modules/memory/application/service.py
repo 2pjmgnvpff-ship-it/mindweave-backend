@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -31,13 +32,13 @@ from mindweave.core.orm import (
     PersonAliasRow,
     PersonRow,
     RecordRow,
+    ReminderRow,
 )
 from mindweave.core.security import TokenService
 from mindweave.modules.capture.domain.highlighter import (
     build_natural_slip_tag,
     format_duration_mmss,
 )
-from mindweave.modules.capture.domain.routing import derive_monogram
 from mindweave.modules.memory.application.dto import (
     FactCreateRequest,
     FactDto,
@@ -77,6 +78,11 @@ from mindweave.modules.memory.infra.repository import (
     require_person_row,
     sanitize_card_meta,
     sync_capture_status_after_inbox_resolution,
+)
+from mindweave.modules.people.domain.copy_policy import derive_monogram
+from mindweave.modules.people.domain.dispute_ledger import (
+    DOCUMENTARY_EVIDENCE_KINDS,
+    is_documentary_evidence_card_meta,
 )
 from mindweave.shared.enums import (
     UNASSIGNED_PERSON_SLUG,
@@ -365,7 +371,11 @@ class MemoryService:
                         tokens=self.container.tokens,
                         now=now,
                     )
-                    if is_silver and dto.kind is RecordKind.PHOTO:
+                    if (
+                        is_silver
+                        and dto.kind is RecordKind.PHOTO
+                        and not is_documentary_evidence_card_meta(dto.card_meta)
+                    ):
                         dto = dto.model_copy(update={"has_media": False, "media_url": None})
                     items.append(dto)
                 return CursorPage(items=items, next_cursor=next_cursor, has_more=has_more)
@@ -381,7 +391,11 @@ class MemoryService:
                     tokens=self.container.tokens,
                     now=now,
                 )
-                if is_silver and dto.kind is RecordKind.PHOTO:
+                if (
+                    is_silver
+                    and dto.kind is RecordKind.PHOTO
+                    and not is_documentary_evidence_card_meta(dto.card_meta)
+                ):
                     dto = dto.model_copy(update={"has_media": False, "media_url": None})
                 haystack = f"{dto.title}\n{dto.body}\n{dto.snippet}\n{dto.stamp_code or ''}".lower()
                 if cleaned_q in haystack:
@@ -452,11 +466,22 @@ class MemoryService:
                 return None, hit
 
             person = await require_person_row(session, scope, person_id)
-            if Tier.from_any(person.tier) is Tier.SILVER and (
-                req.kind is RecordKind.PHOTO or raw_photo is not None
+            is_evidence = bool(
+                req.is_evidence
+                or (req.record_kind and req.record_kind.strip().lower() == "evidence")
+                or (
+                    req.evidence_kind
+                    and req.evidence_kind.strip().lower() in DOCUMENTARY_EVIDENCE_KINDS
+                )
+                or is_documentary_evidence_card_meta(req.card_meta)
+            )
+            if (
+                Tier.from_any(person.tier) is Tier.SILVER
+                and (req.kind is RecordKind.PHOTO or raw_photo is not None)
+                and not is_evidence
             ):
                 raise ValidationFailedError(
-                    "银箭人物遵循零照片隐私护盾，不可上传留影相片或图片附件。",
+                    "银盾人物遵循零照片隐私护盾，不可上传留影相片或图片附件。",
                     error_code="silver_tier_photo_forbidden",
                     extensions={"field": "kind"},
                 )
@@ -473,10 +498,17 @@ class MemoryService:
             if existing_rec is not None:
                 raise ConflictError("Material ID already exists")
 
-            effective_kind = RecordKind.PHOTO if sanitized is not None else req.kind
+            if is_evidence:
+                effective_kind = RecordKind.NOTE if req.kind is RecordKind.PHOTO else req.kind
+            else:
+                effective_kind = RecordKind.PHOTO if sanitized is not None else req.kind
+
             object_key: str | None = None
             if sanitized is not None:
-                object_key = f"{scope.user_id}/materials/{rec_id}/photo.{sanitized.extension}"
+                ext_prefix = "evidence" if is_evidence else "photo"
+                object_key = (
+                    f"{scope.user_id}/materials/{rec_id}/{ext_prefix}.{sanitized.extension}"
+                )
                 await self.container.storage.put_encrypted(
                     user_id=scope.user_id,
                     dek=dek,
@@ -490,10 +522,29 @@ class MemoryService:
             clean_snippet = strip_forbidden_dev_jargon(req.snippet or clean_body[:60])
 
             merged_meta: dict[str, Any] = {}
-            if sanitized is not None and sanitized.chroma is not None:
+            if sanitized is not None and sanitized.chroma is not None and not is_evidence:
                 merged_meta.update(sanitized.chroma.to_card_meta_dict())
             if req.card_meta:
                 merged_meta.update(sanitize_card_meta(req.card_meta))
+            if is_evidence:
+                resolved_ev_kind = (
+                    (req.evidence_kind or "").strip()
+                    or str(merged_meta.get("evidenceKind") or "").strip()
+                    or "transfer_receipt"
+                )
+                merged_meta["isEvidence"] = True
+                merged_meta["recordKind"] = "evidence"
+                merged_meta["evidenceKind"] = strip_forbidden_dev_jargon(resolved_ev_kind)[:64]
+                merged_meta.setdefault(
+                    "evidenceIngestedAt",
+                    now.astimezone(UTC).isoformat(),
+                )
+                if raw_photo is not None and sanitized is not None:
+                    merged_meta["evidenceSha256"] = hashlib.sha256(raw_photo).hexdigest()
+                    merged_meta["evidenceMimeType"] = sanitized.mime_type
+                    merged_meta["evidenceWidth"] = sanitized.width
+                    merged_meta["evidenceHeight"] = sanitized.height
+
             card_meta_enc = (
                 self.container.cipher.encrypt_json(
                     dek,
@@ -586,7 +637,7 @@ class MemoryService:
             owner = await _load_material_owner_or_404(session, scope=scope, person_id=row.person_id)
             dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
-            return record_row_to_dto(
+            dto = record_row_to_dto(
                 self.container.cipher,
                 dek,
                 row,
@@ -594,6 +645,13 @@ class MemoryService:
                 now=now,
                 mask_person_id=(owner.slug == UNASSIGNED_PERSON_SLUG),
             )
+            if (
+                Tier.from_any(owner.tier) is Tier.SILVER
+                and dto.kind is RecordKind.PHOTO
+                and not is_documentary_evidence_card_meta(dto.card_meta)
+            ):
+                dto = dto.model_copy(update={"has_media": False, "media_url": None})
+            return dto
 
     async def patch_material(
         self,
@@ -605,9 +663,6 @@ class MemoryService:
         idem_key: str,
         route_path: str,
     ) -> tuple[MaterialDto | None, IdempotencyHit | None]:
-        if expected_version is None:
-            raise BadRequestError("If-Match header is required for optimistic locking")
-
         req_hash = hash_request_payload(
             {
                 "materialId": str(material_id),
@@ -640,13 +695,115 @@ class MemoryService:
             if row is None:
                 raise NotFoundError("Material not found")
             owner = await _load_material_owner_or_404(session, scope=scope, person_id=row.person_id)
-            if row.version != expected_version:
+            if expected_version is not None and row.version != expected_version:
                 raise VersionMismatchError(
                     f"Expected version {expected_version}, current version is {row.version}."
                 )
 
             dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
+            existing_meta = decrypt_record_card_meta(self.container.cipher, dek, row)
+            updated_meta = (
+                {**existing_meta, **sanitize_card_meta(req.card_meta)}
+                if req.card_meta is not None
+                else dict(existing_meta)
+            )
+            meta_dirty = req.card_meta is not None
+
+            # UX-P0-03: Cross-person reassignment (`改归属`) with tenant & Silver Shield guardrails
+            previous_owner = owner
+            if req.person_id is not None and req.person_id != row.person_id:
+                target_owner = await require_person_row(session, scope, req.person_id)
+                is_target_silver = Tier.from_any(target_owner.tier) is Tier.SILVER
+                is_ev = is_documentary_evidence_card_meta(updated_meta)
+                if is_target_silver:
+                    has_non_voice_media = bool(
+                        row.media_object_key and row.kind != RecordKind.VOICE.value
+                    )
+                    if (row.kind == RecordKind.PHOTO.value or has_non_voice_media) and not is_ev:
+                        raise ValidationFailedError(
+                            "银盾人物遵循零照片隐私护盾，不可归入非客观凭证类的留影相片。",
+                            error_code="silver_tier_photo_forbidden",
+                            extensions={"field": "personId"},
+                        )
+                    if row.kind == RecordKind.PHOTO.value and is_ev:
+                        row.kind = RecordKind.NOTE.value
+                    if is_ev:
+                        updated_meta["isEvidence"] = True
+                        updated_meta.setdefault("recordKind", "evidence")
+                        updated_meta.setdefault("evidenceKind", "transfer_receipt")
+                        updated_meta.setdefault(
+                            "evidenceIngestedAt",
+                            now.astimezone(UTC).isoformat(),
+                        )
+                        if row.media_object_key and not updated_meta.get("evidenceSha256"):
+                            try:
+                                media_bytes, media_ct = await self.container.storage.get_decrypted(
+                                    user_id=scope.user_id,
+                                    dek=dek,
+                                    object_key=row.media_object_key,
+                                )
+                                updated_meta["evidenceSha256"] = hashlib.sha256(
+                                    media_bytes
+                                ).hexdigest()
+                                updated_meta.setdefault("evidenceMimeType", media_ct)
+                            except NotFoundError:
+                                pass
+                        meta_dirty = True
+
+                row.person_id = target_owner.id
+                if req.review_state is None and row.review_state == RecordReviewState.HELD.value:
+                    row.review_state = RecordReviewState.NORMAL.value
+
+                # Move linked facts, reminders, and open inbox items along with the record
+                linked_facts = list(
+                    (
+                        await session.scalars(
+                            select(FactRow).where(
+                                FactRow.user_id == scope.user_id,
+                                FactRow.record_id == row.id,
+                            )
+                        )
+                    ).all()
+                )
+                moved_fact_ids: list[UUID] = []
+                for frow in linked_facts:
+                    frow.person_id = target_owner.id
+                    frow.updated_at = now
+                    frow.version += 1
+                    moved_fact_ids.append(frow.id)
+
+                if moved_fact_ids:
+                    linked_reminders = list(
+                        (
+                            await session.scalars(
+                                select(ReminderRow).where(
+                                    ReminderRow.user_id == scope.user_id,
+                                    ReminderRow.fact_id.in_(moved_fact_ids),
+                                )
+                            )
+                        ).all()
+                    )
+                    for rrow in linked_reminders:
+                        rrow.person_id = target_owner.id
+                        rrow.updated_at = now
+                        rrow.version += 1
+
+                linked_inbox = list(
+                    (
+                        await session.scalars(
+                            select(InboxItemRow).where(
+                                InboxItemRow.user_id == scope.user_id,
+                                InboxItemRow.record_id == row.id,
+                                InboxItemRow.status == InboxItemStatus.OPEN.value,
+                            )
+                        )
+                    ).all()
+                )
+                for irow in linked_inbox:
+                    irow.person_id = target_owner.id
+
+                owner = target_owner
 
             if req.title is not None:
                 clean_title = strip_forbidden_dev_jargon(req.title) or "随手手札"
@@ -695,9 +852,7 @@ class MemoryService:
                 row.pinned = req.pinned
             if req.is_favorite is not None:
                 row.is_favorite = req.is_favorite
-            if req.card_meta is not None:
-                existing_meta = decrypt_record_card_meta(self.container.cipher, dek, row)
-                updated_meta = {**existing_meta, **sanitize_card_meta(req.card_meta)}
+            if meta_dirty:
                 row.card_meta_enc = (
                     self.container.cipher.encrypt_json(
                         dek,
@@ -717,6 +872,20 @@ class MemoryService:
             row.updated_at = now
             await session.flush()
 
+            if previous_owner.id != owner.id:
+                await _cleanup_unassigned_placeholder_if_empty(
+                    session,
+                    scope=scope,
+                    person_id=previous_owner.id,
+                    now=now,
+                )
+                await _cleanup_provisional_person_if_empty(
+                    session,
+                    scope=scope,
+                    person=previous_owner,
+                    now=now,
+                )
+
             dto = record_row_to_dto(
                 self.container.cipher,
                 dek,
@@ -725,6 +894,12 @@ class MemoryService:
                 now=now,
                 mask_person_id=(owner.slug == UNASSIGNED_PERSON_SLUG),
             )
+            if (
+                Tier.from_any(owner.tier) is Tier.SILVER
+                and dto.kind is RecordKind.PHOTO
+                and not is_documentary_evidence_card_meta(dto.card_meta)
+            ):
+                dto = dto.model_copy(update={"has_media": False, "media_url": None})
             assert idem_row is not None
             await self.container.idempotency.complete(
                 session,
@@ -806,9 +981,11 @@ class MemoryService:
                 person_id=row.person_id,
                 not_found_msg="Material media not found",
             )
-            if Tier.from_any(owner.tier) is Tier.SILVER and row.kind == RecordKind.PHOTO.value:
-                raise NotFoundError("Photo media is unavailable for silver-shield persons.")
             dek = await self.container.load_user_dek(session, scope)
+            if Tier.from_any(owner.tier) is Tier.SILVER and row.kind == RecordKind.PHOTO.value:
+                card_meta = decrypt_record_card_meta(self.container.cipher, dek, row)
+                if not is_documentary_evidence_card_meta(card_meta):
+                    raise NotFoundError("Photo media is unavailable for silver-shield persons.")
             object_key = row.media_object_key
 
         return await self.container.storage.get_decrypted(

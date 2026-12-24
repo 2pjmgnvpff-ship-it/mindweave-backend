@@ -31,11 +31,12 @@ from mindweave.modules.companion.domain.tier_policy import crisis_card_for_categ
 from mindweave.shared.enums import (
     UNASSIGNED_PERSON_SLUG,
     ChatRole,
+    PersonState,
     RecordReviewState,
     SafetyCategory,
     Tier,
 )
-from mindweave.shared.scopes import PersonScope
+from mindweave.shared.scopes import PersonScope, UserScope
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +46,8 @@ class HydratedCitation:
     title: str
     snippet: str
     happened_on: str | None = None
+    person_id: UUID | None = None
+    person_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,14 +89,77 @@ class CompanionRepository:
             raise NotFoundError("Person not found")
         return person
 
+    async def get_or_create_global_anchor_person(
+        self,
+        session: AsyncSession,
+        user_scope: UserScope,
+        *,
+        dek: bytes,
+        now: datetime,
+    ) -> PersonRow:
+        """Return or create the hidden `__unassigned__` anchor row backing global Cupid chat threads."""
+        existing = await session.scalar(
+            select(PersonRow)
+            .where(
+                PersonRow.user_id == user_scope.user_id,
+                PersonRow.slug == UNASSIGNED_PERSON_SLUG,
+            )
+            .order_by(PersonRow.created_at.asc(), PersonRow.id.asc())
+            .limit(1)
+        )
+        if existing is not None:
+            return existing
+
+        anchor_id = new_id()
+        anchor = PersonRow(
+            id=anchor_id,
+            user_id=user_scope.user_id,
+            slug=UNASSIGNED_PERSON_SLUG,
+            tier=Tier.CRYSTAL.value,
+            rank="z",
+            state=PersonState.ARCHIVED.value,
+            display_name_enc=self._cipher.encrypt_str(
+                dek,
+                "全局友圈",
+                user_id=user_scope.user_id,
+                table="persons",
+                column="display_name_enc",
+                row_id=anchor_id,
+            ),
+            monogram="友",
+            has_photo=False,
+            visual_tokens={},
+            version=1,
+            archived_at=now,
+            deleted_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(anchor)
+        await session.flush()
+        return anchor
+
     async def get_or_create_thread_for_update(
         self,
         session: AsyncSession,
         scope: PersonScope,
         *,
         now: datetime,
+        allow_global_anchor: bool = False,
     ) -> ChatThreadRow:
-        await self.verify_person(session, scope)
+        if not allow_global_anchor:
+            await self.verify_person(session, scope)
+        existing_thread = await session.scalar(
+            select(ChatThreadRow)
+            .where(
+                ChatThreadRow.user_id == scope.user_id,
+                ChatThreadRow.person_id == scope.person_id,
+            )
+            .with_for_update()
+        )
+        if existing_thread is not None:
+            return existing_thread
+
         candidate_id = new_id()
         stmt = (
             pg_insert(ChatThreadRow)
@@ -330,8 +396,19 @@ class CompanionRepository:
         cursor: str | None = None,
         limit: int = 20,
         order: Literal["asc", "desc"] = "asc",
+        is_global: bool = False,
     ) -> tuple[list[HydratedChatMessage], str | None, bool]:
-        await self.verify_person(session, scope)
+        single_person_name: str | None = None
+        if not is_global:
+            person_row = await self.verify_person(session, scope)
+            single_person_name = self._cipher.decrypt_str(
+                dek,
+                person_row.display_name_enc,
+                user_id=scope.user_id,
+                table="persons",
+                column="display_name_enc",
+                row_id=person_row.id,
+            )
 
         stmt = select(ChatMessageRow).where(
             ChatMessageRow.user_id == scope.user_id,
@@ -380,14 +457,26 @@ class CompanionRepository:
         citations_by_msg: dict[UUID, list[HydratedCitation]] = defaultdict(list)
         if page_rows:
             msg_ids = [r.id for r in page_rows]
+            rec_join_cond = (
+                and_(
+                    ChatCitationRow.record_id == RecordRow.id,
+                    RecordRow.user_id == scope.user_id,
+                )
+                if is_global
+                else and_(
+                    ChatCitationRow.record_id == RecordRow.id,
+                    RecordRow.user_id == scope.user_id,
+                    RecordRow.person_id == scope.person_id,
+                )
+            )
             cit_stmt = (
-                select(ChatCitationRow, RecordRow)
+                select(ChatCitationRow, RecordRow, PersonRow)
+                .join(RecordRow, rec_join_cond)
                 .join(
-                    RecordRow,
+                    PersonRow,
                     and_(
-                        ChatCitationRow.record_id == RecordRow.id,
-                        RecordRow.user_id == scope.user_id,
-                        RecordRow.person_id == scope.person_id,
+                        RecordRow.person_id == PersonRow.id,
+                        PersonRow.user_id == scope.user_id,
                     ),
                 )
                 .where(
@@ -395,11 +484,29 @@ class CompanionRepository:
                     ChatCitationRow.message_id.in_(msg_ids),
                     RecordRow.deleted_at.is_(None),
                     RecordRow.review_state != RecordReviewState.HELD.value,
+                    PersonRow.deleted_at.is_(None),
+                    PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
                 )
                 .order_by(ChatCitationRow.message_id.asc(), ChatCitationRow.citation_index.asc())
             )
             cit_pairs = (await session.execute(cit_stmt)).all()
-            for crow, rrow in cit_pairs:
+            person_name_cache: dict[UUID, str] = {}
+            for crow, rrow, prow in cit_pairs:
+                if is_global:
+                    pname = person_name_cache.get(prow.id)
+                    if pname is None:
+                        pname = self._cipher.decrypt_str(
+                            dek,
+                            prow.display_name_enc,
+                            user_id=scope.user_id,
+                            table="persons",
+                            column="display_name_enc",
+                            row_id=prow.id,
+                        )
+                        person_name_cache[prow.id] = pname
+                else:
+                    pname = single_person_name
+
                 title = self._cipher.decrypt_str(
                     dek,
                     rrow.title_enc,
@@ -428,15 +535,21 @@ class CompanionRepository:
                     )
                     snippet = " ".join(body.split())[:80]
 
+                clean_t = sanitize_text(title, allow_empty=True).cleaned_text or "手帐便签"
+                if is_global and pname and not clean_t.startswith(f"{pname} ·"):
+                    clean_t = f"{pname} · {clean_t}"
+
                 citations_by_msg[crow.message_id].append(
                     HydratedCitation(
                         index=crow.citation_index,
                         material_id=rrow.id,
-                        title=sanitize_text(title, allow_empty=True).cleaned_text or "手帐便签",
+                        title=clean_t,
                         snippet=sanitize_text(snippet, allow_empty=True).cleaned_text,
                         happened_on=(
                             rrow.happened_on.isoformat() if rrow.happened_on is not None else None
                         ),
+                        person_id=rrow.person_id,
+                        person_name=pname,
                     )
                 )
 
@@ -457,8 +570,10 @@ class CompanionRepository:
         *,
         scope: PersonScope,
         now: datetime,
+        allow_global_anchor: bool = False,
     ) -> int:
-        await self.verify_person(session, scope)
+        if not allow_global_anchor:
+            await self.verify_person(session, scope)
 
         msg_ids = list(
             (

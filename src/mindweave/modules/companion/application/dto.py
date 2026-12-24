@@ -47,6 +47,9 @@ class StreamChatRequest(CamelModel):
 class ChatCitationDto(CamelModel):
     index: int
     material_id: UUID
+    record_id: UUID | None = None
+    person_id: UUID | None = None
+    person_name: str | None = None
     title: str
     snippet: str
     happened_on: str | None = None
@@ -56,10 +59,35 @@ class ChatCitationDto(CamelModel):
         return cls(
             index=item.index,
             material_id=item.material_id,
+            record_id=item.material_id,
+            person_id=item.person_id,
+            person_name=item.person_name,
             title=item.title,
             snippet=item.snippet,
             happened_on=item.happened_on,
         )
+
+
+class WritebackFactItemDto(CamelModel):
+    """Inline writeback receipt item returned synchronously on declarative chat turns."""
+
+    id: UUID
+    person_id: UUID
+    person_name: str = ""
+    content: str
+    kind: str
+    status: str = "confirmed"
+
+    def to_wire_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "personId": str(self.person_id),
+            "person_id": str(self.person_id),
+            "personName": self.person_name,
+            "content": self.content,
+            "kind": self.kind,
+            "status": self.status,
+        }
 
 
 class CrisisCardDto(CamelModel):
@@ -146,9 +174,17 @@ class ChatTurnResponse(CamelModel):
     has_unrecorded_gap: bool = False
     cited_material_ids: list[UUID] = Field(default_factory=list)
     crisis_card: CrisisCardDto | None = None
+    writeback_facts: list[WritebackFactItemDto] = Field(default_factory=list)
 
     def to_idempotency_payload(self) -> dict[str, Any]:
         return self.model_dump(mode="json", by_alias=True)
+
+    def to_wire_payload(self) -> dict[str, Any]:
+        payload = self.model_dump(mode="json", by_alias=True)
+        wire_wb = [item.to_wire_dict() for item in self.writeback_facts]
+        payload["writebackFacts"] = wire_wb
+        payload["writeback_facts"] = wire_wb
+        return payload
 
 
 class ClearChatHistoryResponse(CamelModel):

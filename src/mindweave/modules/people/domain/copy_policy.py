@@ -203,11 +203,82 @@ def _is_cjk_ideograph(ch: str) -> bool:
     )
 
 
+_RELATIONSHIP_PREFIXES: tuple[str, ...] = (
+    "前室友",
+    "前同事",
+    "前男友",
+    "前女友",
+    "前任",
+    "室友",
+    "房东",
+    "同事",
+    "主管",
+    "老板",
+    "学长",
+    "学姐",
+    "学弟",
+    "学妹",
+    "师兄",
+    "师姐",
+    "领导",
+    "客户",
+    "导师",
+)
+
+_STANDALONE_ROLE_NOUNS: frozenset[str] = frozenset(
+    {
+        "老板",
+        "老师",
+        "老公",
+        "老婆",
+        "老爸",
+        "老妈",
+        "小姐",
+        "阿姨",
+    }
+)
+
+_FAMILIAR_SINGLE_PREFIXES: tuple[str, ...] = ("阿", "老", "小")
+_LEADING_MONOGRAM_PUNCT = " \t\r\n·•・-—_/:：()（）[]【】「」『』"
+
+
+def _has_alnum_or_cjk(text: str) -> bool:
+    return any(_is_cjk_ideograph(ch) or ch.isalnum() for ch in text)
+
+
+def _strip_monogram_prefixes(cleaned_name: str) -> str:
+    candidate = cleaned_name.lstrip(_LEADING_MONOGRAM_PUNCT)
+    # Iteratively strip relationship prefixes when a meaningful core name follows
+    changed = True
+    while changed and candidate:
+        changed = False
+        for prefix in _RELATIONSHIP_PREFIXES:
+            if candidate.startswith(prefix):
+                rest = candidate[len(prefix) :].lstrip(_LEADING_MONOGRAM_PUNCT)
+                if _has_alnum_or_cjk(rest):
+                    candidate = rest
+                    changed = True
+                    break
+
+    # Strip familiar 1-char prefixes (`阿K` -> `K`, `老周` -> `周`, `小夏` -> `夏`)
+    if candidate and candidate not in _STANDALONE_ROLE_NOUNS:
+        for fam in _FAMILIAR_SINGLE_PREFIXES:
+            if candidate.startswith(fam):
+                rest = candidate[len(fam) :].lstrip(_LEADING_MONOGRAM_PUNCT)
+                if rest and (len(rest) <= 2 or rest[0].isascii()) and _has_alnum_or_cjk(rest):
+                    candidate = rest
+                    break
+
+    return candidate or cleaned_name
+
+
 def derive_monogram(name_cn: str, explicit_monogram: str | None = None) -> str:
     """Derive single-character seal monogram when omitted.
 
     - Uses `explicit_monogram` if non-empty (validated against length and Invariant I6).
-    - Otherwise returns the first Chinese character or uppercase first ASCII letter of `name_cn`.
+    - Strips relationship prefixes (`室友`, `房东`, `同事`, `前任`, `主管`, `老板`, `学长`, `学姐`)
+      and familiar 1-char prefixes (`阿K` -> `K`) before taking the first CJK ideograph or
+      uppercase ASCII letter.
     """
     if explicit_monogram is not None and explicit_monogram.strip():
         mono = explicit_monogram.strip()
@@ -220,15 +291,16 @@ def derive_monogram(name_cn: str, explicit_monogram: str | None = None) -> str:
         return mono
 
     cleaned = validate_name_cn(name_cn)
-    for ch in cleaned:
+    stripped = _strip_monogram_prefixes(cleaned)
+    for ch in stripped:
         if _is_cjk_ideograph(ch):
             return ch
         if ch.isascii() and ch.isalpha():
             return ch.upper()
-    for ch in cleaned:
+    for ch in stripped:
         if ch.isalnum():
             return ch.upper()
-    return cleaned[0]
+    return stripped[0]
 
 
 def derive_cupid_title(name_cn: str) -> str:

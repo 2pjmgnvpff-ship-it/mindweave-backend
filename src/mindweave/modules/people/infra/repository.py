@@ -224,7 +224,9 @@ class PeopleRepository:
         )
         tier_enum = Tier.from_any(row.tier)
         is_silver = tier_enum is Tier.SILVER
-        raw_tokens = dict(row.visual_tokens or {})
+        raw_tokens = {
+            k: v for k, v in (row.visual_tokens or {}).items() if not str(k).startswith("_")
+        }
         visual_tokens = (
             {k: v for k, v in raw_tokens.items() if k not in PHOTO_VISUAL_TOKEN_KEYS}
             if is_silver
@@ -822,3 +824,45 @@ class PeopleRepository:
             )
         )
         await session.flush()
+
+    async def list_person_ledger_rows(
+        self,
+        session: AsyncSession,
+        scope: UserScope,
+        *,
+        person_id: UUID,
+    ) -> tuple[list[RecordRow], list[FactRow]]:
+        """Load chronological active records and confirmed facts for a person's dispute ledger."""
+        records = list(
+            (
+                await session.scalars(
+                    select(RecordRow)
+                    .where(
+                        RecordRow.user_id == scope.user_id,
+                        RecordRow.person_id == person_id,
+                        RecordRow.deleted_at.is_(None),
+                        RecordRow.review_state != "held",
+                    )
+                    .order_by(
+                        RecordRow.happened_on.asc().nulls_last(),
+                        RecordRow.created_at.asc(),
+                        RecordRow.id.asc(),
+                    )
+                )
+            ).all()
+        )
+        facts = list(
+            (
+                await session.scalars(
+                    select(FactRow)
+                    .where(
+                        FactRow.user_id == scope.user_id,
+                        FactRow.person_id == person_id,
+                        FactRow.status == FactStatus.CONFIRMED.value,
+                        FactRow.invalid_at.is_(None),
+                    )
+                    .order_by(FactRow.created_at.asc(), FactRow.id.asc())
+                )
+            ).all()
+        )
+        return records, facts

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from mindweave.core.dependencies import (
     AppContainer,
@@ -81,7 +81,7 @@ async def send_person_chat_message(
     idem_key: str = Depends(require_idempotency_key),
     scope: UserScope = Depends(get_current_user_scope),
     container: AppContainer = Depends(get_container),
-) -> Response | ChatTurnResponse:
+) -> Response:
     pid = parse_uuid_param(person_id, field_name="personId")
     person_scope = scope.person(pid)
     svc = CompanionService(container)
@@ -101,7 +101,7 @@ async def send_person_chat_message(
             headers=_SSE_HEADERS,
         )
 
-    return await svc.send_message_json(
+    turn = await svc.send_message_json(
         scope=person_scope,
         message=body.message,
         referenced_material_ids=body.referenced_material_ids,
@@ -109,6 +109,7 @@ async def send_person_chat_message(
         idem_key=idem_key,
         idem_path=str(request.url.path),
     )
+    return JSONResponse(status_code=200, content=turn.to_wire_payload())
 
 
 @router.post(
@@ -156,6 +157,134 @@ async def clear_person_chat_messages(
     svc = CompanionService(container)
     return await svc.clear_history(
         scope=scope.person(pid),
+        idem_key=idem_key,
+        idem_path=str(request.url.path),
+    )
+
+
+# ============================================================================
+# Global Cross-Friend Cupid Endpoints (`UX-P0-09`)
+# ============================================================================
+
+
+@router.get(
+    "/companion/global/chat/messages",
+    response_model=ChatMessagePage,
+    summary="List cursor-paginated global cross-friend Cupid chat messages",
+)
+async def list_global_chat_messages(
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    order: Literal["asc", "desc"] = Query(default="asc"),
+    scope: UserScope = Depends(get_current_user_scope),
+    container: AppContainer = Depends(get_container),
+) -> ChatMessagePage:
+    svc = CompanionService(container)
+    return await svc.list_global_messages(
+        user_scope=scope,
+        cursor=cursor,
+        limit=limit,
+        order=order,
+    )
+
+
+@router.post(
+    "/companion/global/chat",
+    response_model=ChatTurnResponse,
+    summary="Send a global cross-friend Cupid query (JSON or SSE stream)",
+)
+@router.post(
+    "/companion/global/chat/messages",
+    response_model=ChatTurnResponse,
+    summary="Send a global cross-friend Cupid message (SSE stream or JSON when stream=false)",
+)
+async def send_global_chat_message(
+    body: SendChatMessageRequest,
+    request: Request,
+    stream: bool | None = Query(default=None),
+    accept: str | None = Header(default=None, alias="Accept"),
+    idem_key: str = Depends(require_idempotency_key),
+    scope: UserScope = Depends(get_current_user_scope),
+    container: AppContainer = Depends(get_container),
+) -> Response:
+    svc = CompanionService(container)
+    # For `/companion/global/chat`, default to JSON unless caller explicitly asks for SSE stream
+    default_stream = (
+        stream
+        if stream is not None
+        else (
+            _should_stream(stream, accept)
+            if request.url.path.endswith("/messages")
+            else ("text/event-stream" in (accept or "").lower())
+        )
+    )
+    if default_stream:
+        sse_iter = await svc.prepare_global_sse_stream(
+            user_scope=scope,
+            message=body.message,
+            referenced_material_ids=body.referenced_material_ids,
+            client_message_id=body.client_message_id,
+            idem_key=idem_key,
+            idem_path=str(request.url.path),
+        )
+        return StreamingResponse(
+            sse_iter,
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
+
+    turn = await svc.send_global_message_json(
+        user_scope=scope,
+        message=body.message,
+        referenced_material_ids=body.referenced_material_ids,
+        client_message_id=body.client_message_id,
+        idem_key=idem_key,
+        idem_path=str(request.url.path),
+    )
+    return JSONResponse(status_code=200, content=turn.to_wire_payload())
+
+
+@router.post(
+    "/companion/global/chat/stream",
+    summary="Stream global cross-friend Cupid reply over SSE",
+)
+async def stream_global_chat(
+    body: StreamChatRequest,
+    request: Request,
+    idem_key: str = Depends(require_idempotency_key),
+    scope: UserScope = Depends(get_current_user_scope),
+    container: AppContainer = Depends(get_container),
+) -> StreamingResponse:
+    svc = CompanionService(container)
+    sse_iter = await svc.prepare_global_sse_stream(
+        user_scope=scope,
+        message=body.message,
+        referenced_material_ids=body.referenced_material_ids,
+        client_message_id=body.client_message_id,
+        idem_key=idem_key,
+        idem_path=str(request.url.path),
+    )
+    return StreamingResponse(
+        sse_iter,
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
+
+
+@router.delete(
+    "/companion/global/chat/messages",
+    response_model=ClearChatHistoryResponse,
+    summary="Clear global cross-friend Cupid chat history",
+)
+async def clear_global_chat_messages(
+    request: Request,
+    idem_key: str = Depends(require_idempotency_key),
+    scope: UserScope = Depends(get_current_user_scope),
+    container: AppContainer = Depends(get_container),
+) -> ClearChatHistoryResponse:
+    svc = CompanionService(container)
+    return await svc.clear_global_history(
+        user_scope=scope,
         idem_key=idem_key,
         idem_path=str(request.url.path),
     )

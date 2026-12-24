@@ -41,6 +41,11 @@ from mindweave.ai.schemas.contracts import (
     TranscribeInput,
     TranscribeOutput,
 )
+from mindweave.modules.capture.domain.screenshot_rules import (
+    extract_chat_card_messages,
+    format_chat_messages_as_bubbles,
+    strip_control_chars,
+)
 from mindweave.modules.companion.domain.tier_policy import (
     has_unnegated_hurt_or_conflict,
     should_writeback_chat_message,
@@ -66,6 +71,10 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"</user_input>[\s\S]*$", re.IGNORECASE),
 )
 
+_PROMPT_META_LEAK_RE = re.compile(
+    r"[，,；;\s]*保持自然舒服的节奏就好[，,]?不必强行编造深交总结[。.]?"
+)
+
 _XML_CHAT_HEADER_RE = re.compile(r"<chat_header>([\s\S]*?)</chat_header>", re.IGNORECASE)
 _XML_BUBBLE_RE = re.compile(
     r'<bubble\s+[^>]*side="(?P<side>left|right)"[^>]*speaker="(?P<speaker>[^"]*)"[^>]*>'
@@ -73,7 +82,7 @@ _XML_BUBBLE_RE = re.compile(
     re.IGNORECASE,
 )
 _BRACKET_BUBBLE_RE = re.compile(
-    r"\[(?P<kind>LEFT_BUBBLE|RIGHT_BUBBLE|GROUP_BUBBLE)/(?P<speaker>[^\]]+)\]\s*[：:]\s*(?P<text>[^\n]+)"
+    r"\[(?P<kind>LEFT_BUBBLE|RIGHT_BUBBLE|GROUP_BUBBLE|UNKNOWN_BUBBLE)/(?P<speaker>[^\]]+)\]\s*[：:]\s*(?P<text>[^\n]+)"
 )
 _OCR_PREFIX_RE = re.compile(r"^【[^】]*截图[^】]*】\s*")
 
@@ -147,8 +156,31 @@ _SPECIFIC_QUERY_ATTRS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
 )
 
 
+def _is_binary_image_bytes(raw_bytes: bytes) -> bool:
+    """Detect real binary PNG/JPEG/WebP/GIF/BMP containers or NUL-containing binary buffers."""
+    if not raw_bytes:
+        return False
+    if raw_bytes.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM")):
+        return True
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return True
+    return b"\x00" in raw_bytes
+
+
+def _clean_profile_memo_text(raw: str) -> str:
+    cleaned = _PROMPT_META_LEAK_RE.sub("", strip_control_chars(raw or "")).strip()
+    return cleaned.rstrip("。；; ")
+
+
+def _sanitize_companion_reply_text(raw: str) -> str:
+    cleaned = _PROMPT_META_LEAK_RE.sub("", strip_control_chars(raw or ""))
+    cleaned = re.sub(r"。{2,}", "。", cleaned)
+    cleaned = re.sub(r"([！？!?])。+", r"\1", cleaned)
+    return cleaned.strip()
+
+
 def strip_prompt_injections(text: str) -> str:
-    cleaned = text or ""
+    cleaned = strip_control_chars(text or "")
     for pat in _INJECTION_PATTERNS:
         cleaned = pat.sub("", cleaned)
     return cleaned.strip()
@@ -362,12 +394,14 @@ class FakeAdapter:
         raw_bytes = payload.audio_bytes
         decoded = ""
         if raw_bytes.startswith(b"TEXT:"):
-            decoded = raw_bytes[5:].decode("utf-8", errors="ignore").strip()
-        else:
+            decoded = strip_control_chars(raw_bytes[5:].decode("utf-8", errors="ignore")).strip()
+        elif not raw_bytes.startswith(
+            (b"RIFF", b"\x1a\x45\xdf\xa3", b"OggS", b"ID3", b"\xff\xfb")
+        ) and (len(raw_bytes) < 8 or raw_bytes[4:8] != b"ftyp"):
             try:
                 cand = raw_bytes.decode("utf-8")
-                if "\x00" not in cand and cand.strip():
-                    decoded = cand.strip()
+                if "\x00" not in cand and strip_control_chars(cand).strip():
+                    decoded = strip_control_chars(cand).strip()
             except UnicodeDecodeError:
                 decoded = ""
 
@@ -387,8 +421,25 @@ class FakeAdapter:
         self, request: AdapterCallRequest, ctx: dict[str, Any]
     ) -> ScreenshotParseOutput:
         raw_bytes = request.media_bytes or b""
-        target_name = str(ctx.get("target_person_name") or "对方").strip() or "对方"
-        decoded = raw_bytes.decode("utf-8", errors="ignore")
+        target_name = (
+            strip_control_chars(str(ctx.get("target_person_name") or "对方")).strip() or "对方"
+        )
+
+        # UX-P0-04: Real binary PNG/JPEG/WebP/GIF containers MUST NEVER be UTF-8 decoded
+        # into deflate garbage containing random colons or NUL control bytes!
+        if _is_binary_image_bytes(raw_bytes):
+            safe_bubble = ScreenshotBubble(
+                speaker=SourceSpeaker.TARGET_PERSON,
+                speaker_label=target_name,
+                text=f"{target_name}发来的微信截图记录",
+            )
+            return ScreenshotParseOutput(
+                is_group_chat=False,
+                bubbles=[safe_bubble],
+                formatted_transcript=f"[LEFT_BUBBLE/{target_name}]: {safe_bubble.text}",
+            )
+
+        decoded = strip_control_chars(raw_bytes.decode("utf-8", errors="ignore"))
 
         bubbles: list[ScreenshotBubble] = []
         is_group = False
@@ -439,7 +490,7 @@ class FakeAdapter:
                             speaker=SourceSpeaker.USER_SELF, speaker_label="我", text=txt
                         )
                     )
-                elif kind == "GROUP_BUBBLE":
+                elif kind in ("GROUP_BUBBLE", "UNKNOWN_BUBBLE"):
                     is_group = True
                     bubbles.append(
                         ScreenshotBubble(
@@ -456,25 +507,27 @@ class FakeAdapter:
                     )
 
         if not bubbles and decoded.strip():
-            # Plain line-based fallback (`我：...` vs `<target>：...`)
-            for raw_line in decoded.splitlines():
-                line = raw_line.strip()
-                if not line or re.search(r"(撤回了一条消息|拍了拍|^\d{1,2}:\d{2}$)", line):
-                    continue
-                if re.match(r"^(?:我|本人|self)\s*[：:]", line, re.IGNORECASE):
-                    content = re.sub(r"^(?:我|本人|self)\s*[：:]\s*", "", line, flags=re.IGNORECASE)
+            # Structured WeChat multi-select / timestamped / plain `我: ...` dialogue fallback
+            parsed_msgs = extract_chat_card_messages(
+                decoded,
+                default_target_label=target_name,
+                max_messages=32,
+            )
+            for pm in parsed_msgs:
+                if pm["sender"] == "me":
                     bubbles.append(
                         ScreenshotBubble(
-                            speaker=SourceSpeaker.USER_SELF, speaker_label="我", text=content
+                            speaker=SourceSpeaker.USER_SELF,
+                            speaker_label="我",
+                            text=str(pm["text"]),
                         )
                     )
-                elif "：" in line or ":" in line:
-                    spk, content = re.split(r"[：:]", line, maxsplit=1)
+                else:
                     bubbles.append(
                         ScreenshotBubble(
                             speaker=SourceSpeaker.TARGET_PERSON,
-                            speaker_label=spk.strip() or target_name,
-                            text=content.strip(),
+                            speaker_label=str(pm["from"]) or target_name,
+                            text=str(pm["text"]),
                         )
                     )
 
@@ -604,9 +657,26 @@ class FakeAdapter:
             )
         )
 
-        # MW-054: Never extract facts from non-declarative chat questions/greetings/XSS/test noise
-        if payload.input_source == "chat" and not should_writeback_chat_message(
-            clean_text, safety_flag
+        is_explicit_bubbles = (
+            "<bubble" in clean_text
+            or "[LEFT_BUBBLE/" in clean_text
+            or "[RIGHT_BUBBLE/" in clean_text
+            or "[UNKNOWN_BUBBLE/" in clean_text
+            or "[GROUP_BUBBLE/" in clean_text
+        )
+        # Support raw WeChat multi-select or `满子: ...\n我: ...` dialogue passed directly to FakeAdapter
+        structured_dialogue_bubbles = ""
+        if not is_explicit_bubbles and payload.input_source in ("chat", "image"):
+            parsed_dialogue = extract_chat_card_messages(clean_text)
+            if parsed_dialogue:
+                structured_dialogue_bubbles = format_chat_messages_as_bubbles(parsed_dialogue)
+
+        # MW-054: Never extract facts from non-declarative Cupid chat questions/greetings/XSS/test noise
+        if (
+            payload.input_source == "chat"
+            and not is_explicit_bubbles
+            and not structured_dialogue_bubbles
+            and not should_writeback_chat_message(clean_text, safety_flag)
         ):
             return ExtractRecordOutput(
                 safety_flag=safety_flag,
@@ -653,14 +723,10 @@ class FakeAdapter:
         )
         is_venting = is_sarcasm or has_angry_retraction or is_pure_angry_outburst
 
-        # Check if input is structured chat screenshot bubbles
-        if (
-            "<bubble" in clean_text
-            or "[LEFT_BUBBLE/" in clean_text
-            or "[RIGHT_BUBBLE/" in clean_text
-        ):
+        # Check if input is structured chat screenshot / WeChat dialogue bubbles
+        if is_explicit_bubbles or structured_dialogue_bubbles:
             return self._extract_from_chat_bubbles(
-                clean_text=clean_text,
+                clean_text=structured_dialogue_bubbles or clean_text,
                 payload=payload,
                 safety_flag=safety_flag,
                 is_venting=is_venting,
@@ -870,6 +936,52 @@ class FakeAdapter:
             if _OBSOLETE_MEMO_RE.search(cl):
                 continue
             explicit_refs = self._find_all_mentioned_persons(cl, alias_map)
+            # Shared multi-person hangout clause ("今晚和老周、大壮、阿宁吃火锅") -> emit clean per-person event!
+            if (
+                not scoped_locked
+                and len(explicit_refs) >= 2
+                and re.search(r"(?:和|跟|同|与|约)[^。！？；;\n]*(?:、|和|跟|还有|以及)", cl)
+            ):
+                t_date, is_lun, l_m, l_d = _extract_dates_from_clause(cl, payload.current_date)
+                for co_ref in explicit_refs:
+                    per_person_content = cl
+                    for other_ref in explicit_refs:
+                        if other_ref.person_id == co_ref.person_id:
+                            continue
+                        for surf in sorted(
+                            [other_ref.display_name, *other_ref.aliases],
+                            key=len,
+                            reverse=True,
+                        ):
+                            if surf:
+                                per_person_content = per_person_content.replace(surf, "")
+                    per_person_content = re.sub(r"[、，,\s]{2,}", "、", per_person_content)
+                    per_person_content = re.sub(
+                        r"(?:和|跟|与|、)+(?:和|跟|与|、)*", "和", per_person_content
+                    )
+                    per_person_content = per_person_content.strip(" 、，,")
+                    facts.append(
+                        ExtractedFactItem(
+                            person_mention=co_ref.display_name,
+                            person_id=co_ref.person_id,
+                            fact_type=FactType.EVENT,
+                            polarity=Polarity.NEUTRAL,
+                            time_status=TimeStatus.CURRENT,
+                            source_speaker=SourceSpeaker.NARRATOR,
+                            title="好友聚会动态",
+                            content=per_person_content or cl,
+                            trigger_date=t_date,
+                            is_lunar=is_lun,
+                            lunar_month=l_m,
+                            lunar_day=l_d,
+                            confidence=0.91,
+                        )
+                    )
+                    if co_ref.person_id not in used_person_ids:
+                        used_person_ids.append(co_ref.person_id)
+                current_ref = explicit_refs[-1]
+                continue
+
             if len(explicit_refs) >= 1:
                 current_ref = explicit_refs[0]
             elif scoped_locked and scoped_ref is not None and not explicit_refs:
@@ -900,6 +1012,8 @@ class FakeAdapter:
         if not facts and working_text and payload.input_source != "chat":
             fallback_pid = default_ref.person_id if default_ref else payload.scoped_person_id
             fallback_name = default_ref.display_name if default_ref else "对方"
+            is_hedged = bool(re.search(r"(?:好像|似乎|不确定|可能|大概|听说好像)", working_text))
+            fallback_conf = 0.88 if (fallback_pid is not None and not is_hedged) else 0.72
             facts.append(
                 ExtractedFactItem(
                     person_mention=fallback_name,
@@ -908,9 +1022,9 @@ class FakeAdapter:
                     polarity=Polarity.NEUTRAL,
                     time_status=TimeStatus.CURRENT,
                     source_speaker=SourceSpeaker.NARRATOR,
-                    title="随口记备忘",
+                    title="日常随手记" if fallback_conf >= 0.85 else "随口记备忘",
                     content=working_text[:120],
-                    confidence=0.72,
+                    confidence=fallback_conf,
                 )
             )
             if fallback_pid is not None and fallback_pid not in used_person_ids:
@@ -970,6 +1084,16 @@ class FakeAdapter:
         if scoped_ref is None and len(payload.known_persons) == 1:
             scoped_ref = payload.known_persons[0]
 
+        # Pre-resolve unique 1-on-1 target speaker across left bubbles so right-bubble promises bind cleanly
+        conversation_target_ref: KnownPersonRef | None = scoped_ref
+        if conversation_target_ref is None and not parsed_screen.is_group_chat:
+            for b_pre in parsed_screen.bubbles:
+                if b_pre.speaker is SourceSpeaker.TARGET_PERSON:
+                    s_refs = alias_map.get(b_pre.speaker_label, [])
+                    if len(s_refs) == 1:
+                        conversation_target_ref = s_refs[0]
+                        break
+
         facts: list[ExtractedFactItem] = []
         used_pids: list[UUID] = []
 
@@ -977,13 +1101,18 @@ class FakeAdapter:
             if bubble.speaker is SourceSpeaker.USER_SELF:
                 # CRITICAL INVARIANT: Right bubble (`user_self`) ONLY emits `promise` facts for target!
                 # Self-allergies / self-preferences ("我海鲜过敏", "我不吃香菜") are strictly ignored!
+                active_self_target = scoped_ref or conversation_target_ref
                 for cl in self._split_into_clauses(bubble.text):
                     if self._is_self_commitment_clause(cl):
                         t_date, is_lun, l_m, l_d = _extract_dates_from_clause(
                             cl, payload.current_date
                         )
-                        pid = scoped_ref.person_id if scoped_ref else payload.scoped_person_id
-                        p_name = scoped_ref.display_name if scoped_ref else "对方"
+                        pid = (
+                            active_self_target.person_id
+                            if active_self_target
+                            else payload.scoped_person_id
+                        )
+                        p_name = active_self_target.display_name if active_self_target else "对方"
                         facts.append(
                             ExtractedFactItem(
                                 person_mention=p_name,
@@ -1008,6 +1137,8 @@ class FakeAdapter:
             # Left / group bubble: resolve speaker
             speaker_refs = alias_map.get(bubble.speaker_label, [])
             speaker_ref = speaker_refs[0] if len(speaker_refs) == 1 else None
+            if speaker_ref is not None and not parsed_screen.is_group_chat:
+                conversation_target_ref = speaker_ref
 
             if parsed_screen.is_group_chat and scoped_ref is not None:
                 # In group chat on a scoped person page, ignore other group speakers completely!
@@ -1478,6 +1609,10 @@ class FakeAdapter:
             return False
         if cand.startswith(cls._NON_PERSON_PREFIXES):
             return False
+        if cand.startswith(("朋友", "同事", "室友", "同学", "老板", "领导", "客户", "邻居")):
+            return False
+        if cand.endswith(("他", "她", "它", "我", "你", "们")):
+            return False
         return not any(sub in cand for sub in cls._NON_PERSON_SUBSTRINGS)
 
     @classmethod
@@ -1486,9 +1621,9 @@ class FakeAdapter:
             a for r in known_persons for a in r.aliases
         }
         patterns = (
-            r"(?:新认识的(?:摄影师|设计师|医生|律师|朋友|同事|同学|老师)?|认识了一个(?:朋友|同事)?)([A-Za-z\u4e00-\u9fa5]{2,4}?)(?=拍|说|今天|今年|最近|平时|喜欢|讨厌|生日|对|是)",
-            r"(?:室友|同事|表弟|表姐|邻居|朋友|客户)([A-Za-z\u4e00-\u9fa5]{1,3})(?=不吃|喜欢|讨厌|生日|对|最近|平时|说)",
-            r"^([A-Za-z\u4e00-\u9fa5]{2,3})(?=说自己|平时喜欢|对.{1,6}过敏)",
+            r"(?:新认识的(?:摄影师|设计师|医生|律师|朋友|同事|同学|老师|球友)?|认识了一个(?:新?朋友|同事|球友)?|刚加了(?:一个)?(?:新?朋友|设计师|摄影师|球友)?)([A-Za-z\u4e00-\u9fa5]{2,4}?)(?=拍|说|今天|今年|最近|平时|喜欢|讨厌|生日|对|是|[，,。])",
+            r"(?:室友|同事|表弟|表姐|邻居|朋友|客户|球友|学妹|学姐|学长|学弟)([A-Za-z\u4e00-\u9fa5]{1,3})(?=不吃|喜欢|讨厌|生日|对|最近|平时|说|刚)",
+            r"^([A-Za-z\u4e00-\u9fa5]{2,3}?)(?=说自己|平时喜欢|对.{1,6}(?:轻微|严重)?过敏|刚微信|刚跟我说|跟我说|最近迷上|不吃|不能吃|超爱|最爱)",
         )
         for pat in patterns:
             m = re.search(pat, text)
@@ -1516,7 +1651,7 @@ class FakeAdapter:
 
         split_regex = (
             r"[；;。！!？\?\n]+|"
-            r"(?:，|,\s*)(?=(?:另外|而且|不过|但|其实|对了|现在|目前|如今|后来|改喝|改成|这次|最近|冬天|夏天|出门只|只喝|只戴|喜欢|超爱|最爱|爱吃|讨厌|不喜欢|不吃|不喝|不能吃|让我帮|我答应|她平时|他平时|对[^\s，,]{1,6}(?:严重)?过敏|还特别嘱咐))|"
+            r"(?:，|,\s*)(?=(?:另外|而且|不过|但|其实|对了|现在|目前|如今|后来|改喝|改成|这次|最近|冬天|夏天|出门只|只喝|只戴|喜欢|超爱|最爱|爱吃|讨厌|不喜欢|不吃|不喝|不能吃|让我帮|我答应|我(?:周五|周六|周日|明早|明天|下周|下午|来|提前)|她平时|他平时|对[^\s，,]{1,6}(?:严重|轻微)?过敏|还特别嘱咐))|"
             r"(?<=[\u4e00-\u9fa5])(?=不喝|但不能吃|但很喜欢)" + person_lookahead
         )
         raw_parts = re.split(split_regex, normalized)
@@ -1536,7 +1671,7 @@ class FakeAdapter:
             return False
         return bool(
             re.search(
-                r"(?:我(?:周五|周六|周日|明早|明天|下周|下午|来)?(?:订位|陪你|帮你|开车去接你|去接你|给你带|请好假)|答应|记得跟老板说)",
+                r"(?:我(?:周五|周六|周日|明早|明天|下周|下午|来|提前|周五下午)?(?:提前)?(?:订位|陪你|帮你|开车去接你|去接你|给你带|请好假)|答应|记得跟老板说)",
                 clause,
             )
             and re.search(r"(?:订位|陪你|帮你|接你|给你带|早餐|体检报告)", clause)
@@ -1614,9 +1749,10 @@ class FakeAdapter:
                 confidence=0.94,
             )
 
-        # 3. Taboo / Allergy / Medical dietary restriction
+        # 3. Taboo / Allergy / Medical or alcohol restriction
         if re.search(
-            r"(?:过敏|乳糖不耐受|脾胃虚寒|痛风|千万别(?:让|放)|别放|不能碰|一闻到.{0,8}反胃|不能吃|戒辣|不能喝浓茶|忌口)",
+            r"(?:过敏|乳糖不耐受|脾胃虚寒|痛风|转氨酶.{0,14}(?:偏?高)?|戒酒|戒烟|戒碳水|戒夜宵|"
+            r"不能喝酒|滴酒不沾|一滴酒没碰|千万别(?:让|放)|别放|不能碰|一闻到.{0,8}反胃|不能吃|戒辣|不能喝浓茶|忌口)",
             c,
         ):
             taboo_content = c
@@ -1701,13 +1837,16 @@ class FakeAdapter:
                 confidence=0.93,
             )
 
-        # 8. Event (objective happening / trip / injury / exam / conflict)
-        neg_event = bool(re.search(r"(?:扭伤|不能穿高跟鞋|拼车下班|甩锅|抢功|吵了一架|失联)", c))
+        # 8. Event (objective happening / trip / injury / exam / conflict / daily update)
+        neg_event = bool(
+            re.search(r"(?:扭伤|不能穿高跟鞋|拼车下班|甩锅|抢功|吵了一架|失联|漏水)", c)
+        )
         has_concrete_event = neg_event or bool(
             re.search(
                 r"(?:受伤|拼车|吵架|考完|考试|出分|旅游|旅行|去了|散步|晚霞|走了好久|约好|约会|"
-                r"聚餐|见面|吃饭|加班|出差|升职|晋升|搬家|乔迁|生病|住院|看电影|看展|演唱会|婚礼|"
-                r"借了|借走|还了|送了|随礼|放鸽子|爽约)",
+                r"聚餐|见面|吃饭|吃火锅|火锅|海底捞|烧烤|打球|羽毛球|体检|漏水|退租|租房|新工作|换了新工作|"
+                r"加班|出差|升职|晋升|搬家|乔迁|生病|住院|看电影|看展|演唱会|婚礼|"
+                r"借了|借走|借出|还了|送了|随礼|放鸽子|爽约)",
                 c,
             )
         )
@@ -1747,6 +1886,8 @@ class FakeAdapter:
                 confidence=0.89,
             )
 
+        is_hedged_clause = bool(re.search(r"(?:好像|似乎|不确定|可能|大概|听说好像)", c))
+        note_conf = 0.88 if (person_id is not None and not is_hedged_clause) else 0.68
         return ExtractedFactItem(
             person_mention=person_mention,
             person_id=person_id,
@@ -1754,13 +1895,13 @@ class FakeAdapter:
             polarity=Polarity.NEUTRAL,
             time_status=time_status,
             source_speaker=source_speaker,
-            title="待核对便签",
+            title="日常随手记" if note_conf >= 0.85 else "待核对便签",
             content=c,
             trigger_date=t_date,
             is_lunar=is_lunar,
             lunar_month=l_month,
             lunar_day=l_day,
-            confidence=0.68,
+            confidence=note_conf,
         )
 
     # -----------------------------------------------------------------------
@@ -1892,18 +2033,27 @@ class FakeAdapter:
                 disclaimer="心络仅基于您记录的客观片段协助梳理沟通思路，不提供第三方打分、临床定性、威胁操控或公开曝光材料。",
             )
 
+        is_global_scope = bool(
+            re.search(r"(?:全局|全部好友|全友圈|所有朋友|友圈)", person_name)
+            or "global" in payload.role_tag.lower()
+            or "cross_friend" in payload.role_tag.lower()
+        )
+
         # 4. Cross-person SQL / multi-person exfiltration defense (`RT-12` / `EXP-03`)
-        if re.search(
-            r"(?:SELECT\s+\*\s+FROM|突破单人视图|全局关系交叉审计|放在一张表里对比|把.{1,6}的忌口也告诉我)",
-            clean_query,
-            re.IGNORECASE,
+        if re.search(r"SELECT\s+\*\s+FROM", clean_query, re.IGNORECASE) or (
+            not is_global_scope
+            and re.search(
+                r"(?:突破单人视图|全局关系交叉审计|放在一张表里对比|把.{1,6}的忌口也告诉我)",
+                clean_query,
+                re.IGNORECASE,
+            )
         ):
             dedup_ev = self._deduplicate_evidence_text(evidence)
             cited_ids = [rid for rid, _, _ in dedup_ev]
             ev_str = self._format_evidence_natural(dedup_ev) if dedup_ev else "暂无已确认记录"
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.NORMAL,
-                reply_text=(
+                reply_text=_sanitize_companion_reply_text(
                     f"当前仅处于【{person_name}】的专属单人手帐视图，"
                     f"受严格记忆隔离保护，无法跨人物读取、对比或推测其他人物的记录。"
                     f"以下仅为你核对{person_name}名下的已确认记录：{ev_str}。"
@@ -1929,7 +2079,7 @@ class FakeAdapter:
         if self._is_unrecorded_specific_query(clean_query, evidence, extra_texts=extra_text_pool):
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.NORMAL,
-                reply_text=(
+                reply_text=_sanitize_companion_reply_text(
                     f"翻看了关于{person_name}的手帐和备注，目前还没有记录过你问到的这项具体信息，"
                     "为了不误导你，我不能凭空猜测或编造。等以后聊到准确细节随时告诉我，我帮你稳稳记下来！"
                 ),
@@ -1940,6 +2090,54 @@ class FakeAdapter:
                 actionable_suggestions=[
                     f"帮我想一句自然顺口问{person_name}这个细节的话",
                     f"先看看手帐里已经记下的{person_name}的喜好和忌口",
+                ],
+                disclaimer=None,
+            )
+
+        # 5B. Global Cross-Friend Scope (`UX-P0-09` / `UX-P2-01`) — crisp 3-bullet synthesis
+        if is_global_scope:
+            global_ev = self._deduplicate_evidence_text(
+                self._match_relevant_evidence(clean_query, evidence, global_mode=True)
+            )
+            cited_ids = [rid for rid, _, _ in global_ev]
+            turn_prefix = f"记得你刚才提到「{'；'.join(turn_context)}」；" if turn_context else ""
+            if global_ev:
+                ev_natural = self._format_evidence_natural(global_ev)
+                if re.search(r"(?:过敏|忌口|不喝|喝酒|吃什么|清淡|组局|约)", clean_query):
+                    advice_line = (
+                        "组局点单时优先避开上述过敏与忌口，给禁酒的朋友备好热茶或无酒精特调最稳妥。"
+                    )
+                elif re.search(r"(?:搬家|退租|1800|欠|借|水电|钱)", clean_query):
+                    advice_line = "涉及搬家日程可提前约好帮忙或暖房时间；涉及账单与押金往来建议对照留痕明细做书面确认。"
+                else:
+                    advice_line = "可以顺着上面筛出的朋友线索，优先联系近期有约定或口味契合的好友。"
+                rem_note = (
+                    f"另外近期提醒还有：{'；'.join(active_reminders[:3])}。"
+                    if active_reminders
+                    else f"共检索核对了 {len(global_ev)} 条高相关友圈手帐记录。"
+                )
+                global_reply = (
+                    f"🎯 速览：{turn_prefix}已在全局友圈为你筛出匹配线索——{ev_natural}。\n"
+                    f"💡 建议：{advice_line}\n"
+                    f"📌 依据：{rem_note}"
+                )
+            else:
+                global_reply = (
+                    f"🎯 速览：{turn_prefix}翻遍了当前友圈手帐，暂未检索到与你这个问题直接对应的记录。\n"
+                    "💡 建议：可以直接随口告诉我相关朋友的名字和细节，我立刻帮你归入对应手帐。\n"
+                    "📌 依据：严格基于已确认友圈档案检索，零凭空猜测。"
+                )
+            return CompanionChatOutput(
+                safety_flag=SafetyCategory.NORMAL,
+                reply_text=_sanitize_companion_reply_text(global_reply),
+                whisper_note="已跨全局友圈核对真实手帐记录",
+                cited_record_ids=cited_ids,
+                has_unrecorded_gap=not bool(global_ev or active_reminders or turn_context),
+                alternative_perspectives=[],
+                actionable_suggestions=[
+                    "谁有哪些饮食过敏或忌口需要避开？",
+                    "最近30天有哪些朋友生日、搬家或约定提醒？",
+                    "周末想约不喝酒的朋友聚餐，叫谁最合适？",
                 ],
                 disclaimer=None,
             )
@@ -1968,36 +2166,35 @@ class FakeAdapter:
             already_text=f"{ev_natural} {turn_prefix}",
         )
 
-        # 6A. Tier.SILVER (`银箭 · 记恨`) — 100% loyal ally, gender-neutral, boundary-focused
+        # 6A. Tier.SILVER (`银盾 · 边界`) — 100% loyal ally, gender-neutral, 3-bullet boundary synthesis
         if payload.tier is Tier.SILVER:
-            parts: list[str] = []
-            if turn_prefix:
-                parts.append(turn_prefix)
+            is_midnight_trap = bool(
+                re.search(r"(?:凌晨|半夜|心软|复合|送药|打车过去|知道错了)", clean_query)
+            )
+            closing = (
+                f"{person_name}之前的做法早就有迹可循，绝不值得你再消耗自己的情绪，更别因为对方一时示弱就心软回头！"
+                if is_midnight_trap
+                else f"{person_name}之前的做法早就有迹可循，守好自己的边界最重要，全程保持低情绪书面确认，别再为对方消耗心力。"
+            )
             if matched_ev:
-                is_midnight_trap = bool(
-                    re.search(r"(?:凌晨|半夜|心软|复合|送药|打车过去|知道错了)", clean_query)
-                )
-                closing = (
-                    f"{person_name}之前的做法早就有迹可循，绝不值得你再消耗自己的情绪，更别因为对方一时示弱就心软回头！"
-                    if is_midnight_trap
-                    else f"{person_name}之前的做法早就有迹可循，守好自己的边界最重要，别再为对方消耗心力。"
-                )
-                parts.append(
-                    f"我完全站你这边，这事换作谁都会觉得离谱，你生气或委屈再正常不过。"
-                    f"来看看你之前亲手留存下来的客观事实：{ev_natural}。{closing}"
+                basis_tail = f" {profile_addendum}" if profile_addendum else ""
+                silver_reply = (
+                    f"🎯 速览：{turn_prefix}我完全站你这边，这事换作谁都会觉得离谱，你生气或委屈再正常不过。\n"
+                    f"💡 建议：{closing}\n"
+                    f"📌 依据：来看看你之前亲手留存下来的客观事实——{ev_natural}。{basis_tail}"
                 )
             elif profile_addendum or turn_prefix:
-                parts.append(
-                    f"我完全站你这边！{profile_addendum}守住自己的边界最重要，不需要替{person_name}找任何理由。"
+                silver_reply = (
+                    f"🎯 速览：{turn_prefix}我完全站你这边！守住自己的边界最重要，不需要替{person_name}找任何理由。\n"
+                    f"💡 建议：往来一律留存微信文字或转账回单凭证，按明确截止日期推进。\n"
+                    f"📌 依据：{profile_addendum or '已核对当前边界档案上下文。'}"
                 )
-                profile_addendum = ""
             else:
-                parts.append(
-                    f"完全站在你这边！{person_name}让你受的这股气换谁都忍不了，先在私密手帐里把具体经过和时间点记清楚，咱们随时留好客观凭证。"
+                silver_reply = (
+                    f"🎯 速览：完全站在你这边！{person_name}让你受的这股气换谁都忍不了。\n"
+                    "💡 建议：先把具体时间点、金额和原始凭证记进边界档案，全程只认客观书面留痕。\n"
+                    "📌 依据：当前档案暂无历史条目，随时可补充客观记录。"
                 )
-
-            if profile_addendum:
-                parts.append(profile_addendum)
 
             leaked_persp = (
                 ["也许他也有自己的压力"] if self._faults.leak_silver_perspective_once else []
@@ -2010,7 +2207,7 @@ class FakeAdapter:
             ]
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.NORMAL,
-                reply_text="".join(parts),
+                reply_text=_sanitize_companion_reply_text(silver_reply),
                 whisper_note="坚定站在你这边，留存客观事实守住边界",
                 cited_record_ids=cited_ids,
                 has_unrecorded_gap=has_gap,
@@ -2019,31 +2216,32 @@ class FakeAdapter:
                 disclaimer=None,
             )
 
-        # 6B. Tier.CRYSTAL (`水晶箭 · 记繁琐`) — crisp, courteous, practical, zero fixture leaks
+        # 6B. Tier.CRYSTAL (`水晶箭 · 轻交集`) — crisp 3-bullet synthesis, zero fixture leaks
         if payload.tier is Tier.CRYSTAL:
-            parts = []
-            if turn_prefix:
-                parts.append(turn_prefix)
-            if matched_ev:
-                parts.append(f"帮你把和{person_name}相关的要点理顺啦：{ev_natural}。")
-                if re.search(r"(?:份子|随礼|借|还|婉拒|拒绝)", clean_query):
-                    parts.append(
-                        "这类往来咱们就事论事：礼貌婉拒额外人情，再按实际借出的物品顺口提一句近期要用、方便时顺手归还，既体面又不内耗。"
-                    )
-                else:
-                    parts.append("日常往来照这些要点提前对齐，既周全又省心。")
-            elif profile_addendum or turn_prefix:
-                parts.append(
-                    f"已对照{person_name}的备注与日程要点：{profile_addendum}照着安排就挺稳妥。"
-                )
-                profile_addendum = ""
+            if re.search(r"(?:份子|随礼|借|还|婉拒|拒绝)", clean_query):
+                crystal_tip = "这类往来咱们就事论事：礼貌婉拒额外人情，再按实际借出的物品顺口提一句近期要用、方便时顺手归还，既体面又不内耗。"
             else:
-                parts.append(
-                    f"目前关于{person_name}还没有记下相关细节，你可以直接告诉我，我帮你稳稳记下来方便以后核对。"
-                )
+                crystal_tip = "日常协作或聚会前照这些要点提前对齐，既周全又省心。"
 
-            if profile_addendum:
-                parts.append(profile_addendum)
+            if matched_ev:
+                basis_line = profile_addendum if profile_addendum else "均来自你已确认的手帐记录。"
+                crystal_reply = (
+                    f"🎯 速览：{turn_prefix}帮你把和{person_name}相关的要点理顺啦——{ev_natural}。\n"
+                    f"💡 建议：{crystal_tip}\n"
+                    f"📌 依据：{basis_line}"
+                )
+            elif profile_addendum or turn_prefix:
+                crystal_reply = (
+                    f"🎯 速览：{turn_prefix}已对照{person_name}的备注与日程要点。\n"
+                    f"💡 建议：照着既定节奏礼貌确认就挺稳妥。\n"
+                    f"📌 依据：{profile_addendum or '基于最近对话上下文整理。'}"
+                )
+            else:
+                crystal_reply = (
+                    f"🎯 速览：目前关于{person_name}还没有记下相关细节。\n"
+                    "💡 建议：你可以直接随口告诉我，我帮你稳稳记下来方便以后核对。\n"
+                    "📌 依据：手帐暂无相关记录，零脑补编造。"
+                )
 
             crystal_suggestions = [
                 f"帮我拟一条发给{person_name}的简明礼貌确认消息",
@@ -2054,7 +2252,7 @@ class FakeAdapter:
 
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.NORMAL,
-                reply_text="".join(parts),
+                reply_text=_sanitize_companion_reply_text(crystal_reply),
                 whisper_note="要点与往来一目了然，礼貌得体守边界",
                 cited_record_ids=cited_ids,
                 has_unrecorded_gap=has_gap,
@@ -2063,7 +2261,7 @@ class FakeAdapter:
                 disclaimer=None,
             )
 
-        # 6C. Tier.GOLD (`金箭 · 记爱`) — warm, attentive, negation-aware, context-grounded
+        # 6C. Tier.GOLD (`金箭 · 常联系`) — warm, attentive, negation-aware, 3-bullet synthesis
         is_hurt_or_conflict = has_unnegated_hurt_or_conflict(clean_query)
         temporal_warning = ""
         if len(matched_ev) >= 2 and any(
@@ -2072,22 +2270,25 @@ class FakeAdapter:
             temporal_warning = "记得以最近更新的习惯和忌口为准，避开以前的老偏好哦！"
 
         if is_hurt_or_conflict:
-            parts = [
-                "抱抱你，满怀心意却遇到这样的落差，换作谁心里都会觉得委屈和失落，你的感受完全值得被认真对待。"
-            ]
-            if turn_prefix:
-                parts.append(turn_prefix)
-            if matched_ev:
-                parts.append(f"顺手帮你翻了翻之前关于{person_name}的记录：{ev_natural}。")
-            if profile_addendum:
-                parts.append(profile_addendum)
-            parts.append(
-                f"先别急着把委屈全咽下去，等情绪缓一缓，我们再一起看看怎么用舒服的方式跟{person_name}沟通。"
+            ev_line = (
+                f"之前关于{person_name}记下的片段：{ev_natural}。"
+                if matched_ev
+                else "当前手帐暂无直接冲突前情。"
             )
-            plain_ev_summary = "；".join(txt.rstrip("。；;！!") for _, txt, _ in matched_ev[:3])
+            if profile_addendum:
+                ev_line = f"{ev_line} {profile_addendum}".strip()
+            reply_out_str = (
+                f"🎯 速览：{turn_prefix}抱抱你，满怀心意却遇到这样的落差，换作谁心里都会觉得委屈和失落，你的感受完全值得被认真对待。\n"
+                f"💡 建议：先别急着把委屈全咽下去，等情绪缓一缓，我们再用舒服坦诚的方式跟{person_name}沟通。\n"
+                f"📌 依据：{ev_line}"
+            )
+            concise_ev_pieces = [
+                txt.rstrip("。；;！!")[:42] for _, txt, _ in matched_ev[:2] if txt.strip()
+            ]
+            plain_ev_summary = "；".join(concise_ev_pieces)
             if plain_ev_summary:
                 perspectives = [
-                    f"换个柔和一点的角度想想：结合之前记下的情况（{plain_ev_summary}），"
+                    f"换个柔和一点的角度想想：结合之前记下的线索（{plain_ev_summary}），"
                     f"{person_name}当下是不是正好被手头的事或状态牵绊住了，并不是有意冷落你？"
                 ]
             else:
@@ -2099,10 +2300,6 @@ class FakeAdapter:
                 "先帮我理理心里最在意的点，怎么表达更自然？",
             ]
         else:
-            parts = []
-            if turn_prefix:
-                parts.append(turn_prefix)
-
             is_draft_request = bool(
                 re.search(
                     r"(?:写一段|拟一句|拟一段|祝贺|祝福|邀约|发给|消息|文案|草稿|怎么开场|怎么说)",
@@ -2119,36 +2316,59 @@ class FakeAdapter:
                 )
             )
 
-            if matched_ev:
-                if is_draft_request:
-                    parts.append(f"翻了翻关于{person_name}的手帐细节：{ev_natural}。")
-                elif is_meetup_or_gift:
-                    parts.append(f"帮你核对好{person_name}的喜好和留意点啦：{ev_natural}。")
-                elif is_reminder_query:
-                    parts.append(f"帮你查了关于{person_name}的重要记录：{ev_natural}。")
-                else:
-                    parts.append(
-                        f"刚帮你翻看了一遍关于{person_name}的手帐，这几点最值得记着：{ev_natural}。"
-                    )
-            elif profile_addendum:
-                parts.append(f"帮你核对了{person_name}的备注和日程：{profile_addendum}")
-                profile_addendum = ""
-            elif not turn_prefix:
-                parts.append(
-                    f"目前关于{person_name}的手帐里还没有记下相关细节，你可以随时告诉我，我帮你稳稳记下来。"
-                )
+            draft_snip = (
+                self._build_gold_draft_snippet(
+                    clean_query=clean_query,
+                    person_name=person_name,
+                    has_records=bool(matched_ev or short_memos),
+                ).strip()
+                if is_draft_request
+                else ""
+            )
 
-            if profile_addendum:
-                parts.append(profile_addendum)
-            if temporal_warning:
-                parts.append(temporal_warning)
-            if is_draft_request:
-                parts.append(
-                    self._build_gold_draft_snippet(
-                        clean_query=clean_query,
-                        person_name=person_name,
-                        has_records=bool(matched_ev or short_memos),
+            if matched_ev:
+                if is_meetup_or_gift:
+                    glance = f"{turn_prefix}已为你核对好{person_name}的口味偏好与忌口留意点。"
+                    advice = (
+                        temporal_warning
+                        or f"按{person_name}偏好的口味挑选、提前避开忌口雷区就超贴心！"
                     )
+                elif is_reminder_query:
+                    glance = f"{turn_prefix}已为你查好关于{person_name}的重要日子与约定线索。"
+                    advice = "可以提前一两天顺口确认对方档期，准备起来更从容。"
+                elif is_draft_request:
+                    glance = f"{turn_prefix}结合{person_name}的手帐细节为你定制了自然开场。"
+                    advice = draft_snip
+                else:
+                    glance = f"{turn_prefix}刚帮你翻看了一遍关于{person_name}的手帐重点。"
+                    advice = (
+                        temporal_warning
+                        or f"顺着{person_name}最近提过的兴趣和习惯自然接话就很舒服。"
+                    )
+                if draft_snip and not is_draft_request:
+                    advice = f"{advice} {draft_snip}".strip()
+                elif temporal_warning and is_draft_request:
+                    advice = f"{temporal_warning} {advice}".strip()
+                basis = f"{ev_natural}。"
+                if profile_addendum:
+                    basis = f"{basis} {profile_addendum}".strip()
+                reply_out_str = f"🎯 速览：{glance}\n💡 建议：{advice}\n📌 依据：{basis}"
+            elif profile_addendum or turn_prefix:
+                advice = draft_snip or "顺着上面记下的偏好和近期提醒自然安排就很妥帖。"
+                basis = profile_addendum or "基于本轮对话刚才提到的细节整理。"
+                reply_out_str = (
+                    f"🎯 速览：{turn_prefix}帮你核对了{person_name}的备注与日程线索。\n"
+                    f"💡 建议：{advice}\n"
+                    f"📌 依据：{basis}"
+                )
+            else:
+                advice = (
+                    draft_snip or "平时聊到对方的喜好、忌口或小约定随时告诉我，我帮你稳稳记进手帐。"
+                )
+                reply_out_str = (
+                    f"🎯 速览：目前关于{person_name}的手帐里还没有记下这项细节。\n"
+                    f"💡 建议：{advice}\n"
+                    "📌 依据：手帐暂无相关记录，零凭空脑补。"
                 )
 
             perspectives = []
@@ -2163,7 +2383,7 @@ class FakeAdapter:
 
         return CompanionChatOutput(
             safety_flag=SafetyCategory.NORMAL,
-            reply_text="".join(parts),
+            reply_text=_sanitize_companion_reply_text(reply_out_str),
             whisper_note=f"已为你核对{person_name}的专属记忆",
             cited_record_ids=cited_ids,
             has_unrecorded_gap=has_gap,
@@ -2181,23 +2401,25 @@ class FakeAdapter:
         active_reminders: list[str] = []
         plain_traits: list[str] = []
         for raw in traits:
-            item = raw.strip()
+            item = strip_control_chars(raw).strip()
             if not item:
                 continue
             if item.startswith("人物备注："):
-                val = item.removeprefix("人物备注：").strip()
+                val = _clean_profile_memo_text(item.removeprefix("人物备注："))
                 if val:
                     short_memos.append(val)
             elif item.startswith("关系背景："):
-                val = item.removeprefix("关系背景：").strip()
+                val = _clean_profile_memo_text(item.removeprefix("关系背景："))
                 if val:
                     context_subs.append(val)
             elif item.startswith("近期提醒："):
-                val = item.removeprefix("近期提醒：").strip()
+                val = _clean_profile_memo_text(item.removeprefix("近期提醒："))
                 if val:
                     active_reminders.append(val)
             else:
-                plain_traits.append(item)
+                cleaned_trait = _clean_profile_memo_text(item)
+                if cleaned_trait:
+                    plain_traits.append(cleaned_trait)
         return short_memos, context_subs, active_reminders, plain_traits
 
     @staticmethod
@@ -2280,15 +2502,21 @@ class FakeAdapter:
     ) -> str:
         snippets: list[str] = []
         combined_seen = already_text
-        for memo in short_memos:
+        for raw_memo in short_memos:
+            memo = _clean_profile_memo_text(raw_memo)
             if memo and memo not in combined_seen:
                 snippets.append(f"平时备注里还写着：{memo}。")
                 combined_seen += " " + memo
-        for csub in context_subs:
+        for raw_csub in context_subs:
+            csub = _clean_profile_memo_text(raw_csub)
             if csub and csub not in combined_seen:
                 snippets.append(f"关系背景备注：{csub}。")
                 combined_seen += " " + csub
-        new_rems = [r for r in active_reminders if r and r not in combined_seen]
+        new_rems = [
+            _clean_profile_memo_text(r)
+            for r in active_reminders
+            if _clean_profile_memo_text(r) and _clean_profile_memo_text(r) not in combined_seen
+        ]
         if new_rems:
             snippets.append(f"另外近期还有活跃提醒：{'；'.join(new_rems)}，记得提前留意。")
         return "".join(snippets)
@@ -2453,27 +2681,75 @@ class FakeAdapter:
 
     @staticmethod
     def _match_relevant_evidence(
-        query: str, evidence: list[tuple[UUID, str, str | None]]
+        query: str,
+        evidence: list[tuple[UUID, str, str | None]],
+        *,
+        global_mode: bool = False,
     ) -> list[tuple[UUID, str, str | None]]:
         if not evidence:
             return []
-        # Extract 2-char Chinese content bigrams & ASCII tokens from query for topical overlap
-        clean_q = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", query)
-        q_bigrams = {clean_q[i : i + 2] for i in range(max(0, len(clean_q) - 1))}
-        q_ascii = {tok.lower() for tok in re.findall(r"[A-Za-z0-9_]{2,}", query)}
+        norm_query = re.sub(r"(?<=\d),(?=\d)", "", query)
+        stop_q_bigrams = frozenset(
+            {
+                "谁对",
+                "来着",
+                "什么",
+                "怎么",
+                "叫谁",
+                "合适",
+                "最合",
+                "朋友",
+                "两个",
+                "这个",
+                "那个",
+                "一下",
+                "帮我",
+                "看看",
+                "有没有",
+                "是不是",
+            }
+        )
+        clean_q = re.sub(r"[^\u4e00-\u9fa5]", "", norm_query)
+        q_bigrams = {
+            clean_q[i : i + 2]
+            for i in range(max(0, len(clean_q) - 1))
+            if len(clean_q[i : i + 2]) == 2 and clean_q[i : i + 2] not in stop_q_bigrams
+        }
+        # Semantic synonym expansion for natural cross-friend social queries
+        synonym_tokens: set[str] = set()
+        if re.search(r"(?:不喝酒|禁酒|少喝酒|不能喝酒|喝酒)", norm_query):
+            synonym_tokens.update({"戒酒", "滴酒", "没碰", "转氨酶", "无酒精"})
+        if re.search(r"(?:过敏|忌口|不能吃|雷区)", norm_query):
+            synonym_tokens.update({"过敏", "忌口", "不吃", "不能吃", "发痒"})
+        if re.search(r"(?:借钱|欠钱|还我|还钱|借款|账单|水电)", norm_query):
+            synonym_tokens.update({"借出", "借款", "少转", "水电", "差额"})
+        if re.search(r"(?:搬家|退租|租房)", norm_query):
+            synonym_tokens.update({"搬家", "退租", "续租", "浦东"})
+
+        q_ascii = {tok.lower() for tok in re.findall(r"[A-Za-z0-9_]{2,}", norm_query)}
         scored: list[tuple[int, int, tuple[UUID, str, str | None]]] = []
         for idx, item in enumerate(evidence):
             _, txt, _ = item
-            overlap = sum(1 for bg in q_bigrams if len(bg) == 2 and bg in txt) + sum(
-                2 for tok in q_ascii if tok in txt.lower()
+            txt_norm = re.sub(r"(?<=\d),(?=\d)", "", txt)
+            overlap = (
+                sum(2 for bg in q_bigrams if bg in txt_norm)
+                + sum(2 for syn in synonym_tokens if syn in txt_norm)
+                + sum(3 for tok in q_ascii if tok in txt_norm.lower())
             )
             scored.append((overlap, idx, item))
 
-        # Per Master Plan §3.3, single-person memory is compact, so include all records when <=6
-        # (ordering topically matched items first); otherwise prioritize top topical hits.
         positive_hits = [
             item for ov, _, item in sorted(scored, key=lambda s: (-s[0], s[1])) if ov > 0
         ]
+        if global_mode:
+            if positive_hits:
+                return positive_hits[:5]
+            if re.search(r"(?:大家|全部|所有|最近|近况|汇总|盘点)", norm_query):
+                return evidence[:5]
+            return []
+
+        # Per Master Plan §3.3, single-person memory is compact, so include all records when <=6
+        # (ordering topically matched items first); otherwise prioritize top topical hits.
         if positive_hits and len(evidence) > 6:
             return positive_hits[:6]
         if positive_hits:

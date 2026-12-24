@@ -160,10 +160,35 @@ class CandidateHint:
     confidence: float = 0.9
 
 
+_MONOGRAM_ROLE_PREFIXES: tuple[str, ...] = (
+    "前男友",
+    "前女友",
+    "室友",
+    "同事",
+    "同学",
+    "房东",
+    "邻居",
+    "学长",
+    "学姐",
+    "学弟",
+    "学妹",
+    "表哥",
+    "表姐",
+    "表弟",
+    "表妹",
+)
+
+
 def derive_monogram(display_name: str) -> str:
-    cleaned = display_name.strip()
+    cleaned = display_name.strip().lstrip("·•-—_ ")
     if not cleaned:
         return "记"
+    for prefix in _MONOGRAM_ROLE_PREFIXES:
+        if cleaned.startswith(prefix) and len(cleaned) > len(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+            break
+    if cleaned.startswith("阿") and len(cleaned) >= 2:
+        cleaned = cleaned[1:].strip()
     for ch in cleaned:
         if not ch.isspace():
             return ch[:1].upper()
@@ -366,11 +391,13 @@ def resolve_mention_for_fact(
                 scoped_locked=False,
                 clause_person_unambiguous=False,
             )
-        # Unresolvable unnamed global note
+        # Unresolvable unnamed global note (exclude Silver Shield contacts from generic fallback when non-Silver exist)
+        non_silver_ids = tuple(p.person_id for p in known_people if p.tier is not Tier.SILVER)
+        fallback_cands = non_silver_ids or tuple(p.person_id for p in known_people)
         return MentionResolution(
             mention=mention,
             matched_person_id=None,
-            candidate_person_ids=tuple(p.person_id for p in known_people),
+            candidate_person_ids=fallback_cands,
             is_new_person=False,
             scoped_locked=False,
             clause_person_unambiguous=False,

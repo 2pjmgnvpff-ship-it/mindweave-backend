@@ -50,7 +50,7 @@
         <button class="top-brand-pill desktop-only dev-sim-only" id="btnEnterSim" type="button" title="切换 iPhone 16 Pro 实机框" hidden>
           <span>实机</span>
         </button>
-        <button class="lg-orb-btn" id="btnOpenSpotlight" type="button" aria-label="寻句检索" title="寻句检索（⌘K）">
+        <button class="lg-orb-btn" id="btnOpenSpotlight" type="button" aria-label="搜索人物与记忆 · 寻句检索" title="搜索人物与记忆（⌘K）">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
         </button>
 
@@ -59,18 +59,18 @@
             <img class="arrow-pin-img" id="arrowPinImg" src="/assets/cupid/arrow_pin_gold.webp" alt="" />
             <span id="arrowPinLabel">金箭</span>
           </button>
-          <div class="arrow-popover" id="arrowPopover" role="menu" aria-label="选择箭矢级别" aria-hidden="true">
-            <button class="arrow-opt-btn" data-tier-pick="gold" role="menuitemradio" aria-checked="true" aria-label="金箭 · 记爱：温润珍藏与换位视角" type="button">
+          <div class="arrow-popover" id="arrowPopover" role="menu" aria-label="选择关系分层级别" aria-hidden="true">
+            <button class="arrow-opt-btn" data-tier-pick="gold" role="menuitemradio" aria-checked="true" aria-label="金箭 · 记爱：挚友亲人，温润珍藏与换位视角" type="button">
               <img id="optImgGold" src="/assets/cupid/arrow_pin_gold.webp" alt="" />
-              <span class="arrow-opt-txt"><strong>金箭 · 记爱</strong><span>温润珍藏 · 换位视角</span></span>
+              <span class="arrow-opt-txt"><strong>金箭 · 记爱</strong><span>挚友亲人 · 温润珍藏与换位视角</span></span>
             </button>
-            <button class="arrow-opt-btn" data-tier-pick="crystal" role="menuitemradio" aria-checked="false" aria-label="水晶箭 · 记繁琐：清爽备忘与往来权责" type="button">
+            <button class="arrow-opt-btn" data-tier-pick="crystal" role="menuitemradio" aria-checked="false" aria-label="水晶箭 · 记繁琐：熟人同事，清爽备忘与往来权责" type="button">
               <img id="optImgCrystal" src="/assets/cupid/arrow_pin_crystal.webp" alt="" />
-              <span class="arrow-opt-txt"><strong>水晶箭 · 记繁琐</strong><span>清爽备忘 · 往来权责</span></span>
+              <span class="arrow-opt-txt"><strong>水晶箭 · 记繁琐</strong><span>熟人同事 · 清爽备忘与往来权责</span></span>
             </button>
-            <button class="arrow-opt-btn" data-tier-pick="silver" role="menuitemradio" aria-checked="false" aria-label="银盾 · 边界：零照片顺毛同盟与留痕" type="button">
+            <button class="arrow-opt-btn" data-tier-pick="silver" role="menuitemradio" aria-checked="false" aria-label="银盾 · 边界：隐身金库，零人像防肩窥与凭证留痕" type="button">
               <img id="optImgSilver" src="/assets/cupid/arrow_pin_silver.webp" alt="" />
-              <span class="arrow-opt-txt"><strong>银盾 · 边界</strong><span>零照片 · 顺毛同盟 · 留痕</span></span>
+              <span class="arrow-opt-txt"><strong>银盾 · 边界</strong><span>隐身金库 · 零人像防肩窥与留证</span></span>
             </button>
           </div>
         </div>
@@ -87,7 +87,7 @@
     <!-- Main Scrollable Journal Stage -->
     <main class="main-scroller" id="mainScroller">
       <div class="journal-column" id="journalColumn">
-        <!-- Empty-Journal Welcome Stage (Zero Auto-Seeded Fictional Data on Fresh Account) -->
+        <!-- Empty-Journal Welcome Stage: Stream-First Zero-Friction Cold-Start (UX-P1-01) -->
         <section class="empty-welcome-stage" id="emptyWelcomeStage" aria-label="开启心络手帐">
           <div class="empty-welcome-card">
             <div class="empty-welcome-orb-row">
@@ -95,35 +95,38 @@
             </div>
             <h2 class="empty-welcome-title">你的私人关系手帐已就绪</h2>
             <p class="empty-welcome-desc">
-              专属密钥加密存放，可一键载入真实日常示范集体验，或直接写下第一页。
+              直接随口记下一句朋友小事，心络会自动识别姓名并为你建档加密；也可先载入示范手帐体验。
             </p>
             <div class="seed-progress-track" id="seedProgressTrack">
               <div class="seed-progress-fill" id="seedProgressFill"></div>
             </div>
             <div id="seedProgressLabel" class="seed-progress-label"></div>
             <div class="empty-welcome-actions">
-              <button class="s-btn-primary empty-welcome-btn-primary" id="btnLoadDemoPack" type="button">✦ 载入心络手帐示范集（真实日常）</button>
-              <button class="s-btn-ghost empty-welcome-btn-ghost" id="btnWelcomeCreateFirst" type="button">＋ 新添我的第一页人物</button>
+              <button class="s-btn-primary empty-welcome-btn-primary" id="btnWelcomeQuickCapture" type="button">🎙 随口记下第一条朋友小事</button>
+              <button class="s-btn-ghost empty-welcome-btn-ghost" id="btnLoadDemoPack" type="button">✦ 载入示范手帐（真实日常体验）</button>
+              <button class="s-btn-ghost empty-welcome-btn-ghost" id="btnWelcomeCreateFirst" type="button">＋ 手动添入第一位好友</button>
             </div>
           </div>
         </section>
 
-        <!-- Upper Portrait Breathing Window + Person Masthead -->
+        <!-- Collapsible Lumina Hero Window (236pt -> 64pt sticky on scroll) + Person Masthead -->
         <section class="portrait-window" id="portraitWindow">
           <div class="person-masthead">
             <h1 class="person-name-h1" id="personNameTitle">心络</h1>
-            <button class="dossier-entry-btn" id="btnOpenDossier" type="button" aria-label="打开人物档案">
-              <span>人物档案</span>
-              <span aria-hidden="true">›</span>
-            </button>
+            <div class="masthead-actions" style="display:inline-flex;align-items:center;gap:6px;">
+              <button class="hero-expand-btn" id="btnHeroExpandToggle" type="button" aria-label="展开或收起人物主图" title="展开/收起人物主图" hidden>↕</button>
+              <button class="dossier-entry-btn" id="btnOpenDossier" type="button" aria-label="打开人物档案">
+                <span>人物档案</span>
+                <span aria-hidden="true">›</span>
+              </button>
+            </div>
           </div>
 
-          <!-- Pure 3-Scale Time Row -->
+          <!-- Clean Binary Person Views: 纸页 (folio) | 拾光 (season) (年轮 retired per Decision #1) -->
           <div class="scale-bar-row">
-            <div class="scale-tabs" role="tablist" aria-label="时间尺度">
+            <div class="scale-tabs" id="scaleTabs" role="tablist" aria-label="视图切换">
               <button class="scale-tab is-active" data-scale="folio" role="tab" aria-selected="true" type="button">纸页</button>
-              <button class="scale-tab" data-scale="season" role="tab" aria-selected="false" type="button">月册</button>
-              <button class="scale-tab" data-scale="rings" role="tab" aria-selected="false" type="button">年轮</button>
+              <button class="scale-tab" data-scale="season" role="tab" aria-selected="false" type="button">拾光</button>
             </div>
             <button class="scale-meta-pill" id="btnScaleRightAction" type="button" aria-label="查看手帐统计或切换银盾留痕">2026 · 0 页</button>
           </div>
@@ -136,30 +139,36 @@
           </button>
         </section>
 
+        <!-- Sticky 5-Second Pre-Meet Glance Strip (0 swipes above the fold: 🚫忌口 · 💬近期话头 · 🗓记挂约定) -->
+        <section class="mw-premeet-strip" id="mwPremeetStrip" aria-label="赴约5秒速览" hidden></section>
+
         <!-- Immediate Pure Resting-Slip Journal Feed -->
         <section class="feed-viewport" id="feedViewport" aria-label="手帐记录"></section>
       </div>
     </main>
 
-    <!-- Authentic Symmetric Tri-Element Liquid Glass Bottom Dock (`#glebTriDock`) -->
+    <!-- Hybrid Liquid Glass Bottom Dock (`#glebTriDock` v2: 🌐近况 + <=3 Non-Silver Avatars + 👥名册 + ＋ + 🎙 + ✦) -->
     <nav class="tri-dock-wrap" id="glebTriDock" aria-label="底部三元操控坞">
-      <button class="dock-voice-orb" id="dockVoiceOrb" type="button" aria-label="按住断弧语音或轻点语音速记" title="按住说话触发断弧路由 · 轻点语音速记">
+      <div class="dock-center-capsule" id="dockCenterCapsule">
+        <button class="dock-moments-btn" id="btnDockMoments" type="button" aria-label="友圈近况" title="友圈近况 · 跨好友动态与未来30天记挂">
+          <span aria-hidden="true">🌐</span><span>近况</span>
+        </button>
+        <div class="dock-seals-cluster" id="dockSealsCluster" role="group" aria-label="最近常联系好友快速切换"></div>
+        <button class="dock-dir-btn" id="btnOpenDirectory" type="button" aria-label="全部人物名册" title="全部人物名册速跳">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="15" y2="17"/></svg>
+          <span class="dock-inbox-badge" id="dockInboxBadge" aria-hidden="true" hidden></span>
+        </button>
+        <button class="dock-quick-add-btn" id="dockQuickAddBtn" type="button" aria-label="记一笔（文字/照片/微信/记挂）" title="记一笔（文字/照片/微信/记挂）">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+      </div>
+
+      <button class="dock-voice-orb" id="dockVoiceOrb" type="button" aria-label="按住多人语音分拣或轻点立即录音" title="按住手势路由（上滑免提/左滑取消）· 轻点立即开启语音速记">
         <span class="dock-voice-dot" aria-hidden="true"></span>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 10.8a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.3" x2="12" y2="21"/></svg>
       </button>
 
-      <div class="dock-center-capsule" id="dockCenterCapsule">
-        <button class="dock-quick-add-btn" id="dockQuickAddBtn" type="button" aria-label="记一笔（文字/照片/微信/记挂）" title="记一笔（文字/照片/微信/记挂）">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-        </button>
-        <div class="dock-seals-cluster" id="dockSealsCluster" role="group" aria-label="常用人物快速切换"></div>
-        <button class="dock-dir-btn" id="btnOpenDirectory" type="button" aria-label="全部人物名册" title="全部人物名册">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="15" y2="17"/></svg>
-          <span class="dock-inbox-badge" id="dockInboxBadge" aria-hidden="true" hidden></span>
-        </button>
-      </div>
-
-      <button class="dock-cupid-orb" id="dockCupidOrb" type="button" aria-label="打开丘比特关系伴侣" title="丘比特 · 私人关系伴侣">
+      <button class="dock-cupid-orb" id="dockCupidOrb" type="button" aria-label="打开丘比特关系伴侣" title="丘比特 · 单人/全局关系伴侣">
         <canvas class="dock-cupid-canvas" id="dockCupidCanvas" width="42" height="42" aria-hidden="true"></canvas>
         <svg class="dock-cupid-spark" width="21" height="21" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <ellipse cx="12" cy="12" rx="9" ry="4.4" transform="rotate(-28 12 12)" stroke="currentColor" stroke-width="1.35" stroke-opacity="0.86"/>
@@ -170,21 +179,22 @@
       </button>
     </nav>
 
-    <!-- 0-5s Multi-Person AI Dispatch Receipt Stack with Live Per-Slot Undo (MW-074) -->
+    <!-- Non-Destructive Sonner Interactive AI Dispatch Receipt Stack (`pointer-events: auto`) -->
     <div class="dispatch-receipt" id="dispatchReceipt" role="status" aria-live="polite"></div>
 
-    <!-- Scene 5: Split-Arc Voice Hold Stage (`断弧语音三向路由`) -->
-    <section class="voice-arc-stage" id="voiceArcStage" role="dialog" aria-modal="true" aria-label="断弧语音输入" aria-hidden="true">
+    <!-- Scene 5: Split-Arc Voice Hold Stage (Slide-Left Cancel + Slide-Up Hands-Free Lock + Non-Destructive Pause) -->
+    <section class="voice-arc-stage" id="voiceArcStage" role="dialog" aria-modal="true" aria-label="多人语音自动分拣" aria-hidden="true">
       <div class="voice-live-card">
         <div class="voice-live-wave-row">
           <span class="voice-arc-dot" id="voiceArcDot" aria-hidden="true"></span>
           <span id="voiceArcTimer">准备中 0:00</span>
-          <span class="voice-arc-gesture-hint" id="voiceArcGestureHint">上滑自动拆入 · 右滑默认此人</span>
+          <button class="s-pill voice-arc-pause-btn" id="btnVoiceArcPause" type="button" aria-label="暂停或继续录音">⏸ 暂停</button>
+          <span class="voice-arc-gesture-hint" id="voiceArcGestureHint">上滑免提锁定 · 左滑取消</span>
         </div>
         <div class="voice-arc-level-track" aria-hidden="true">
           <div class="voice-arc-level-fill" id="voiceArcLevelFill"></div>
         </div>
-        <textarea class="cap-textarea voice-arc-textarea" id="voiceArcInput" rows="3" aria-label="断弧语音转写与随记内容" placeholder="开始说话后将实时转写，也可直接键入或粘贴随记…"></textarea>
+        <textarea class="cap-textarea voice-arc-textarea" id="voiceArcInput" rows="3" aria-label="语音实时转写与随记内容" placeholder="开始说话后将实时转写，也可直接键入或粘贴随记…"></textarea>
       </div>
       <svg class="voice-arc-svg" width="320" height="72" viewBox="0 0 320 72" fill="none" aria-hidden="true">
         <path id="voiceArcPathAuto" d="M 38 66 A 118 118 0 0 1 138 14" stroke="var(--real-warm, #E6BE86)" stroke-width="3.2" stroke-linecap="round" opacity="0.92"/>
@@ -193,7 +203,7 @@
       </svg>
       <div class="voice-arc-routes">
         <button class="voice-route-pill is-primary" id="btnRouteAuto" type="button">
-          <strong>↑ 自动分析</strong>
+          <strong>↑ 智能识别分拣</strong>
           <span>多人自动拆入各自手帐</span>
         </button>
         <button class="voice-route-pill" id="btnRouteCurrent" type="button">
@@ -201,11 +211,11 @@
           <span>完整存入当前手帐</span>
         </button>
       </div>
-      <button class="voice-cancel-link" id="btnRouteCancel" type="button">取消本次录音</button>
+      <button class="voice-cancel-link" id="btnRouteCancel" type="button">← 取消本次录音</button>
     </section>
 
-    <!-- Scene 6: Full-Screen Immersive Cupid Companion Chat + Right-Edge Material Drawer -->
-    <section class="cupid-fullscreen" id="cupidFullscreen" data-arrow="gold" data-has-photo="false" role="dialog" aria-modal="true" aria-labelledby="cupidHeadTitle" aria-hidden="true">
+    <!-- Scene 6: Dual-Scope Full-Screen Immersive Cupid Companion Chat + Material Drawer + Citation Peek Drawer -->
+    <section class="cupid-fullscreen" id="cupidFullscreen" data-arrow="gold" data-has-photo="false" data-cupid-scope="person" role="dialog" aria-modal="true" aria-labelledby="cupidHeadTitle" aria-hidden="true">
       <header class="cupid-head">
         <button class="lg-orb-btn" id="btnCloseCupid" type="button" aria-label="返回手帐">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
@@ -221,6 +231,11 @@
           <span id="cupidMatCount">手帐 0</span>
         </button>
       </header>
+
+      <div class="cupid-scope-switch" id="cupidScopeSwitch" role="tablist" aria-label="丘比特对话范围切换">
+        <button class="cupid-scope-btn is-active" id="btnCupidScopePerson" data-cupid-scope="person" role="tab" aria-selected="true" type="button">当前好友</button>
+        <button class="cupid-scope-btn" id="btnCupidScopeGlobal" data-cupid-scope="global" role="tab" aria-selected="false" type="button">🌐 全局友圈</button>
+      </div>
 
       <div class="cupid-chat-body" id="cupidChatBody"></div>
 
@@ -249,6 +264,19 @@
         </div>
         <div class="drawer-list" id="matDrawerList"></div>
       </aside>
+
+      <!-- In-Chat Citation Source Peek Drawer (Opens without closing Cupid! UX-P1-06) -->
+      <div class="cupid-cite-peek-scrim" id="cupidCitePeekScrim"></div>
+      <aside class="cupid-cite-peek-drawer" id="cupidCitePeekDrawer" role="dialog" aria-modal="true" aria-labelledby="citePeekTitle" aria-hidden="true">
+        <div class="mat-drawer-head">
+          <div>
+            <strong id="citePeekTitle" class="mat-drawer-title">引用原件速览</strong>
+            <div id="citePeekMeta" class="mat-drawer-sub">手帐依据核对</div>
+          </div>
+          <button class="sheet-close-btn" id="btnCloseCitePeek" type="button" aria-label="关闭引用预览">✕</button>
+        </div>
+        <div class="drawer-list" id="citePeekBody"></div>
+      </aside>
     </section>
 
     <!-- Backdrop for Liquid Glass Sheets -->
@@ -264,20 +292,20 @@
       <div class="sheet-scroll" id="dossierSheetBody"></div>
     </section>
 
-    <!-- Sheet 2: 全部人物名册 + 72h 冷静区 + 待归属 + 新添人物 -->
+    <!-- Sheet 2: cmdk 瞬跳人物名册 + 折叠收件箱 + 银盾隐身档案夹 -->
     <section class="glass-sheet" id="directorySheet" role="dialog" aria-modal="true" aria-labelledby="dirSheetTitle" aria-hidden="true">
       <div class="sheet-handle"></div>
       <div class="sheet-head">
         <h2 class="sheet-title" id="dirSheetTitle">人物名册</h2>
         <div class="sheet-head-actions">
-          <button class="s-pill is-active" id="btnToggleNewPersonForm" type="button">+ 新添一页</button>
+          <button class="s-pill is-active" id="btnToggleNewPersonForm" type="button">+ 新添好友</button>
           <button class="sheet-close-btn" data-close-sheet type="button" aria-label="关闭人物名册面板">✕</button>
         </div>
       </div>
       <div class="sheet-scroll" id="directorySheetBody"></div>
     </section>
 
-    <!-- Sheet 3: 轻声记一笔 (Live 4-Mode Composer: Voice / WeChat Chat / Photo / Care) -->
+    <!-- Sheet 3: 随口记一笔 (Stream-First Target Switcher + Multi-Photo Batch + WeChat OCR) -->
     <section class="glass-sheet" id="captureSheet" role="dialog" aria-modal="true" aria-labelledby="capSheetTitle" aria-hidden="true">
       <div class="sheet-handle"></div>
       <div class="sheet-head">
@@ -292,11 +320,16 @@
             <button class="s-pill" data-cap-mode="photo" role="tab" aria-selected="false" type="button">🖼 留影相纸</button>
             <button class="s-pill" data-cap-mode="care" role="tab" aria-selected="false" type="button">✦ 记挂待办</button>
           </div>
-          <button class="s-pill" id="btnLaunchSplitArc" type="button" aria-label="断弧分拣 · 语音路由">断弧分拣 ↗</button>
+          <button class="s-pill" id="btnLaunchSplitArc" type="button" aria-label="多人自动分拣 · 断弧分拣语音路由">多人自动分拣 ↗</button>
+        </div>
+        <div class="cap-target-bar" id="capTargetBar" role="radiogroup" aria-label="归档目标切换">
+          <button class="cap-target-pill is-global is-active" id="btnCapTargetGlobal" data-cap-target="global" role="radio" aria-checked="true" type="button">✦ 智能识别人物</button>
+          <button class="cap-target-pill is-locked" id="btnCapTargetLocked" data-cap-target="current" role="radio" aria-checked="false" type="button">📌 锁定当前人物</button>
         </div>
         <div class="cap-voice-panel" id="capVoicePanel">
           <div class="cap-voice-bar">
             <button class="s-pill cap-voice-rec-btn" id="btnCapVoiceToggle" type="button" aria-label="开始或停止语音录音转写">🎙 开始录音</button>
+            <button class="s-pill cap-voice-pause-btn" id="btnCapVoicePause" type="button" aria-label="暂停或继续录音" hidden>⏸ 暂停</button>
             <span class="cap-voice-status" id="capVoiceStatus">点击开始实时录音转写，或直接下方键入</span>
           </div>
           <canvas class="cap-wave-cv" id="capWaveCv" width="480" height="42" aria-hidden="true"></canvas>
@@ -306,11 +339,15 @@
             <img class="cap-wechat-preview" id="capWechatPreviewImg" src="" alt="微信聊天截图预览" hidden />
             <div class="cap-wechat-info">
               <span id="capWechatFileName">可上传微信聊天截图（智能 OCR 拆解对话），或直接下方粘贴文本</span>
+              <label class="cap-keep-media-label" style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;opacity:0.88;">
+                <input type="checkbox" id="capWechatKeepOrig" checked />
+                <span>同时保留截图原图凭证</span>
+              </label>
             </div>
             <div class="cap-wechat-actions">
               <label class="s-pill is-active cap-file-label" id="capWechatPickLabel">
                 选择截图
-                <input type="file" id="capWechatFileInput" accept="image/*" aria-label="选择微信聊天截图" hidden />
+                <input type="file" id="capWechatFileInput" accept="image/*" multiple aria-label="选择微信聊天截图" hidden />
               </label>
               <button class="s-pill" id="btnClearWechatFile" type="button" aria-label="移除已选微信截图" hidden>移除</button>
             </div>
@@ -324,27 +361,34 @@
           <div class="cap-date-hint" id="capReminderDateHint">默认明天 · 自动识别文本中的「12月25日」「明天」等日期</div>
         </div>
         <div class="silver-photo-shield-notice" id="capSilverPhotoNotice" role="note" hidden>
-          🛡 银盾模式严格零照片以守护心理边界
+          🛡 银盾模式不存生活人像；如需上传转账/水电/聊天截图留证，请使用主页「📎 添加凭证截图」
         </div>
         <div class="cap-photo-drop" id="capPhotoDrop">
-          <span id="capPhotoName">选择一张生活或人像照片（自动剥离 EXIF 并提取色域）</span>
-          <label class="s-pill is-active cap-file-label">
+          <div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:0;">
+            <span id="capPhotoName">支持一次多选至多 9 张生活照片（自动剥离 EXIF 并提取色域）</span>
+            <label class="cap-keep-media-label" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;opacity:0.88;">
+              <input type="checkbox" id="capPhotoAsWechatOcr" />
+              <span>识别微信截图对话（同时保留原图）</span>
+            </label>
+            <div class="cap-photo-batch-grid" id="capPhotoBatchGrid" hidden></div>
+          </div>
+          <label class="s-pill is-active cap-file-label" id="capPhotoPickLabel">
             挑选相片
-            <input type="file" id="capPhotoFile" accept="image/*" aria-label="挑选留影相片" hidden />
+            <input type="file" id="capPhotoFile" accept="image/*" multiple aria-label="挑选留影相片（支持多选）" hidden />
           </label>
         </div>
         <div class="s-card cap-route-bar">
-          <span id="capAiRoutePreview">智能拆解 → 自动生成手帐卡</span>
+          <span id="capAiRoutePreview">智能识别 → 自动归入对应好友手帐</span>
           <span class="cap-status-tag">私密手帐加密存留</span>
         </div>
         <textarea class="cap-textarea" id="capTextarea" aria-label="随口记一笔内容" placeholder="随口说一句、粘贴一段微信聊天，或为照片写一句轻声备注…"></textarea>
         <div class="s-pill-row">
-          <button class="s-pill" data-cap-sample="周六陪妈妈去公园散步记得带保温杯，另外下班顺路给小满买盒鲜草莓。" type="button">示例：多人自动拆入</button>
-          <button class="s-pill" data-cap-sample="妈妈：天冷了周末炖排骨萝卜汤，你上午十点前过来吧&#10;我：好嘞，我顺路带无糖清茶过去" type="button">示例：微信对话拆解</button>
+          <button class="s-pill" data-cap-sample="今晚和老周、大壮、阿宁吃火锅，阿宁芒果过敏千万别点芒果甜品。" type="button">示例：多人自动分拣</button>
+          <button class="s-pill" data-cap-sample="满子 11-15 23:47:12&#10;卫生间漏水了明早物业来看&#10;我 11-15 23:48:05&#10;好嘞我明早九点在家盯着" type="button">示例：微信多选粘贴</button>
         </div>
         <div class="cap-submit-row">
-          <button class="s-btn-ghost cap-submit-btn" id="btnCapAutoRoute" type="button">自动分析拆入</button>
-          <button class="s-btn-primary cap-submit-btn" id="btnCapSaveDirect" type="button">存入当前人物</button>
+          <button class="s-btn-ghost cap-submit-btn" id="btnCapAutoRoute" type="button">智能识别拆入</button>
+          <button class="s-btn-primary cap-submit-btn" id="btnCapSaveDirect" type="button">✦ 智能落档</button>
         </div>
       </div>
     </section>
@@ -371,10 +415,10 @@
 
     <!-- Spotlight ⌘K Command Palette Backdrop + Panel -->
     <div class="spotlight-backdrop" id="spotlightBackdrop" aria-hidden="true"></div>
-    <section class="spotlight-overlay" id="spotlightOverlay" role="dialog" aria-modal="true" aria-label="寻句检索" aria-hidden="true">
+    <section class="spotlight-overlay" id="spotlightOverlay" role="dialog" aria-modal="true" aria-label="搜索人物与记忆 · 寻句检索" aria-hidden="true">
       <div class="spot-input-row">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" opacity="0.72" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-        <input class="spot-input" id="spotInput" type="search" aria-label="寻句检索关键词" placeholder="寻句检索手帐、玉签或提醒…" autocomplete="off" />
+        <input class="spot-input" id="spotInput" type="search" aria-label="搜索人物与记忆 · 寻句检索关键词" placeholder="搜索人物、手帐、微信对话、喜好忌口或提醒…" autocomplete="off" />
         <button class="spot-mini-btn" id="btnSpotClear" type="button" aria-label="清空检索词">清空</button>
         <button class="spot-mini-btn" id="btnSpotClose" type="button" aria-label="关闭搜索">✕</button>
       </div>
@@ -383,7 +427,7 @@
         <button class="s-pill" data-sfilter="voice" role="tab" aria-selected="false" type="button">语音</button>
         <button class="s-pill" data-sfilter="chat" role="tab" aria-selected="false" type="button">微信</button>
         <button class="s-pill" data-sfilter="photo" role="tab" aria-selected="false" type="button">相片</button>
-        <button class="s-pill" data-sfilter="fact" role="tab" aria-selected="false" type="button">玉签</button>
+        <button class="s-pill" data-sfilter="fact" role="tab" aria-selected="false" type="button">喜好与忌口</button>
         <button class="s-pill" data-sfilter="reminder" role="tab" aria-selected="false" type="button">提醒</button>
       </div>
       <div class="spot-results" id="spotResults"></div>
@@ -414,7 +458,7 @@
       </div>
     </section>
 
-    <!-- 「在目 / Frame」-Inspired Ticket-Stub Photo 3D Flip Detail Modal -->
+    <!-- 「在目 / Frame」-Inspired Ticket-Stub Photo 3D Flip Detail Modal (44x44pt HIG + Real <video> + Editable Title) -->
     <section class="mw-ticket-modal" id="mwTicketModal" role="dialog" aria-modal="true" aria-label="相片票根详情" aria-hidden="true">
       <div class="mw-ticket-modal-top">
         <span class="mw-ticket-counter" id="mwTicketCounter">01 / 01</span>
@@ -430,12 +474,13 @@
         <button class="mw-ticket-nav mw-ticket-nav-prev" id="btnTicketPrev" type="button" aria-label="上一张相片">‹</button>
         <div class="mw-ticket-stage">
           <div class="mw-ticket-card-3d" id="mwTicketCard3d" role="button" tabindex="0" aria-pressed="false" aria-label="轻触卡片翻转，查看背面文字">
-            <div class="mw-ticket-face mw-ticket-face-front">
+            <div class="mw-ticket-face mw-ticket-face-front" id="mwTicketFaceFront">
               <img class="mw-ticket-img" id="mwTicketImg" src="" alt="" crossorigin="anonymous" />
+              <video class="mw-ticket-video" id="mwTicketVideo" playsinline webkit-playsinline preload="metadata" controls hidden></video>
               <img class="mw-ticket-blur-img" id="mwTicketBlurImg" src="" alt="" aria-hidden="true" crossorigin="anonymous" />
               <div class="mw-ticket-wash" aria-hidden="true"></div>
               <div class="mw-ticket-top-row">
-                <span class="mw-ticket-video-pill" id="mwTicketVideoPill" hidden>▶ 00:08</span>
+                <button class="mw-ticket-video-pill" id="btnTicketVideoToggle" type="button" aria-label="播放或暂停动态短片" hidden>▶ 00:08</button>
                 <span class="mw-ticket-back-pill" id="mwTicketBackPill" hidden>背面有字 ↻</span>
               </div>
               <div class="mw-ticket-front-head">
@@ -474,10 +519,11 @@
                 <div class="mw-ticket-back-body" id="mwTicketBackBody">
                   <div class="mw-ticket-back-text" id="mwTicketBackText"></div>
                   <div class="mw-ticket-back-editor" id="mwTicketBackEditor" hidden>
-                    <textarea class="mw-ticket-edit-textarea" id="mwTicketEditTextarea" rows="5" aria-label="编辑照片背面文字" placeholder="写下这张照片背后的故事、当时聊的话，或一点心情…"></textarea>
+                    <input class="mw-ticket-edit-title s-field-input" id="mwTicketEditTitleInput" type="text" maxlength="60" aria-label="编辑照片正面标题" placeholder="正面标题（如：深夜陪老周炫烧烤）" style="font-size:16px;" />
+                    <textarea class="mw-ticket-edit-textarea" id="mwTicketEditTextarea" rows="5" aria-label="编辑照片背面文字" placeholder="写下这张照片背后的故事、当时聊的话，或一点心情…" style="font-size:16px;"></textarea>
                     <div class="mw-ticket-edit-actions">
                       <button class="mw-ticket-edit-cancel" id="btnTicketEditCancel" type="button">取消</button>
-                      <button class="mw-ticket-edit-save" id="btnTicketEditSave" type="button">保存背面</button>
+                      <button class="mw-ticket-edit-save" id="btnTicketEditSave" type="button">保存</button>
                     </div>
                   </div>
                 </div>
@@ -496,6 +542,42 @@
       <div class="mw-ticket-modal-foot">
         <div class="mw-ticket-hint" id="mwTicketHint">轻触卡片翻转，查看背面文字</div>
         <div class="mw-ticket-dots" id="mwTicketDots" role="tablist" aria-label="切换相片"></div>
+      </div>
+    </section>
+
+    <!-- Sheet 6: Silver Shield 1-Tap Dispute Timeline & Ledger Export Sheet (Decision #3, UX-P0-05) -->
+    <section class="glass-sheet mw-dispute-ledger-modal" id="mwDisputeLedgerModal" role="dialog" aria-modal="true" aria-labelledby="disputeLedgerTitle" aria-hidden="true">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 class="sheet-title" id="disputeLedgerTitle">维权时间线与涉事账本清单</h2>
+        <button class="sheet-close-btn" data-close-sheet type="button" aria-label="关闭维权时间线清单">✕</button>
+      </div>
+      <div class="sheet-scroll" id="disputeLedgerBody"></div>
+    </section>
+
+    <!-- Sheet 7: Card `⋯` Edit / Reassign / Favorite / Delete Action Sheet (UX-P0-03, UX-P0-10) -->
+    <section class="glass-sheet mw-card-action-sheet" id="mwCardActionSheet" role="dialog" aria-modal="true" aria-labelledby="cardActionSheetTitle" aria-hidden="true">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <h2 class="sheet-title" id="cardActionSheetTitle">手帐卡片操作</h2>
+        <button class="sheet-close-btn" data-close-sheet type="button" aria-label="关闭卡片操作面板">✕</button>
+      </div>
+      <div class="sheet-scroll" id="cardActionSheetBody"></div>
+    </section>
+
+    <!-- Silver Stealth Vault 4-Digit PIN Step-Up Gate (Decision #3 — zero window.prompt) -->
+    <section class="mw-confirm-overlay mw-pin-modal-overlay" id="mwPinModal" role="dialog" aria-modal="true" aria-labelledby="mwPinModalTitle" aria-hidden="true">
+      <div class="mw-confirm-card">
+        <h2 class="mw-confirm-title" id="mwPinModalTitle">🔒 解锁银盾边界档案夹</h2>
+        <p class="mw-confirm-desc" id="mwPinModalDesc">请输入 4 位隐私保护密码（初始默认 0000，可在下方修改）。</p>
+        <form id="mwPinModalForm" style="display:flex;flex-direction:column;gap:10px;">
+          <input class="s-field-input dir-silver-pin-input" id="mwPinModalInput" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="输入 4 位密码（默认 0000）" aria-label="银盾隐私密码" style="font-size:16px;text-align:center;letter-spacing:0.25em;font-variant-numeric:tabular-nums;" />
+          <div id="mwPinModalStatus" role="status" style="font-size:12px;color:#D64844;min-height:16px;"></div>
+          <div class="mw-confirm-actions">
+            <button class="s-btn-ghost mw-confirm-btn" id="btnPinModalCancel" type="button">取消</button>
+            <button class="s-btn-primary mw-confirm-btn" id="btnPinModalConfirm" type="submit">验证解锁</button>
+          </div>
+        </form>
       </div>
     </section>
 
@@ -599,6 +681,7 @@
 
 <audio id="mwVoicePlayer" preload="none" playsinline hidden></audio>
 <input type="file" id="dossierBgUploadInput" accept="image/*" aria-label="上传人物背景照片" hidden />
+<input type="file" id="silverEvidenceFileInput" accept="image/*" multiple aria-label="上传银盾凭证截图" hidden />
 
 <script type="module" src="/scripts/app.mjs?v=23"></script>
 </body>

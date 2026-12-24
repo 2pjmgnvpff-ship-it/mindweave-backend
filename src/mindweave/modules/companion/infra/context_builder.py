@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from uuid import UUID
@@ -22,6 +23,7 @@ from mindweave.core.orm import (
     ChatMessageRow,
     ChatThreadRow,
     FactRow,
+    PersonAliasRow,
     PersonRow,
     RecordRow,
     ReminderRow,
@@ -43,7 +45,7 @@ from mindweave.shared.enums import (
     Tier,
 )
 from mindweave.shared.pii import mask_hard_pii
-from mindweave.shared.scopes import PersonScope
+from mindweave.shared.scopes import PersonScope, UserScope
 
 
 def _make_snippet(body: str, max_len: int = 80) -> str:
@@ -75,20 +77,63 @@ def _format_reminder_schedule(row: ReminderRow, tz_name: str) -> str:
     return next_date_str or ""
 
 
+_COMMA_AMOUNT_RE = re.compile(r"[¥￥]\s*([0-9]{1,3}(?:,[0-9]{3})+)(?:\.([0-9]{1,2}))?")
+_GLOBAL_SINGLE_CHAR_CUES: frozenset[str] = frozenset(
+    {"酒", "辣", "茶", "虾", "蟹", "奶", "糖", "猫", "狗", "烟", "租", "借", "欠", "还", "搬"}
+)
+
+
+def _enrich_global_search_cues(text: str) -> str:
+    """Attach compact synonym cues for cross-friend retrieval (`戒酒 -> 不喝酒`, `¥1,800 -> 1800元`)."""
+    extras: list[str] = []
+    if ("戒酒" in text or "禁酒" in text or "不沾酒" in text) and "不喝酒" not in text:
+        extras.append("不喝酒")
+    if ("喉咙会痒" in text or "喉咙痒" in text or "起疹" in text) and "过敏" not in text:
+        extras.append("过敏忌口")
+    if "退租" in text and "搬家" not in text:
+        extras.append("退租搬家")
+    if ("借钱" in text or "借款" in text or "借了" in text) and "欠" not in text:
+        extras.append("欠款待还")
+    for m in _COMMA_AMOUNT_RE.finditer(text):
+        plain_num = m.group(1).replace(",", "")
+        frac = f".{m.group(2)}" if m.group(2) else ""
+        norm_amt = f"{plain_num}{frac}元"
+        if plain_num not in text:
+            extras.append(norm_amt)
+    if not extras:
+        return text
+    return f"{text}（{' · '.join(extras)}）"
+
+
+def _score_global_relevance(query: str, candidate: str) -> int:
+    clean_q = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", query)
+    q_bigrams = {clean_q[i : i + 2] for i in range(max(0, len(clean_q) - 1))}
+    q_ascii = {tok.lower() for tok in re.findall(r"[A-Za-z0-9_]{2,}", query)}
+    cand_lower = candidate.lower()
+    score = sum(2 for bg in q_bigrams if len(bg) == 2 and bg in candidate)
+    score += sum(4 for tok in q_ascii if tok in cand_lower)
+    for ch in _GLOBAL_SINGLE_CHAR_CUES:
+        if ch in clean_q and ch in candidate:
+            score += 2
+    return score
+
+
 @dataclass(frozen=True, slots=True)
 class CitationRecordMeta:
-    """Decrypted metadata for a single citable `RecordRow` within this turn's `PersonScope`."""
+    """Decrypted metadata for a single citable `RecordRow` within this turn's scope."""
 
     record_id: UUID
     kind: str
     title: str
     snippet: str
     happened_on: str | None = None
+    person_id: UUID | None = None
+    person_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class BuiltCompanionContext:
-    """Verified, tenant- & person-isolated companion prompt context + allowed citation catalog."""
+    """Verified, tenant- & person-isolated (or global-user-scoped) companion prompt context."""
 
     scope: PersonScope
     person_name: str
@@ -104,6 +149,8 @@ class BuiltCompanionContext:
     short_memo: str = ""
     context_sub: str = ""
     active_reminders: list[str] = field(default_factory=list)
+    is_global: bool = False
+    global_person_aliases: dict[str, tuple[UUID, str]] = field(default_factory=dict)
 
 
 class ContextBuilder:
@@ -304,6 +351,8 @@ class ContextBuilder:
                     title=clean_title,
                     snippet=clean_snippet,
                     happened_on=happened_str,
+                    person_id=scope.person_id,
+                    person_name=person_name,
                 )
                 masked_title = mask_hard_pii(clean_title).masked_text
                 masked_body = mask_hard_pii(body).masked_text
@@ -381,6 +430,8 @@ class ContextBuilder:
                     title=clean_title,
                     snippet=clean_snippet,
                     happened_on=happened_str,
+                    person_id=scope.person_id,
+                    person_name=person_name,
                 )
                 referenced_materials.append(
                     ContextMaterialItem(
@@ -488,6 +539,8 @@ class ContextBuilder:
                         if backing_rec.happened_on is not None
                         else tf.happened_on
                     ),
+                    person_id=scope.person_id,
+                    person_name=person_name,
                 )
 
         # 4b. Load active upcoming reminders strictly scoped to (scope.user_id, scope.person_id)
@@ -625,4 +678,541 @@ class ContextBuilder:
             short_memo=short_memo,
             context_sub=context_sub,
             active_reminders=active_reminders,
+        )
+
+    async def build_global(
+        self,
+        session: AsyncSession,
+        *,
+        user_scope: UserScope,
+        global_anchor_id: UUID,
+        dek: bytes,
+        user_message: str,
+        referenced_material_ids: Sequence[UUID] = (),
+        safety_override: SafetyCategory = SafetyCategory.NORMAL,
+        exclude_message_id: UUID | None = None,
+    ) -> BuiltCompanionContext:
+        """Build cross-friend `CompanionChatInput` strictly scoped to `user_scope.user_id` (`UX-P0-09`)."""
+        global_scope = user_scope.person(global_anchor_id)
+        pref_row = await session.scalar(
+            select(UserPreferenceRow).where(UserPreferenceRow.user_id == user_scope.user_id)
+        )
+        tz_name = pref_row.timezone if pref_row is not None else self._default_timezone
+        late_night_care_enabled = pref_row.late_night_care_enabled if pref_row is not None else True
+
+        person_rows = list(
+            (
+                await session.scalars(
+                    select(PersonRow)
+                    .where(
+                        PersonRow.user_id == user_scope.user_id,
+                        PersonRow.deleted_at.is_(None),
+                        PersonRow.archived_at.is_(None),
+                        PersonRow.state != PersonState.ARCHIVED.value,
+                        PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
+                    )
+                    .order_by(PersonRow.rank.asc(), PersonRow.id.asc())
+                )
+            ).all()
+        )
+        person_by_id: dict[UUID, PersonRow] = {p.id: p for p in person_rows}
+        person_names: dict[UUID, str] = {}
+        person_roles: dict[UUID, str] = {}
+        person_tiers: dict[UUID, Tier] = {}
+        person_aliases: dict[str, tuple[UUID, str]] = {}
+        prompt_traits: list[str] = []
+
+        for prow in person_rows:
+            pname = self._cipher.decrypt_str(
+                dek,
+                prow.display_name_enc,
+                user_id=user_scope.user_id,
+                table="persons",
+                column="display_name_enc",
+                row_id=prow.id,
+            ).strip()
+            prole = (
+                self._cipher.decrypt_str(
+                    dek,
+                    prow.role_tag_enc,
+                    user_id=user_scope.user_id,
+                    table="persons",
+                    column="role_tag_enc",
+                    row_id=prow.id,
+                ).strip()
+                if prow.role_tag_enc is not None
+                else ""
+            )
+            pmemo = (
+                sanitize_text(
+                    self._cipher.decrypt_str(
+                        dek,
+                        prow.short_memo_enc,
+                        user_id=user_scope.user_id,
+                        table="persons",
+                        column="short_memo_enc",
+                        row_id=prow.id,
+                    ),
+                    allow_empty=True,
+                ).cleaned_text
+                if prow.short_memo_enc is not None
+                else ""
+            )
+            ptraits: list[str] = []
+            if prow.traits_enc is not None:
+                raw_tr = self._cipher.decrypt_json(
+                    dek,
+                    prow.traits_enc,
+                    user_id=user_scope.user_id,
+                    table="persons",
+                    column="traits_enc",
+                    row_id=prow.id,
+                )
+                if isinstance(raw_tr, list):
+                    ptraits = [str(x).strip() for x in raw_tr if isinstance(x, str) and x.strip()]
+
+            ptier = Tier.from_any(prow.tier)
+            person_names[prow.id] = pname
+            person_roles[prow.id] = prole
+            person_tiers[prow.id] = ptier
+            if pname:
+                person_aliases[pname.lower()] = (prow.id, pname)
+
+            summary_bits: list[str] = []
+            if prole:
+                summary_bits.append(prole)
+            if ptraits:
+                summary_bits.append("、".join(ptraits[:4]))
+            if pmemo:
+                summary_bits.append(_enrich_global_search_cues(pmemo[:80]))
+            if summary_bits:
+                tier_tag = " · 边界留痕" if ptier is Tier.SILVER else ""
+                line = f"人物档案：{pname}{tier_tag}（{'；'.join(summary_bits)}）"
+                prompt_traits.append(mask_hard_pii(line).masked_text)
+
+        if person_by_id:
+            alias_rows = (
+                await session.scalars(
+                    select(PersonAliasRow).where(
+                        PersonAliasRow.user_id == user_scope.user_id,
+                        PersonAliasRow.person_id.in_(list(person_by_id.keys())),
+                    )
+                )
+            ).all()
+            for arow in alias_rows:
+                atext = self._cipher.decrypt_str(
+                    dek,
+                    arow.alias_enc,
+                    user_id=user_scope.user_id,
+                    table="person_aliases",
+                    column="alias_enc",
+                    row_id=arow.id,
+                ).strip()
+                pname = person_names.get(arow.person_id, "")
+                if atext and pname and atext.lower() not in person_aliases:
+                    person_aliases[atext.lower()] = (arow.person_id, pname)
+
+        active_person_ids = list(person_by_id.keys())
+        record_catalog: dict[UUID, CitationRecordMeta] = {}
+        referenced_materials: list[ContextMaterialItem] = []
+        confirmed_fact_items: list[ContextFactItem] = []
+        active_reminders: list[str] = []
+
+        def _prefix_with_person(pname: str, text: str) -> str:
+            if not pname:
+                return text
+            if (
+                text.startswith(f"【{pname}】")
+                or text.startswith(f"{pname}：")
+                or text.startswith(pname)
+            ):
+                return text
+            return f"【{pname}】{text}"
+
+        def _decrypt_global_record(rec: RecordRow, pname: str) -> tuple[str, str, str]:
+            pscope = user_scope.person(rec.person_id)
+            clean_title, body, clean_snippet = self._decrypt_record_meta(
+                scope=pscope, dek=dek, rec=rec
+            )
+            if rec.card_meta_enc is not None:
+                dec_meta = self._cipher.decrypt_json(
+                    dek,
+                    rec.card_meta_enc,
+                    user_id=user_scope.user_id,
+                    table="records",
+                    column="card_meta_enc",
+                    row_id=rec.id,
+                )
+                if isinstance(dec_meta, dict):
+                    msgs = dec_meta.get("messages")
+                    if isinstance(msgs, list):
+                        bubble_lines = [
+                            str(m.get("text") or "").strip()
+                            for m in msgs[:12]
+                            if isinstance(m, dict) and str(m.get("text") or "").strip()
+                        ]
+                        if bubble_lines:
+                            joined_bubbles = " / ".join(bubble_lines)
+                            if joined_bubbles not in body:
+                                body = f"{body} {joined_bubbles}".strip()
+                    back_text = dec_meta.get("backText")
+                    if isinstance(back_text, str) and back_text.strip() and back_text not in body:
+                        body = f"{body} {back_text.strip()}".strip()
+            catalog_title = (
+                clean_title if clean_title.startswith(f"{pname} ·") else f"{pname} · {clean_title}"
+            )
+            return catalog_title, body, clean_snippet or _make_snippet(body)
+
+        # 1. Verify any explicitly attached referenced_material_ids belong to this user's active contacts
+        dedup_ref_ids = list(dict.fromkeys(referenced_material_ids))
+        used_material_chars = 0
+        if dedup_ref_ids:
+            if not active_person_ids:
+                raise NotFoundError("Referenced material not found")
+            ref_rows = (
+                await session.scalars(
+                    select(RecordRow).where(
+                        RecordRow.user_id == user_scope.user_id,
+                        RecordRow.person_id.in_(active_person_ids),
+                        RecordRow.id.in_(dedup_ref_ids),
+                        RecordRow.deleted_at.is_(None),
+                        RecordRow.review_state != RecordReviewState.HELD.value,
+                    )
+                )
+            ).all()
+            ref_by_id = {r.id: r for r in ref_rows}
+            if len(ref_by_id) != len(dedup_ref_ids):
+                raise NotFoundError("One or more referenced materials do not exist")
+            for mid in dedup_ref_ids:
+                rec = ref_by_id[mid]
+                pname = person_names.get(rec.person_id, "好友")
+                cat_title, body, clean_snip = _decrypt_global_record(rec, pname)
+                happened_str = rec.happened_on.isoformat() if rec.happened_on is not None else None
+                record_catalog[rec.id] = CitationRecordMeta(
+                    record_id=rec.id,
+                    kind=rec.kind,
+                    title=cat_title,
+                    snippet=clean_snip,
+                    happened_on=happened_str,
+                    person_id=rec.person_id,
+                    person_name=pname,
+                )
+                enriched_body = _enrich_global_search_cues(_prefix_with_person(pname, body))
+                masked_t = mask_hard_pii(cat_title).masked_text
+                masked_b = mask_hard_pii(enriched_body).masked_text
+                referenced_materials.append(
+                    ContextMaterialItem(
+                        record_id=rec.id,
+                        kind=rec.kind,
+                        title=masked_t,
+                        body=masked_b,
+                        happened_on=happened_str,
+                    )
+                )
+                used_material_chars += len(masked_t) + len(masked_b)
+
+        # 2. Load & rank confirmed active facts across ALL contacts (taboos, promises, dates, debts first!)
+        if active_person_ids:
+            fact_stmt = (
+                select(FactRow, RecordRow)
+                .outerjoin(
+                    RecordRow,
+                    and_(
+                        FactRow.record_id == RecordRow.id,
+                        RecordRow.user_id == user_scope.user_id,
+                    ),
+                )
+                .where(
+                    FactRow.user_id == user_scope.user_id,
+                    FactRow.person_id.in_(active_person_ids),
+                    FactRow.status == FactStatus.CONFIRMED.value,
+                    FactRow.invalid_at.is_(None),
+                    or_(
+                        FactRow.record_id.is_(None),
+                        and_(
+                            RecordRow.id.is_not(None),
+                            RecordRow.deleted_at.is_(None),
+                            RecordRow.review_state != RecordReviewState.HELD.value,
+                        ),
+                    ),
+                )
+                .order_by(FactRow.created_at.desc(), FactRow.id.desc())
+            )
+            fact_pairs = (await session.execute(fact_stmt)).all()
+            scored_facts: list[tuple[int, int, BudgetCandidateFact, UUID, RecordRow | None]] = []
+            for idx, (frow, rrow) in enumerate(fact_pairs):
+                assert frow.person_id is not None
+                pname = person_names.get(frow.person_id, "好友")
+                raw_content = self._cipher.decrypt_str(
+                    dek,
+                    frow.content_enc,
+                    user_id=user_scope.user_id,
+                    table="facts",
+                    column="content_enc",
+                    row_id=frow.id,
+                )
+                enriched = _enrich_global_search_cues(_prefix_with_person(pname, raw_content))
+                ftype = FactType(frow.type)
+                type_boost = 3 if ftype in (FactType.TABOO, FactType.PROMISE, FactType.DATE) else 0
+                rel_score = _score_global_relevance(user_message, enriched) * 10 + type_boost
+                fhappened = (
+                    rrow.happened_on.isoformat()
+                    if rrow is not None and rrow.happened_on is not None
+                    else (frow.trigger_date.isoformat() if frow.trigger_date is not None else None)
+                )
+                eff_rec_id = rrow.id if rrow is not None else frow.id
+                cand = BudgetCandidateFact(
+                    fact_id=frow.id,
+                    record_id=eff_rec_id,
+                    fact_type=ftype,
+                    content=enriched,
+                    happened_on=fhappened,
+                )
+                scored_facts.append((rel_score, -idx, cand, frow.person_id, rrow))
+
+            scored_facts.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            backing_by_rec: dict[UUID, tuple[UUID, RecordRow]] = {}
+            ordered_cands: list[BudgetCandidateFact] = []
+            for _sc, _ni, cand, pid, rrow in scored_facts:
+                ordered_cands.append(cand)
+                if rrow is not None:
+                    backing_by_rec[rrow.id] = (pid, rrow)
+
+            # Preserve topical ranking while respecting max_fact_chars budget
+            used_fact_chars = 0
+            for tf in ordered_cands:
+                masked_c = mask_hard_pii(tf.content).masked_text
+                if used_fact_chars > 0 and used_fact_chars + len(masked_c) > self._max_fact_chars:
+                    continue
+                used_fact_chars += len(masked_c)
+                confirmed_fact_items.append(
+                    ContextFactItem(
+                        record_id=tf.record_id,
+                        fact_id=tf.fact_id,
+                        fact_type=tf.fact_type,
+                        content=masked_c,
+                        happened_on=tf.happened_on,
+                    )
+                )
+                backing_entry = backing_by_rec.get(tf.record_id)
+                if backing_entry is not None and tf.record_id not in record_catalog:
+                    b_pid, b_rec = backing_entry
+                    b_name = person_names.get(b_pid, "好友")
+                    cat_title, _b_body, clean_snip = _decrypt_global_record(b_rec, b_name)
+                    record_catalog[b_rec.id] = CitationRecordMeta(
+                        record_id=b_rec.id,
+                        kind=b_rec.kind,
+                        title=cat_title,
+                        snippet=clean_snip,
+                        happened_on=(
+                            b_rec.happened_on.isoformat()
+                            if b_rec.happened_on is not None
+                            else tf.happened_on
+                        ),
+                        person_id=b_pid,
+                        person_name=b_name,
+                    )
+
+            # 3. Auto-fill topically relevant cross-friend scrapbook materials (covering boundary debts & notes!)
+            has_any_fact = exists(
+                select(FactRow.id).where(
+                    FactRow.user_id == user_scope.user_id,
+                    FactRow.record_id == RecordRow.id,
+                )
+            )
+            has_active_confirmed_fact = exists(
+                select(FactRow.id).where(
+                    FactRow.user_id == user_scope.user_id,
+                    FactRow.record_id == RecordRow.id,
+                    FactRow.status == FactStatus.CONFIRMED.value,
+                    FactRow.invalid_at.is_(None),
+                )
+            )
+            rec_stmt = select(RecordRow).where(
+                RecordRow.user_id == user_scope.user_id,
+                RecordRow.person_id.in_(active_person_ids),
+                RecordRow.deleted_at.is_(None),
+                RecordRow.review_state != RecordReviewState.HELD.value,
+                or_(~has_any_fact, has_active_confirmed_fact),
+            )
+            if dedup_ref_ids:
+                rec_stmt = rec_stmt.where(RecordRow.id.notin_(dedup_ref_ids))
+
+            candidate_recs = (
+                await session.scalars(
+                    rec_stmt.order_by(
+                        RecordRow.is_favorite.desc(),
+                        RecordRow.happened_on.desc().nulls_last(),
+                        RecordRow.created_at.desc(),
+                        RecordRow.id.desc(),
+                    ).limit(120)
+                )
+            ).all()
+
+            scored_recs: list[tuple[int, int, RecordRow, str, str, str]] = []
+            for r_idx, rec in enumerate(candidate_recs):
+                pname = person_names.get(rec.person_id, "好友")
+                cat_title, full_body, clean_snip = _decrypt_global_record(rec, pname)
+                enriched_body = _enrich_global_search_cues(
+                    _prefix_with_person(pname, _make_snippet(full_body, max_len=360))
+                )
+                r_score = _score_global_relevance(user_message, f"{cat_title} {enriched_body}")
+                scored_recs.append((r_score, -r_idx, rec, cat_title, enriched_body, clean_snip))
+
+            scored_recs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            global_mat_limit = max(self._max_auto_materials, 18)
+            for _sc, _ni, rec, cat_title, enriched_body, clean_snip in scored_recs[
+                :global_mat_limit
+            ]:
+                pname = person_names.get(rec.person_id, "好友")
+                happened_str = rec.happened_on.isoformat() if rec.happened_on is not None else None
+                masked_t = mask_hard_pii(cat_title).masked_text
+                masked_b = mask_hard_pii(enriched_body).masked_text
+                item_chars = len(masked_t) + len(masked_b)
+                if (
+                    used_material_chars > 0
+                    and used_material_chars + item_chars > self._max_material_chars + 2000
+                ):
+                    continue
+                if rec.id not in record_catalog:
+                    record_catalog[rec.id] = CitationRecordMeta(
+                        record_id=rec.id,
+                        kind=rec.kind,
+                        title=cat_title,
+                        snippet=clean_snip,
+                        happened_on=happened_str,
+                        person_id=rec.person_id,
+                        person_name=pname,
+                    )
+                referenced_materials.append(
+                    ContextMaterialItem(
+                        record_id=rec.id,
+                        kind=rec.kind,
+                        title=masked_t,
+                        body=masked_b,
+                        happened_on=happened_str,
+                    )
+                )
+                used_material_chars += item_chars
+
+            # 4. Load upcoming active reminders across ALL contacts
+            rem_rows = (
+                await session.scalars(
+                    select(ReminderRow)
+                    .where(
+                        ReminderRow.user_id == user_scope.user_id,
+                        ReminderRow.person_id.in_(active_person_ids),
+                        ReminderRow.status == ReminderStatus.ACTIVE.value,
+                    )
+                    .order_by(
+                        ReminderRow.next_fire_at.asc().nulls_last(),
+                        ReminderRow.created_at.desc(),
+                        ReminderRow.id.desc(),
+                    )
+                    .limit(16)
+                )
+            ).all()
+            for rem_row in rem_rows:
+                raw_rem_t = self._cipher.decrypt_str(
+                    dek,
+                    rem_row.title_enc,
+                    user_id=user_scope.user_id,
+                    table="reminders",
+                    column="title_enc",
+                    row_id=rem_row.id,
+                )
+                clean_rem_t = sanitize_text(raw_rem_t, allow_empty=True).cleaned_text
+                if not clean_rem_t:
+                    continue
+                pname = person_names.get(rem_row.person_id, "好友")
+                sched = _format_reminder_schedule(rem_row, tz_name)
+                labeled = (
+                    f"【{pname}】{clean_rem_t}（{sched}）" if sched else f"【{pname}】{clean_rem_t}"
+                )
+                if labeled not in active_reminders:
+                    active_reminders.append(labeled)
+                    prompt_traits.append(f"近期提醒：{mask_hard_pii(labeled).masked_text}")
+
+        # 5. Load global thread rolling summary & recent turns
+        thread_row = await session.scalar(
+            select(ChatThreadRow).where(
+                ChatThreadRow.user_id == user_scope.user_id,
+                ChatThreadRow.person_id == global_anchor_id,
+            )
+        )
+        rolling_summary: str | None = None
+        if thread_row is not None and thread_row.rolling_summary_enc is not None:
+            raw_sum = self._cipher.decrypt_str(
+                dek,
+                thread_row.rolling_summary_enc,
+                user_id=user_scope.user_id,
+                table="chat_threads",
+                column="rolling_summary_enc",
+                row_id=thread_row.id,
+            )
+            rolling_summary = mask_hard_pii(raw_sum).masked_text
+
+        recent_stmt = select(ChatMessageRow).where(
+            ChatMessageRow.user_id == user_scope.user_id,
+            ChatMessageRow.person_id == global_anchor_id,
+        )
+        if exclude_message_id is not None:
+            recent_stmt = recent_stmt.where(ChatMessageRow.id != exclude_message_id)
+
+        recent_msg_rows = list(
+            (
+                await session.scalars(
+                    recent_stmt.order_by(
+                        ChatMessageRow.created_at.desc(), ChatMessageRow.id.desc()
+                    ).limit(self._recent_turn_limit)
+                )
+            ).all()
+        )
+        recent_msg_rows.reverse()
+        recent_turns = [
+            ConversationTurn(
+                role=mrow.role,
+                content=mask_hard_pii(
+                    self._cipher.decrypt_str(
+                        dek,
+                        mrow.content_enc,
+                        user_id=user_scope.user_id,
+                        table="chat_messages",
+                        column="content_enc",
+                        row_id=mrow.id,
+                    )
+                ).masked_text,
+            )
+            for mrow in recent_msg_rows
+        ]
+
+        chat_input = CompanionChatInput(
+            person_id=global_anchor_id,
+            person_name="全部好友",
+            tier=Tier.CRYSTAL,
+            role_tag="全局友圈速览",
+            traits=prompt_traits[:40],
+            confirmed_facts=confirmed_fact_items,
+            referenced_materials=referenced_materials,
+            rolling_summary=rolling_summary,
+            recent_turns=recent_turns,
+            user_message=mask_hard_pii(user_message).masked_text,
+            safety_override=safety_override,
+        )
+
+        return BuiltCompanionContext(
+            scope=global_scope,
+            person_name="全部好友",
+            tier=Tier.CRYSTAL,
+            person_state=PersonState.ACTIVE,
+            role_tag="全局友圈速览",
+            traits=prompt_traits[:40],
+            chat_input=chat_input,
+            allowed_record_ids=frozenset(record_catalog.keys()),
+            record_catalog=record_catalog,
+            timezone=tz_name,
+            late_night_care_enabled=late_night_care_enabled,
+            active_reminders=active_reminders,
+            is_global=True,
+            global_person_aliases=person_aliases,
         )

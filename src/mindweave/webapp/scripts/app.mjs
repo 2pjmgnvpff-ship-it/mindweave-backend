@@ -34,7 +34,165 @@ const STORAGE_SESSION_KEY = 'mw_v16_session';
 const STORAGE_GUEST_EMAIL_KEY = 'mw_v16_guest_email';
 const STORAGE_LIGHTING_KEY = 'mw_v16_lighting';
 const STORAGE_FACEID_KEY = 'mw_v16_faceid_lock';
+const STORAGE_SILVER_PIN_KEY = 'mw_v17_silver_pin';
+const STORAGE_DEMO_NAMES_KEY = 'mw_v17_demo_person_ids';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const MONOGRAM_ROLE_PREFIX_RE = /^(?:室友|房东|同事|前任|主管|老板|学长|学姐|学弟|学妹|表姨|表姐|表哥|堂哥|堂姐|导师|领导|客户)+/;
+const DEMO_SEED_CANONICAL_NAMES = new Set([
+  '满子', '老周', '阿宁', '大壮', '陈屿', '室友赵凯', '妈妈', '阿K', '阿哲', '林姐', '小宋',
+]);
+
+// Compact offline GB2312 / Intl Pinyin initial + common-character syllable resolver (zero network!)
+const PINYIN_BOUNDARY_CHARS = '阿八嚓搭妸发旮哈讥咔垃妈拿哦啪期然撒塌挖昔压匝';
+const PINYIN_BOUNDARY_LETTERS = 'ABCDEFGHJKLMNOPQRSTWXYZ';
+const COMMON_HANZI_PINYIN = {
+  '满': 'man', '子': 'zi', '老': 'lao', '周': 'zhou', '阿': 'a', '宁': 'ning',
+  '大': 'da', '壮': 'zhuang', '陈': 'chen', '屿': 'yu', '烁': 'shuo', '室': 'shi',
+  '友': 'you', '赵': 'zhao', '凯': 'kai', '妈': 'ma', '哲': 'zhe', '林': 'lin',
+  '姐': 'jie', '小': 'xiao', '宋': 'song', '张': 'zhang', '王': 'wang', '李': 'li',
+  '刘': 'liu', '杨': 'yang', '黄': 'huang', '吴': 'wu', '徐': 'xu', '孙': 'sun',
+  '胡': 'hu', '朱': 'zhu', '高': 'gao', '何': 'he', '郭': 'guo', '马': 'ma',
+  '罗': 'luo', '梁': 'liang', '郑': 'zheng', '谢': 'xie', '韩': 'han', '唐': 'tang',
+  '冯': 'feng', '于': 'yu', '董': 'dong', '萧': 'xiao', '程': 'cheng', '曹': 'cao',
+  '袁': 'yuan', '邓': 'deng', '许': 'xu', '傅': 'fu', '沈': 'shen', '曾': 'zeng',
+  '彭': 'peng', '吕': 'lv', '苏': 'su', '卢': 'lu', '蒋': 'jiang', '蔡': 'cai',
+  '贾': 'jia', '丁': 'ding', '魏': 'wei', '薛': 'xue', '叶': 'ye', '阎': 'yan',
+  '余': 'yu', '潘': 'pan', '杜': 'du', '戴': 'dai', '夏': 'xia', '钟': 'zhong',
+  '汪': 'wang', '田': 'tian', '任': 'ren', '姜': 'jiang', '范': 'fan', '方': 'fang',
+  '石': 'shi', '姚': 'yao', '谭': 'tan', '廖': 'liao', '邹': 'zou', '熊': 'xiong',
+  '金': 'jin', '陆': 'lu', '郝': 'hao', '孔': 'kong', '白': 'bai', '崔': 'cui',
+  '康': 'kang', '毛': 'mao', '邱': 'qiu', '秦': 'qin', '江': 'jiang', '史': 'shi',
+  '顾': 'gu', '侯': 'hou', '邵': 'shao', '孟': 'meng', '龙': 'long', '万': 'wan',
+  '段': 'duan', '雷': 'lei', '钱': 'qian', '汤': 'tang', '尹': 'yin', '黎': 'li',
+  '易': 'yi', '常': 'chang', '武': 'wu', '乔': 'qiao', '贺': 'he', '赖': 'lai',
+  '龚': 'gong', '文': 'wen', '哥': 'ge', '弟': 'di', '妹': 'mei', '叔': 'shu',
+  '姨': 'yi', '爸': 'ba', '父': 'fu', '母': 'mu',
+};
+let _zhPinyinCollator = null;
+function getZhPinyinCollator() {
+  if (_zhPinyinCollator) return _zhPinyinCollator;
+  try {
+    _zhPinyinCollator = new Intl.Collator('zh-Hans-u-co-pinyin');
+  } catch (_) {
+    try { _zhPinyinCollator = new Intl.Collator('zh-CN'); } catch (_2) { _zhPinyinCollator = null; }
+  }
+  return _zhPinyinCollator;
+}
+
+function charToPinyinToken(ch) {
+  if (!ch) return { initial: '', full: '' };
+  if (/^[A-Za-z0-9]$/.test(ch)) {
+    const lo = ch.toLowerCase();
+    return { initial: lo, full: lo };
+  }
+  if (COMMON_HANZI_PINYIN[ch]) {
+    const py = COMMON_HANZI_PINYIN[ch];
+    return { initial: py[0], full: py };
+  }
+  if (/[\u4e00-\u9fff]/.test(ch)) {
+    const col = getZhPinyinCollator();
+    if (col) {
+      let idx = -1;
+      for (let i = PINYIN_BOUNDARY_CHARS.length - 1; i >= 0; i -= 1) {
+        if (col.compare(ch, PINYIN_BOUNDARY_CHARS[i]) >= 0) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx >= 0) {
+        const letter = PINYIN_BOUNDARY_LETTERS[idx].toLowerCase();
+        return { initial: letter, full: letter };
+      }
+    }
+  }
+  return { initial: '', full: '' };
+}
+
+function buildPinyinSearchTokens(text) {
+  const s = String(text || '').trim();
+  if (!s) return { initials: '', full: '', firstLetter: '#' };
+  let initials = '';
+  let full = '';
+  for (const ch of s) {
+    const tok = charToPinyinToken(ch);
+    if (tok.initial) {
+      initials += tok.initial;
+      full += tok.full;
+    }
+  }
+  const stripped = s.replace(MONOGRAM_ROLE_PREFIX_RE, '').trim() || s;
+  let strippedInitials = '';
+  let strippedFull = '';
+  for (const ch of stripped) {
+    const tok = charToPinyinToken(ch);
+    if (tok.initial) {
+      strippedInitials += tok.initial;
+      strippedFull += tok.full;
+    }
+  }
+  const firstCand = (strippedInitials[0] || initials[0] || '').toUpperCase();
+  const firstLetter = /^[A-Z]$/.test(firstCand) ? firstCand : '#';
+  return {
+    initials: `${initials} ${strippedInitials}`.trim(),
+    full: `${full} ${strippedFull}`.trim(),
+    firstLetter,
+  };
+}
+
+function computeBaseMonogram(rawName, serverMonogram = '') {
+  const name = String(rawName || '').trim();
+  if (!name) return serverMonogram || '络';
+  // Strip relationship prefix first: "室友赵凯" -> "赵凯" -> "赵"
+  const core = name.replace(MONOGRAM_ROLE_PREFIX_RE, '').trim() || name;
+  // Handle "阿K" / "小A" -> "K" / "A"
+  const asciiTail = core.match(/^[阿老小]([A-Za-z0-9]{1,2})$/);
+  if (asciiTail) return asciiTail[1].toUpperCase();
+  // Handle "阿宁" / "老周" / "小满" -> still keep meaningful char if 2-char nickname:
+  // Note: for "室友赵凯", core is "赵凯" -> core[0] is "赵"!
+  return core.slice(0, 1).toUpperCase();
+}
+
+function assignCollisionFreeMonograms(peopleList) {
+  if (!Array.isArray(peopleList)) return;
+  const counts = new Map();
+  peopleList.forEach((p) => {
+    const base = computeBaseMonogram(p.name, p.serverInitial || '');
+    p._baseMono = base;
+    counts.set(base, (counts.get(base) || 0) + 1);
+  });
+  peopleList.forEach((p) => {
+    const base = p._baseMono || '络';
+    if ((counts.get(base) || 0) <= 1) {
+      p.initial = base;
+    } else {
+      const core = String(p.name || '').trim().replace(MONOGRAM_ROLE_PREFIX_RE, '').trim() || String(p.name || '').trim();
+      p.initial = core.length >= 2 ? core.slice(-2) : base;
+    }
+    const py = buildPinyinSearchTokens(p.name);
+    p.pinyinInitials = py.initials;
+    p.pinyinFull = py.full;
+    p.azBucket = py.firstLetter;
+  });
+}
+
+function loadSilverPin() {
+  try {
+    const saved = localStorage.getItem(STORAGE_SILVER_PIN_KEY);
+    if (saved && /^\d{4,6}$/.test(saved)) return saved;
+  } catch (err) {
+    logDebugError('loadSilverPin', err);
+  }
+  return '0000';
+}
+
+function saveSilverPin(pin) {
+  try {
+    localStorage.setItem(STORAGE_SILVER_PIN_KEY, String(pin || '0000'));
+  } catch (err) {
+    logDebugError('saveSilverPin', err);
+  }
+}
 
 const PHOTO_VISUAL_TOKEN_KEYS = new Set([
   'realWarm',
@@ -341,7 +499,11 @@ const state = {
   personId: null,
   inboxItems: [],
   inboxCount: 0,
-  scale: 'folio', // folio | season | rings
+  scale: 'folio', // folio | season | moments (rings retired -> folio)
+  heroCollapseMode: 'default', // default | collapsed | expanded
+  heroManualExpanded: false,
+  folioFilter: 'all', // all | fact | dialogue | photo
+  seasonExpandedIds: new Set(),
   lighting: INITIAL_LIGHTING, // daylight | evening (persisted in mw_v16_lighting)
   offline: false,
   offlineReason: '',
@@ -349,6 +511,10 @@ const state = {
   shieldGlobalOpen: false,
   unveiledIds: new Set(),
   dossierRevealedIds: new Set(),
+  silverVaultUnlocked: false,
+  silverPin: loadSilverPin(),
+  silverChangePinMode: false,
+  pinModalState: null,
   playingVoiceId: null,
   voiceTimer: null,
   voiceRaf: null,
@@ -361,8 +527,11 @@ const state = {
     mode: 'idle', // idle | ios_native | web_asr | manual
     sessionId: null,
     startedAt: 0,
+    pausedElapsedMs: 0,
+    paused: false,
+    lockedHandsFree: false,
     timerIv: null,
-    activeRoute: null, // auto | current | cancel | null
+    activeRoute: null, // auto | current | cancel | lock | null
     rms: 0,
     userEdited: false,
     committedText: '',
@@ -378,17 +547,26 @@ const state = {
     submitting: false,
   },
   selectedRingId: null,
-  dirFilter: 'all',
+  dirFilter: 'all', // all | gold | crystal | recent
+  dirSearchQuery: '',
+  dirInboxExpanded: false,
   showNewPersonForm: false,
   capMode: 'voice', // voice | wechat | photo | care
+  capTargetMode: 'global', // global | current
+  capTargetManualOverride: false,
   capWaveRaf: null,
   capNativePhotoFile: null,
+  capPhotoFiles: [],
+  capPhotoPreviewUrls: [],
   capWechatFile: null,
+  capWechatFiles: [],
   capWechatPreviewUrl: null,
   capReminderDateManual: false,
   captureSubmitting: false,
   capVoice: {
     recording: false,
+    paused: false,
+    pausedElapsedMs: 0,
     mode: 'idle', // idle | ios_native | web_asr | manual
     sessionId: null,
     startedAt: 0,
@@ -407,12 +585,17 @@ const state = {
   receiptQueue: [],
   folioFactsExpandedByPerson: new Set(),
   expandedRecordIds: new Set(),
+  expandedChatIds: new Set(),
   expandedInboxIds: new Set(),
   careRibbonExpanded: false,
   lastFadedFactByPerson: new Map(), // personId -> { id, version, kind, text }
   inboxTierDraftById: new Map(),
   inboxRevealedIds: new Set(),
   spotFilter: 'all',
+  cupidScope: 'person', // person | global
+  globalCupidMessages: [],
+  globalCupidAskedPrompts: new Set(),
+  citePeekData: null,
   cupidMessages: {}, // personId -> array of chat message objects
   cupidLoaded: new Set(),
   cupidThinking: false,
@@ -429,6 +612,7 @@ const state = {
   dossierEditPersonOpen: false,
   dossierEditFactId: null,
   dossierDeletePersonConfirm: false,
+  cardActionTarget: null, // { personId, recId, mode: 'menu' | 'edit' | 'reassign' }
   lbPhotos: [],
   lbIndex: 0,
   lbZoom: 1,
@@ -437,6 +621,9 @@ const state = {
   ticketFlipped: false,
   ticketEditing: false,
   ticketSaving: false,
+  ticketVideoPlaying: false,
+  ticketVideoTimer: null,
+  ticketVideoElapsed: 0,
   faceIdLock: loadSavedFaceIdLock(),
   biometrics: {
     available: false,
@@ -813,11 +1000,18 @@ function parseChineseReminderDate(text) {
 }
 
 /**
- * MW-081 & MW-082: Reverse-chronological sorting & Month grouping for Folio and Season views.
+ * MW-081, MW-082 & UX-P1-02: Reverse-chronological sorting & Month grouping for Folio and Season views.
+ * Checks explicit photoTakenDate, ticketMeta, and explicit card date (`11·15` / `2026-11-15`) BEFORE
+ * backend default `rec.happenedOn` (`today()`), preventing November memories from mis-bucketing into December!
  */
 function parseRecordIsoDate(rec) {
   if (!rec) return null;
-  const tm = rec.ticketMeta || rec.cardMeta?.ticketMeta || rec.cardMeta?.ticket_meta || null;
+  const meta = rec.cardMeta || {};
+  const explicitPhotoTaken = rec.photoTakenDate || meta.photoTakenDate || meta.photo_taken_date || null;
+  if (explicitPhotoTaken && /^\d{4}-\d{2}-\d{2}/.test(String(explicitPhotoTaken))) {
+    return String(explicitPhotoTaken).slice(0, 10);
+  }
+  const tm = rec.ticketMeta || meta.ticketMeta || meta.ticket_meta || null;
   if (tm && tm.year && tm.month && tm.day) {
     const yr = Number(tm.year);
     const mo = Number(tm.month);
@@ -826,20 +1020,25 @@ function parseRecordIsoDate(rec) {
       return `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
     }
   }
-  if (rec.happenedOn && /^\d{4}-\d{2}-\d{2}/.test(String(rec.happenedOn))) {
-    return String(rec.happenedOn).slice(0, 10);
-  }
-  const d = String(rec.date || '').trim();
+  const d = String(rec.date || meta.dateLabel || '').trim();
   if (/^\d{4}-\d{2}-\d{2}/.test(d)) return d.slice(0, 10);
-  const mmdd = d.match(/^(\d{1,2})[·\-.\/](\d{1,2})(?:\b|[\s·]|$)/);
+  const mmdd = d.match(/^(\d{1,2})[·\-.\/](\d{1,2})(?:\b|[\s·]|$)/) || d.match(/^(\d{1,2})月(\d{1,2})日?/);
   if (mmdd) {
-    const now = new Date();
     const mo = Number(mmdd[1]);
     const dy = Number(mmdd[2]);
     if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+      const mmddTail = `${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+      if (rec.happenedOn && /^\d{4}-\d{2}-\d{2}/.test(String(rec.happenedOn))) {
+        const hap = String(rec.happenedOn).slice(0, 10);
+        if (hap.slice(5, 10) === mmddTail) return hap;
+      }
+      const now = new Date();
       const yr = mo > now.getMonth() + 2 ? now.getFullYear() - 1 : now.getFullYear();
-      return `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+      return `${yr}-${mmddTail}`;
     }
+  }
+  if (rec.happenedOn && /^\d{4}-\d{2}-\d{2}/.test(String(rec.happenedOn))) {
+    return String(rec.happenedOn).slice(0, 10);
   }
   if (rec.createdAt && /^\d{4}-\d{2}-\d{2}/.test(String(rec.createdAt))) {
     return String(rec.createdAt).slice(0, 10);
@@ -855,6 +1054,31 @@ function getRecordSortKey(rec) {
   }
   const now = new Date();
   return Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+function getPersonLatestActivityMs(person) {
+  if (!person) return 0;
+  let best = 0;
+  for (const r of (person.records || [])) {
+    const rk = getRecordSortKey(r);
+    if (rk > best) best = rk;
+    if (r.createdAt) {
+      const ct = Date.parse(r.createdAt);
+      if (Number.isFinite(ct) && ct > best) best = ct;
+    }
+  }
+  return best;
+}
+
+function setScale(nextScale) {
+  const normalized = nextScale === 'rings'
+    ? 'folio'
+    : (['folio', 'season', 'moments'].includes(nextScale) ? nextScale : 'folio');
+  if (state.scale !== normalized) {
+    stopVoicePlayback({ resetProgress: false });
+  }
+  state.scale = normalized;
+  renderApp();
 }
 
 function sortRecordsChronologically(records) {
@@ -1271,13 +1495,9 @@ async function apiFetch(path, options = {}, allowRetry = true) {
     headers.set('Idempotency-Key', makeUuid());
   }
 
-  const isNativeCustomScheme = Boolean(
-    window.__MW_NATIVE_IOS__ ||
-    window.__MW_IOS_NATIVE__ ||
-    (window.location && window.location.protocol === 'mindweave:')
-  );
   let fetchBody = fetchOptions.body;
-  if (fetchBody instanceof FormData && isNativeCustomScheme) {
+  if (fetchBody instanceof FormData) {
+    // iOS 26 Redline #1: Always serialize FormData via serializeFormDataForIos() for 100% WebKit/WKURLSchemeHandler parity
     const serialized = await serializeFormDataForIos(fetchBody);
     fetchBody = serialized.body;
     headers.set('Content-Type', serialized.contentType);
@@ -1418,9 +1638,24 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
     const meta = m.cardMeta || {};
     const kind = m.type || m.kind || 'note';
     const rawBody = m.body || m.snippet || '';
-    const mediaSigned = isSilver && kind === 'photo' ? null : stabilizeSignedUrl(m.mediaUrl || m.thumb || null);
-    const imgUrl = isSilver ? null : (kind === 'photo' ? mediaSigned : (m.thumb ? stabilizeSignedUrl(m.thumb) : null));
+    const isEvidence = Boolean(
+      meta.isEvidence === true
+      || meta.is_evidence === true
+      || meta.recordKind === 'evidence'
+      || meta.record_kind === 'evidence'
+      || kind === 'evidence',
+    );
+    const mediaSigned = (isSilver && kind === 'photo' && !isEvidence)
+      ? null
+      : stabilizeSignedUrl(m.mediaUrl || m.thumb || null);
+    const imgUrl = isSilver
+      ? null
+      : (kind === 'photo' ? mediaSigned : (m.thumb ? stabilizeSignedUrl(m.thumb) : null));
+    const evidenceMediaUrl = isEvidence && mediaSigned ? mediaSigned : null;
     const audioUrl = kind === 'voice' ? stabilizeSignedUrl(m.mediaUrl || meta.audioUrl || null) : null;
+    const videoUrl = !isSilver && (meta.videoUrl || meta.video_url)
+      ? stabilizeSignedUrl(meta.videoUrl || meta.video_url)
+      : null;
     const dateLabel = meta.dateLabel || formatShortDate(m.happenedOn || m.createdAt);
     const segments =
       Array.isArray(meta.segments) && meta.segments.length
@@ -1454,24 +1689,34 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
     const backSource = !isSilver && kind === 'photo'
       ? String(meta.backSource || meta.back_source || (mediaType === 'video_clip' ? '短视频配文' : '随手拍配文')).trim()
       : '';
+    const location = String(rawTicketMeta?.location || meta.location || '').trim();
 
     return {
       id: m.id,
       originalIndex: idx,
       type: isSilver ? 'shield-log' : kind,
       rawKind: kind,
+      isEvidence,
+      evidenceKind: String(meta.evidenceKind || meta.evidence_kind || (isEvidence ? 'documentary_receipt' : '')),
+      evidenceSha256: String(meta.evidenceSha256 || meta.evidence_sha256 || ''),
+      evidenceIngestedAt: String(meta.evidenceIngestedAt || meta.evidence_ingested_at || m.createdAt || ''),
+      evidenceMediaUrl,
       date: dateLabel,
       time: meta.timeLabel || '',
       ring: meta.ring || ((idx % 3) + 1),
       angle: typeof meta.angle === 'number' ? meta.angle : ((idx * 58 + 38) % 340),
-      tag: meta.tag || (kind === 'voice' ? '语音声囊' : kind === 'chat' ? '微信归档' : kind === 'photo' ? (m.title || '相片') : kind === 'draft' ? '待核对日期' : '手帐'),
+      tag: isEvidence
+        ? '凭证留证'
+        : (meta.tag || (kind === 'voice' ? '语音声囊' : kind === 'chat' ? '微信归档' : kind === 'photo' ? (m.title || '相片') : kind === 'draft' ? '待核对日期' : '手帐')),
       card_title: m.title || meta.title || '',
       scene_label: meta.sceneLabel || m.title || '',
+      location,
       caption: rawBody,
       backText: resolvedBackText,
       backSource,
       mediaType,
       mediaDuration,
+      videoUrl,
       ticketMeta: rawTicketMeta,
       sourceCaptureId: meta.sourceCaptureId || meta.source_capture_id || null,
       ingestionTrace: meta.ingestionTrace || meta.ingestion_trace || null,
@@ -1561,11 +1806,15 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
   const rawMainPhotoUrl = isSilver ? null : stabilizeSignedUrl(dto.mainPhotoUrl || null);
   const subPhotoUrl = isSilver ? null : stabilizeSignedUrl(dto.subPhotoUrl || null);
   const backgroundHidden = !isSilver && Boolean(vt.backgroundHidden);
+  const nameCn = dto.nameCn || '未命名';
+  const isDemoSeed = Boolean(rawVt.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(nameCn));
 
   return {
     id: dto.id,
-    name: dto.nameCn || '未命名',
-    initial: dto.monogram || (dto.nameCn || '络').slice(0, 1),
+    name: nameCn,
+    serverInitial: dto.monogram || '',
+    initial: computeBaseMonogram(nameCn, dto.monogram || ''),
+    isDemoSeed,
     tier,
     arrow: tier,
     shield: isSilver,
@@ -1827,6 +2076,7 @@ async function refreshBootstrap({ keepPersonId = true } = {}) {
       list.push(mapBootstrapPerson(snap.people[pid], { reminderMetaById, userTz }));
     }
   });
+  assignCollisionFreeMonograms(list);
   state.people = list;
 
   // Prefer Lumina edition silently on first login if still default
@@ -1837,7 +2087,8 @@ async function refreshBootstrap({ keepPersonId = true } = {}) {
   if (prevId && state.people.some((p) => p.id === prevId)) {
     state.personId = prevId;
   } else {
-    state.personId = state.people.length ? state.people[0].id : null;
+    const firstSafe = state.people.find((p) => !isSilverPerson(p)) || state.people[0] || null;
+    state.personId = firstSafe ? firstSafe.id : null;
   }
 
   renderApp();
@@ -2742,10 +2993,17 @@ function getVisibleOrbTarget() {
   const crisisOpen = Boolean(document.getElementById('crisisModalOverlay')?.classList.contains('is-open'));
   const stepUpOpen = Boolean(document.getElementById('stepUpOtpModal')?.classList.contains('is-open'));
   const confirmOpen = Boolean(document.getElementById('mwConfirmModal')?.classList.contains('is-open'));
-  if (authOpen || lbOpen || voiceOpen || crisisOpen || stepUpOpen || confirmOpen) return null;
+  const pinOpen = Boolean(document.getElementById('mwPinModal')?.classList.contains('is-open'));
+  const citePeekOpen = Boolean(document.getElementById('cupidCitePeekDrawer')?.classList.contains('is-open'));
+  const matDrawerOpen = Boolean(document.getElementById('cupidMatDrawer')?.classList.contains('is-open'));
+  if (authOpen || lbOpen || voiceOpen || crisisOpen || stepUpOpen || confirmOpen || pinOpen || citePeekOpen || matDrawerOpen) return null;
   const cupidOpen = Boolean(document.getElementById('cupidFullscreen')?.classList.contains('is-open'));
   if (cupidOpen) return 'cupid';
-  const sheetOpen = Boolean(document.getElementById('sheetBackdrop')?.classList.contains('is-open'));
+  const sheetOpen = Boolean(
+    document.getElementById('sheetBackdrop')?.classList.contains('is-open')
+    || document.getElementById('mwDisputeLedgerModal')?.classList.contains('is-open')
+    || document.getElementById('mwCardActionSheet')?.classList.contains('is-open'),
+  );
   const spotOpen = Boolean(document.getElementById('spotlightOverlay')?.classList.contains('is-open'));
   if (sheetOpen || spotOpen) return null;
   return 'dock';
@@ -2805,34 +3063,677 @@ function animateOrbs() {
 /* ============================================================================
    5. MAIN RENDER: EMPTY ONBOARDING vs. JOURNAL STAGE & 5-VESSEL FEED
    ============================================================================ */
+function syncHeroCollapseClasses() {
+  const portraitWin = document.getElementById('portraitWindow');
+  const toggleBtn = document.getElementById('btnHeroExpandToggle');
+  const p = currentPerson();
+  const inMoments = state.scale === 'moments';
+  const hasPhoto = Boolean(p && !inMoments && !isSilverPerson(p) && p.mainPhotoUrl);
+  const collapsed = state.heroCollapseMode === 'collapsed' && !state.heroManualExpanded;
+  const expanded = hasPhoto && (state.heroCollapseMode === 'expanded' || state.heroManualExpanded);
+
+  document.documentElement.classList.toggle('is-hero-collapsed', collapsed);
+  document.documentElement.classList.toggle('is-hero-expanded', expanded);
+  if (portraitWin) {
+    portraitWin.classList.toggle('is-hero-collapsed', collapsed);
+    portraitWin.classList.toggle('is-hero-expanded', expanded);
+  }
+  if (toggleBtn) {
+    toggleBtn.hidden = !hasPhoto;
+    toggleBtn.textContent = expanded ? '收起主图 ▴' : '全幅主图 ▾';
+    toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  }
+}
+
+async function computeSha256Hex(arrayBuffer) {
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+      const digest = await crypto.subtle.digest('SHA-256', arrayBuffer);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch (err) {
+    logDebugError('computeSha256Hex.subtle', err);
+  }
+  // Deterministic FNV-1a x2 fallback hex when WebCrypto is unavailable in non-HTTPS test harness
+  const bytes = new Uint8Array(arrayBuffer || 0);
+  const parts = [];
+  for (let seedIdx = 0; seedIdx < 8; seedIdx += 1) {
+    let h = (0x811c9dc5 ^ (seedIdx * 0x9e3779b9)) >>> 0;
+    for (let i = 0; i < bytes.length; i += 1) {
+      h ^= bytes[i];
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    parts.push(h.toString(16).padStart(8, '0'));
+  }
+  return parts.join('');
+}
+
+function ensureSilverPinUnlocked({
+  title = '🔒 解锁银盾边界档案夹',
+  description = '请输入 4 位隐私保护密码（初始默认 0000）以查看加密留痕。',
+} = {}) {
+  if (state.silverVaultUnlocked) return Promise.resolve(true);
+  const modal = document.getElementById('mwPinModal');
+  if (!modal) {
+    state.silverVaultUnlocked = true;
+    return Promise.resolve(true);
+  }
+  if (state.pinModalState && typeof state.pinModalState.resolve === 'function') {
+    state.pinModalState.resolve(false);
+  }
+  const titleEl = document.getElementById('mwPinModalTitle');
+  const descEl = document.getElementById('mwPinModalDesc');
+  const inpEl = document.getElementById('mwPinModalInput');
+  const statusEl = document.getElementById('mwPinModalStatus');
+  if (titleEl) titleEl.textContent = title;
+  if (descEl) descEl.textContent = description;
+  if (inpEl) inpEl.value = '';
+  if (statusEl) statusEl.textContent = '';
+
+  return new Promise((resolve) => {
+    state.pinModalState = { resolve };
+    modal.classList.add('is-open');
+    syncModalAriaState();
+    syncNativeStatusBar();
+  });
+}
+
+function closeSilverPinModal(unlocked = false) {
+  const modal = document.getElementById('mwPinModal');
+  if (modal) modal.classList.remove('is-open');
+  const pending = state.pinModalState;
+  state.pinModalState = null;
+  const inpEl = document.getElementById('mwPinModalInput');
+  const statusEl = document.getElementById('mwPinModalStatus');
+  if (inpEl) inpEl.value = '';
+  if (statusEl) statusEl.textContent = '';
+  syncModalAriaState();
+  syncNativeStatusBar();
+  if (pending && typeof pending.resolve === 'function') {
+    pending.resolve(Boolean(unlocked));
+  }
+}
+
+const SILVER_VAULT_IDLE_MS = 5 * 60 * 1000;
+let _silverAutoRelockTimer = null;
+
+function clearSilverVaultAutoRelock() {
+  if (_silverAutoRelockTimer) {
+    clearTimeout(_silverAutoRelockTimer);
+    _silverAutoRelockTimer = null;
+  }
+}
+
+function armSilverVaultAutoRelock() {
+  clearSilverVaultAutoRelock();
+  if (!state.silverVaultUnlocked) return;
+  _silverAutoRelockTimer = setTimeout(() => {
+    _silverAutoRelockTimer = null;
+    if (state.silverVaultUnlocked) {
+      lockSilverVaultNow({ silent: true });
+    }
+  }, SILVER_VAULT_IDLE_MS);
+}
+
+function markSilverVaultUnlocked() {
+  state.silverVaultUnlocked = true;
+  armSilverVaultAutoRelock();
+}
+
+function lockSilverVaultNow({ silent = false } = {}) {
+  clearSilverVaultAutoRelock();
+  state.silverVaultUnlocked = false;
+  state.silverChangePinMode = false;
+  state.shieldGlobalOpen = false;
+  state.unveiledIds.clear();
+  state.dossierRevealedIds.clear();
+  state.inboxRevealedIds.clear();
+  const p = currentPerson();
+  if (p && isSilverPerson(p)) {
+    const safeFallback = state.people.find((x) => !isSilverPerson(x)) || null;
+    if (safeFallback) {
+      state.personId = safeFallback.id;
+    }
+  }
+  renderApp();
+  if (document.getElementById('directorySheet')?.classList.contains('is-open')) {
+    renderDirectorySheet();
+  }
+  if (document.getElementById('dossierSheet')?.classList.contains('is-open')) {
+    closeAllSheets();
+  }
+  if (!silent) {
+    showToast('🔒 银盾边界档案夹已立即隐身锁定');
+  }
+}
+
+async function uploadSilverEvidenceFiles(p, fileList) {
+  if (!p || !isSilverPerson(p)) return;
+  const files = Array.from(fileList || []).filter(Boolean).slice(0, 9);
+  if (!files.length) return;
+
+  showToast(`正在加密封存 ${files.length} 张凭证截图并计算 SHA-256…`);
+  let successCount = 0;
+  const todayIso = formatLocalIsoDate(new Date());
+  const shortDate = formatShortDate(todayIso);
+
+  for (const file of files) {
+    try {
+      const ab = await file.arrayBuffer();
+      const shaHex = await computeSha256Hex(ab);
+      const ingestedAt = new Date().toISOString();
+      const cleanName = (file.name || 'receipt.png').slice(0, 48);
+      const cardMetaObj = {
+        isEvidence: true,
+        recordKind: 'evidence',
+        evidenceKind: 'transfer_receipt',
+        keepOriginalMedia: true,
+        evidenceSha256: shaHex,
+        evidenceIngestedAt: ingestedAt,
+        evidenceMimeType: file.type || 'image/png',
+        dateLabel: shortDate,
+        tag: '凭证留证',
+      };
+      const fd = new FormData();
+      fd.append('photo', file, cleanName);
+      fd.append('kind', 'evidence');
+      fd.append('isEvidence', 'true');
+      fd.append('recordKind', 'evidence');
+      fd.append('evidenceKind', 'transfer_receipt');
+      fd.append('keepOriginalMedia', 'true');
+      fd.append('title', `凭证留证 · ${cleanName}`);
+      fd.append('body', `电子凭证截图留证（${cleanName} · SHA-256 ${shaHex.slice(0, 12)}）`);
+      fd.append('happenedOn', todayIso);
+      fd.append('cardMeta', JSON.stringify(cardMetaObj));
+
+      try {
+        const created = await apiJson(`/persons/${p.id}/materials`, { method: 'POST', body: fd });
+        if (created?.id && state.silverVaultUnlocked) state.unveiledIds.add(created.id);
+        successCount += 1;
+      } catch (matErr) {
+        logDebugError('uploadSilverEvidenceFiles.fallbackCapture', matErr);
+        const capFd = new FormData();
+        capFd.append('image', file, cleanName);
+        capFd.append('source', 'image');
+        capFd.append('routeMode', 'current');
+        capFd.append('activePersonId', p.id);
+        capFd.append('isEvidence', 'true');
+        capFd.append('recordKind', 'evidence');
+        capFd.append('evidenceKind', 'transfer_receipt');
+        capFd.append('keepOriginalMedia', 'true');
+        capFd.append('text', `电子凭证截图留证：${cleanName}`);
+        await apiJson('/captures?sync=true', { method: 'POST', body: capFd });
+        successCount += 1;
+      }
+    } catch (err) {
+      logDebugError('uploadSilverEvidenceFiles.item', err);
+      showToast(err.message || '凭证上传失败');
+    }
+  }
+
+  if (successCount > 0) {
+    markSilverVaultUnlocked();
+    await refreshBootstrap({ keepPersonId: true });
+    showToast(`✓ 已加密存证 ${successCount} 份凭证（已剥离 GPS EXIF 并写入 SHA-256）`);
+  }
+}
+
+function buildFallbackDisputeLedger(p) {
+  const entries = [];
+  let totalAmount = 0;
+  let evidenceCount = 0;
+  const amountRe = /(?:[¥￥]\s*([0-9,]+(?:\.\d{1,2})?))|(?:([0-9,]+(?:\.\d{1,2})?)\s*(?:元|块))/g;
+
+  const recs = [...(p.records || [])].reverse();
+  recs.forEach((r) => {
+    const txt = String(r.text || r.summary || r.caption || '').trim();
+    const amounts = [];
+    let m;
+    amountRe.lastIndex = 0;
+    while ((m = amountRe.exec(txt)) !== null) {
+      const rawNum = String(m[1] || m[2] || '').replace(/,/g, '');
+      const val = Number(rawNum);
+      if (Number.isFinite(val) && val > 0) amounts.push(val);
+    }
+    const rowSum = amounts.reduce((a, b) => a + b, 0);
+    totalAmount += rowSum;
+    if (r.isEvidence) evidenceCount += 1;
+    entries.push({
+      id: r.id,
+      happenedOn: parseRecordIsoDate(r) || r.date || '近期',
+      title: r.card_title || (r.isEvidence ? '电子凭证留证' : '边界留痕记录'),
+      summary: txt,
+      amounts,
+      amountTotal: rowSum,
+      isEvidence: Boolean(r.isEvidence),
+      evidenceSha256: r.evidenceSha256 || '',
+      evidenceIngestedAt: r.evidenceIngestedAt || '',
+    });
+  });
+
+  const formattedTotalAmount = `¥${totalAmount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const mdLines = [
+    `# ${p.name} · 边界留痕与维权时间线清单`,
+    `- 生成时间 (UTC): ${new Date().toISOString()}`,
+    `- 涉及总金额合计: ${formattedTotalAmount}`,
+    `- 记录总数: ${entries.length} 条（含加密原始凭证 ${evidenceCount} 份）`,
+    '',
+    '## 时间线明细',
+    ...entries.map((e, idx) => {
+      const amtTag = e.amountTotal > 0 ? ` [涉事金额: ¥${e.amountTotal.toFixed(2)}]` : '';
+      const shaTag = e.evidenceSha256 ? `\n  - 凭证 SHA-256: \`${e.evidenceSha256}\` (UTC: ${e.evidenceIngestedAt || '-'})` : '';
+      return `${idx + 1}. **${e.happenedOn}** · ${e.title}${amtTag}\n  - ${e.summary}${shaTag}`;
+    }),
+  ];
+  const markdown = mdLines.join('\n');
+  return {
+    personName: p.name,
+    formattedTotalAmount,
+    totalAmount,
+    entryCount: entries.length,
+    evidenceCount,
+    entries,
+    markdown,
+    plainText: markdown,
+  };
+}
+
+async function openDisputeLedgerModal(p) {
+  if (!p) return;
+  if (isSilverPerson(p) && !state.silverVaultUnlocked) {
+    const ok = await ensureSilverPinUnlocked({
+      title: '🔒 验证密码以导出维权时间线',
+      description: '导出银盾维权账本前，请输入 4 位隐私保护密码（默认 0000）。',
+    });
+    if (!ok) return;
+  }
+  const titleEl = document.getElementById('disputeLedgerTitle');
+  const bodyEl = document.getElementById('disputeLedgerBody');
+  if (!bodyEl) return;
+  if (titleEl) titleEl.textContent = `${p.name} · 维权时间线清单`;
+  bodyEl.innerHTML = `<div class="s-card" style="text-align:center;padding:24px;">正在汇总加密留痕与涉事金额…</div>`;
+  openSheet('mwDisputeLedgerModal');
+
+  let ledger = null;
+  try {
+    ledger = await apiJson(`/persons/${p.id}/dispute-ledger`);
+  } catch (err) {
+    logDebugError('openDisputeLedgerModal.fallback', err);
+    ledger = buildFallbackDisputeLedger(p);
+  }
+  if (!ledger) ledger = buildFallbackDisputeLedger(p);
+
+  const totalFmt = ledger.formattedTotalAmount
+    || `¥${Number(ledger.totalAmount || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const entries = Array.isArray(ledger.entries) ? ledger.entries : [];
+  const exportText = String(ledger.markdown || ledger.plainText || buildFallbackDisputeLedger(p).markdown);
+
+  bodyEl.innerHTML = `
+    <div class="s-card mw-dispute-ledger-card">
+      <div class="mw-dispute-total-bar" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div>
+          <div style="font-size:12px;opacity:0.76;">涉事款项自动汇总</div>
+          <strong style="font-size:22px;font-variant-numeric:tabular-nums;">${escapeHtml(totalFmt)}</strong>
+        </div>
+        <div style="text-align:right;font-size:12px;opacity:0.82;">
+          <div>共 ${Number(ledger.entryCount ?? entries.length)} 条边界事实</div>
+          <div>含 ${Number(ledger.evidenceCount || 0)} 份 SHA-256 凭证</div>
+        </div>
+      </div>
+      <div class="mw-dispute-export-actions" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+        <button class="s-btn-primary" id="btnCopyDisputeLedger" type="button" style="flex:1;min-height:44px;">📋 一键复制维权清单</button>
+        <button class="s-btn-ghost" id="btnDownloadDisputeLedger" type="button" style="flex:1;min-height:44px;">⬇ 下载 .md 证据清单</button>
+      </div>
+    </div>
+    <div class="mw-dispute-timeline" style="display:flex;flex-direction:column;gap:8px;">
+      ${entries.length ? entries.map((ent) => `
+        <div class="s-card" style="gap:6px;">
+          <div class="s-label">
+            <span>${escapeHtml(ent.happenedOn || '记录')} · ${escapeHtml(ent.title || (ent.isEvidence ? '凭证留证' : '边界留痕'))}</span>
+            ${Number(ent.amountTotal || 0) > 0 ? `<strong style="color:#B43C38;font-variant-numeric:tabular-nums;">¥${Number(ent.amountTotal).toFixed(2)}</strong>` : ''}
+          </div>
+          <div style="font-size:13px;line-height:1.58;">${escapeHtml(ent.summary || '')}</div>
+          ${ent.evidenceSha256 ? `<div class="mw-evidence-sha-badge mw-evidence-sha" style="font-family:var(--font-mono);font-size:11px;opacity:0.82;word-break:break-all;">🔐 SHA-256: ${escapeHtml(ent.evidenceSha256)}</div>` : ''}
+          ${ent.evidenceIngestedAt ? `<div class="mw-evidence-ts-badge" style="font-family:var(--font-mono);font-size:11px;opacity:0.72;">🕒 UTC 存证: ${escapeHtml(ent.evidenceIngestedAt)}</div>` : ''}
+        </div>
+      `).join('') : `<div class="s-card" style="font-size:13px;opacity:0.78;">暂无留痕条目，可在主页添加文字留痕或上传转账/水电单截图。</div>`}
+    </div>
+  `;
+
+  bodyEl.querySelector('#btnCopyDisputeLedger')?.addEventListener('click', async () => {
+    const res = await copyToClipboard(exportText, { localOnly: false });
+    if (res?.ok) {
+      triggerHaptic('selection');
+      showToast('✓ 已复制完整维权时间线与 SHA-256 清单');
+    } else {
+      showToast('当前环境暂不支持剪贴板复制');
+    }
+  });
+  bodyEl.querySelector('#btnDownloadDisputeLedger')?.addEventListener('click', async () => {
+    const filename = `${p.name}_维权时间线清单_${formatLocalIsoDate(new Date())}.md`;
+    if (isNativeIos() && hasNativeChannel('mwNativeUI')) {
+      try {
+        const blob = new Blob([exportText], { type: 'text/markdown;charset=utf-8' });
+        const b64 = await blobToBase64(blob);
+        await shareNativeFile({ filename, mimeType: 'text/markdown', base64: b64 });
+        return;
+      } catch (err) {
+        logDebugError('downloadDisputeLedger.nativeShare', err);
+      }
+    }
+    const blob = new Blob([exportText], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    showToast('✓ 已导出 .md 维权时间线清单');
+  });
+}
+
+async function clearDemoDataFromBackend() {
+  const demoPeople = state.people.filter((p) => p.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(p.name));
+  const targets = demoPeople.length ? demoPeople : [...state.people];
+  if (!targets.length) {
+    showToast('当前没有示范数据需要清空');
+    return;
+  }
+  const ok = await openConfirmModal({
+    title: '🧹 清空示范手帐数据',
+    description: `将一键清除 ${targets.length} 位示范人物及其手帐记录，你的真实新建好友将完整保留。确认清空？`,
+    confirmLabel: '确认清空',
+    cancelLabel: '保留',
+    danger: true,
+  });
+  if (!ok) return;
+
+  try {
+    abortCupidStream('clear_demo');
+    await Promise.allSettled(
+      targets.map((tp) => apiJson(`/persons/${tp.id}`, { method: 'DELETE' })),
+    );
+    targets.forEach((tp) => {
+      delete state.cupidMessages[tp.id];
+      state.cupidLoaded.delete(tp.id);
+    });
+    closeAllSheets();
+    await refreshBootstrap({ keepPersonId: false });
+    showToast(`✓ 已清空 ${targets.length} 位示范人物，手帐已恢复纯净`);
+  } catch (err) {
+    showToast(err.message || '清空示范数据失败');
+  }
+}
+
+function softDeleteMaterialWithUndo(p, recId) {
+  if (!p || !recId) return;
+  const idx = (p.records || []).findIndex((r) => r.id === recId);
+  if (idx < 0) return;
+  const [removed] = p.records.splice(idx, 1);
+  if (state.playingVoiceId === recId) stopVoicePlayback({ resetProgress: true });
+  closeAllSheets();
+  renderApp();
+
+  let cancelled = false;
+  const commitTimer = setTimeout(async () => {
+    if (cancelled) return;
+    try {
+      await apiJson(`/materials/${recId}`, { method: 'DELETE' });
+      state.cupidAttachedIds.delete(recId);
+      state.unveiledIds.delete(recId);
+      await refreshBootstrap({ keepPersonId: true });
+    } catch (err) {
+      logDebugError('softDeleteMaterialWithUndo.commit', err);
+      await refreshBootstrap({ keepPersonId: true });
+    }
+  }, 5200);
+
+  showDispatchReceipt({
+    captureId: `del_${recId}`,
+    receiptTitle: `已移出「${p.name}」的 1 条记录`,
+    splits: [
+      {
+        personId: p.id,
+        personName: p.name,
+        tier: p.tier,
+        body: removed.text || removed.summary || removed.card_title || '可点右侧 5 秒内无损撤回',
+      },
+    ],
+    undoDeadline: new Date(Date.now() + 5000).toISOString(),
+    customUndo: async () => {
+      cancelled = true;
+      clearTimeout(commitTimer);
+      p.records.splice(Math.min(idx, p.records.length), 0, removed);
+      renderApp();
+    },
+  });
+}
+
+function openCardActionSheet(p, recId, mode = 'menu') {
+  if (!p || !recId) return;
+  const rec = (p.records || []).find((r) => r.id === recId);
+  if (!rec) return;
+  state.cardActionTarget = { personId: p.id, recId, mode };
+
+  const titleEl = document.getElementById('cardActionSheetTitle');
+  const bodyEl = document.getElementById('cardActionSheetBody');
+  if (!bodyEl) return;
+  if (titleEl) {
+    titleEl.textContent = mode === 'edit'
+      ? '编辑手帐内容'
+      : mode === 'reassign'
+        ? '改归属到其他好友'
+        : `${p.name} · 手帐卡片操作`;
+  }
+
+  const curText = String(rec.backText || rec.text || rec.caption || (rec.segments && rec.segments.join('')) || rec.summary || '').trim();
+  const curTitle = String(rec.card_title || '').trim();
+  const otherPeople = state.people.filter((x) => x.id !== p.id && (!isSilverPerson(x) || state.silverVaultUnlocked));
+
+  if (mode === 'edit') {
+    bodyEl.innerHTML = `
+      <form class="s-card mw-card-edit-box mw-card-inline-editor" id="cardActionEditForm" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="s-label"><span>修改卡片标题与正文</span><span>${escapeHtml(rec.date || '')}</span></div>
+        <input class="s-field-input" id="cardActionTitleInput" type="text" maxlength="120" value="${escapeHtml(curTitle)}" placeholder="卡片标题（选填）" aria-label="编辑卡片标题" style="font-size:16px;" />
+        <textarea class="cap-textarea" id="cardActionBodyInput" rows="5" required placeholder="输入修改后的手帐内容…" aria-label="编辑卡片正文" style="font-size:16px;">${escapeHtml(curText)}</textarea>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="s-btn-ghost" id="btnCardEditBack" type="button" style="min-height:44px;">返回</button>
+          <button class="s-btn-primary" id="btnCardEditSave" type="submit" style="min-height:44px;padding:0 18px;">保存修改</button>
+        </div>
+      </form>
+    `;
+    attachImeEnterGuard(bodyEl.querySelector('#cardActionTitleInput'));
+    bodyEl.querySelector('#btnCardEditBack')?.addEventListener('click', () => openCardActionSheet(p, recId, 'menu'));
+    bodyEl.querySelector('#cardActionEditForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const nextTitle = (bodyEl.querySelector('#cardActionTitleInput')?.value || '').trim();
+      const nextBody = (bodyEl.querySelector('#cardActionBodyInput')?.value || '').trim();
+      if (!nextBody) {
+        showToast('正文内容不能为空');
+        return;
+      }
+      const saveBtn = bodyEl.querySelector('#btnCardEditSave');
+      if (saveBtn) saveBtn.disabled = true;
+      try {
+        const nextMeta = { ...(rec.cardMeta || {}) };
+        if (nextTitle) nextMeta.title = nextTitle;
+        if (rec.type === 'photo') {
+          nextMeta.backText = nextBody;
+          nextMeta.back_text = nextBody;
+        }
+        if (rec.type === 'voice') {
+          nextMeta.segments = nextBody.split(/(?<=[。！？!?])\s*/).map((s) => s.trim()).filter(Boolean);
+        }
+        if (rec.type === 'chat') {
+          const editedLines = nextBody.split(/\r?\n/).map((ln) => ln.trim()).filter(Boolean);
+          nextMeta.messages = editedLines.map((ln) => {
+            const m = ln.match(/^(我|[^：:\s]{1,12})[：:]\s*(.+)$/);
+            if (m) {
+              const spk = m[1].trim();
+              const isMe = spk === '我';
+              return { from: spk, sender: isMe ? 'me' : 'them', time: '', text: m[2].trim(), is_target: !isMe };
+            }
+            return { from: p.name, sender: 'them', time: '', text: ln, is_target: true };
+          });
+          nextMeta.summary = nextBody.slice(0, 180);
+        } else if (nextMeta.summary) {
+          nextMeta.summary = nextBody.slice(0, 180);
+        }
+        const patchPayload = { body: nextBody, snippet: nextBody.slice(0, 180), cardMeta: nextMeta };
+        if (nextTitle) patchPayload.title = nextTitle;
+        await apiJson(`/materials/${rec.id}`, {
+          method: 'PATCH',
+          headers: rec.version ? { 'If-Match': `"${rec.version}"` } : {},
+          body: patchPayload,
+        });
+        closeAllSheets();
+        await refreshBootstrap({ keepPersonId: true });
+        showToast('✓ 已保存手帐修改');
+      } catch (err) {
+        if (saveBtn) saveBtn.disabled = false;
+        showToast(err.message || '保存修改失败');
+      }
+    });
+  } else if (mode === 'reassign') {
+    bodyEl.innerHTML = `
+      <div class="s-card mw-card-reassign-list" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="s-label"><span>将此条手帐改归属至：</span><button class="s-pill" id="btnCardReassignBack" type="button">返回</button></div>
+        ${otherPeople.length ? otherPeople.map((tp) => `
+          <button class="dir-person-row mw-card-reassign-row" data-reassign-to="${escapeHtml(tp.id)}" type="button" style="min-height:48px;">
+            <span class="dir-avatar">${escapeHtml(tp.initial || tp.name.slice(0, 1))}</span>
+            <span style="flex:1;min-width:0;text-align:left;">
+              <strong style="font-size:14px;">${escapeHtml(tp.name)}</strong>
+              <span style="font-size:11.5px;opacity:0.75;margin-left:6px;">${escapeHtml(TIER_META[tp.tier]?.label || '')}</span>
+            </span>
+            <span style="font-size:12px;opacity:0.8;">移入 ›</span>
+          </button>
+        `).join('') : `<div style="font-size:13px;opacity:0.78;padding:12px 4px;">暂无其他可移入的好友，请先在名册新添好友。</div>`}
+      </div>
+    `;
+    bodyEl.querySelector('#btnCardReassignBack')?.addEventListener('click', () => openCardActionSheet(p, recId, 'menu'));
+    bodyEl.querySelectorAll('[data-reassign-to]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const targetPid = btn.dataset.reassignTo;
+        const targetPerson = state.people.find((x) => x.id === targetPid);
+        if (!targetPerson) return;
+        btn.disabled = true;
+        try {
+          await apiJson(`/materials/${rec.id}`, {
+            method: 'PATCH',
+            headers: rec.version ? { 'If-Match': `"${rec.version}"` } : {},
+            body: { personId: targetPid },
+          });
+          closeAllSheets();
+          await refreshBootstrap({ keepPersonId: true });
+          showToast(`✓ 已改归属至「${targetPerson.name}」的手帐`);
+        } catch (err) {
+          btn.disabled = false;
+          showToast(err.message || '改归属失败');
+        }
+      });
+    });
+  } else {
+    const previewSnippet = isSilverRecordVeiled(p, rec.id)
+      ? '银盾加密留痕（已收起）'
+      : (curText.slice(0, 60) || curTitle || '手帐记录');
+    bodyEl.innerHTML = `
+      <div class="s-card" style="gap:4px;">
+        <div style="font-size:11.5px;opacity:0.74;">${escapeHtml(rec.date || '')} · ${escapeHtml(rec.tag || '手帐')}</div>
+        <div style="font-size:13.5px;line-height:1.5;">${escapeHtml(previewSnippet)}</div>
+      </div>
+      <div class="mw-card-menu is-open" role="menu" style="position:static;display:flex;flex-direction:column;gap:8px;width:100%;">
+        <button class="s-card mw-card-menu-item" id="btnCardMenuEdit" role="menuitem" type="button" style="min-height:48px;flex-direction:row;align-items:center;justify-content:space-between;">
+          <span>✎ 编辑内容</span><span aria-hidden="true">›</span>
+        </button>
+        <button class="s-card mw-card-menu-item" id="btnCardMenuReassign" role="menuitem" type="button" style="min-height:48px;flex-direction:row;align-items:center;justify-content:space-between;">
+          <span>↗ 改归属到其他好友…</span><span aria-hidden="true">›</span>
+        </button>
+        <button class="s-card mw-card-menu-item" id="btnCardMenuFav" role="menuitem" type="button" style="min-height:48px;flex-direction:row;align-items:center;justify-content:space-between;">
+          <span>${rec.fav ? '★ 取消珍藏' : '☆ 收藏此条记录'}</span><span aria-hidden="true">›</span>
+        </button>
+        <button class="s-card mw-card-menu-item is-danger" id="btnCardMenuDelete" role="menuitem" type="button" style="min-height:48px;flex-direction:row;align-items:center;justify-content:space-between;color:#D64844;">
+          <span>🗑 删除记录（5 秒内可撤销）</span><span aria-hidden="true">›</span>
+        </button>
+      </div>
+    `;
+    bodyEl.querySelector('#btnCardMenuEdit')?.addEventListener('click', () => openCardActionSheet(p, recId, 'edit'));
+    bodyEl.querySelector('#btnCardMenuReassign')?.addEventListener('click', () => openCardActionSheet(p, recId, 'reassign'));
+    bodyEl.querySelector('#btnCardMenuFav')?.addEventListener('click', async () => {
+      closeAllSheets();
+      await toggleMaterialFavorite(p, recId);
+    });
+    bodyEl.querySelector('#btnCardMenuDelete')?.addEventListener('click', () => {
+      softDeleteMaterialWithUndo(p, recId);
+    });
+  }
+
+  if (!document.getElementById('mwCardActionSheet')?.classList.contains('is-open')) {
+    openSheet('mwCardActionSheet');
+  }
+}
+
+/* ============================================================================
+   5. MAIN RENDER: EMPTY ONBOARDING vs. JOURNAL STAGE, PRE-MEET STRIP & FEEDS
+   ============================================================================ */
 function renderApp() {
+  if (state.scale === 'rings') state.scale = 'folio';
   const p = currentPerson();
   const emptyStage = document.getElementById('emptyWelcomeStage');
   const portraitWin = document.getElementById('portraitWindow');
+  const premeetStrip = document.getElementById('mwPremeetStrip');
   const feedVp = document.getElementById('feedViewport');
   const dock = document.getElementById('glebTriDock');
   const pinWrap = document.getElementById('arrowPinWrap');
 
-  if (!p) {
+  // UX-P1-01: Keep Bottom Dock ALWAYS visible — even on 0-person accounts — for Stream-First capture!
+  if (dock) dock.style.display = '';
+
+  if (!p && !state.people.length) {
     emptyStage.classList.add('is-show');
     portraitWin.style.display = 'none';
+    if (premeetStrip) {
+      premeetStrip.hidden = true;
+      premeetStrip.innerHTML = '';
+    }
     feedVp.innerHTML = '';
-    dock.style.display = 'none';
-    // MW-106: Collapse hidden arrow pin cleanly so search orb aligns right on zero-person Welcome
     pinWrap.style.display = 'none';
     pinWrap.style.visibility = 'hidden';
+    document.documentElement.setAttribute('data-scale', 'folio');
     syncChromaForPerson(null);
-    syncOrbAnimationLifecycle({ paintStatic: false });
+    renderTriDockSeals();
+    syncOrbAnimationLifecycle({ paintStatic: true });
     return;
   }
 
   emptyStage.classList.remove('is-show');
-  portraitWin.style.display = '';
   dock.style.display = '';
+
+  if (state.scale === 'moments') {
+    portraitWin.style.display = 'none';
+    if (premeetStrip) {
+      premeetStrip.hidden = true;
+      premeetStrip.innerHTML = '';
+    }
+    pinWrap.style.display = 'none';
+    pinWrap.style.visibility = 'hidden';
+    document.documentElement.setAttribute('data-scale', 'moments');
+    syncChromaForPerson(null);
+    renderTriDockSeals();
+    renderFeed();
+    syncOrbAnimationLifecycle({ paintStatic: true });
+    return;
+  }
+
+  portraitWin.style.display = '';
   pinWrap.style.display = '';
   pinWrap.style.visibility = 'visible';
 
   syncChromaForPerson(p);
+  syncHeroCollapseClasses();
   renderTriDockSeals();
   renderFeed();
   syncOrbAnimationLifecycle({ paintStatic: true });
@@ -2861,9 +3762,101 @@ function renderDirectoryBadge() {
   }
 }
 
+function renderPreMeetStrip(p) {
+  const strip = document.getElementById('mwPremeetStrip');
+  if (!strip) return;
+  if (!p || state.scale === 'moments' || isSilverPerson(p)) {
+    strip.hidden = true;
+    strip.innerHTML = '';
+    return;
+  }
+
+  const activeFacts = (p.facts || []).filter((f) => !f.faded);
+  const taboos = activeFacts.filter(
+    (f) => f.type === 'taboo' || f.polarity === 'negative' || TABOO_KEYWORD_RE.test(f.text || ''),
+  );
+  const latestDialogue = sortRecordsChronologically(p.records || []).find(
+    (r) => r.type === 'voice' || r.type === 'chat' || r.type === 'note',
+  );
+  const firstCare = (p.care_days && p.care_days.find((c) => !c.done))
+    || (p.care_days && p.care_days[0])
+    || null;
+  const promiseFact = activeFacts.find((f) => f.type === 'promise' || f.type === 'date' || f.type === 'wish');
+
+  const pills = [];
+  if (taboos.length) {
+    const tabooSummary = taboos.slice(0, 2).map((t) => t.text).join('；');
+    pills.push(`
+      <button class="mw-premeet-pill is-taboo" data-premeet-action="taboo" type="button" title="点击打开档案核对全部忌口与雷区">
+        <span>🚫 忌口/雷区：${escapeHtml(tabooSummary.slice(0, 34))}</span>
+      </button>
+    `);
+  } else {
+    const topLike = activeFacts.find((f) => f.type === 'preference');
+    if (topLike) {
+      pills.push(`
+        <button class="mw-premeet-pill" data-premeet-action="taboo" type="button">
+          <span>💛 偏好：${escapeHtml(topLike.text.slice(0, 30))}</span>
+        </button>
+      `);
+    }
+  }
+
+  if (latestDialogue) {
+    const hookRaw = latestDialogue.card_title
+      || (latestDialogue.messages && latestDialogue.messages[0]?.text)
+      || latestDialogue.summary
+      || latestDialogue.text
+      || '';
+    if (hookRaw) {
+      pills.push(`
+        <button class="mw-premeet-pill is-topic" data-premeet-rec="${escapeHtml(latestDialogue.id)}" type="button" title="点击定位近期话头原件">
+          <span>💬 近期话头：${escapeHtml(String(hookRaw).slice(0, 26))}</span>
+        </button>
+      `);
+    }
+  } else if (p.contextSub || p.shortMemo) {
+    pills.push(`
+      <button class="mw-premeet-pill is-topic" data-premeet-action="dossier" type="button">
+        <span>💬 近况：${escapeHtml(String(p.contextSub || p.shortMemo).slice(0, 26))}</span>
+      </button>
+    `);
+  }
+
+  if (firstCare) {
+    pills.push(`
+      <button class="mw-premeet-pill is-care" data-premeet-action="care" type="button" title="点击查看记挂日程">
+        <span>🗓 记挂：${escapeHtml(firstCare.date_label)} ${escapeHtml(firstCare.title.slice(0, 20))}（${escapeHtml(firstCare.days_left)}）</span>
+      </button>
+    `);
+  } else if (promiseFact) {
+    pills.push(`
+      <button class="mw-premeet-pill is-care" data-premeet-action="care" type="button">
+        <span>🗓 约定：${escapeHtml(promiseFact.text.slice(0, 26))}</span>
+      </button>
+    `);
+  }
+
+  if (!pills.length) {
+    strip.hidden = true;
+    strip.innerHTML = '';
+    return;
+  }
+
+  strip.hidden = false;
+  strip.innerHTML = pills.join('');
+  strip.querySelectorAll('[data-premeet-action]').forEach((btn) => {
+    btn.addEventListener('click', () => openDossierSheet());
+  });
+  strip.querySelectorAll('[data-premeet-rec]').forEach((btn) => {
+    btn.addEventListener('click', () => jumpToRecord(btn.dataset.premeetRec, p.id));
+  });
+}
+
 function renderTopAndMasthead() {
   const p = currentPerson();
-  if (!p) {
+  if (!p || state.scale === 'moments') {
+    document.documentElement.setAttribute('data-scale', state.scale);
     renderDirectoryBadge();
     return;
   }
@@ -2890,14 +3883,13 @@ function renderTopAndMasthead() {
     t.setAttribute('tabindex', active ? '0' : '-1');
   });
 
-  // MW-129: Hide Silver global veil toggle in 月册 / 年轮 where it has no effect
   const rightBtn = document.getElementById('btnScaleRightAction');
   if (isSilver) {
     if (state.scale === 'folio') {
       rightBtn.hidden = false;
       const anyUnveiled = state.shieldGlobalOpen || p.records.some((r) => state.unveiledIds.has(r.id));
-      rightBtn.textContent = anyUnveiled ? '收起全部留痕' : '展开全部留痕';
-      rightBtn.setAttribute('aria-label', anyUnveiled ? '收起全部银盾留痕' : '展开全部银盾留痕');
+      rightBtn.textContent = anyUnveiled ? '🔒 立即隐身锁定' : '🔓 解锁查看留痕';
+      rightBtn.setAttribute('aria-label', anyUnveiled ? '收起全部银盾留痕并锁定' : '展开全部银盾留痕');
     } else {
       rightBtn.hidden = true;
     }
@@ -2924,7 +3916,6 @@ function renderTopAndMasthead() {
       ribEta.textContent = '档案 ›';
     }
   } else if (firstCare) {
-    // MW-077: Display ACTUAL target event date (e.g. 农历腊月十五 / 1月22日) + separate lead chip ("提前7天提醒")
     const eventPrefix = firstCare.isLunar && firstCare.lunar_short
       ? `${firstCare.lunar_short}（${firstCare.date_label}）`
       : firstCare.date_label;
@@ -2940,34 +3931,54 @@ function renderTopAndMasthead() {
     ribTxt.textContent = state.careRibbonExpanded ? (p.shortMemo || ribbonCopy) : ribbonCopy.slice(0, 42);
     ribEta.textContent = '档案 ›';
   } else {
-    ribTxt.textContent = `查看「${p.name}」人物档案与记挂`;
+    ribTxt.textContent = `查看「${p.name}」人物档案与喜好忌口`;
     ribEta.textContent = '查看 ›';
   }
+
+  renderPreMeetStrip(p);
+  syncHeroCollapseClasses();
   renderDirectoryBadge();
 }
 
 function renderTriDockSeals() {
   const strip = document.getElementById('dockSealsCluster');
-  const featured = state.people.slice(0, 5);
-  if (state.personId && !featured.some((x) => x.id === state.personId)) {
-    const active = currentPerson();
-    if (active) featured[Math.min(4, featured.length - 1)] = active;
+  const momentsBtn = document.getElementById('btnDockMoments');
+  const inMoments = state.scale === 'moments';
+  if (momentsBtn) {
+    momentsBtn.classList.toggle('is-active', inMoments);
+    momentsBtn.setAttribute('aria-pressed', inMoments ? 'true' : 'false');
   }
+  if (!strip) {
+    renderDirectoryBadge();
+    return;
+  }
+
+  // Decision #2 & #3: Strictly <= 3 most-recently-active NON-SILVER friends in bottom dock!
+  const nonSilver = state.people
+    .filter((p) => !isSilverPerson(p))
+    .sort((a, b) => getPersonLatestActivityMs(b) - getPersonLatestActivityMs(a));
+  const featured = nonSilver.slice(0, 3);
+  if (!inMoments && state.personId && !featured.some((x) => x.id === state.personId)) {
+    const active = currentPerson();
+    if (active && !isSilverPerson(active)) {
+      if (featured.length < 3) featured.push(active);
+      else featured[2] = active;
+    }
+  }
+
   strip.innerHTML = featured.map((p) => {
-    const isSilver = isSilverPerson(p);
     const isCrystal = p.tier === 'crystal';
     const isGold = p.tier === 'gold';
-    const isActive = p.id === state.personId;
-    const imgUrl = !isSilver && p.mainPhotoUrl ? sanitizeImageUrl(p.mainPhotoUrl) : '';
+    const isActive = !inMoments && p.id === state.personId;
+    const imgUrl = p.mainPhotoUrl ? sanitizeImageUrl(p.mainPhotoUrl) : '';
     const cls = [
       'dock-seal-btn',
       isActive ? 'is-active' : '',
-      isSilver ? 'is-silver-seal' : '',
       isCrystal && !imgUrl ? 'is-crystal-seal' : '',
       isGold && !imgUrl ? 'is-gold-seal' : '',
     ].filter(Boolean).join(' ');
     const tierLbl = TIER_META[p.tier]?.label || '';
-    return `<button class="${cls}" data-dock-pid="${escapeHtml(p.id)}" type="button" aria-label="切换至${escapeHtml(p.name)}（${escapeHtml(tierLbl)}）" aria-current="${isActive ? 'page' : 'false'}" title="${escapeHtml(p.name)} · ${escapeHtml(tierLbl)}">
+    return `<button class="${cls}" data-dock-pid="${escapeHtml(p.id)}" data-tier="${escapeHtml(p.tier)}" type="button" aria-label="切换至${escapeHtml(p.name)}（${escapeHtml(tierLbl)}）" aria-current="${isActive ? 'page' : 'false'}" title="${escapeHtml(p.name)} · ${escapeHtml(tierLbl)}">
       ${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(p.name)}" crossorigin="anonymous" />` : escapeHtml(p.initial || p.name.slice(0, 1))}
     </button>`;
   }).join('');
@@ -3007,39 +4018,65 @@ function reveilSilverRecord(p, recId) {
 }
 
 function renderFolioFeed(vp, p) {
-  const isSilver = p.tier === 'silver';
+  const isSilver = isSilverPerson(p);
   const hasPhoto = !isSilver && Boolean(p.mainPhotoUrl);
   vp.classList.toggle('is-folio-wings', hasPhoto);
 
-  // MW-081 & MW-111: Strict reverse-chronological materials (newest note ALWAYS at slot #1!)
-  // + deduplicated facts (collapsing verbatim repeats of Care Ribbon / short cards / duplicate extracts)
   const recs = sortRecordsChronologically(p.records);
-  const firstCareNorm = normalizeDedupText((p.care_days && p.care_days[0]?.title) || '');
-  const shortRecNorms = recs
-    .map((r) => normalizeDedupText(r.text || r.caption || (r.segments && r.segments.join('')) || ''))
-    .filter((s) => s && s.length <= 54);
+  // UX-P0-08: NEVER deduplicate away `.kind-fact` (`喜好与忌口`) cards just because a short note had similar text!
   const seenFactNorms = new Set();
   const facts = (p.facts || []).filter((f) => {
     if (f.faded) return false;
     const norm = normalizeDedupText(f.text);
-    if (!norm) return false;
-    if (seenFactNorms.has(norm)) return false;
+    if (!norm || seenFactNorms.has(norm)) return false;
     seenFactNorms.add(norm);
-    if (firstCareNorm && (norm === firstCareNorm || (norm.length >= 6 && (firstCareNorm.includes(norm) || norm.includes(firstCareNorm))))) {
-      return false;
-    }
-    if (shortRecNorms.some((rn) => rn === norm || (norm.length >= 8 && rn.includes(norm)))) {
-      return false;
-    }
+    return true;
+  });
+
+  const activeFilter = isSilver ? 'all' : (state.folioFilter || 'all');
+  const filteredRecs = recs.filter((r) => {
+    if (activeFilter === 'fact') return false;
+    if (activeFilter === 'dialogue') return r.type === 'voice' || r.type === 'chat' || r.type === 'note';
+    if (activeFilter === 'photo') return r.type === 'photo' && Boolean(r.img);
     return true;
   });
 
   const items = [];
-  recs.forEach((r) => items.push({ _kind: 'rec', data: r }));
+  if (!isSilver && activeFilter === 'fact') {
+    facts.forEach((f) => items.push({ _kind: 'fact', data: f, id: f.id }));
+  } else {
+    filteredRecs.forEach((r) => items.push({ _kind: 'rec', data: r }));
+    if (!isSilver && activeFilter === 'all') {
+      const factsExpanded = state.folioFactsExpandedByPerson.has(p.id);
+      const visibleFacts = factsExpanded ? facts : facts.slice(0, 6);
+      visibleFacts.forEach((f) => items.push({ _kind: 'fact', data: f, id: f.id }));
+    }
+  }
 
-  const factsExpanded = state.folioFactsExpandedByPerson.has(p.id);
-  const visibleFacts = isSilver ? [] : (factsExpanded ? facts : facts.slice(0, 4));
-  visibleFacts.forEach((f) => items.push({ _kind: 'fact', data: f, id: f.id }));
+  const filterBarHtml = !isSilver ? `
+    <div class="mw-folio-filter-bar mw-folio-filters" role="tablist" aria-label="手帐类型筛选">
+      ${[
+        ['all', `全部 (${recs.length})`],
+        ['fact', `喜好忌口 (${facts.length})`],
+        ['dialogue', '对话语音'],
+        ['photo', '票根留影'],
+      ].map(([key, lbl]) => `
+        <button class="mw-folio-filter-pill ${activeFilter === key ? 'is-active' : ''}" data-folio-filter="${key}" role="tab" aria-selected="${activeFilter === key ? 'true' : 'false'}" type="button">${escapeHtml(lbl)}</button>
+      `).join('')}
+    </div>
+  ` : `
+    <div class="mw-silver-toolbar mw-silver-actions-bar" role="toolbar" aria-label="银盾证据与维权工具栏">
+      <button class="s-btn-primary mw-evidence-upload-btn" id="btnSilverAddEvidence" type="button">📎 添加凭证截图 (转账/水电单/聊天留证)</button>
+      <div style="display:flex;gap:8px;width:100%;">
+        <button class="s-btn-ghost mw-ledger-open-btn" id="btnSilverDisputeLedger" type="button" style="flex:1;">📄 导出维权时间线清单</button>
+        ${state.silverVaultUnlocked ? `<button class="s-btn-ghost dir-silver-lock-btn" id="btnSilverFeedLock" type="button">🔒 立即隐身锁定</button>` : ''}
+      </div>
+    </div>
+  `;
+
+  const renderMoreMenuBtn = (recId, label = '卡片更多操作') => (
+    `<span class="mw-card-more-wrap"><button class="mw-card-more-btn" data-card-more="${escapeHtml(recId)}" type="button" aria-label="${escapeHtml(label)}" title="编辑 / 改归属 / 收藏 / 删除">⋯</button></span>`
+  );
 
   const renderItemCard = (item, idx) => {
     const staggerCls = idx % 2 === 0 ? 'is-stagger-left' : 'is-stagger-right';
@@ -3047,15 +4084,15 @@ function renderFolioFeed(vp, p) {
 
     if (item._kind === 'fact') {
       const f = item.data;
-      const isTaboo = f.type === 'taboo' || f.polarity === 'negative';
+      const isTaboo = f.type === 'taboo' || f.polarity === 'negative' || TABOO_KEYWORD_RE.test(f.text || '');
       return `
-        <article class="slip-shell kind-fact ${staggerCls}" data-open-dossier-fact="1" tabindex="0" role="button" aria-label="打开人物档案查看玉签：${escapeHtml(f.kind)}，${escapeHtml(f.text.slice(0, 40))}" style="cursor:pointer;">
+        <article class="slip-shell kind-fact ${staggerCls}" data-open-dossier-fact="1" tabindex="0" role="button" aria-label="打开人物档案查看喜好与忌口：${escapeHtml(f.kind)}，${escapeHtml(f.text.slice(0, 40))}" style="cursor:pointer;">
           <div class="slip-inner">
             ${amMeshHtml(phase)}
             <div class="slip-body">
               <div class="fact-pill-kicker ${isTaboo ? 'is-taboo-kicker' : ''}">
                 <span class="fact-pill-dot" aria-hidden="true"></span>
-                <span>${escapeHtml(f.kind)}</span>
+                <span>${escapeHtml(f.kind)} · 喜好与忌口</span>
               </div>
               <div class="fact-pill-text">${escapeHtml(f.text)}</div>
             </div>
@@ -3069,6 +4106,7 @@ function renderFolioFeed(vp, p) {
       const veiled = isSilverRecordVeiled(p, rec.id);
       const bodyTxt = rec.text || rec.summary || (rec.segments && rec.segments.join('')) || rec.caption || '';
       const displayTxt = veiled ? '边界留痕已收起 · 长虹隐私玻璃保护中' : bodyTxt;
+      const safeEvidenceUrl = rec.isEvidence && rec.evidenceMediaUrl ? sanitizeImageUrl(rec.evidenceMediaUrl) : '';
       return `
         <article class="slip-shell kind-silver" data-rec-id="${escapeHtml(rec.id)}">
           <div class="slip-inner">
@@ -3076,16 +4114,25 @@ function renderFolioFeed(vp, p) {
               <div class="fluted-veil-box ${veiled ? 'is-veiled' : ''}">
                 <div class="fluted-raw-text">${escapeHtml(displayTxt)}</div>
                 <div class="fluted-glass-overlay">
-                  <span style="font-size:12px;color:#243445;font-weight:500;">边界留痕已收起</span>
+                  <span style="font-size:12px;color:#243445;font-weight:500;">${rec.isEvidence ? '加密电子凭证已收起' : '边界留痕已收起'}</span>
                   <button class="fluted-unveil-btn" data-unveil-id="${escapeHtml(rec.id)}" type="button">查看原文</button>
                 </div>
               </div>
+              ${rec.isEvidence ? `
+                <div class="mw-evidence-grid">
+                  <div class="mw-evidence-card mw-evidence-thumb ${veiled ? 'is-veiled' : ''}" data-evidence-toggle="${escapeHtml(rec.id)}">
+                    ${!veiled && safeEvidenceUrl ? `<img src="${escapeHtml(safeEvidenceUrl)}" alt="加密电子凭证截图" style="width:100%;max-height:220px;object-fit:contain;border-radius:10px;" />` : `<div style="padding:12px;font-size:12px;opacity:0.8;">📎 电子凭证附件（${veiled ? '解锁后轻触查看原图' : '已加密存证'}）</div>`}
+                    ${rec.evidenceSha256 ? `<div class="mw-evidence-sha-badge mw-evidence-sha">🔐 SHA-256: ${escapeHtml(rec.evidenceSha256.slice(0, 16))}…</div>` : ''}
+                    ${rec.evidenceIngestedAt ? `<div class="mw-evidence-ts-badge">🕒 UTC: ${escapeHtml(String(rec.evidenceIngestedAt).slice(0, 19).replace('T', ' '))}</div>` : ''}
+                  </div>
+                </div>
+              ` : ''}
               <div class="slip-foot">
                 <div style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <button class="slip-fav-btn ${rec.fav ? 'is-fav' : ''}" data-fav-id="${escapeHtml(rec.id)}" type="button" aria-label="${rec.fav ? '取消珍藏此留痕' : '珍藏此留痕'}" aria-pressed="${rec.fav ? 'true' : 'false'}">${rec.fav ? '★' : '☆'}</button>
-                  ${!veiled ? `<button class="s-pill" data-copy-silver="${escapeHtml(rec.id)}" type="button" style="height:24px;font-size:11px;">复制留痕</button>` : ''}
-                  ${!veiled ? `<button class="s-pill" data-reveil-id="${escapeHtml(rec.id)}" type="button" style="height:24px;font-size:11px;">收起留痕</button>` : ''}
-                  <button class="slip-del-btn" data-del-mat="${escapeHtml(rec.id)}" type="button" aria-label="删除此条留痕">删除</button>
+                  ${!veiled ? `<button class="s-pill" data-copy-silver="${escapeHtml(rec.id)}" type="button">复制留痕</button>` : ''}
+                  ${!veiled ? `<button class="s-pill" data-reveil-id="${escapeHtml(rec.id)}" type="button">收起留痕</button>` : ''}
+                  ${renderMoreMenuBtn(rec.id, '留痕更多操作')}
                 </div>
                 <span style="font-family:var(--font-mono);">${escapeHtml(rec.date)}</span>
               </div>
@@ -3124,10 +4171,10 @@ function renderFolioFeed(vp, p) {
             <div class="slip-body">
               <div class="chat-head-row">
                 <span class="chat-tag-pill">● ${escapeHtml(rec.date)} · ${rec.hasAudio ? '语音声囊' : '语音转写'}</span>
-                <div style="display:inline-flex;align-items:center;gap:6px;">
+                <div style="display:inline-flex;align-items:center;gap:4px;">
                   ${!rec.hasAudio ? '<span class="voice-mode-badge">仅文字转写</span>' : ''}
                   <button class="slip-fav-btn ${rec.fav ? 'is-fav' : ''}" data-fav-id="${escapeHtml(rec.id)}" type="button" aria-label="${rec.fav ? '取消珍藏此语音' : '珍藏此语音'}" aria-pressed="${rec.fav ? 'true' : 'false'}">${rec.fav ? '★' : '☆'}</button>
-                  <button class="slip-del-btn" data-del-mat="${escapeHtml(rec.id)}" type="button" aria-label="删除此条语音">删除</button>
+                  ${renderMoreMenuBtn(rec.id, '语音卡片更多操作')}
                 </div>
               </div>
               <div class="voice-transcript ${isLongVoice && !isExpandedVoice ? 'is-clamped' : ''}">
@@ -3146,7 +4193,18 @@ function renderFolioFeed(vp, p) {
     }
 
     if (rec.type === 'chat') {
-      const msgs = (rec.messages || []).slice(0, 6);
+      const allMsgs = Array.isArray(rec.messages) ? rec.messages : [];
+      const isChatExpanded = state.expandedChatIds.has(rec.id);
+      const msgs = isChatExpanded ? allMsgs : allMsgs.slice(0, 6);
+      const titleText = rec.card_title || rec.tag || '微信对话';
+      const titleNorm = normalizeDedupText(titleText);
+      const firstBubbleNorm = allMsgs[0]?.text ? normalizeDedupText(allMsgs[0].text) : '';
+      const summaryNorm = normalizeDedupText(rec.summary || '');
+      const showSummary = Boolean(
+        rec.summary
+        && summaryNorm !== titleNorm
+        && (!firstBubbleNorm || summaryNorm !== firstBubbleNorm),
+      );
       return `
         <article class="slip-shell kind-chat ${staggerCls}" data-rec-id="${escapeHtml(rec.id)}">
           <div class="slip-inner">
@@ -3154,21 +4212,27 @@ function renderFolioFeed(vp, p) {
             <div class="slip-body">
               <div class="chat-head-row">
                 <span class="chat-tag-pill">● ${escapeHtml(rec.date)} · 微信归档</span>
-                <div style="display:inline-flex;align-items:center;gap:6px;">
+                <div style="display:inline-flex;align-items:center;gap:4px;">
                   <button class="slip-fav-btn ${rec.fav ? 'is-fav' : ''}" data-fav-id="${escapeHtml(rec.id)}" type="button" aria-label="${rec.fav ? '取消珍藏此微信记录' : '珍藏此微信记录'}" aria-pressed="${rec.fav ? 'true' : 'false'}">${rec.fav ? '★' : '☆'}</button>
-                  <button class="slip-del-btn" data-del-mat="${escapeHtml(rec.id)}" type="button" aria-label="删除此条微信记录">删除</button>
+                  ${renderMoreMenuBtn(rec.id, '微信卡片更多操作')}
                 </div>
               </div>
-              <div style="font-family:var(--font-serif);font-size:15px;font-weight:600;letter-spacing:0.02em;">${escapeHtml(rec.card_title || rec.tag)}</div>
-              ${rec.summary ? `<div class="chat-takeaway">${escapeHtml(rec.summary)}</div>` : ''}
+              <div style="font-family:var(--font-serif);font-size:15px;font-weight:600;letter-spacing:0.02em;">${escapeHtml(titleText)}</div>
+              ${showSummary ? `<div class="chat-takeaway">${escapeHtml(rec.summary)}</div>` : ''}
               ${msgs.length ? `
                 <div class="chat-exchange">
                   ${msgs.map((m) => {
                     const isMe = m.from === '我' || m.sender === 'me' || m.sender === '我' || m.side === 'me' || m.is_target === false;
-                    const spk = isMe ? '我' : (m.from || m.sender || p.name);
-                    return `<div class="chat-msg-row ${isMe ? 'is-me' : ''}"><span class="chat-speaker">${escapeHtml(spk)}</span><span>${escapeHtml(m.text)}</span></div>`;
+                    const spk = isMe ? '我' : (m.from && m.from !== 'them' ? m.from : (m.sender && m.sender !== 'them' ? m.sender : p.name));
+                    const timeBadge = m.time ? `<em style="font-style:normal;opacity:0.55;font-size:11px;margin-left:4px;">${escapeHtml(m.time)}</em>` : '';
+                    return `<div class="chat-msg-row ${isMe ? 'is-me' : ''}"><span class="chat-speaker">${escapeHtml(spk)}${timeBadge}</span><span>${escapeHtml(m.text)}</span></div>`;
                   }).join('')}
                 </div>
+                ${allMsgs.length > 6 ? `
+                  <button class="mw-chat-expand-btn" data-toggle-chat-expand="${escapeHtml(rec.id)}" type="button" aria-expanded="${isChatExpanded ? 'true' : 'false'}">
+                    ${isChatExpanded ? `收起部分对话（共 ${allMsgs.length} 条）▴` : `展开全部 ${allMsgs.length} 条对话 ▾`}
+                  </button>
+                ` : ''}
               ` : `<div class="voice-transcript">${escapeHtml(rec.text)}</div>`}
             </div>
           </div>
@@ -3187,9 +4251,9 @@ function renderFolioFeed(vp, p) {
                 <span>${escapeHtml(rec.lunar_hint || '待核对日期 ✎ · 轻点选择')}</span>
               </button>
               <div class="slip-foot">
-                <div style="display:inline-flex;align-items:center;gap:6px;">
+                <div style="display:inline-flex;align-items:center;gap:4px;">
                   <button class="slip-fav-btn ${rec.fav ? 'is-fav' : ''}" data-fav-id="${escapeHtml(rec.id)}" type="button" aria-label="${rec.fav ? '取消珍藏此草稿' : '珍藏此草稿'}" aria-pressed="${rec.fav ? 'true' : 'false'}">${rec.fav ? '★' : '☆'}</button>
-                  <button class="slip-del-btn" data-del-mat="${escapeHtml(rec.id)}" type="button" aria-label="删除此条草稿">删除</button>
+                  ${renderMoreMenuBtn(rec.id, '草稿更多操作')}
                 </div>
                 <span style="font-family:var(--font-mono);">${escapeHtml(rec.date)}</span>
               </div>
@@ -3211,9 +4275,9 @@ function renderFolioFeed(vp, p) {
             <div class="voice-transcript ${isLongNote && !isExpandedNote ? 'is-clamped' : ''}">${escapeHtml(noteTxt)}</div>
             ${isLongNote ? `<button class="transcript-expand-btn" data-toggle-expand="${escapeHtml(rec.id)}" type="button" aria-expanded="${isExpandedNote ? 'true' : 'false'}">${isExpandedNote ? '收起全文 ▴' : '展开全文 ▾'}</button>` : ''}
             <div class="slip-foot">
-              <div style="display:inline-flex;align-items:center;gap:6px;">
+              <div style="display:inline-flex;align-items:center;gap:4px;">
                 <button class="slip-fav-btn ${rec.fav ? 'is-fav' : ''}" data-fav-id="${escapeHtml(rec.id)}" type="button" aria-label="${rec.fav ? '取消珍藏此记录' : '珍藏此记录'}" aria-pressed="${rec.fav ? 'true' : 'false'}">${rec.fav ? '★' : '☆'}</button>
-                <button class="slip-del-btn" data-del-mat="${escapeHtml(rec.id)}" type="button" aria-label="删除此条记录">删除</button>
+                ${renderMoreMenuBtn(rec.id, '手帐卡片更多操作')}
               </div>
               <span style="font-family:var(--font-mono);">${escapeHtml(rec.date)}</span>
             </div>
@@ -3223,13 +4287,13 @@ function renderFolioFeed(vp, p) {
     `;
   };
 
-  const factsToggleHtml = !isSilver && facts.length > 4
+  const factsExpanded = state.folioFactsExpandedByPerson.has(p.id);
+  const factsToggleHtml = !isSilver && activeFilter === 'all' && facts.length > 6
     ? `<button class="folio-facts-toggle-btn is-stagger-left" id="btnToggleFolioFacts" type="button" aria-expanded="${factsExpanded ? 'true' : 'false'}">
-         <span>${factsExpanded ? `收起部分玉签（共 ${facts.length} 条）▴` : `展开全部 ${facts.length} 条玉签 ▾`}</span>
+         <span>${factsExpanded ? `收起部分喜好与忌口（共 ${facts.length} 项）▴` : `展开全部 ${facts.length} 项喜好与忌口 ▾`}</span>
        </button>`
     : '';
 
-  // MW-076: Align Home whisper banner with ALL canonical backend InboxItemKind enums
   const PENDING_INBOX_KINDS = new Set([
     'person_disambiguation',
     'new_person_confirm',
@@ -3265,26 +4329,50 @@ function renderFolioFeed(vp, p) {
     : '';
 
   if (!items.length) {
-    vp.innerHTML = `
+    vp.innerHTML = filterBarHtml + `
       <article class="slip-shell kind-note">
         <div class="slip-inner">
           ${isSilver ? '' : amMeshHtml(-1)}
           <div class="slip-body" style="text-align:center;padding:24px 16px;">
-            <div class="voice-transcript">「${escapeHtml(p.name)}」的手帐页刚刚翻开，轻点底栏「＋」或麦克风记下第一笔吧。</div>
+            <div class="voice-transcript">${activeFilter !== 'all' ? '当前筛选分类下暂无记录，可切换回「全部」或轻点「＋」记一笔。' : `「${escapeHtml(p.name)}」的手帐页刚刚翻开，轻点底栏「＋」或麦克风记下第一笔吧。`}</div>
           </div>
         </div>
       </article>
     ` + whisperHtml;
   } else {
-    vp.innerHTML = items.map((it, i) => renderItemCard(it, i)).join('') + factsToggleHtml + whisperHtml;
+    vp.innerHTML = filterBarHtml + items.map((it, i) => renderItemCard(it, i)).join('') + factsToggleHtml + whisperHtml;
   }
 
   hydrateTicketCardsInContainer(vp, p);
 
+  vp.querySelectorAll('[data-folio-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.folioFilter = btn.dataset.folioFilter || 'all';
+      renderFeed();
+    });
+  });
+  vp.querySelector('#btnSilverAddEvidence')?.addEventListener('click', async () => {
+    if (isNativeIos() && hasNativeChannel('mwNativeUI')) {
+      const res = await pickNativePhoto({ tier: 'crystal', maxCount: 9, maxPixelSize: 1800 });
+      if (res && res.ok && !res.cancelled && Array.isArray(res.images) && res.images.length) {
+        const files = res.images.map((img, i) => {
+          const blob = base64ToBlob(img.base64, img.mimeType || 'image/jpeg');
+          return new File([blob], `evidence_${i + 1}.jpg`, { type: img.mimeType || 'image/jpeg' });
+        });
+        await uploadSilverEvidenceFiles(p, files);
+        return;
+      }
+      if (res && !res.unavailable) return;
+    }
+    document.getElementById('silverEvidenceFileInput')?.click();
+  });
+  vp.querySelector('#btnSilverDisputeLedger')?.addEventListener('click', () => openDisputeLedgerModal(p));
+  vp.querySelector('#btnSilverFeedLock')?.addEventListener('click', () => lockSilverVaultNow());
+
   vp.querySelectorAll('[data-open-ticket], [data-open-lb]').forEach((el) => {
     const recId = el.dataset.openTicket || el.dataset.openLb;
     const activateTicket = (e) => {
-      if (e?.target?.closest?.('[data-quick-bg-mat]') || e?.target?.closest?.('[data-fav-id]') || e?.target?.closest?.('[data-del-mat]')) return;
+      if (e?.target?.closest?.('[data-quick-bg-mat]') || e?.target?.closest?.('[data-fav-id]') || e?.target?.closest?.('[data-card-more]')) return;
       openTicketModalById(recId);
     };
     el.addEventListener('click', activateTicket);
@@ -3306,16 +4394,29 @@ function renderFolioFeed(vp, p) {
     else state.expandedRecordIds.add(rid);
     renderFeed();
   }));
+  vp.querySelectorAll('[data-toggle-chat-expand]').forEach((btn) => btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const rid = btn.dataset.toggleChatExpand;
+    if (state.expandedChatIds.has(rid)) state.expandedChatIds.delete(rid);
+    else state.expandedChatIds.add(rid);
+    renderFeed();
+  }));
   vp.querySelectorAll('[data-fav-id]').forEach((el) => el.addEventListener('click', (e) => {
     e.stopPropagation();
     toggleMaterialFavorite(p, el.dataset.favId);
   }));
-  vp.querySelectorAll('[data-del-mat]').forEach((el) => el.addEventListener('click', (e) => {
+  vp.querySelectorAll('[data-card-more]').forEach((el) => el.addEventListener('click', (e) => {
     e.stopPropagation();
-    confirmAndDeleteMaterial(p, el.dataset.delMat);
+    openCardActionSheet(p, el.dataset.cardMore, 'menu');
   }));
-  vp.querySelectorAll('[data-unveil-id]').forEach((el) => el.addEventListener('click', () => {
-    state.unveiledIds.add(el.dataset.unveilId);
+  vp.querySelectorAll('[data-unveil-id], [data-evidence-toggle]').forEach((el) => el.addEventListener('click', async () => {
+    const rid = el.dataset.unveilId || el.dataset.evidenceToggle;
+    if (!rid) return;
+    if (!state.silverVaultUnlocked) {
+      const ok = await ensureSilverPinUnlocked();
+      if (!ok) return;
+    }
+    state.unveiledIds.add(rid);
     renderFeed();
   }));
   vp.querySelectorAll('[data-reveil-id]').forEach((el) => el.addEventListener('click', () => {
@@ -3345,6 +4446,7 @@ function renderFolioFeed(vp, p) {
   const qe = vp.querySelector('#btnQuestionEntry');
   if (qe) {
     qe.addEventListener('click', () => {
+      state.dirInboxExpanded = true;
       openDirectorySheet(false);
       setTimeout(() => {
         document.getElementById('dirInboxAnchor')?.scrollIntoView({ behavior: state.reduceMotion ? 'instant' : 'smooth', block: 'start' });
@@ -3353,20 +4455,34 @@ function renderFolioFeed(vp, p) {
   }
 }
 
+function isSyntheticFactBackingRecord(rec, p) {
+  if (!rec) return false;
+  if (rec.type === 'fact' || rec.rawKind === 'fact') return true;
+  if (rec.rawKind !== 'note' || rec.isEvidence || rec.hasMedia) return false;
+  const meta = rec.cardMeta || {};
+  if (meta.dateLabel || meta.tag || meta.sourceCaptureId || meta.source_capture_id) return false;
+  const normBody = normalizeDedupText(rec.text || rec.summary || '');
+  if (!normBody) return false;
+  return Boolean(
+    p && Array.isArray(p.facts)
+    && p.facts.some((f) => normalizeDedupText(f.text) === normBody),
+  );
+}
+
 function renderSeasonFeed(vp, p) {
   vp.classList.remove('is-folio-wings');
   const isSilver = isSilverPerson(p);
-  const recs = sortRecordsChronologically(p.records);
+  const datedRecs = (p.records || []).filter((r) => !isSyntheticFactBackingRecord(r, p));
+  const recs = sortRecordsChronologically(datedRecs.length ? datedRecs : p.records);
 
-  // MW-082: Warm empty-state card when a person has 0 records (never a blank void!)
   if (!recs.length) {
     vp.innerHTML = `
       <article class="slip-shell kind-note season-empty-card">
         <div class="slip-inner">
           ${isSilver ? '' : amMeshHtml(-2)}
           <div class="slip-body" style="text-align:center;padding:28px 18px;gap:10px;">
-            <div style="font-family:var(--font-serif);font-size:15.5px;font-weight:600;">「${escapeHtml(p.name)}」的月册尚在留白</div>
-            <div style="font-size:12.5px;opacity:0.74;line-height:1.6;">记下第一段文字、语音、微信对话或生活留影，心络会按月份为你装订成册。</div>
+            <div style="font-family:var(--font-serif);font-size:15.5px;font-weight:600;">「${escapeHtml(p.name)}」的拾光册尚在留白</div>
+            <div style="font-size:12.5px;opacity:0.74;line-height:1.6;">记下第一段文字、语音、微信对话或生活留影，心络会按真实发生月份为你装订成册。</div>
             <button class="s-pill is-active" id="btnSeasonEmptyCapture" type="button" style="align-self:center;margin-top:4px;">＋ 记下第一笔</button>
           </div>
         </div>
@@ -3376,7 +4492,6 @@ function renderSeasonFeed(vp, p) {
     return;
   }
 
-  // MW-082: Group Season cards under clear reverse-chronological Month headings ("2026年12月", "2026年11月", ...)
   const monthGroups = [];
   const groupByKey = new Map();
   recs.forEach((rec) => {
@@ -3399,6 +4514,8 @@ function renderSeasonFeed(vp, p) {
       const isFeat = isPhoto && !featDone;
       if (isFeat) featDone = true;
       const txt = rec.caption || (rec.segments && rec.segments.join('')) || rec.summary || rec.text || '';
+      const isInlineOpen = state.seasonExpandedIds.has(rec.id);
+
       if (isPhoto) {
         return `
           <div class="slip-shell season-tile-shell kind-photo-ticket ${isFeat ? 'is-featured' : ''}" data-s-open="${escapeHtml(rec.id)}" data-s-photo="1">
@@ -3410,7 +4527,7 @@ function renderSeasonFeed(vp, p) {
         const veiled = isSilverRecordVeiled(p, rec.id);
         if (veiled) {
           return `
-            <div class="slip-shell season-tile-shell kind-silver" data-s-open="${escapeHtml(rec.id)}" tabindex="0" role="button" aria-label="${escapeHtml(rec.date)} 银盾边界留痕（已收起），定位原件">
+            <div class="slip-shell season-tile-shell kind-silver" data-s-open="${escapeHtml(rec.id)}" tabindex="0" role="button" aria-label="${escapeHtml(rec.date)} 银盾边界留痕（已收起）">
               <div class="slip-inner season-tile">
                 <div class="slip-body" style="height:100%;justify-content:space-between;gap:8px;">
                   <span style="font-size:11px;opacity:0.84;font-family:var(--font-mono);">${escapeHtml(rec.date)} · 银盾留痕</span>
@@ -3427,26 +4544,30 @@ function renderSeasonFeed(vp, p) {
           `;
         }
         return `
-          <div class="slip-shell season-tile-shell kind-silver" data-s-open="${escapeHtml(rec.id)}" tabindex="0" role="button" aria-label="${escapeHtml(rec.date)} 边界留痕：${escapeHtml(txt.slice(0, 36))}">
+          <div class="slip-shell season-tile-shell kind-silver ${isInlineOpen ? 'is-featured' : ''}" data-s-open="${escapeHtml(rec.id)}" tabindex="0" role="button" aria-expanded="${isInlineOpen ? 'true' : 'false'}">
             <div class="slip-inner season-tile">
               <div class="slip-body" style="height:100%;justify-content:space-between;">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
                   <span style="font-size:11px;opacity:0.84;font-family:var(--font-mono);">${escapeHtml(rec.date)} · 边界留痕</span>
-                  <button class="s-pill" data-reveil-season="${escapeHtml(rec.id)}" type="button" style="height:22px;font-size:10.5px;">收起</button>
+                  <button class="s-pill" data-reveil-season="${escapeHtml(rec.id)}" type="button">收起</button>
                 </div>
-                <div style="font-family:var(--font-serif);font-size:13px;line-height:1.52;">${escapeHtml(txt.slice(0, 48))}</div>
+                <div style="font-family:var(--font-serif);font-size:13px;line-height:1.55;">${escapeHtml(isInlineOpen ? txt : txt.slice(0, 48))}</div>
               </div>
             </div>
           </div>
         `;
       }
       return `
-        <div class="slip-shell season-tile-shell kind-${rec.type === 'voice' ? 'voice' : 'chat'}" data-s-open="${escapeHtml(rec.id)}" tabindex="0" role="button" aria-label="${escapeHtml(rec.date)} ${escapeHtml(rec.tag || '手帐')}：${escapeHtml(txt.slice(0, 36))}">
+        <div class="slip-shell season-tile-shell kind-${rec.type === 'voice' ? 'voice' : 'chat'} ${isInlineOpen ? 'is-featured' : ''}" data-s-open="${escapeHtml(rec.id)}" tabindex="0" role="button" aria-expanded="${isInlineOpen ? 'true' : 'false'}" aria-label="${escapeHtml(rec.date)} ${escapeHtml(rec.tag || '手帐')}：${escapeHtml(txt.slice(0, 36))}">
           <div class="slip-inner season-tile">
             ${amMeshHtml(-(idx * 3 + 2))}
-            <div class="slip-body" style="height:100%;justify-content:space-between;">
-              <span style="font-size:11px;opacity:0.84;font-family:var(--font-mono);">${escapeHtml(rec.date)} · ${escapeHtml(rec.tag || '手帐')}</span>
-              <div style="font-family:var(--font-serif);font-size:13px;line-height:1.52;">${escapeHtml(txt.slice(0, 48))}</div>
+            <div class="slip-body" style="height:100%;justify-content:space-between;gap:8px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <span style="font-size:11px;opacity:0.84;font-family:var(--font-mono);">${escapeHtml(rec.date)} · ${escapeHtml(rec.tag || '手帐')}</span>
+                <span style="font-size:11px;opacity:0.7;">${isInlineOpen ? '收起 ▴' : '展开 ▾'}</span>
+              </div>
+              <div style="font-family:var(--font-serif);font-size:13px;line-height:1.56;">${escapeHtml(isInlineOpen ? txt : txt.slice(0, 48))}</div>
+              ${isInlineOpen ? `<button class="s-pill" data-season-jump-folio="${escapeHtml(rec.id)}" type="button" style="align-self:flex-start;">在纸页中定位 ↗</button>` : ''}
             </div>
           </div>
         </div>
@@ -3467,8 +4588,12 @@ function renderSeasonFeed(vp, p) {
   hydrateTicketCardsInContainer(vp, p);
 
   vp.querySelectorAll('[data-unveil-season]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
+    btn.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (!state.silverVaultUnlocked) {
+        const ok = await ensureSilverPinUnlocked();
+        if (!ok) return;
+      }
       state.unveiledIds.add(btn.dataset.unveilSeason);
       renderFeed();
     });
@@ -3477,6 +4602,12 @@ function renderSeasonFeed(vp, p) {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       reveilSilverRecord(p, btn.dataset.reveilSeason);
+    });
+  });
+  vp.querySelectorAll('[data-season-jump-folio]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      jumpToRecord(btn.dataset.seasonJumpFolio, p.id);
     });
   });
   vp.querySelectorAll('[data-s-open]').forEach((el) => {
@@ -3488,180 +4619,173 @@ function renderSeasonFeed(vp, p) {
       return;
     }
     const activateTile = (e) => {
-      if (e?.target?.closest?.('[data-unveil-season]') || e?.target?.closest?.('[data-reveil-season]')) return;
-      jumpToRecord(el.dataset.sOpen);
+      if (e?.target?.closest?.('[data-unveil-season]') || e?.target?.closest?.('[data-reveil-season]') || e?.target?.closest?.('[data-season-jump-folio]')) return;
+      // UX-P1-02: Expand/collapse non-photo tiles inline inside 拾光 instead of unexpectedly bouncing to 纸页!
+      const rid = el.dataset.sOpen;
+      if (state.seasonExpandedIds.has(rid)) state.seasonExpandedIds.delete(rid);
+      else state.seasonExpandedIds.add(rid);
+      renderFeed();
     };
     el.addEventListener('click', activateTile);
     makeKeyboardActivatable(el, activateTile);
   });
 }
 
-function renderRingsFeed(vp, p) {
+function renderMomentsFeed(vp) {
   vp.classList.remove('is-folio-wings');
-  const isSilver = isSilverPerson(p);
-  const list = sortRecordsChronologically(p.records);
-  if (!list.length) {
-    vp.innerHTML = `
-      <article class="slip-shell kind-note season-empty-card">
-        <div class="slip-inner">
-          ${isSilver ? '' : amMeshHtml(-4)}
-          <div class="slip-body" style="text-align:center;padding:28px 18px;gap:8px;">
-            <div style="font-family:var(--font-serif);font-size:15px;font-weight:600;">暂无光阴年轮节点</div>
-            <div style="font-size:12.5px;opacity:0.78;">添加任意手帐记录后，光阴星盘将为你刻下每一道年轮。</div>
-          </div>
-        </div>
-      </article>
-    `;
-    return;
-  }
-  if (!state.selectedRingId || !list.some((r) => r.id === state.selectedRingId)) state.selectedRingId = list[0].id;
-  const selIdx = Math.max(0, list.findIndex((r) => r.id === state.selectedRingId));
-  const sel = list[selIdx];
-  const cx = 200, cy = 200, radii = { 1: 66, 2: 108, 3: 148 };
+  const nonSilverPeople = state.people.filter((p) => !isSilverPerson(p));
+  const now = new Date();
+  const todayMid = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
 
-  const ticks = Array.from({ length: 60 }, (_, i) => {
-    const a = (i * 6 - 90) * Math.PI / 180;
-    const major = i % 5 === 0;
-    const r1 = major ? 164 : 169, r2 = 176;
-    return `<line x1="${(cx + Math.cos(a) * r1).toFixed(1)}" y1="${(cy + Math.sin(a) * r1).toFixed(1)}" x2="${(cx + Math.cos(a) * r2).toFixed(1)}" y2="${(cy + Math.sin(a) * r2).toFixed(1)}" stroke="currentColor" stroke-width="${major ? 1.35 : 0.75}" opacity="${major ? 0.54 : 0.28}"/>`;
-  }).join('');
-
-  // MW-117: Distribute nodes evenly across concentric rings + resolve SVG date-label collisions cleanly
-  const ringBuckets = { 1: [], 2: [], 3: [] };
-  list.forEach((rec, idx) => {
-    const rk = radii[rec.ring] ? rec.ring : ((idx % 3) + 1);
-    ringBuckets[rk].push(rec.id);
+  // 1. Gather upcoming 30-day birthdays, reminders & promises across ALL non-Silver friends
+  const upcomingCares = [];
+  nonSilverPeople.forEach((person) => {
+    (person.care_days || []).forEach((cd) => {
+      if (cd.done) return;
+      let diffDays = 14;
+      if (cd.eventDate && /^\d{4}-\d{2}-\d{2}/.test(cd.eventDate)) {
+        const dt = new Date(`${cd.eventDate.slice(0, 10)}T00:00:00`).getTime();
+        if (Number.isFinite(dt)) diffDays = Math.round((dt - todayMid) / 86400000);
+      }
+      if (diffDays >= -1 && diffDays <= 45) {
+        upcomingCares.push({
+          person,
+          title: cd.title,
+          dateLabel: cd.date_label,
+          daysLeft: cd.days_left,
+          sortDays: diffDays,
+        });
+      }
+    });
   });
-  const ringOffsets = { 1: 24, 2: 68, 3: 112 };
+  upcomingCares.sort((a, b) => a.sortDays - b.sortDays);
 
-  const placedLabels = [];
-  const nodes = list.map((rec, idx) => {
-    const rk = radii[rec.ring] ? rec.ring : ((idx % 3) + 1);
-    const r = radii[rk];
-    const bucket = ringBuckets[rk];
-    const bIdx = Math.max(0, bucket.indexOf(rec.id));
-    const deg = (ringOffsets[rk] + (bIdx * 360) / Math.max(bucket.length, 1)) % 360;
-    const rad = (deg - 90) * Math.PI / 180;
-    const x = cx + Math.cos(rad) * r;
-    const y = cy + Math.sin(rad) * r;
-    const isSel = rec.id === sel.id;
-    const fill = isSilver ? '#4F6D88' : 'var(--real-warm, #E6BE86)';
+  // 2. Gather chronological cross-friend moments across ALL non-Silver friends (prioritize real dated memories over undated fact rows)
+  const crossMoments = [];
+  const fallbackFactMoments = [];
+  nonSilverPeople.forEach((person) => {
+    (person.records || []).forEach((rec) => {
+      const entry = {
+        person,
+        rec,
+        sortKey: getRecordSortKey(rec),
+      };
+      if (isSyntheticFactBackingRecord(rec, person)) {
+        fallbackFactMoments.push(entry);
+      } else {
+        crossMoments.push(entry);
+      }
+    });
+  });
+  if (!crossMoments.length && fallbackFactMoments.length) {
+    crossMoments.push(...fallbackFactMoments);
+  }
+  crossMoments.sort((a, b) => b.sortKey - a.sortKey);
 
-    // Compute collision-free label placement clamped strictly inside viewBox 0..400
-    const rightSide = x >= cx;
-    const anchor = rightSide ? 'start' : 'end';
-    let lx = Math.max(58, Math.min(342, x + (rightSide ? 13 : -13)));
-    let ly = Math.max(20, Math.min(384, y + 5));
-    const labelW = 54;
-    const labelH = 18;
-    const boxLeft = (px) => (anchor === 'start' ? px : px - labelW);
-    for (let step = 0; step < 8; step += 1) {
-      const bl = boxLeft(lx);
-      const collides = placedLabels.some((pb) => (
-        Math.abs(ly - pb.y) < labelH && bl < pb.right && (bl + labelW) > pb.left
-      ));
-      if (!collides) break;
-      const dir = (ly >= cy ? 1 : -1) * (step % 2 === 0 ? 1 : -1);
-      ly = Math.max(20, Math.min(384, ly + dir * 18));
-      lx = Math.max(58, Math.min(342, lx + (rightSide ? 3 : -3)));
-    }
-    placedLabels.push({ left: boxLeft(lx), right: boxLeft(lx) + labelW, y: ly });
+  const hasDemo = state.people.some((p) => p.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(p.name));
 
-    return `
-      <g class="rings-node" data-ring-id="${escapeHtml(rec.id)}" tabindex="0" role="button" aria-pressed="${isSel ? 'true' : 'false'}" aria-label="光阴年轮节点：${escapeHtml(rec.date)} ${escapeHtml(isSilver ? '银盾留痕' : (rec.tag || '手帐'))}" style="cursor:pointer;">
-        <circle class="rings-node-hit" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="29" fill="transparent"/>
-        ${isSel ? `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${fill}" stroke-width="1.2" stroke-dasharray="3 4" opacity="0.82"/>` : ''}
-        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${isSel ? 15 : 10}" fill="${fill}" opacity="${isSel ? 0.28 : 0.12}"/>
-        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${isSel ? 6.8 : 4.8}" fill="${fill}" stroke="rgba(14,16,20,0.78)" stroke-width="1.6"/>
-        <text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${anchor}" fill="currentColor" font-size="14" font-weight="${isSel ? 700 : 600}" font-family="var(--font-mono)" opacity="${isSel ? 1 : 0.92}">${escapeHtml(rec.date)}</text>
-      </g>
-    `;
-  }).join('');
-
-  const bodyTxt = sel.caption || (sel.segments && sel.segments.join('')) || sel.summary || sel.text || '';
-  const ringVeiled = isSilverRecordVeiled(p, sel.id);
-  const safeSelImg = !isSilver && sel.type === 'photo' && sel.img ? sanitizeImageUrl(sel.img) : '';
   vp.innerHTML = `
-    <article class="slip-shell kind-chat kind-rings-wide">
-      <div class="slip-inner">
-        ${isSilver ? '' : amMeshHtml(-4)}
-        <div class="slip-body rings-card-body">
-          <svg class="rings-svg" viewBox="0 0 400 400" role="img" aria-label="光阴年轮星盘">
-            ${ticks}
-            <circle cx="${cx}" cy="${cy}" r="148" fill="none" stroke="currentColor" stroke-width="1.1" stroke-dasharray="4 5" opacity="0.46"/>
-            <circle cx="${cx}" cy="${cy}" r="108" fill="none" stroke="currentColor" stroke-width="1.1" opacity="0.44"/>
-            <circle cx="${cx}" cy="${cy}" r="66"  fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.52"/>
-            <circle cx="${cx}" cy="${cy}" r="30"  fill="rgba(255,255,255,0.12)" stroke="currentColor" stroke-width="1.1" opacity="0.62"/>
-            <text x="${cx}" y="${cy + 6}" text-anchor="middle" fill="currentColor" font-family="var(--font-serif)" font-size="18">${escapeHtml(p.initial || p.name.slice(0, 1))}</text>
-            ${nodes}
-          </svg>
-          <div class="rings-inspector">
-            <div class="s-label"><span>${escapeHtml(sel.date)} · ${escapeHtml(isSilver ? '银盾留痕' : (sel.tag || '手帐'))}</span><span>${selIdx + 1} / ${list.length}</span></div>
-            ${safeSelImg ? `<img class="rings-thumb" src="${escapeHtml(safeSelImg)}" alt="" />` : ''}
-            ${ringVeiled ? `
-              <div class="fluted-veil-box is-veiled is-compact">
-                <div class="fluted-raw-text">边界留痕已收起 · 长虹隐私玻璃保护中</div>
-                <div class="fluted-glass-overlay">
-                  <span style="font-size:12px;color:#243445;font-weight:500;">边界留痕已收起</span>
-                  <button class="fluted-unveil-btn" data-unveil-ring="${escapeHtml(sel.id)}" type="button">查看原文</button>
-                </div>
-              </div>
-            ` : `
-              <div class="voice-transcript">${escapeHtml(bodyTxt)}</div>
-              ${isSilver ? `<button class="s-pill" data-reveil-ring="${escapeHtml(sel.id)}" type="button" style="width:fit-content;height:26px;font-size:11px;">收起本条留痕</button>` : ''}
-            `}
-            <div style="display:flex;gap:8px;margin-top:4px;">
-              <button class="s-btn-primary" id="btnRingOpen" type="button" style="height:34px;font-size:12px;">${safeSelImg ? '翻转票根 ↗' : '定位原件 ↗'}</button>
-              <button class="s-btn-ghost" id="btnRingPrev" type="button" style="height:34px;font-size:12px;">← 上一刻</button>
-              <button class="s-btn-ghost" id="btnRingNext" type="button" style="height:34px;font-size:12px;">下一刻 →</button>
-            </div>
+    <div class="mw-moments-view mw-moments-stream" style="padding-top:68px;display:flex;flex-direction:column;gap:12px;">
+      <div class="s-card" style="gap:6px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div>
+            <h2 style="font-family:var(--font-serif);font-size:20px;margin:0;">🌐 友圈近况</h2>
+            <div style="font-size:12px;opacity:0.76;margin-top:2px;">跨好友最新动态与未来 30 天记挂（${nonSilverPeople.length} 位好友）</div>
           </div>
+          <button class="s-pill is-active" id="btnMomentsAskGlobalCupid" type="button">✦ 问全局丘比特</button>
         </div>
       </div>
-    </article>
+
+      ${upcomingCares.length ? `
+        <section class="s-card mw-moments-care-strip" aria-label="未来30天记挂日程">
+          <div class="s-label"><span>🗓 未来 30 天近期记挂</span><span>${upcomingCares.length} 项</span></div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;">
+            ${upcomingCares.slice(0, 8).map((uc) => `
+              <button class="mw-premeet-pill is-care mw-moments-care-chip" data-moment-care-pid="${escapeHtml(uc.person.id)}" type="button">
+                <span><strong>${escapeHtml(uc.person.name)}</strong> · ${escapeHtml(uc.dateLabel)} ${escapeHtml(uc.title.slice(0, 16))}（${escapeHtml(uc.daysLeft)}）</span>
+              </button>
+            `).join('')}
+          </div>
+        </section>
+      ` : ''}
+
+      ${crossMoments.length ? crossMoments.slice(0, 40).map(({ person, rec }) => {
+        const imgUrl = person.mainPhotoUrl ? sanitizeImageUrl(person.mainPhotoUrl) : '';
+        const recImg = rec.type === 'photo' && rec.img ? sanitizeImageUrl(rec.img) : '';
+        const snippet = rec.backText || rec.caption || (rec.messages && rec.messages[0]?.text) || rec.summary || rec.text || '';
+        return `
+          <article class="s-card mw-moments-card mw-moment-card" data-moment-pid="${escapeHtml(person.id)}" data-moment-rid="${escapeHtml(rec.id)}" data-moment-photo="${recImg ? '1' : ''}" tabindex="0" role="button" style="cursor:pointer;gap:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span class="mw-moments-person-badge" style="display:inline-flex;align-items:center;gap:8px;">
+                <span class="dir-avatar" style="width:28px;height:28px;font-size:12px;">${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="" />` : escapeHtml(person.initial)}</span>
+                <strong style="font-size:14px;">${escapeHtml(person.name)}</strong>
+                <span style="font-size:11.5px;opacity:0.7;">${escapeHtml(rec.tag || '手帐')}</span>
+              </span>
+              <span style="font-family:var(--font-mono);font-size:11.5px;opacity:0.72;">${escapeHtml(parseRecordIsoDate(rec) || rec.date || '')}</span>
+            </div>
+            ${recImg ? `<img src="${escapeHtml(recImg)}" alt="${escapeHtml(rec.card_title || '留影')}" style="width:100%;max-height:190px;object-fit:cover;border-radius:12px;" />` : ''}
+            <div style="font-size:13.5px;line-height:1.58;">${escapeHtml(String(snippet).slice(0, 110))}</div>
+          </article>
+        `;
+      }).join('') : `
+        <div class="s-card" style="text-align:center;padding:24px;">
+          <div style="font-size:14px;">还没有跨好友近况，轻点底部「＋」或「🎙」随手记下第一条吧。</div>
+        </div>
+      `}
+
+      ${hasDemo ? `
+        <div style="display:flex;justify-content:center;padding:6px 0 18px;">
+          <button class="s-btn-ghost" id="btnMomentsClearDemo" type="button">🧹 清空示范数据</button>
+        </div>
+      ` : ''}
+    </div>
   `;
-  vp.querySelectorAll('[data-ring-id]').forEach((g) => {
-    const pickRing = (refocus) => {
-      const targetId = g.dataset.ringId;
-      state.selectedRingId = targetId;
-      renderFeed();
-      if (refocus) {
-        const nextNode = document.querySelector(`[data-ring-id="${CSS.escape ? CSS.escape(targetId) : targetId}"]`);
-        nextNode?.focus?.();
+
+  vp.querySelector('#btnMomentsAskGlobalCupid')?.addEventListener('click', () => openCupid('global'));
+  vp.querySelector('#btnMomentsClearDemo')?.addEventListener('click', clearDemoDataFromBackend);
+  vp.querySelectorAll('[data-moment-care-pid]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      selectPerson(btn.dataset.momentCarePid);
+      openDossierSheet();
+    });
+  });
+  vp.querySelectorAll('[data-moment-pid]').forEach((card) => {
+    const go = () => {
+      const pid = card.dataset.momentPid;
+      const rid = card.dataset.momentRid;
+      const isPhoto = card.dataset.momentPhoto === '1';
+      selectPerson(pid);
+      if (isPhoto && rid) {
+        openTicketModalById(rid);
+      } else if (rid) {
+        jumpToRecord(rid, pid);
       }
     };
-    g.addEventListener('click', () => pickRing(false));
-    makeKeyboardActivatable(g, () => pickRing(true));
+    card.addEventListener('click', go);
+    makeKeyboardActivatable(card, go);
   });
-  const unveilRingBtn = vp.querySelector('[data-unveil-ring]');
-  if (unveilRingBtn) {
-    unveilRingBtn.addEventListener('click', () => {
-      state.unveiledIds.add(unveilRingBtn.dataset.unveilRing);
-      renderFeed();
-    });
-  }
-  const reveilRingBtn = vp.querySelector('[data-reveil-ring]');
-  if (reveilRingBtn) {
-    reveilRingBtn.addEventListener('click', () => {
-      reveilSilverRecord(p, reveilRingBtn.dataset.reveilRing);
-    });
-  }
-  vp.querySelector('#btnRingOpen').addEventListener('click', () => {
-    if (safeSelImg) openLightboxById(sel.id);
-    else jumpToRecord(sel.id);
-  });
-  vp.querySelector('#btnRingPrev').addEventListener('click', () => { state.selectedRingId = list[(selIdx - 1 + list.length) % list.length].id; renderFeed(); });
-  vp.querySelector('#btnRingNext').addEventListener('click', () => { state.selectedRingId = list[(selIdx + 1) % list.length].id; renderFeed(); });
+}
+
+function renderRingsFeed(vp, p) {
+  // Decision #1: 年轮 (`rings`) is retired; cleanly redirect any legacy calls to `纸页` (`folio`)!
+  state.scale = 'folio';
+  renderFolioFeed(vp, p);
 }
 
 function renderFeed() {
   const vp = document.getElementById('feedViewport');
+  if (!vp) return;
+  if (state.scale === 'rings') state.scale = 'folio';
+  if (state.scale === 'moments') {
+    renderTopAndMasthead();
+    renderMomentsFeed(vp);
+    return;
+  }
   const p = currentPerson();
   if (!p) return;
   renderTopAndMasthead();
-  if (state.scale === 'folio') renderFolioFeed(vp, p);
-  else if (state.scale === 'season') renderSeasonFeed(vp, p);
-  else renderRingsFeed(vp, p);
+  if (state.scale === 'season') renderSeasonFeed(vp, p);
+  else renderFolioFeed(vp, p);
 }
 
 let voiceAudioEl = null;
@@ -3995,6 +5119,10 @@ function selectPerson(pid) {
   if (document.getElementById('mwTicketModal')?.classList.contains('is-open')) closeTicketModal();
   state.personId = pid;
   state.scale = 'folio';
+  state.folioFilter = 'all';
+  state.seasonExpandedIds.clear();
+  state.heroCollapseMode = 'default';
+  state.heroManualExpanded = false;
   state.selectedRingId = null;
   state.careRibbonExpanded = false;
   state.cupidAttachedIds.clear();
@@ -4104,7 +5232,6 @@ async function promoteMaterialToBackground(p, materialId) {
     return;
   }
   try {
-    // Preserve original hero portrait in encrypted `sub` slot before replacing `main` (MW-072)
     await backupOriginalPortraitToSubSlot(p);
     let updated = await apiJson(`/persons/${p.id}/background:from-material`, {
       method: 'POST',
@@ -4296,14 +5423,26 @@ async function switchPersonTier(tier) {
   closeArrowPopover();
   const p = currentPerson();
   if (!p || p.tier === tier) return;
+
+  // UX-P0-02: Mandatory confirmation dialog before entering Silver Shield + soft-vault assurance!
+  if (tier === 'silver' && p.tier !== 'silver') {
+    const ok = await openConfirmModal({
+      title: `🛡 将「${p.name}」切入银盾边界档案夹`,
+      description: '切换为银盾模式后，主页肖像与底栏快捷头像将立即隐身遮蔽（原主图将加密封存于金库，切回金箭或水晶箭即可自动无损恢复，绝不物理粉碎）。确认切换？',
+      confirmLabel: '确认切入银盾',
+      cancelLabel: '保留当前级别',
+      danger: false,
+    });
+    if (!ok) return;
+  }
+
   try {
     const updated = await apiJson(`/persons/${p.id}/tier`, {
       method: 'PATCH',
       headers: { 'If-Match': `"${p.version}"` },
-      body: { tier },
+      body: { tier, purgeMedia: false },
     });
     if (updated) {
-      // Immediately strip photo, avatar, and neon orb state on Gold/Crystal -> Silver (MW-029, MW-062)
       if (tier === 'silver') {
         p.tier = 'silver';
         p.arrow = 'silver';
@@ -4313,25 +5452,33 @@ async function switchPersonTier(tier) {
         p.subPhotoUrl = null;
         p.activeHeroMaterialId = null;
         p.backgroundHidden = false;
-        if (p.visualTokens) {
-          PHOTO_VISUAL_TOKEN_KEYS.forEach((k) => { delete p.visualTokens[k]; });
-        }
+        markSilverVaultUnlocked();
         bumpPhotoCacheGen(p.id);
         syncChromaForPerson(p);
         renderTriDockSeals();
         renderFeed();
+      } else {
+        bumpPhotoCacheGen(p.id);
       }
       await refreshBootstrap({ keepPersonId: true });
-      showToast(`已将「${p.name}」切换为 ${TIER_META[tier].full}`);
+      const restoredNote = tier !== 'silver' && currentPerson()?.mainPhotoUrl ? '（已自动无损恢复封存主图）' : '';
+      showToast(`已将「${p.name}」切换为 ${TIER_META[tier].full}${restoredNote}`);
     }
   } catch (err) {
-    showToast(err.message || '切换箭矢层级失败');
+    showToast(err.message || '切换关系级别失败');
   }
 }
 
 /* ============================================================================
-   7. SCENE 6: LIVE FULL-SCREEN CUPID COMPANION CHAT (SSE + MATERIAL DRAWER)
+   7. SCENE 6: DUAL-SCOPE (PERSON | GLOBAL) CUPID COMPANION + WRITEBACK + CITE PEEK
    ============================================================================ */
+const GLOBAL_CUPID_THREAD_KEY = '__global__';
+const GLOBAL_CUPID_STARTERS = [
+  '谁对芒果或海鲜过敏？聚餐有什么忌口要注意？',
+  '周末想约一个最近不喝酒的朋友散步，叫谁合适？',
+  '帮我盘点近期有哪些朋友的生日、记挂或涉事账务？',
+];
+
 function autoResizeCupidInput(el = null) {
   const inp = el || document.getElementById('cupidChatInput');
   if (!inp) return;
@@ -4343,9 +5490,15 @@ function autoResizeCupidInput(el = null) {
 function formatCupidRefLabels(person, refIds) {
   if (!Array.isArray(refIds) || !refIds.length) return '';
   const labels = refIds.map((rid) => {
-    const rec = person && Array.isArray(person.records)
+    let rec = person && Array.isArray(person.records)
       ? person.records.find((r) => r.id === rid)
       : null;
+    if (!rec) {
+      for (const cand of state.people) {
+        const hit = (cand.records || []).find((r) => r.id === rid);
+        if (hit) { rec = hit; break; }
+      }
+    }
     if (rec) return `${rec.date} ${rec.tag || '手帐'}`;
     return '手帐原件';
   });
@@ -4356,19 +5509,23 @@ function isCupidPromptQuestion(text) {
   const s = String(text || '').trim();
   if (!s) return false;
   if (/[？?]$/.test(s)) return true;
-  if (/(帮我|请问|怎么|如何|什么|哪些|能否|可以吗|要不要|是不是|起草|拟一|理一下|准备|分析|聊聊|说说)/.test(s)) {
+  if (/(帮我|请问|怎么|如何|什么|哪些|谁|能否|可以吗|要不要|是不是|起草|拟一|理一下|准备|分析|聊聊|说说|盘点)/.test(s)) {
     return true;
   }
   return false;
 }
 
-function markCupidPromptAsked(personId, promptText) {
+function markCupidPromptAsked(threadKey, promptText) {
   const key = String(promptText || '').trim();
-  if (!personId || !key) return;
-  let bucket = state.cupidAskedPromptsByPerson.get(personId);
+  if (!threadKey || !key) return;
+  if (threadKey === GLOBAL_CUPID_THREAD_KEY) {
+    state.globalCupidAskedPrompts.add(key);
+    return;
+  }
+  let bucket = state.cupidAskedPromptsByPerson.get(threadKey);
   if (!bucket) {
     bucket = new Set();
-    state.cupidAskedPromptsByPerson.set(personId, bucket);
+    state.cupidAskedPromptsByPerson.set(threadKey, bucket);
   }
   bucket.add(key);
 }
@@ -4394,7 +5551,7 @@ function renderSafeCupidMarkdown(rawText) {
   const lines = escaped.split('\n');
   const blocks = [];
   let paraLines = [];
-  let listType = null; // 'ul' | 'ol' | null
+  let listType = null;
   let listItems = [];
 
   const flushPara = () => {
@@ -4454,10 +5611,60 @@ function isCupidNearBottom(el, threshold = 80) {
   return (el.scrollHeight - el.scrollTop - el.clientHeight) < threshold;
 }
 
-function syncCupidComposerState() {
+function getActiveCupidThreadKey() {
+  if (state.cupidScope === 'global' || !currentPerson()) return GLOBAL_CUPID_THREAD_KEY;
+  return currentPerson().id;
+}
+
+function syncCupidScopeHeaderUi() {
   const p = currentPerson();
+  const isGlobal = state.cupidScope === 'global' || !p;
+  const cupidEl = document.getElementById('cupidFullscreen');
+  const hasPhoto = !isGlobal && p && !isSilverPerson(p) && Boolean(p.mainPhotoUrl);
+  if (cupidEl) {
+    cupidEl.setAttribute('data-cupid-scope', isGlobal ? 'global' : 'person');
+    cupidEl.setAttribute('data-arrow', isGlobal ? 'gold' : (p?.tier || 'gold'));
+    cupidEl.setAttribute('data-has-photo', hasPhoto ? 'true' : 'false');
+  }
+  const personBtn = document.getElementById('btnCupidScopePerson');
+  const globalBtn = document.getElementById('btnCupidScopeGlobal');
+  if (personBtn) {
+    personBtn.disabled = !p;
+    personBtn.classList.toggle('is-active', !isGlobal);
+    personBtn.setAttribute('aria-selected', !isGlobal ? 'true' : 'false');
+    personBtn.textContent = p ? `当前：${p.name.slice(0, 6)}` : '当前好友';
+  }
+  if (globalBtn) {
+    globalBtn.classList.toggle('is-active', isGlobal);
+    globalBtn.setAttribute('aria-selected', isGlobal ? 'true' : 'false');
+  }
+
+  const headTitle = document.getElementById('cupidHeadTitle');
+  const tierImg = document.getElementById('cupidHeadTierImg');
+  const matCount = document.getElementById('cupidMatCount');
+  const drawerBtn = document.getElementById('btnToggleMatDrawer');
+  const plusBtn = document.getElementById('btnCupidPlusMat');
+
+  if (isGlobal) {
+    if (headTitle) headTitle.textContent = '丘比特 · 全局友圈';
+    if (tierImg) tierImg.src = ARROW_PINS.gold;
+    const totalRecs = state.people.reduce((acc, x) => acc + (x.records?.length || 0), 0);
+    if (matCount) matCount.textContent = `全库 ${totalRecs}`;
+    if (drawerBtn) drawerBtn.hidden = !p;
+    if (plusBtn) plusBtn.hidden = !p;
+  } else if (p) {
+    if (headTitle) headTitle.textContent = p.tier === 'silver' ? `${p.name} · 银盾同盟` : `丘比特 · ${p.name}`;
+    if (tierImg) tierImg.src = ARROW_PINS[p.tier] || ARROW_PINS.gold;
+    if (matCount) matCount.textContent = `手帐 ${p.records.length}`;
+    if (drawerBtn) drawerBtn.hidden = false;
+    if (plusBtn) plusBtn.hidden = false;
+  }
+}
+
+function syncCupidComposerState() {
+  const activeKey = getActiveCupidThreadKey();
   const isThisThinking = Boolean(
-    state.cupidThinking && p && state.cupidActiveStreamPersonId === p.id,
+    state.cupidThinking && state.cupidActiveStreamPersonId === activeKey,
   );
   const shimmer = document.getElementById('cupidShimmerShell');
   if (shimmer) shimmer.classList.toggle('is-thinking', isThisThinking);
@@ -4489,80 +5696,108 @@ function abortCupidStream(reason = 'aborted') {
   syncCupidComposerState();
 }
 
-async function openCupid() {
+async function loadCupidThreadHistory(threadKey) {
+  if (state.cupidLoaded.has(threadKey)) return;
+  const p = threadKey === GLOBAL_CUPID_THREAD_KEY ? null : state.people.find((x) => x.id === threadKey);
+  const endpoint = threadKey === GLOBAL_CUPID_THREAD_KEY
+    ? '/companion/global/chat/messages?limit=50&order=asc'
+    : `/persons/${threadKey}/chat/messages?limit=50&order=asc`;
+  try {
+    const page = await apiJson(endpoint);
+    const msgs = (page && Array.isArray(page.items)) ? page.items : [];
+    const mapped = msgs.map((m) => {
+      const safetyCategory = m.safetyCategory || m.safety_category || 'normal';
+      const rawCrisis = m.crisisCard || m.crisis_card || null;
+      const isCrisisRole = m.role !== 'user' && (Boolean(rawCrisis) || safetyCategory === 'crisis' || safetyCategory === 'violence_victim');
+      const refIds = Array.isArray(m.referencedMaterialIds)
+        ? m.referencedMaterialIds
+        : (Array.isArray(m.referenced_material_ids) ? m.referenced_material_ids : []);
+      const role = m.role === 'user' ? 'user' : 'ai';
+      if (role === 'user' && m.content) {
+        markCupidPromptAsked(threadKey, m.content);
+      }
+      const wb = Array.isArray(m.writebackFacts)
+        ? m.writebackFacts
+        : (Array.isArray(m.writeback_facts) ? m.writeback_facts : []);
+      return {
+        id: m.id,
+        role,
+        text: m.content || '',
+        refs: role === 'user' ? formatCupidRefLabels(p, refIds) : '',
+        referencedMaterialIds: refIds,
+        whisper: m.whisperNote || '',
+        perspectives: p && p.tier === 'gold' && Array.isArray(m.perspectives) ? m.perspectives : [],
+        citations: Array.isArray(m.citations) ? m.citations : [],
+        suggestions: Array.isArray(m.suggestions) ? m.suggestions : [],
+        writebackFacts: wb,
+        safetyCategory,
+        crisis: isCrisisRole ? normalizeCrisisCard(rawCrisis, safetyCategory, m.content || '') : null,
+        isFallback: Boolean(m.degraded || m.fallback || m.isFallback),
+      };
+    });
+    if (threadKey === GLOBAL_CUPID_THREAD_KEY) {
+      state.globalCupidMessages = mapped;
+    } else {
+      state.cupidMessages[threadKey] = mapped;
+    }
+    state.cupidLoaded.add(threadKey);
+    if (getActiveCupidThreadKey() === threadKey && document.getElementById('cupidFullscreen')?.classList.contains('is-open')) {
+      renderCupidChat({ forceScroll: true });
+    }
+  } catch (err) {
+    logDebugError('loadCupidThreadHistory', err);
+  }
+}
+
+async function setCupidScope(nextScope) {
   const p = currentPerson();
-  if (!p) return;
-  const openPersonId = p.id;
+  const resolved = (!p || nextScope === 'global') ? 'global' : 'person';
+  if (state.cupidScope === resolved) return;
+  abortCupidStream('scope_switch');
+  closeCitePeekDrawer();
+  state.cupidClearConfirmOpen = false;
+  state.cupidScope = resolved;
+  syncCupidScopeHeaderUi();
+  renderCupidChat({ forceScroll: true });
+  await loadCupidThreadHistory(getActiveCupidThreadKey());
+}
+
+async function openCupid(requestedScope = null) {
+  const p = currentPerson();
+  if (requestedScope === 'global' || !p || state.scale === 'moments') {
+    state.cupidScope = 'global';
+  } else if (requestedScope === 'person') {
+    state.cupidScope = 'person';
+  } else if (!['person', 'global'].includes(state.cupidScope)) {
+    state.cupidScope = p ? 'person' : 'global';
+  }
+
   stopVoicePlayback({ resetProgress: true });
   closeArrowPopover();
   closeAllSheets();
   closeSpotlight();
+  closeCitePeekDrawer();
   state.cupidClearConfirmOpen = false;
   const staleToast = document.getElementById('toastPill');
   if (staleToast) staleToast.classList.remove('is-show');
 
   const cupidEl = document.getElementById('cupidFullscreen');
-  const hasPhoto = !isSilverPerson(p) && Boolean(p.mainPhotoUrl);
   if (cupidEl) {
-    cupidEl.setAttribute('data-arrow', p.tier);
-    cupidEl.setAttribute('data-has-photo', hasPhoto ? 'true' : 'false');
     cupidEl.classList.add('is-open');
   }
-  document.getElementById('cupidHeadTitle').textContent = p.tier === 'silver' ? `${p.name} · 银盾同盟` : `丘比特 · ${p.name}`;
-  document.getElementById('cupidHeadTierImg').src = ARROW_PINS[p.tier] || ARROW_PINS.gold;
-  document.getElementById('cupidMatCount').textContent = `手帐 ${p.records.length}`;
+  syncCupidScopeHeaderUi();
+
   const chatInput = document.getElementById('cupidChatInput');
   if (chatInput) {
-    chatInput.placeholder = p.tier === 'silver'
-      ? '尽管跟丘比特吐吐槽，完全站你这边…'
-      : `和丘比特说说关于「${p.name}」…`;
     autoResizeCupidInput(chatInput);
   }
   renderFluidOrbToCanvas(document.getElementById('cupidHeadCanvas'), 32);
   syncModalAriaState();
   syncNativeStatusBar();
-  renderMatDrawer();
+  if (p) renderMatDrawer();
   renderCupidChat({ forceScroll: true });
 
-  if (!state.cupidLoaded.has(openPersonId)) {
-    try {
-      const page = await apiJson(`/persons/${openPersonId}/chat/messages?limit=50&order=asc`);
-      const msgs = (page && Array.isArray(page.items)) ? page.items : [];
-      state.cupidMessages[openPersonId] = msgs.map((m) => {
-        const safetyCategory = m.safetyCategory || m.safety_category || 'normal';
-        const rawCrisis = m.crisisCard || m.crisis_card || null;
-        const isCrisisRole = m.role !== 'user' && (Boolean(rawCrisis) || safetyCategory === 'crisis' || safetyCategory === 'violence_victim');
-        const refIds = Array.isArray(m.referencedMaterialIds)
-          ? m.referencedMaterialIds
-          : (Array.isArray(m.referenced_material_ids) ? m.referenced_material_ids : []);
-        const role = m.role === 'user' ? 'user' : 'ai';
-        if (role === 'user' && m.content) {
-          markCupidPromptAsked(openPersonId, m.content);
-        }
-        return {
-          id: m.id,
-          role,
-          text: m.content || '',
-          refs: role === 'user' ? formatCupidRefLabels(p, refIds) : '',
-          referencedMaterialIds: refIds,
-          whisper: m.whisperNote || '',
-          perspectives: p.tier === 'gold' && Array.isArray(m.perspectives) ? m.perspectives : [],
-          citations: Array.isArray(m.citations) ? m.citations : [],
-          suggestions: Array.isArray(m.suggestions) ? m.suggestions : [],
-          safetyCategory,
-          crisis: isCrisisRole ? normalizeCrisisCard(rawCrisis, safetyCategory, m.content || '') : null,
-          isFallback: Boolean(m.degraded || m.fallback || m.isFallback),
-        };
-      });
-      state.cupidLoaded.add(openPersonId);
-      if (currentPerson()?.id === openPersonId && document.getElementById('cupidFullscreen')?.classList.contains('is-open')) {
-        renderCupidChat({ forceScroll: true });
-      }
-    } catch (err) {
-      logDebugError('openCupid.loadMessages', err);
-      showToast(err.message || '载入历史对话失败，可直接继续提问');
-    }
-  }
+  await loadCupidThreadHistory(getActiveCupidThreadKey());
 }
 
 function closeCupid() {
@@ -4570,11 +5805,87 @@ function closeCupid() {
   state.cupidClearConfirmOpen = false;
   document.getElementById('cupidFullscreen').classList.remove('is-open');
   closeMatDrawer();
+  closeCitePeekDrawer();
   syncModalAriaState();
   syncNativeStatusBar();
 }
 
+function openCitePeekDrawer(citeObj) {
+  if (!citeObj) return;
+  const mid = citeObj.materialId || citeObj.recordId || citeObj.targetId || '';
+  const targetPid = citeObj.personId || currentPerson()?.id || null;
+  let owner = targetPid ? state.people.find((x) => x.id === targetPid) : null;
+  let rec = owner ? (owner.records || []).find((r) => r.id === mid) : null;
+  if (!rec && mid) {
+    for (const cand of state.people) {
+      const hit = (cand.records || []).find((r) => r.id === mid);
+      if (hit) {
+        owner = cand;
+        rec = hit;
+        break;
+      }
+    }
+  }
+
+  if (owner && isSilverPerson(owner) && !state.silverVaultUnlocked) {
+    ensureSilverPinUnlocked().then((ok) => {
+      if (ok) openCitePeekDrawer(citeObj);
+    });
+    return;
+  }
+
+  const titleEl = document.getElementById('citePeekTitle');
+  const metaEl = document.getElementById('citePeekMeta');
+  const bodyEl = document.getElementById('citePeekBody');
+  const scrim = document.getElementById('cupidCitePeekScrim');
+  const drawer = document.getElementById('cupidCitePeekDrawer');
+  if (!drawer || !bodyEl) return;
+
+  const personName = citeObj.personName || owner?.name || '手帐档案';
+  const dateStr = citeObj.happenedOn || rec?.date || '';
+  const titleStr = String(citeObj.title || rec?.card_title || rec?.tag || '手帐原件');
+  const fullText = rec
+    ? (rec.backText || rec.text || rec.caption || (rec.segments && rec.segments.join('')) || rec.summary || '')
+    : (citeObj.snippet || '已加密归档的档案事实依据');
+
+  const titleAlreadyPrefixed = Boolean(personName && titleStr.startsWith(personName));
+  if (titleEl) titleEl.textContent = (personName && !titleAlreadyPrefixed) ? `${personName} · ${titleStr}` : titleStr;
+  if (metaEl) metaEl.textContent = dateStr ? `${dateStr} · 点击空白处继续与丘比特对话` : '点击空白处继续与丘比特对话';
+
+  bodyEl.innerHTML = `
+    <div class="s-card" style="gap:10px;">
+      <div style="font-size:13.5px;line-height:1.68;white-space:pre-wrap;">${escapeHtml(fullText)}</div>
+      ${rec && owner ? `
+        <button class="s-btn-ghost" id="btnCitePeekJumpFolio" type="button" style="min-height:44px;">离开伴聊并定位手帐原件 ↗</button>
+      ` : ''}
+    </div>
+  `;
+  bodyEl.querySelector('#btnCitePeekJumpFolio')?.addEventListener('click', () => {
+    closeCitePeekDrawer();
+    jumpToRecord(rec.id, owner.id, { unveilSilver: true });
+  });
+
+  stopOrbAnimation();
+  scrim?.classList.add('is-open');
+  drawer.classList.add('is-open');
+  drawer.setAttribute('aria-hidden', 'false');
+  syncModalAriaState();
+}
+
+function closeCitePeekDrawer() {
+  document.getElementById('cupidCitePeekScrim')?.classList.remove('is-open');
+  const drawer = document.getElementById('cupidCitePeekDrawer');
+  const wasOpen = Boolean(drawer?.classList.contains('is-open'));
+  if (drawer) {
+    drawer.classList.remove('is-open');
+    drawer.setAttribute('aria-hidden', 'true');
+  }
+  if (wasOpen) syncModalAriaState();
+}
+
 function openMatDrawer() {
+  if (!currentPerson()) return;
+  closeCitePeekDrawer();
   renderMatDrawer();
   document.getElementById('cupidMatScrim').classList.add('is-open');
   const drawer = document.getElementById('cupidMatDrawer');
@@ -4612,7 +5923,6 @@ function renderMatDrawer() {
   const list = document.getElementById('matDrawerList');
   const prevScrollTop = list.scrollTop;
 
-  // MW-101: Graceful 0-record Material Drawer empty state with quick capture action
   if (!p.records.length) {
     list.innerHTML = `
       <div class="cupid-drawer-empty">
@@ -4651,7 +5961,6 @@ function renderMatDrawer() {
       const id = b.dataset.pickMat;
       if (state.cupidAttachedIds.has(id)) state.cupidAttachedIds.delete(id);
       else state.cupidAttachedIds.add(id);
-      // MW-083: Update picked state IN-PLACE without replacing innerHTML (preserves focus & scroll!)
       syncMatDrawerItemStates();
       renderAttachedTray();
     });
@@ -4659,9 +5968,13 @@ function renderMatDrawer() {
 }
 
 function renderAttachedTray() {
-  const p = currentPerson();
-  if (!p) return;
   const tray = document.getElementById('cupidAttachedTray');
+  if (!tray) return;
+  const p = currentPerson();
+  if (!p || state.cupidScope === 'global') {
+    tray.innerHTML = '';
+    return;
+  }
   const ids = [...state.cupidAttachedIds];
   if (!ids.length) { tray.innerHTML = ''; return; }
   tray.innerHTML = ids.map((id) => {
@@ -4701,41 +6014,63 @@ function isCrisisMessage(m) {
 
 function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
   const p = currentPerson();
-  if (!p) return;
-  const thread = state.cupidMessages[p.id] || [];
-  const isThisThinking = Boolean(state.cupidThinking && state.cupidActiveStreamPersonId === p.id);
+  const isGlobal = state.cupidScope === 'global' || !p;
+  if (!isGlobal && !p) return;
+
+  syncCupidScopeHeaderUi();
+  const activeKey = isGlobal ? GLOBAL_CUPID_THREAD_KEY : p.id;
+  const thread = isGlobal ? (state.globalCupidMessages || []) : (state.cupidMessages[p.id] || []);
+  const isThisThinking = Boolean(state.cupidThinking && state.cupidActiveStreamPersonId === activeKey);
 
   const citeIcon = (tid) => {
-    const r = p.records.find((x) => x.id === tid);
-    if (!r) return '✦';
-    return r.type === 'voice' ? '🎙' : r.type === 'photo' ? '🖼' : r.type === 'chat' ? '💬' : r.type === 'shield-log' ? '🛡' : r.type === 'draft' ? '✎' : '✦';
+    for (const cand of state.people) {
+      const r = (cand.records || []).find((x) => x.id === tid);
+      if (r) {
+        return r.type === 'voice' ? '🎙' : r.type === 'photo' ? '🖼' : r.type === 'chat' ? '💬' : r.type === 'shield-log' ? '🛡' : r.type === 'draft' ? '✎' : '✦';
+      }
+    }
+    return '✦';
   };
 
   const body = document.getElementById('cupidChatBody');
-  const prevScrollTop = body ? body.scrollTop : 0;
+  if (!body) return;
+  const prevScrollTop = body.scrollTop;
   const wasNearBottom = isCupidNearBottom(body, 80);
 
+  const totalFriends = state.people.length;
+  const totalRecords = state.people.reduce((acc, x) => acc + (x.records?.length || 0), 0);
+  const totalFacts = state.people.reduce((acc, x) => acc + (x.facts?.length || 0), 0);
+
   let introLetter = '';
-  if (p.records.length === 0) {
+  let metaLine = '';
+  if (isGlobal) {
+    metaLine = `已串联 ${totalFriends} 位人物 · ${totalRecords} 条手帐 · ${totalFacts} 项喜好忌口`;
+    introLetter = totalFriends === 0
+      ? '这里是你的**全局友圈关系伴侣**。直接告诉我任何关于朋友的偏好或聚会计划，例如「阿宁对花生过敏」或「谁不吃香菜？」，我会自动为你记入档案或跨好友检索。'
+      : `已为你打通全部 **${totalFriends} 位人物** 的记忆库。你可以直接跨好友提问（如「谁对芒果过敏？」「周末约不喝酒的朋友叫谁？」），也可以随口告诉我一句新习惯，我会自动写回对应好友档案。`;
+  } else if (p.records.length === 0) {
+    metaLine = `已核对 ${p.records.length} 条私密手帐 · ${p.facts.length} 项喜好与忌口`;
     introLetter = p.tier === 'silver'
       ? `「${p.name}」目前还没有边界留痕。这里是完全站你这边的私密树洞——直接说说遇到什么事，我会帮你理清时间线或起草客观书面回应。`
       : p.tier === 'crystal'
         ? `「${p.name}」目前还没有往来备忘。直接告诉我需要对接的事项，我来帮你梳理要点或起草礼貌干脆的消息。`
-        : `「${p.name}」的手帐页刚刚翻开，还没有存下原件。你可以直接和我聊聊近况，也可以回到主页随手记下第一笔。`;
+        : `「${p.name}」的手帐页刚刚翻开，还没有存下原件。你可以直接和我聊聊近况，或告诉我新发现的小习惯（我会同步写回档案）。`;
   } else {
+    metaLine = `已核对 ${p.records.length} 条私密手帐 · ${p.facts.length} 项喜好与忌口`;
     introLetter = p.tier === 'silver'
       ? `已为你备妥「${p.name}」的 ${p.records.length} 条加密边界留痕。这里是完全站你这边的私密树洞——想吐槽、想复盘时间线，还是想拟一封不卑不亢的书面回复，直接开口就好。`
       : p.tier === 'crystal'
-        ? `已翻阅「${p.name}」的 ${p.records.length} 条往来备忘与 ${p.facts.length} 项规矩玉签。需要核对细节或起草一段干脆礼貌的消息，随时告诉我。`
-        : `已翻阅「${p.name}」的 ${p.records.length} 条真实日常手帐与 ${p.facts.length} 项小习惯。你可以直接提问，或点右上角「手帐」抽屉附带某条原件来聊。`;
+        ? `已翻阅「${p.name}」的 ${p.records.length} 条往来备忘与 ${p.facts.length} 项相处要点。需要核对细节或起草一段干脆礼貌的消息，随时告诉我。`
+        : `已翻阅「${p.name}」的 ${p.records.length} 条真实日常手帐与 ${p.facts.length} 项喜好忌口。你可以直接提问，或点右上角「手帐」抽屉附带原件来聊。`;
   }
 
   const lastAi = [...thread].reverse().find((m) => m.role === 'ai');
   const lastIsCrisis = Boolean(lastAi && isCrisisMessage(lastAi));
-  const askedSet = state.cupidAskedPromptsByPerson.get(p.id) || new Set();
+  const askedSet = isGlobal ? state.globalCupidAskedPrompts : (state.cupidAskedPromptsByPerson.get(p.id) || new Set());
+  const defaultStarters = isGlobal ? GLOBAL_CUPID_STARTERS : (p?.cupidPrompts || []);
   const rawSuggestions = lastIsCrisis
     ? []
-    : ((lastAi && lastAi.suggestions && lastAi.suggestions.length) ? lastAi.suggestions : p.cupidPrompts);
+    : ((lastAi && lastAi.suggestions && lastAi.suggestions.length) ? lastAi.suggestions : defaultStarters);
   const visibleSuggestions = rawSuggestions.filter((q) => q && !askedSet.has(String(q).trim()));
   const questionPrompts = visibleSuggestions.filter((q) => isCupidPromptQuestion(q));
   const actionTips = visibleSuggestions.filter((q) => !isCupidPromptQuestion(q));
@@ -4744,12 +6079,16 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
   if (chatInput) {
     chatInput.placeholder = lastIsCrisis
       ? '请优先联系上方 24 小时专业援助热线…'
-      : (p.tier === 'silver' ? '尽管跟丘比特吐吐槽，完全站你这边…' : `和丘比特说说关于「${p.name}」…`);
+      : isGlobal
+        ? '跨全部好友提问（如：谁芒果过敏？周末约不喝酒的朋友叫谁？）…'
+        : (p.tier === 'silver' ? '尽管跟丘比特吐吐槽，完全站你这边…' : `和丘比特说说关于「${p.name}」…`);
   }
 
-  // MW-101 (I6) & MW-122: Clean summary without engineering jargon & ZERO duplicate top material banner
+  const citeMap = new Map();
+  let citeSeq = 0;
+
   body.innerHTML = `
-    <div class="cupid-meta-line">已核对 ${p.records.length} 条私密手帐 · ${p.facts.length} 项记住的小事</div>
+    <div class="cupid-meta-line">${escapeHtml(metaLine)}</div>
 
     <div class="cupid-msg is-ai">
       <div class="cupid-msg-text is-markdown">${renderSafeCupidMarkdown(introLetter)}</div>
@@ -4764,13 +6103,29 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
         return renderCupidCrisisCardHtml(m.crisis, m.safetyCategory || 'crisis', m.text || '');
       }
       const cits = (m.citations || []).map((ct) => {
-        const mid = ct.materialId || ct.targetId || '';
-        const lbl = ct.title || ct.label || '手帐原件';
-        return `<button class="cupid-cite-chip" data-cite-jump="${escapeHtml(mid)}" type="button"><span>${citeIcon(mid)}</span><span>${escapeHtml(lbl.slice(0, 18))}</span><span>↗</span></button>`;
+        const mid = ct.materialId || ct.recordId || ct.targetId || '';
+        const rawTitle = String(ct.title || ct.label || ct.snippet || '手帐原件');
+        const alreadyHasPerson = Boolean(ct.personName && rawTitle.startsWith(ct.personName));
+        const pPrefix = (isGlobal && ct.personName && !alreadyHasPerson) ? `${ct.personName} · ` : '';
+        const lbl = `${pPrefix}${rawTitle}`;
+        const cKey = `c_${citeSeq++}`;
+        citeMap.set(cKey, ct);
+        return `<button class="cupid-cite-chip" data-cite-peek="${cKey}" type="button"><span>${citeIcon(mid)}</span><span>${escapeHtml(lbl.slice(0, 22))}</span><span>👁</span></button>`;
       }).join('');
-      const perspKey = `${p.id}:${m.id || mIdx}`;
+
+      const wbList = Array.isArray(m.writebackFacts) ? m.writebackFacts : [];
+      const wbHtml = wbList.length
+        ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
+             ${wbList.map((wf) => {
+               const who = wf.personName || p?.name || '档案';
+               return `<span class="cupid-writeback-pill" role="status">✨ 已同步至「${escapeHtml(who)}」档案：${escapeHtml(String(wf.content || '').slice(0, 28))}</span>`;
+             }).join('')}
+           </div>`
+        : '';
+
+      const perspKey = `${activeKey}:${m.id || mIdx}`;
       const isPerspOpen = state.cupidPerspectiveOpenByKey.has(perspKey);
-      const perspHtml = p.tier === 'gold' && m.perspectives && m.perspectives.length
+      const perspHtml = !isGlobal && p?.tier === 'gold' && m.perspectives && m.perspectives.length
         ? `<div class="cupid-perspective-card ${isPerspOpen ? '' : 'is-collapsed'}" style="margin-top:10px;">
              <button class="cupid-perspective-toggle" data-toggle-persp="${escapeHtml(perspKey)}" type="button" aria-expanded="${isPerspOpen ? 'true' : 'false'}">
                <span>✦ 换个角度想想 · 金箭专属</span>
@@ -4781,7 +6136,7 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
         : '';
       const streamAttr = m._streamId ? ` data-cupid-stream-id="${escapeHtml(m._streamId)}"` : '';
       const showThinkingDots = Boolean(m._streamId && isThisThinking && !m.text);
-      const thinkingLabel = p.tier === 'silver' ? '正在核对时间线…' : '正在翻阅手帐…';
+      const thinkingLabel = isGlobal ? '正在检索全部好友记忆…' : (p.tier === 'silver' ? '正在核对时间线…' : '正在翻阅手帐…');
       return `<div class="cupid-msg is-ai"${streamAttr}>
         ${showThinkingDots ? `
           <div class="cupid-thinking-dots" role="status" aria-label="${thinkingLabel}">
@@ -4789,6 +6144,7 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
           </div>
         ` : ''}
         <div class="cupid-msg-text is-markdown">${renderSafeCupidMarkdown(m.text)}</div>
+        ${wbHtml}
         ${m.isFallback ? '<div class="cupid-fallback-badge">本地手帐检索摘要</div>' : ''}
         ${cits ? `<div class="cupid-cites-row">${cits}</div>` : ''}
         ${m.whisper ? `<div class="cupid-whisper-line">${escapeHtml(m.whisper)}</div>` : ''}
@@ -4839,12 +6195,13 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
       if (indicator) indicator.textContent = nextOpen ? '收起 ▴' : '展开 ▾';
     });
   });
-  body.querySelectorAll('[data-cite-jump]').forEach((b) => b.addEventListener('click', () => {
-    if (b.dataset.citeJump) jumpToRecord(b.dataset.citeJump, p.id, { unveilSilver: true });
+  body.querySelectorAll('[data-cite-peek]').forEach((b) => b.addEventListener('click', () => {
+    const ct = citeMap.get(b.dataset.citePeek);
+    if (ct) openCitePeekDrawer(ct);
   }));
   body.querySelectorAll('[data-ask-q]').forEach((b) => b.addEventListener('click', () => {
     if (state.cupidThinking) return;
-    markCupidPromptAsked(p.id, b.dataset.askQ);
+    markCupidPromptAsked(activeKey, b.dataset.askQ);
     sendCupidQuestion(b.dataset.askQ);
   }));
   body.querySelectorAll('[data-copy-tip]').forEach((b) => b.addEventListener('click', async () => {
@@ -4879,9 +6236,15 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
       confirmClr.disabled = true;
       try {
         abortCupidStream('clear_thread');
-        await apiJson(`/persons/${p.id}/chat/messages`, { method: 'DELETE' });
-        state.cupidMessages[p.id] = [];
-        state.cupidAskedPromptsByPerson.delete(p.id);
+        if (isGlobal) {
+          await apiJson('/companion/global/chat/messages', { method: 'DELETE' });
+          state.globalCupidMessages = [];
+          state.globalCupidAskedPrompts.clear();
+        } else {
+          await apiJson(`/persons/${p.id}/chat/messages`, { method: 'DELETE' });
+          state.cupidMessages[p.id] = [];
+          state.cupidAskedPromptsByPerson.delete(p.id);
+        }
         state.cupidClearConfirmOpen = false;
         renderCupidChat({ forceScroll: true });
         showToast('已清空本页丘比特对话记录');
@@ -4902,23 +6265,31 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
 }
 
 async function sendCupidQuestion(qText) {
+  if (state.cupidThinking) return false;
   const p = currentPerson();
-  if (!p || state.cupidThinking) return false;
-  const requestPersonId = p.id;
-  const requestPersonTier = p.tier;
-  const attachedRecs = [...state.cupidAttachedIds].map((id) => p.records.find((r) => r.id === id)).filter(Boolean);
+  const isGlobal = state.cupidScope === 'global' || !p;
+  if (!isGlobal && !p) return false;
+
+  const requestKey = isGlobal ? GLOBAL_CUPID_THREAD_KEY : p.id;
+  const requestPersonTier = isGlobal ? 'gold' : p.tier;
+  const attachedRecs = !isGlobal && p
+    ? [...state.cupidAttachedIds].map((id) => p.records.find((r) => r.id === id)).filter(Boolean)
+    : [];
   const q = (qText || '').trim() || (attachedRecs.length ? `结合我引用的这${attachedRecs.length}条手帐，帮我出出主意吧？` : '');
   if (!q) return false;
 
-  markCupidPromptAsked(requestPersonId, q);
-  if (!state.cupidMessages[requestPersonId]) state.cupidMessages[requestPersonId] = [];
+  markCupidPromptAsked(requestKey, q);
+  const threadList = isGlobal
+    ? state.globalCupidMessages
+    : (state.cupidMessages[requestKey] || (state.cupidMessages[requestKey] = []));
+
   const refStr = attachedRecs.map((r) => `${r.date} ${r.tag || '手帐'}`).join('、');
   const validMaterialIds = attachedRecs.map((r) => r.id).filter((id) => UUID_RE.test(id));
   const streamId = makeUuid();
   const controller = new AbortController();
 
   state.cupidClearConfirmOpen = false;
-  state.cupidMessages[requestPersonId].push({
+  threadList.push({
     role: 'user',
     text: q,
     refs: refStr,
@@ -4931,31 +6302,33 @@ async function sendCupidQuestion(qText) {
     perspectives: [],
     citations: [],
     suggestions: [],
+    writebackFacts: [],
     safetyCategory: 'normal',
     crisis: null,
     isFallback: false,
     _streamId: streamId,
   };
-  state.cupidMessages[requestPersonId].push(aiMsg);
+  threadList.push(aiMsg);
 
   state.cupidAttachedIds.clear();
   closeMatDrawer();
+  closeCitePeekDrawer();
   state.cupidThinking = true;
   state.cupidAbortController = controller;
-  state.cupidActiveStreamPersonId = requestPersonId;
+  state.cupidActiveStreamPersonId = requestKey;
   state.cupidActiveStreamId = streamId;
   renderCupidChat({ forceScroll: true });
 
   const isStaleStream = () => (
     state.cupidActiveStreamId !== streamId || controller.signal.aborted
   );
-  const isStillOnSamePerson = () => (
-    currentPerson()?.id === requestPersonId &&
+  const isStillOnSameThread = () => (
+    getActiveCupidThreadKey() === requestKey &&
     Boolean(document.getElementById('cupidFullscreen')?.classList.contains('is-open'))
   );
 
   const updateStreamTextInPlace = () => {
-    if (!isStillOnSamePerson()) return true;
+    if (!isStillOnSameThread()) return true;
     const body = document.getElementById('cupidChatBody');
     if (!body) return false;
     const bubble = body.querySelector(`[data-cupid-stream-id="${streamId}"]`);
@@ -4972,8 +6345,13 @@ async function sendCupidQuestion(qText) {
     return true;
   };
 
+  let didWriteback = false;
+  const streamEndpoint = isGlobal
+    ? '/companion/global/chat/stream'
+    : `/persons/${requestKey}/chat/stream`;
+
   try {
-    const resp = await apiFetch(`/persons/${requestPersonId}/chat/stream`, {
+    const resp = await apiFetch(streamEndpoint, {
       method: 'POST',
       headers: { Accept: 'text/event-stream' },
       signal: controller.signal,
@@ -5008,23 +6386,27 @@ async function sendCupidQuestion(qText) {
 
       if (evName === 'delta' && payload?.text) {
         aiMsg.text += payload.text;
-        if (!updateStreamTextInPlace() && isStillOnSamePerson()) {
+        if (!updateStreamTextInPlace() && isStillOnSameThread()) {
           renderCupidChat();
         }
-      } else if (evName === 'citation' && payload?.materialId) {
-        if (!aiMsg.citations.some((c) => c.materialId === payload.materialId)) {
+      } else if (evName === 'citation' && (payload?.materialId || payload?.recordId)) {
+        const cid = payload.materialId || payload.recordId;
+        if (!aiMsg.citations.some((c) => (c.materialId || c.recordId) === cid)) {
           aiMsg.citations.push(payload);
         }
       } else if (evName === 'whisper' && payload?.text) {
         aiMsg.whisper = payload.text;
-      } else if (evName === 'perspective' && requestPersonTier === 'gold' && Array.isArray(payload?.items)) {
+      } else if (evName === 'perspective' && !isGlobal && requestPersonTier === 'gold' && Array.isArray(payload?.items)) {
         aiMsg.perspectives = payload.items;
       } else if (evName === 'suggestion' && Array.isArray(payload?.items)) {
         aiMsg.suggestions = payload.items;
+      } else if (evName === 'writeback' && Array.isArray(payload?.items)) {
+        aiMsg.writebackFacts = payload.items;
+        if (payload.items.length) didWriteback = true;
       } else if (evName === 'crisis' && payload) {
         aiMsg.safetyCategory = payload.safetyCategory || (String(payload.templateId || '').includes('violence') ? 'violence_victim' : 'crisis');
         aiMsg.crisis = normalizeCrisisCard(payload, aiMsg.safetyCategory, aiMsg.text);
-        if (isStillOnSamePerson()) renderCupidChat();
+        if (isStillOnSameThread()) renderCupidChat();
       } else if (evName === 'done' && payload) {
         const doneCat = payload.safetyCategory || payload.safety_category || aiMsg.safetyCategory;
         if (doneCat) aiMsg.safetyCategory = doneCat;
@@ -5033,7 +6415,7 @@ async function sendCupidQuestion(qText) {
           aiMsg.crisis = normalizeCrisisCard(doneCrisis || aiMsg.crisis, doneCat, aiMsg.text);
         }
         if (payload.whisperNote && !aiMsg.whisper) aiMsg.whisper = payload.whisperNote;
-        if (requestPersonTier === 'gold' && Array.isArray(payload.perspectives) && payload.perspectives.length && !aiMsg.perspectives.length) {
+        if (!isGlobal && requestPersonTier === 'gold' && Array.isArray(payload.perspectives) && payload.perspectives.length && !aiMsg.perspectives.length) {
           aiMsg.perspectives = payload.perspectives;
         }
         if (Array.isArray(payload.suggestions) && payload.suggestions.length && !aiMsg.suggestions.length) {
@@ -5041,6 +6423,13 @@ async function sendCupidQuestion(qText) {
         }
         if (Array.isArray(payload.citations) && payload.citations.length && !aiMsg.citations.length) {
           aiMsg.citations = payload.citations;
+        }
+        const wbDone = Array.isArray(payload.writebackFacts)
+          ? payload.writebackFacts
+          : (Array.isArray(payload.writeback_facts) ? payload.writeback_facts : []);
+        if (wbDone.length) {
+          aiMsg.writebackFacts = wbDone;
+          didWriteback = true;
         }
         if (payload.degraded || payload.fallback || payload.isFallback) {
           aiMsg.isFallback = true;
@@ -5058,7 +6447,6 @@ async function sendCupidQuestion(qText) {
       const { value, done } = await reader.read();
       if (done || isStaleStream()) break;
       buffer += decoder.decode(value, { stream: true });
-      // Handle BOTH CRLF (\r\n\r\n) and LF (\n\n) SSE event delimiters cleanly (MW-056)
       const parts = buffer.split(/\r?\n\r?\n/);
       buffer = parts.pop() || '';
       for (const blk of parts) {
@@ -5070,6 +6458,16 @@ async function sendCupidQuestion(qText) {
     if (!isStaleStream() && !aiMsg.text && !aiMsg.crisis) {
       aiMsg.text = '丘比特刚刚收到了你的话，正在整理思路，再发一次试试吧。';
     }
+    if (didWriteback) {
+      try {
+        await refreshBootstrap({ keepPersonId: true });
+        if (document.getElementById('cupidFullscreen')?.classList.contains('is-open')) {
+          syncCupidScopeHeaderUi();
+        }
+      } catch (err) {
+        logDebugError('cupidWriteback.refreshBootstrap', err);
+      }
+    }
     return true;
   } catch (err) {
     const wasAborted = controller.signal.aborted || err?.name === 'AbortError';
@@ -5080,11 +6478,8 @@ async function sendCupidQuestion(qText) {
           aiMsg.text = '已停止本次生成。';
         }
       } else if (!aiMsg.text && !aiMsg.crisis) {
-        const list = state.cupidMessages[requestPersonId];
-        if (Array.isArray(list)) {
-          const idx = list.indexOf(aiMsg);
-          if (idx >= 0) list.splice(idx, 1);
-        }
+        const idx = threadList.indexOf(aiMsg);
+        if (idx >= 0) threadList.splice(idx, 1);
       }
     } else if (!isStaleStream()) {
       aiMsg.text = aiMsg.text || `网络轻晃了一下（${localizeApiError(err.message, err.status || 0, err.errorCode || '')}），稍后再试。`;
@@ -5098,7 +6493,7 @@ async function sendCupidQuestion(qText) {
       state.cupidActiveStreamPersonId = null;
       state.cupidActiveStreamId = null;
     }
-    if (isStillOnSamePerson()) {
+    if (isStillOnSameThread()) {
       renderCupidChat();
     } else {
       syncCupidComposerState();
@@ -5107,9 +6502,10 @@ async function sendCupidQuestion(qText) {
 }
 
 /* ============================================================================
-   8. LIQUID GLASS SHEETS & 14-MODAL FOCUS TRAP / INERT / RETURN-FOCUS MANAGER (MW-083)
+   8. LIQUID GLASS SHEETS & 18-MODAL FOCUS TRAP / INERT / RETURN-FOCUS MANAGER (MW-083)
    ============================================================================ */
 const MODAL_STACK_ORDER = [
+  'mwPinModal',
   'mwConfirmModal',
   'stepUpOtpModal',
   'crisisModalOverlay',
@@ -5118,8 +6514,11 @@ const MODAL_STACK_ORDER = [
   'lightboxOverlay',
   'spotlightOverlay',
   'voiceArcStage',
+  'cupidCitePeekDrawer',
   'cupidMatDrawer',
   'cupidFullscreen',
+  'mwDisputeLedgerModal',
+  'mwCardActionSheet',
   'dateWheelSheet',
   'settingsSheet',
   'captureSheet',
@@ -5228,7 +6627,6 @@ function syncModalAriaState({ suppressReturnFocus = false } = {}) {
   const topModal = getActiveTopModal();
   const topId = topModal ? topModal.id : null;
 
-  // Track opener element when a new modal enters the top of the stack
   if (topModal && topId !== prevTopModalId && !modalReturnFocusMap.has(topId)) {
     const opener = document.activeElement;
     if (opener && opener instanceof HTMLElement && opener !== document.body && !topModal.contains(opener)) {
@@ -5236,7 +6634,6 @@ function syncModalAriaState({ suppressReturnFocus = false } = {}) {
     }
   }
 
-  // Identify closed modal(s) to return focus when popping the stack
   let returnTarget = null;
   if (prevTopModalId && prevTopModalId !== topId) {
     const prevEl = document.getElementById(prevTopModalId);
@@ -5248,7 +6645,6 @@ function syncModalAriaState({ suppressReturnFocus = false } = {}) {
       }
     }
   }
-  // Prune any stale closed modals from the return-focus map
   for (const mid of [...modalReturnFocusMap.keys()]) {
     const mel = document.getElementById(mid);
     if (!mel || !mel.classList.contains('is-open')) {
@@ -5256,7 +6652,6 @@ function syncModalAriaState({ suppressReturnFocus = false } = {}) {
     }
   }
 
-  // Synchronize aria-hidden + inert across ALL 14 modals/sheets/drawers
   MODAL_STACK_ORDER.forEach((id) => {
     const el = document.getElementById(id);
     if (!el) return;
@@ -5271,11 +6666,11 @@ function syncModalAriaState({ suppressReturnFocus = false } = {}) {
     }
   });
 
-  // When Cupid Material Drawer is active inside Cupid Fullscreen, inert Cupid's sibling subtrees
-  const drawerActive = topId === 'cupidMatDrawer';
+  // When Cupid Material Drawer or Citation Peek Drawer is active inside Cupid Fullscreen, inert sibling subtrees
+  const drawerActive = topId === 'cupidMatDrawer' || topId === 'cupidCitePeekDrawer';
   const cupidEl = document.getElementById('cupidFullscreen');
   if (cupidEl) {
-    ['.cupid-head', '#cupidChatBody', '.cupid-foot'].forEach((sel) => {
+    ['.cupid-head', '#cupidScopeSwitch', '#cupidChatBody', '.cupid-foot'].forEach((sel) => {
       const sub = cupidEl.querySelector(sel);
       if (!sub) return;
       if (drawerActive) {
@@ -5288,7 +6683,6 @@ function syncModalAriaState({ suppressReturnFocus = false } = {}) {
     });
   }
 
-  // Synchronize aria-hidden + inert on background chrome layers
   const modalOpen = Boolean(topModal);
   const layers = [
     document.querySelector('.top-bar'),
@@ -5311,7 +6705,6 @@ function syncModalAriaState({ suppressReturnFocus = false } = {}) {
   const switchedToNewTop = Boolean(topModal && topId !== prevTopModalId);
   prevTopModalId = topId;
 
-  // MW-114: Hibernate orb rAF whenever covered by modals/sheets/AuthGate, wake cleanly when visible
   syncOrbAnimationLifecycle({ paintStatic: true });
 
   if (switchedToNewTop && topModal) {
@@ -5361,6 +6754,7 @@ function closeAllSheets({ suppressReturnFocus = false } = {}) {
   state.dossierEditFactId = null;
   state.dossierDeletePersonConfirm = false;
   state.wheelEditReminderId = null;
+  state.cardActionTarget = null;
   state.inboxRevealedIds.clear();
   syncModalAriaState({ suppressReturnFocus });
 }
@@ -5634,9 +7028,13 @@ function openDossierSheet() {
     }
   });
 
-  body.querySelector('#btnDossierToCupid').addEventListener('click', openCupid);
-  const toggleDossierVeil = () => {
+  body.querySelector('#btnDossierToCupid').addEventListener('click', () => openCupid('person'));
+  const toggleDossierVeil = async () => {
     if (dossierVeiled) {
+      if (!state.silverVaultUnlocked) {
+        const ok = await ensureSilverPinUnlocked();
+        if (!ok) return;
+      }
       state.dossierRevealedIds.add(p.id);
     } else {
       state.dossierRevealedIds.delete(p.id);
@@ -5682,7 +7080,7 @@ function openDossierSheet() {
   }));
   body.querySelector('#btnDossierAddDate').addEventListener('click', () => openDateWheelSheet(null, null));
 
-  // Reminder Done / Lead / Edit / Delete (MW-072)
+  // Reminder Done / Lead / Edit / Delete (MW-072 & UX-P3-01: resolve ACTUAL target event date, never 7-day-early push timestamp!)
   body.querySelectorAll('[data-cd-done]').forEach((b) => b.addEventListener('click', async () => {
     const cd = p.care_days.find((x) => x.id === b.dataset.cdDone);
     if (!cd) return;
@@ -5705,8 +7103,10 @@ function openDossierSheet() {
       await refreshBootstrap({ keepPersonId: true });
       openDossierSheet();
       if (updated && updated.rule === 'yearly' && updated.status === 'active') {
-        const nextIso = updated.nextFireAt ? String(updated.nextFireAt).slice(0, 10) : '';
-        showToast(nextIso ? `✓ 本次已记完，循环提醒已推进至下一年（${nextIso}）` : '✓ 本次已记完，循环提醒已顺延至下一年');
+        const userTz = state.preferences?.timezone || 'Asia/Shanghai';
+        const actualTargetIso = resolveReminderEventDate(updated, { userTz })
+          || (updated.nextFireAt ? String(updated.nextFireAt).slice(0, 10) : '');
+        showToast(actualTargetIso ? `✓ 本次已记完，循环提醒已推进至下一年（${actualTargetIso}）` : '✓ 本次已记完，循环提醒已顺延至下一年');
       } else {
         showToast('✓ 已标记记完了');
       }
@@ -5756,7 +7156,6 @@ function openDossierSheet() {
     } catch (err) { showToast(err.message || '更新提前天数失败'); }
   }));
 
-  // Fact Edit / Fade + Real Undo-Restore / Delete (MW-071, MW-072 & MW-089)
   body.querySelectorAll('[data-fact-edit]').forEach((b) => b.addEventListener('click', () => {
     state.dossierEditFactId = b.dataset.factEdit;
     openDossierSheet();
@@ -5794,9 +7193,9 @@ function openDossierSheet() {
         state.dossierEditFactId = null;
         await refreshBootstrap({ keepPersonId: true });
         openDossierSheet();
-        showToast(`✓ 已更新为「${spec.label}」玉签`);
+        showToast(`✓ 已更新为「${spec.label}」`);
       } catch (err) {
-        showToast(err.message || '更新玉签失败');
+        showToast(err.message || '更新喜好忌口失败');
       }
     });
   }
@@ -5818,8 +7217,8 @@ function openDossierSheet() {
       });
       await refreshBootstrap({ keepPersonId: true });
       openDossierSheet();
-      showToast('已淡忘此条玉签（可在档案中撤销恢复）');
-    } catch (err) { showToast(err.message || '淡忘玉签失败'); }
+      showToast('已淡忘此条记录（可在档案中撤销恢复）');
+    } catch (err) { showToast(err.message || '淡忘失败'); }
   }));
 
   body.querySelector('#btnRestoreFadedFact')?.addEventListener('click', async () => {
@@ -5834,10 +7233,10 @@ function openDossierSheet() {
       state.lastFadedFactByPerson.delete(p.id);
       await refreshBootstrap({ keepPersonId: true });
       openDossierSheet();
-      showToast('✓ 已撤销淡忘并恢复玉签');
+      showToast('✓ 已撤销淡忘并恢复记录');
     } catch (err) {
       state.lastFadedFactByPerson.delete(p.id);
-      showToast(err.message || '恢复玉签失败');
+      showToast(err.message || '恢复失败');
     }
   });
 
@@ -5845,7 +7244,7 @@ function openDossierSheet() {
     const f = p.facts.find((x) => x.id === b.dataset.factDel);
     if (!f) return;
     const ok = await openConfirmModal({
-      title: '删除人物玉签',
+      title: '删除喜好与忌口',
       description: `确认永久删除「${f.kind} · ${f.text.slice(0, 36)}」？`,
       confirmLabel: '确认删除',
       cancelLabel: '保留',
@@ -5857,11 +7256,10 @@ function openDossierSheet() {
       if (state.dossierEditFactId === f.id) state.dossierEditFactId = null;
       await refreshBootstrap({ keepPersonId: true });
       openDossierSheet();
-      showToast('已删除该条玉签');
-    } catch (err) { showToast(err.message || '删除玉签失败'); }
+      showToast('已删除该条喜好忌口');
+    } catch (err) { showToast(err.message || '删除失败'); }
   }));
 
-  // Quick-Add Fact Form with Explicit Category Picker + Smart Taboo Auto-Detection (MW-071)
   const addFactForm = body.querySelector('#addFactForm');
   const newFactInput = body.querySelector('#newFactInput');
   const autoHintEl = body.querySelector('#newFactAutoHint');
@@ -5913,13 +7311,12 @@ function openDossierSheet() {
       });
       await refreshBootstrap({ keepPersonId: true });
       openDossierSheet();
-      showToast(`✦ 已以「${spec.label}」加密落墨至人物玉签`);
-    } catch (err) { showToast(err.message || '添加玉签失败'); }
+      showToast(`✦ 已以「${spec.label}」加密记入档案`);
+    } catch (err) { showToast(err.message || '添加失败'); }
   });
 
   if (!wasOpen) {
     openSheet('dossierSheet');
-    // MW-110: Always reset Dossier scroll position to top when freshly opened
     body.scrollTop = 0;
     requestAnimationFrame(() => { body.scrollTop = 0; });
   } else {
@@ -5927,20 +7324,92 @@ function openDossierSheet() {
   }
 }
 
-/* Sheet 2: 人物名册 + 72h 冷静区 + 待归属 + 新添人物 */
+/* ============================================================================
+   Sheet 2: `cmdk` 瞬跳人物名册 + 折叠收件箱 + 银盾隐身档案夹 (Decisions #2 & #3)
+   ============================================================================ */
+let _dirSilverPinPanelOpen = false;
+
 function openDirectorySheet(focusNew = false) {
   if (focusNew) state.showNewPersonForm = true;
+  state.dirSearchQuery = '';
+  _dirSilverPinPanelOpen = false;
   renderDirectorySheet();
   openSheet('directorySheet');
   const body = document.getElementById('directorySheetBody');
   if (body) body.scrollTop = 0;
 }
 
+function personMatchesDirectoryQuery(p, rawQuery) {
+  const q = String(rawQuery || '').trim().toLowerCase();
+  if (!q) return true;
+  const hay = `${p.name || ''} ${p.role || ''} ${p.roleTag || ''} ${p.shortMemo || ''} ${p.contextSub || ''} ${p.pinyinInitials || ''} ${p.pinyinFull || ''}`.toLowerCase();
+  return hay.includes(q);
+}
+
+function renderDirectoryPersonRowsHtml() {
+  // Decision #3: Silver Shield contacts NEVER appear in the open directory list!
+  const nonSilverAll = state.people.filter((p) => !isSilverPerson(p));
+  let filtered = nonSilverAll.filter((p) => {
+    if (state.dirFilter === 'gold' && p.tier !== 'gold') return false;
+    if (state.dirFilter === 'crystal' && p.tier !== 'crystal') return false;
+    return personMatchesDirectoryQuery(p, state.dirSearchQuery);
+  });
+
+  filtered = [...filtered].sort((a, b) => {
+    const diff = getPersonLatestActivityMs(b) - getPersonLatestActivityMs(a);
+    if (diff !== 0) return diff;
+    return String(a.azBucket || '#').localeCompare(String(b.azBucket || '#'));
+  });
+
+  if (!filtered.length) {
+    return `
+      <div class="s-card" style="text-align:center;padding:20px 14px;font-size:13px;opacity:0.78;">
+        ${state.dirSearchQuery ? `未找到匹配「${escapeHtml(state.dirSearchQuery)}」的好友` : '当前筛选下暂无好友，轻点右上角「+ 新添好友」或底部「＋」直接随记建档。'}
+      </div>
+    `;
+  }
+
+  return filtered.map((p) => {
+    const imgUrl = p.mainPhotoUrl ? sanitizeImageUrl(p.mainPhotoUrl) : '';
+    const previewTxt = p.shortMemo || p.contextSub || `${p.records.length} 条手帐记录`;
+    const isCurrent = state.scale !== 'moments' && p.id === state.personId;
+    return `
+      <button class="dir-person-row ${isCurrent ? 'is-active' : ''}" data-pick-person="${escapeHtml(p.id)}" type="button">
+        <span class="dir-avatar">${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="" />` : escapeHtml(p.initial || p.name.slice(0, 1))}</span>
+        <span style="flex:1;min-width:0;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <strong style="font-size:14px;">${escapeHtml(p.name)}</strong>
+            <span style="font-size:11px;opacity:0.78;">${escapeHtml(p.role)}</span>
+          </div>
+          <div style="font-size:11.5px;opacity:0.78;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${escapeHtml(previewTxt)}</div>
+        </span>
+        <span style="font-size:11.5px;opacity:0.78;">${p.records.length} 页 ›</span>
+      </button>
+    `;
+  }).join('');
+}
+
+function wireDirectoryPersonRowClicks(container) {
+  if (!container) return;
+  container.querySelectorAll('[data-pick-person]').forEach((b) => {
+    b.addEventListener('click', () => {
+      selectPerson(b.dataset.pickPerson);
+      closeAllSheets();
+    });
+  });
+}
+
 function renderDirectorySheet() {
   const body = document.getElementById('directorySheetBody');
-  const list = state.people.filter((p) => state.dirFilter === 'all' || p.tier === state.dirFilter);
+  if (!body) return;
+  if (state.dirFilter === 'silver') state.dirFilter = 'all';
+
+  const nonSilverPeople = state.people.filter((p) => !isSilverPerson(p));
+  const silverPeople = state.people.filter((p) => isSilverPerson(p));
   const coolingItems = state.inboxItems.filter((it) => it.kind === 'venting_hold');
   const pendingItems = state.inboxItems.filter((it) => it.kind !== 'venting_hold');
+  const totalInboxItems = pendingItems.length + coolingItems.length;
+  const hasDemo = state.people.some((p) => p.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(p.name));
 
   const renderTierPickerHtml = (itemId) => {
     const chosen = state.inboxTierDraftById.get(itemId) || 'crystal';
@@ -5950,7 +7419,7 @@ function renderDirectorySheet() {
       { key: 'silver', label: '银盾' },
     ];
     return `
-      <div class="inbox-tier-picker" role="radiogroup" aria-label="选择新人物箭矢级别">
+      <div class="inbox-tier-picker" role="radiogroup" aria-label="选择新人物关系级别">
         <span class="inbox-tier-picker-label">建页级别：</span>
         ${opts.map((opt) => `
           <button class="s-pill inbox-tier-opt ${chosen === opt.key ? 'is-active' : ''}" data-inbox-tier-for="${escapeHtml(itemId)}" data-tier-val="${opt.key}" type="button" role="radio" aria-checked="${chosen === opt.key ? 'true' : 'false'}">${opt.label}</button>
@@ -5972,11 +7441,18 @@ function renderDirectorySheet() {
     const candidates = Array.isArray(it.candidatePersons) ? it.candidatePersons : [];
     const isDisambig = it.kind === 'person_disambiguation';
     const labelTarget = it.personName || existingPerson?.name || it.mention || '新人物';
+    const hasNonSilverCand = candidates.some((c) => c.tier !== 'silver');
+    const allCandsSilver = candidates.length > 0 && candidates.every((c) => c.tier === 'silver');
+    const visibleCandidates = (isDisambig && !state.silverVaultUnlocked && hasNonSilverCand)
+      ? candidates.filter((c) => c.tier !== 'silver')
+      : candidates;
+    // UX-P0-06 (#L5977 fix): Never falsely veil a non-Silver disambiguation card just because one fallback candidate is Silver!
     const isSilverItem = Boolean(
       (existingPerson && isSilverPerson(existingPerson))
-      || candidates.some((c) => c.tier === 'silver'),
+      || (!isDisambig && candidates.some((c) => c.tier === 'silver'))
+      || (isDisambig && allCandsSilver),
     );
-    const itemVeiled = isSilverItem && !state.shieldGlobalOpen && !state.inboxRevealedIds.has(it.id);
+    const itemVeiled = isSilverItem && (!state.silverVaultUnlocked || (!state.shieldGlobalOpen && !state.inboxRevealedIds.has(it.id)));
 
     const renderInboxContentBlock = (fallbackText) => {
       if (itemVeiled) {
@@ -6000,7 +7476,7 @@ function renderDirectorySheet() {
           }).join('')}</div>`
         : '';
       const reveilBtn = isSilverItem
-        ? `<button class="s-pill" data-inbox-reveil="${escapeHtml(it.id)}" type="button" style="width:fit-content;height:24px;font-size:11px;">收起留痕</button>`
+        ? `<button class="s-pill" data-inbox-reveil="${escapeHtml(it.id)}" type="button" style="width:fit-content;">收起留痕</button>`
         : '';
       return `
         <div class="inbox-summary-text ${isLongSummary && !isSummaryExpanded ? 'is-clamped' : ''}" data-inbox-expand="${escapeHtml(it.id)}">${escapeHtml(rawSummary)}</div>
@@ -6013,7 +7489,7 @@ function renderDirectorySheet() {
       return `
         <div class="s-card inbox-card ${isConflict ? 'is-conflict-card' : ''}" data-inbox-kind="${escapeHtml(it.kind)}">
           <div class="s-label">
-            <span>${isConflict ? '⚡ 事实冲突核对' : '待确认档案玉签'}</span>
+            <span>${isConflict ? '⚡ 事实冲突核对' : '待确认喜好与忌口'}</span>
             <span>${escapeHtml(labelTarget)}</span>
           </div>
           ${renderInboxContentBlock(isConflict ? '新记录与既有档案存在相反偏好或变动，请确认是否更新覆盖。' : '请核对以下提取内容是否写入档案。')}
@@ -6031,9 +7507,9 @@ function renderDirectorySheet() {
         <div class="s-card inbox-card is-disambig-card" data-inbox-kind="person_disambiguation">
           <div class="s-label"><span>同名消歧 · 选择归属</span><span>${escapeHtml(it.mention || labelTarget)}</span></div>
           ${renderInboxContentBlock('检测到多位同名或相近称呼人物，请选择本次记录归属对象。')}
-          ${candidates.length ? `
+          ${visibleCandidates.length ? `
             <div class="s-pill-row" role="group" aria-label="候选人物列表">
-              ${candidates.slice(0, 6).map((cand) => {
+              ${visibleCandidates.slice(0, 6).map((cand) => {
                 const candTier = TIER_META[cand.tier]?.label || '';
                 return `<button class="s-pill is-active" data-inbox-assign="${escapeHtml(it.id)}" data-target-pid="${escapeHtml(cand.personId)}" data-target-name="${escapeHtml(cand.displayName || '人物')}" type="button">归属「${escapeHtml(cand.displayName || '人物')}」${candTier ? ` · ${escapeHtml(candTier)}` : ''}</button>`;
               }).join('')}
@@ -6061,64 +7537,15 @@ function renderDirectorySheet() {
     `;
   }).join('') : '';
 
-  body.innerHTML = `
-    ${state.showNewPersonForm ? `
-      <form class="s-card" id="newPersonForm">
-        <div class="s-label"><span>新添一页手帐人物</span><button type="button" id="btnCancelNewP" aria-label="收起新建人物表单" style="opacity:0.78;">收起</button></div>
-        <input class="s-field-input" id="newPName" type="text" aria-label="人物姓名" placeholder="姓名（例如：妈妈 / 表姨 / 张学长）" required />
-        <input class="s-field-input" id="newPRole" type="text" aria-label="关系身份" placeholder="关系身份（选填，如：母亲 / 伴侣 / 项目同事）" />
-        <input class="s-field-input" id="newPMemo" type="text" aria-label="初印象或小习惯" placeholder="一句初印象或小习惯（选填）" />
-        <div class="s-pill-row" id="newPTierRow" role="radiogroup" aria-label="选择人物箭矢级别">
-          <button class="s-pill is-active" data-new-tier="gold" type="button" role="radio" aria-checked="true">金箭 · 记爱</button>
-          <button class="s-pill" data-new-tier="crystal" type="button" role="radio" aria-checked="false">水晶箭 · 记繁琐</button>
-          <button class="s-pill" data-new-tier="silver" type="button" role="radio" aria-checked="false">银盾 · 边界</button>
-        </div>
-        <button class="s-btn-primary" type="submit">添入名册并建页</button>
-      </form>
-    ` : ''}
-
-    <!-- MW-123: Place pending Inbox items ABOVE the long person list so actionable items are NEVER clipped at bottom -->
-    <div id="dirInboxAnchor"></div>
-    ${pendingInboxHtml}
-
-    <div class="s-pill-row" role="tablist" aria-label="人物级别筛选">
-      <button class="s-pill ${state.dirFilter === 'all' ? 'is-active' : ''}" data-df="all" role="tab" aria-selected="${state.dirFilter === 'all' ? 'true' : 'false'}" type="button">全部 (${state.people.length})</button>
-      <button class="s-pill ${state.dirFilter === 'gold' ? 'is-active' : ''}" data-df="gold" role="tab" aria-selected="${state.dirFilter === 'gold' ? 'true' : 'false'}" type="button">金箭 (${state.people.filter((x) => x.tier === 'gold').length})</button>
-      <button class="s-pill ${state.dirFilter === 'crystal' ? 'is-active' : ''}" data-df="crystal" role="tab" aria-selected="${state.dirFilter === 'crystal' ? 'true' : 'false'}" type="button">水晶箭 (${state.people.filter((x) => x.tier === 'crystal').length})</button>
-      <button class="s-pill ${state.dirFilter === 'silver' ? 'is-active' : ''}" data-df="silver" role="tab" aria-selected="${state.dirFilter === 'silver' ? 'true' : 'false'}" type="button">银盾 (${state.people.filter((x) => x.tier === 'silver').length})</button>
-    </div>
-
-    <div style="display:flex;flex-direction:column;gap:8px;">
-      ${list.map((p) => {
-        const isSilver = isSilverPerson(p);
-        const imgUrl = !isSilver && p.mainPhotoUrl ? sanitizeImageUrl(p.mainPhotoUrl) : '';
-        const previewTxt = isSilver && isSilverPersonVeiled(p)
-          ? `银盾边界留痕已收起 · ${p.records.length} 条记录`
-          : (p.shortMemo || p.contextSub || `${p.records.length} 条记录`);
-        return `
-          <button class="dir-person-row ${p.id === state.personId ? 'is-active' : ''}" data-pick-person="${escapeHtml(p.id)}" type="button">
-            <span class="dir-avatar">${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="" />` : escapeHtml(p.initial || p.name.slice(0, 1))}</span>
-            <span style="flex:1;min-width:0;">
-              <div style="display:flex;align-items:center;gap:6px;">
-                <strong style="font-size:14px;">${escapeHtml(p.name)}</strong>
-                <span style="font-size:11px;opacity:0.78;">${escapeHtml(p.role)}</span>
-              </div>
-              <div style="font-size:11.5px;opacity:0.78;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${escapeHtml(previewTxt)}</div>
-            </span>
-            <span style="font-size:11.5px;opacity:0.78;">${p.records.length} 页 ›</span>
-          </button>
-        `;
-      }).join('')}
-    </div>
-
+  const coolingHtml = coolingItems.length ? `
     <div class="s-card" id="dirCoolingCard">
       <div class="s-label"><span>72h 冷静区 · 金箭关系保护</span><span>${coolingItems.length} 条</span></div>
-      ${coolingItems.length ? coolingItems.map((cz) => {
+      ${coolingItems.map((cz) => {
         const remText = formatCoolingRemaining(cz.expiresAt, cz.createdAt);
         const czOwner = cz.personId
           ? state.people.find((x) => x.id === cz.personId)
           : (cz.personName ? state.people.find((x) => x.name === cz.personName) : null);
-        const czVeiled = Boolean(czOwner && isSilverPerson(czOwner)) && !state.shieldGlobalOpen && !state.inboxRevealedIds.has(cz.id);
+        const czVeiled = Boolean(czOwner && isSilverPerson(czOwner)) && (!state.silverVaultUnlocked || (!state.shieldGlobalOpen && !state.inboxRevealedIds.has(cz.id)));
         return `
           <div class="inbox-cooling-item" data-cooling-id="${escapeHtml(cz.id)}" style="font-size:12.5px;line-height:1.58;opacity:0.92;padding-top:6px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;margin-bottom:4px;">
@@ -6140,19 +7567,193 @@ function renderDirectorySheet() {
             </div>
           </div>
         `;
-      }).join('') : `<div style="font-size:12.5px;opacity:0.78;">当前无情绪气话暂存，你的关系档案保持温润清澈。</div>`}
+      }).join('')}
     </div>
+  ` : '';
+
+  body.innerHTML = `
+    ${state.showNewPersonForm ? `
+      <form class="s-card" id="newPersonForm">
+        <div class="s-label"><span>新添一页手帐好友</span><button type="button" id="btnCancelNewP" aria-label="收起新建人物表单" style="opacity:0.78;">收起</button></div>
+        <input class="s-field-input" id="newPName" type="text" aria-label="人物姓名" placeholder="姓名（例如：妈妈 / 老周 / 张学长）" required style="font-size:16px;" />
+        <input class="s-field-input" id="newPRole" type="text" aria-label="关系身份" placeholder="关系身份（选填，如：母亲 / 伴侣 / 同事）" style="font-size:16px;" />
+        <input class="s-field-input" id="newPMemo" type="text" aria-label="初印象或小习惯" placeholder="一句初印象或小习惯（选填）" style="font-size:16px;" />
+        <div class="s-pill-row" id="newPTierRow" role="radiogroup" aria-label="选择关系分层级别">
+          <button class="s-pill is-active" data-new-tier="gold" type="button" role="radio" aria-checked="true">金箭 · 记爱</button>
+          <button class="s-pill" data-new-tier="crystal" type="button" role="radio" aria-checked="false">水晶箭 · 记繁琐</button>
+          <button class="s-pill" data-new-tier="silver" type="button" role="radio" aria-checked="false">银盾 · 边界</button>
+        </div>
+        <button class="s-btn-primary" type="submit">添入名册并建页</button>
+      </form>
+    ` : ''}
+
+    <!-- cmdk Instant Search Bar (16px font-size prevents iOS Safari auto-zoom! Supports Chinese + Pinyin initials e.g. mz / lz) -->
+    <div class="dir-search-wrap dir-search-bar">
+      <input class="s-field-input dir-search-input" id="dirSearchInput" type="search" value="${escapeHtml(state.dirSearchQuery)}" placeholder="搜索姓名、拼音首字母 (如 mz / lz) 或身份…" aria-label="搜索好友姓名或拼音首字母" autocomplete="off" style="font-size:16px;" />
+    </div>
+
+    <!-- Filter Chips (No plaintext Silver chip — Silver lives inside Stealth Vault folder below!) -->
+    <div class="s-pill-row dir-filter-chips" role="tablist" aria-label="好友分组筛选">
+      <button class="s-pill dir-filter-chip ${state.dirFilter === 'all' ? 'is-active' : ''}" data-df="all" role="tab" aria-selected="${state.dirFilter === 'all' ? 'true' : 'false'}" type="button">全部 (${nonSilverPeople.length})</button>
+      <button class="s-pill dir-filter-chip ${state.dirFilter === 'gold' ? 'is-active' : ''}" data-df="gold" role="tab" aria-selected="${state.dirFilter === 'gold' ? 'true' : 'false'}" type="button">金箭 (${nonSilverPeople.filter((x) => x.tier === 'gold').length})</button>
+      <button class="s-pill dir-filter-chip ${state.dirFilter === 'crystal' ? 'is-active' : ''}" data-df="crystal" role="tab" aria-selected="${state.dirFilter === 'crystal' ? 'true' : 'false'}" type="button">水晶箭 (${nonSilverPeople.filter((x) => x.tier === 'crystal').length})</button>
+      <button class="s-pill dir-filter-chip ${state.dirFilter === 'recent' ? 'is-active' : ''}" data-df="recent" role="tab" aria-selected="${state.dirFilter === 'recent' ? 'true' : 'false'}" type="button">最近互动</button>
+    </div>
+
+    <!-- UX-P0-06: Collapsed <= 52px Compact Inbox Banner so friends ALWAYS appear immediately above the fold! -->
+    <div id="dirInboxAnchor"></div>
+    ${totalInboxItems > 0 ? `
+      <button class="dir-inbox-compact-banner ${state.dirInboxExpanded ? 'is-expanded' : ''}" id="btnToggleDirInboxBanner" type="button" aria-expanded="${state.dirInboxExpanded ? 'true' : 'false'}">
+        <span>📬 待确认分拣 ${pendingItems.length} 项${coolingItems.length ? ` · 冷静区 ${coolingItems.length} 项` : ''}</span>
+        <span>${state.dirInboxExpanded ? '收起 ▴' : '轻触展开 ▾'}</span>
+      </button>
+      <div class="dir-inbox-drawer" id="dirInboxDrawer" ${state.dirInboxExpanded ? '' : 'hidden'} style="display:${state.dirInboxExpanded ? 'flex' : 'none'};flex-direction:column;gap:10px;">
+        ${pendingInboxHtml}
+        ${coolingHtml}
+      </div>
+    ` : ''}
+
+    <!-- Live Filtered Non-Silver Contact List (Updated in-place on keystroke without losing input focus!) -->
+    <div id="dirPersonResultsMount" class="dir-person-list" style="display:flex;flex-direction:column;gap:8px;">
+      ${renderDirectoryPersonRowsHtml()}
+    </div>
+
+    <!-- Decision #3: Discreet Stealth Silver Vault 2.0 Folder at Very Bottom (Zero Plaintext Silver Names Until PIN Unlocked!) -->
+    <div class="s-card dir-silver-vault-folder" id="dirSilverVaultFolder" style="margin-top:8px;">
+      ${!state.silverVaultUnlocked ? `
+        <button class="dir-person-row" id="btnToggleSilverVault" type="button" aria-expanded="${_dirSilverPinPanelOpen ? 'true' : 'false'}" style="min-height:48px;">
+          <span class="dir-avatar" style="background:rgba(56,74,94,0.16);color:#33485E;">🔒</span>
+          <span style="flex:1;min-width:0;text-align:left;">
+            <strong style="font-size:13.5px;">边界档案夹 (${silverPeople.length})</strong>
+            <div style="font-size:11.5px;opacity:0.74;">隐身保护中 · 需输入 4 位隐私密码查看</div>
+          </span>
+          <span style="font-size:12px;opacity:0.78;">${_dirSilverPinPanelOpen ? '收起 ▴' : '解锁 ›'}</span>
+        </button>
+        ${_dirSilverPinPanelOpen ? `
+          <form class="dir-silver-pin-box silver-pin-box" id="dirSilverPinForm" style="display:flex;gap:8px;align-items:center;margin-top:8px;">
+            <input class="s-field-input dir-silver-pin-input silver-pin-input" id="dirSilverPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="4 位密码（默认 0000）" aria-label="输入边界档案夹密码" style="flex:1;font-size:16px;letter-spacing:0.18em;font-variant-numeric:tabular-nums;" />
+            <button class="s-btn-primary" type="submit" style="min-height:44px;padding:0 16px;">解锁</button>
+          </form>
+          <div id="dirSilverPinErr" role="status" style="font-size:12px;color:#D64844;"></div>
+        ` : ''}
+      ` : `
+        <div class="s-label" style="align-items:center;">
+          <span>🔓 边界档案夹（已临时解锁 · 离开可一键锁定）</span>
+          <div style="display:inline-flex;gap:6px;">
+            <button class="s-pill" id="btnToggleChangeSilverPin" type="button">${state.silverChangePinMode ? '取消改密' : '改密码'}</button>
+            <button class="s-pill is-active dir-silver-lock-btn" id="btnLockSilverVault" type="button">🔒 立即隐身锁定</button>
+          </div>
+        </div>
+        ${state.silverChangePinMode ? `
+          <form id="dirChangeSilverPinForm" style="display:flex;gap:8px;align-items:center;margin:6px 0;">
+            <input class="s-field-input dir-silver-pin-input" id="dirNewSilverPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="设置新 4-6 位数字密码" aria-label="新隐私密码" style="flex:1;font-size:16px;" />
+            <button class="s-btn-primary" type="submit" style="min-height:44px;padding:0 14px;">保存密码</button>
+          </form>
+        ` : ''}
+        <div class="dir-silver-vault-list" style="display:flex;flex-direction:column;gap:8px;margin-top:6px;">
+          ${silverPeople.length ? silverPeople.map((sp) => `
+            <button class="dir-person-row ${sp.id === state.personId ? 'is-active' : ''}" data-pick-person="${escapeHtml(sp.id)}" type="button">
+              <span class="dir-avatar" style="background:rgba(56,74,94,0.18);color:#2D4156;">${escapeHtml(sp.initial || '盾')}</span>
+              <span style="flex:1;min-width:0;text-align:left;">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <strong style="font-size:14px;">${escapeHtml(sp.name)}</strong>
+                  <span style="font-size:11px;opacity:0.78;">${escapeHtml(sp.role)}</span>
+                </div>
+                <div style="font-size:11.5px;opacity:0.75;">${sp.records.length} 条加密边界留痕与凭证</div>
+              </span>
+              <span style="font-size:11.5px;opacity:0.78;">查看 ›</span>
+            </button>
+          `).join('') : `<div style="font-size:12.5px;opacity:0.75;padding:6px 2px;">当前边界档案夹为空。</div>`}
+        </div>
+      `}
+    </div>
+
+    ${hasDemo ? `
+      <div style="display:flex;justify-content:center;padding:8px 0 4px;">
+        <button class="s-btn-ghost" id="btnDirClearDemo" type="button" style="width:100%;min-height:44px;">🧹 清空示范数据（一键移除示范人物）</button>
+      </div>
+    ` : ''}
   `;
 
-  body.querySelectorAll('[data-df]').forEach((b) => b.addEventListener('click', () => { state.dirFilter = b.dataset.df; renderDirectorySheet(); }));
-  body.querySelectorAll('[data-pick-person]').forEach((b) => b.addEventListener('click', () => { selectPerson(b.dataset.pickPerson); closeAllSheets(); }));
+  // Live 0ms in-place search without destroying #dirSearchInput focus or IME state!
+  const searchInp = body.querySelector('#dirSearchInput');
+  const resultsMount = body.querySelector('#dirPersonResultsMount');
+  if (searchInp && resultsMount) {
+    attachImeEnterGuard(searchInp, (e) => {
+      e.preventDefault();
+      resultsMount.querySelector('[data-pick-person]')?.click();
+    });
+    searchInp.addEventListener('input', () => {
+      state.dirSearchQuery = searchInp.value || '';
+      resultsMount.innerHTML = renderDirectoryPersonRowsHtml();
+      wireDirectoryPersonRowClicks(resultsMount);
+    });
+  }
+
+  wireDirectoryPersonRowClicks(body);
+
+  body.querySelectorAll('[data-df]').forEach((b) => b.addEventListener('click', () => {
+    state.dirFilter = b.dataset.df;
+    renderDirectorySheet();
+  }));
+  body.querySelector('#btnToggleDirInboxBanner')?.addEventListener('click', () => {
+    state.dirInboxExpanded = !state.dirInboxExpanded;
+    renderDirectorySheet();
+  });
+  body.querySelector('#btnToggleSilverVault')?.addEventListener('click', () => {
+    _dirSilverPinPanelOpen = !_dirSilverPinPanelOpen;
+    renderDirectorySheet();
+  });
+  const pinForm = body.querySelector('#dirSilverPinForm');
+  if (pinForm) {
+    const pinInp = pinForm.querySelector('#dirSilverPinInput');
+    attachImeEnterGuard(pinInp);
+    pinForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const val = (pinInp?.value || '').trim();
+      if (val === state.silverPin) {
+        markSilverVaultUnlocked();
+        _dirSilverPinPanelOpen = false;
+        triggerHaptic('selection');
+        renderDirectorySheet();
+        showToast('🔓 已临时解锁边界档案夹');
+      } else {
+        const errEl = body.querySelector('#dirSilverPinErr');
+        if (errEl) errEl.textContent = '密码不正确，请核对后重试（初始默认 0000）';
+      }
+    });
+  }
+  body.querySelector('#btnLockSilverVault')?.addEventListener('click', () => lockSilverVaultNow());
+  body.querySelector('#btnToggleChangeSilverPin')?.addEventListener('click', () => {
+    state.silverChangePinMode = !state.silverChangePinMode;
+    renderDirectorySheet();
+  });
+  body.querySelector('#dirChangeSilverPinForm')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const nextPin = (body.querySelector('#dirNewSilverPinInput')?.value || '').trim();
+    if (!/^\d{4,6}$/.test(nextPin)) {
+      showToast('请输入 4 至 6 位纯数字密码');
+      return;
+    }
+    state.silverPin = nextPin;
+    saveSilverPin(nextPin);
+    state.silverChangePinMode = false;
+    renderDirectorySheet();
+    showToast('✓ 已更新边界档案夹隐私密码');
+  });
+  body.querySelector('#btnDirClearDemo')?.addEventListener('click', clearDemoDataFromBackend);
+
   body.querySelectorAll('[data-inbox-expand]').forEach((el) => el.addEventListener('click', () => {
     const iid = el.dataset.inboxExpand;
     if (state.expandedInboxIds.has(iid)) state.expandedInboxIds.delete(iid);
     else state.expandedInboxIds.add(iid);
     renderDirectorySheet();
   }));
-  body.querySelectorAll('[data-inbox-unveil]').forEach((b) => b.addEventListener('click', () => {
+  body.querySelectorAll('[data-inbox-unveil]').forEach((b) => b.addEventListener('click', async () => {
+    if (!state.silverVaultUnlocked) {
+      const ok = await ensureSilverPinUnlocked();
+      if (!ok) return;
+    }
     state.inboxRevealedIds.add(b.dataset.inboxUnveil);
     renderDirectorySheet();
   }));
@@ -6222,6 +7823,7 @@ function renderDirectorySheet() {
         body: { action: 'create_person', displayName: b.dataset.inboxName, tier: chosenTier },
       });
       state.inboxTierDraftById.delete(iid);
+      if (chosenTier === 'silver') markSilverVaultUnlocked();
       await refreshBootstrap({ keepPersonId: false });
       renderDirectorySheet();
       showToast(`已以「${TIER_META[chosenTier]?.label || '水晶箭'}」为「${b.dataset.inboxName}」建页并归档`);
@@ -6255,6 +7857,7 @@ function renderDirectorySheet() {
           body: { nameCn: nm, roleTag: rl || '手帐人物', shortMemo: mm, tier: chosenTier },
         });
         state.showNewPersonForm = false;
+        if (chosenTier === 'silver') markSilverVaultUnlocked();
         await refreshBootstrap({ keepPersonId: false });
         if (created?.id) selectPerson(created.id);
         closeAllSheets();
@@ -6340,19 +7943,29 @@ function startCaptureWave() {
 function syncCaptureVoiceUi(customStatus = '') {
   const cvState = state.capVoice;
   const btn = document.getElementById('btnCapVoiceToggle');
+  const pauseBtn = document.getElementById('btnCapVoicePause');
   const statusEl = document.getElementById('capVoiceStatus');
   if (btn) {
     btn.classList.toggle('is-active', Boolean(cvState.recording));
-    btn.classList.toggle('is-recording', Boolean(cvState.recording));
-    btn.textContent = cvState.recording ? '■ 停止录音' : '🎙 开始录音';
+    btn.classList.toggle('is-recording', Boolean(cvState.recording && !cvState.paused));
+    btn.textContent = cvState.recording ? '■ 结束录音' : '🎙 开始录音';
     btn.setAttribute('aria-pressed', cvState.recording ? 'true' : 'false');
+  }
+  if (pauseBtn) {
+    pauseBtn.hidden = !cvState.recording || cvState.mode === 'ios_native';
+    pauseBtn.textContent = cvState.paused ? '▶ 继续续录' : '⏸ 暂停';
   }
   if (statusEl) {
     if (customStatus) {
       statusEl.textContent = customStatus;
     } else if (cvState.recording) {
-      const elapsed = cvState.startedAt ? Math.max(0, Math.floor((Date.now() - cvState.startedAt) / 1000)) : 0;
-      statusEl.textContent = `正在录音转写 ${formatClockSeconds(elapsed)} · 点击「停止录音」结束`;
+      const activeMs = cvState.paused
+        ? cvState.pausedElapsedMs
+        : (cvState.pausedElapsedMs + (cvState.startedAt ? Math.max(0, Date.now() - cvState.startedAt) : 0));
+      const elapsed = Math.floor(activeMs / 1000);
+      statusEl.textContent = cvState.paused
+        ? `已暂停 (${formatClockSeconds(elapsed)}) · 点「继续续录」无缝追加或下方直接入档`
+        : `正在录音转写 ${formatClockSeconds(elapsed)} · 可暂停续录或结束`;
     } else if (cvState.recordedBlob || cvState.nativeAudioUrl) {
       statusEl.textContent = '✓ 已录制语音声囊 · 点击下方按钮加密入账';
     } else {
@@ -6361,11 +7974,47 @@ function syncCaptureVoiceUi(customStatus = '') {
   }
 }
 
+function togglePauseCaptureVoice() {
+  const cvState = state.capVoice;
+  if (!cvState.recording) return;
+  if (!cvState.paused) {
+    cvState.paused = true;
+    if (cvState.startedAt) {
+      cvState.pausedElapsedMs += Math.max(0, Date.now() - cvState.startedAt);
+      cvState.startedAt = 0;
+    }
+    cvState.committedText = (document.getElementById('capTextarea')?.value || cvState.committedText || '').trim();
+    if (cvState.mediaRecorder && cvState.mediaRecorder.state === 'recording') {
+      try { cvState.mediaRecorder.pause(); } catch (err) { logDebugError('pauseCaptureVoice.mr', err); }
+    }
+    if (cvState.speechRec) {
+      try { cvState.speechRec.stop(); } catch (err) { logDebugError('pauseCaptureVoice.sr', err); }
+    }
+    cvState.rms = 0;
+    stopCaptureWave();
+    drawCaptureWaveIdle();
+    syncCaptureVoiceUi();
+  } else {
+    cvState.paused = false;
+    cvState.startedAt = Date.now();
+    if (cvState.mediaRecorder && cvState.mediaRecorder.state === 'paused') {
+      try { cvState.mediaRecorder.resume(); } catch (err) { logDebugError('resumeCaptureVoice.mr', err); }
+    }
+    if (cvState.speechRec) {
+      try { cvState.speechRec.start(); } catch (err) { logDebugError('resumeCaptureVoice.sr', err); }
+    }
+    startCaptureWave();
+    syncCaptureVoiceUi();
+  }
+}
+
 function stopCaptureVoice({ keepBlob = false, skipCancelBridge = false } = {}) {
   const cvState = state.capVoice;
   const prevSessionId = cvState.sessionId;
   const wasNative = cvState.mode === 'ios_native';
   cvState.recording = false;
+  cvState.paused = false;
+  cvState.pausedElapsedMs = 0;
   cvState.rms = 0;
   if (cvState.timerIv) {
     clearInterval(cvState.timerIv);
@@ -6423,6 +8072,8 @@ function startCaptureVoice() {
   stopCaptureVoice({ keepBlob: false });
   const cvState = state.capVoice;
   cvState.recording = true;
+  cvState.paused = false;
+  cvState.pausedElapsedMs = 0;
   cvState.startedAt = Date.now();
   cvState.sessionId = makeUuid();
   cvState.committedText = (document.getElementById('capTextarea')?.value || '').trim();
@@ -6469,16 +8120,16 @@ function startCaptureVoice() {
       rec.continuous = true;
       rec.interimResults = true;
       cvState.speechRec = rec;
-      const basePrefix = cvState.committedText ? `${cvState.committedText} ` : '';
       let sessionFinal = '';
       rec.onresult = (event) => {
-        if (!cvState.recording) return;
+        if (!cvState.recording || cvState.paused) return;
         let interimSeg = '';
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
           const chunk = event.results[i]?.[0]?.transcript || '';
           if (event.results[i].isFinal) sessionFinal += chunk;
           else interimSeg += chunk;
         }
+        const basePrefix = cvState.committedText ? `${cvState.committedText} ` : '';
         const ta = document.getElementById('capTextarea');
         const combined = `${basePrefix}${sessionFinal}${interimSeg}`.trim();
         if (ta && combined) {
@@ -6488,7 +8139,7 @@ function startCaptureVoice() {
         cvState.rms = Math.min(1, 0.35 + (interimSeg ? 0.55 : 0.25));
       };
       rec.onerror = () => {
-        if (!cvState.recording) return;
+        if (!cvState.recording || cvState.paused) return;
         if (!cvState.mediaRecorder) {
           stopCaptureVoice({ keepBlob: false });
           syncCaptureVoiceUi('当前浏览器未授权语音识别，已切回手动键入速记');
@@ -6496,6 +8147,10 @@ function startCaptureVoice() {
       };
       rec.onend = () => {
         cvState.rms = 0;
+        if (cvState.paused) {
+          sessionFinal = '';
+          return;
+        }
         if (cvState.recording && !cvState.mediaRecorder) {
           stopCaptureVoice({ keepBlob: true });
         }
@@ -6565,15 +8220,82 @@ function toggleCaptureVoice() {
   }
 }
 
-function clearCaptureWechatFile() {
+function clearCapturePhotoBatch({ resetInput = true } = {}) {
+  (state.capPhotoPreviewUrls || []).forEach((u) => {
+    try { URL.revokeObjectURL(u); } catch (err) { logDebugError('clearCapturePhotoBatch.revoke', err); }
+    state.objectUrls.delete(u);
+  });
+  state.capPhotoPreviewUrls = [];
+  state.capPhotoFiles = [];
+  state.capNativePhotoFile = null;
+  if (resetInput) {
+    const inp = document.getElementById('capPhotoFile');
+    if (inp) inp.value = '';
+  }
+  const ocrCb = document.getElementById('capPhotoAsWechatOcr');
+  if (ocrCb) ocrCb.checked = false;
+  const grid = document.getElementById('capPhotoBatchGrid');
+  if (grid) {
+    grid.innerHTML = '';
+    grid.hidden = true;
+  }
+  const nameEl = document.getElementById('capPhotoName');
+  if (nameEl) nameEl.textContent = '支持一次多选至多 9 张生活照片（自动剥离 EXIF 并提取色域）';
+}
+
+function setCapturePhotoBatch(fileList) {
+  // WebKit P0 fix: Snapshot live input.files FileList BEFORE clearing prior state (clearing inp.value empties live FileList!)
+  const files = Array.from(fileList || []).filter(Boolean).slice(0, 9);
+  clearCapturePhotoBatch({ resetInput: false });
+  if (!files.length) {
+    updateCapturePreview();
+    return;
+  }
+  state.capPhotoFiles = files;
+  state.capNativePhotoFile = files[0];
+  const nameEl = document.getElementById('capPhotoName');
+  if (nameEl) {
+    nameEl.textContent = files.length === 1
+      ? `✓ 已选相片：${files[0].name || 'capture.jpg'}`
+      : `✓ 已选 ${files.length} 张相片（批量剥离 EXIF 归档）`;
+  }
+  const grid = document.getElementById('capPhotoBatchGrid');
+  if (grid) {
+    const urls = files.map((f) => {
+      try {
+        const u = URL.createObjectURL(f);
+        state.capPhotoPreviewUrls.push(u);
+        state.objectUrls.add(u);
+        return u;
+      } catch (_) {
+        return '';
+      }
+    }).filter(Boolean);
+    if (urls.length) {
+      grid.hidden = false;
+      grid.style.display = 'flex';
+      grid.style.gap = '6px';
+      grid.style.flexWrap = 'wrap';
+      grid.innerHTML = urls.map((u, idx) => (
+        `<img class="cap-photo-thumb" src="${escapeHtml(u)}" alt="已选照片 ${idx + 1}" style="width:44px;height:44px;object-fit:cover;border-radius:8px;" />`
+      )).join('');
+    }
+  }
+  updateCapturePreview();
+}
+
+function clearCaptureWechatFile({ resetInput = true } = {}) {
   if (state.capWechatPreviewUrl) {
     try { URL.revokeObjectURL(state.capWechatPreviewUrl); } catch (err) { logDebugError('clearCaptureWechatFile.revoke', err); }
     state.objectUrls.delete(state.capWechatPreviewUrl);
     state.capWechatPreviewUrl = null;
   }
   state.capWechatFile = null;
-  const inp = document.getElementById('capWechatFileInput');
-  if (inp) inp.value = '';
+  state.capWechatFiles = [];
+  if (resetInput) {
+    const inp = document.getElementById('capWechatFileInput');
+    if (inp) inp.value = '';
+  }
   const img = document.getElementById('capWechatPreviewImg');
   if (img) {
     img.removeAttribute('src');
@@ -6585,19 +8307,30 @@ function clearCaptureWechatFile() {
   if (clearBtn) clearBtn.hidden = true;
 }
 
-function setCaptureWechatFile(file) {
-  clearCaptureWechatFile();
-  if (!file) {
+function setCaptureWechatFile(fileOrFiles) {
+  // WebKit P0 fix: Snapshot live input.files FileList BEFORE clearing prior state!
+  const list = Array.isArray(fileOrFiles)
+    ? fileOrFiles.filter(Boolean).slice(0, 9)
+    : (fileOrFiles && typeof fileOrFiles.length === 'number'
+      ? Array.from(fileOrFiles).filter(Boolean).slice(0, 9)
+      : (fileOrFiles ? [fileOrFiles] : []));
+  clearCaptureWechatFile({ resetInput: false });
+  if (!list.length) {
     updateCapturePreview();
     return;
   }
-  state.capWechatFile = file;
+  state.capWechatFiles = list;
+  state.capWechatFile = list[0];
   const nameEl = document.getElementById('capWechatFileName');
-  if (nameEl) nameEl.textContent = `✓ 已选微信截图：${file.name || 'wechat_screenshot.jpg'}`;
+  if (nameEl) {
+    nameEl.textContent = list.length > 1
+      ? `✓ 已选 ${list.length} 张微信截图`
+      : `✓ 已选微信截图：${list[0].name || 'wechat_screenshot.jpg'}`;
+  }
   const clearBtn = document.getElementById('btnClearWechatFile');
   if (clearBtn) clearBtn.hidden = false;
   try {
-    const objUrl = URL.createObjectURL(file);
+    const objUrl = URL.createObjectURL(list[0]);
     state.capWechatPreviewUrl = objUrl;
     state.objectUrls.add(objUrl);
     const img = document.getElementById('capWechatPreviewImg');
@@ -6630,21 +8363,49 @@ function syncCaptureCareDateFromText(txt) {
   }
 }
 
+function resolveCaptureEffectiveRouting(rawText = '') {
+  const p = (state.scale === 'moments') ? null : currentPerson();
+  const txt = String(rawText || '').trim();
+  const sortedByLen = [...state.people].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
+  const hits = sortedByLen.filter((x) => x.name && txt.includes(x.name));
+  const mentionsOtherPerson = Boolean(
+    hits.length >= 2
+    || (hits.length === 1 && (!p || hits[0].id !== p.id))
+    || /(?:刚认识的|新认识的)/.test(txt),
+  );
+
+  let targetMode = state.capTargetMode || 'global';
+  if (!p) {
+    targetMode = 'global';
+  } else if (!state.capTargetManualOverride) {
+    // UX-P0-01: Default to ✦ 智能识别人物 (`routeMode: "global"`, `activePersonId: null`) to guarantee zero cross-person pollution!
+    targetMode = 'global';
+  }
+  return {
+    person: p,
+    hits,
+    mentionsOtherPerson,
+    targetMode,
+  };
+}
+
 function updateCapturePreview() {
-  const p = currentPerson();
-  if (!p) return;
-  const isSilver = isSilverPerson(p);
+  const p = (state.scale === 'moments') ? null : currentPerson();
+  const isSilver = Boolean(p && isSilverPerson(p));
   const photoModeBtn = document.querySelector('#captureSheet [data-cap-mode="photo"]');
   const silverNotice = document.getElementById('capSilverPhotoNotice');
   if (photoModeBtn) {
-    photoModeBtn.disabled = isSilver;
-    photoModeBtn.setAttribute('aria-disabled', isSilver ? 'true' : 'false');
-    photoModeBtn.title = isSilver ? '银盾模式严格零照片以守护心理边界' : '';
+    const disablePhoto = isSilver || !p;
+    photoModeBtn.disabled = disablePhoto;
+    photoModeBtn.setAttribute('aria-disabled', disablePhoto ? 'true' : 'false');
+    photoModeBtn.title = isSilver
+      ? '银盾模式不存生活人像'
+      : (!p ? '请先进入具体好友手帐页再上传生活相纸' : '');
   }
   if (silverNotice) {
     silverNotice.hidden = !isSilver;
   }
-  if (isSilver && state.capMode === 'photo') {
+  if ((isSilver || !p) && state.capMode === 'photo') {
     state.capMode = 'voice';
   }
 
@@ -6654,7 +8415,6 @@ function updateCapturePreview() {
     x.setAttribute('aria-selected', act ? 'true' : 'false');
   });
 
-  // MW-073: Mode-specific panels & strictly STOP #capWaveCv when NOT in Voice mode!
   const voicePanel = document.getElementById('capVoicePanel');
   const wechatDrop = document.getElementById('capWechatDrop');
   const carePanel = document.getElementById('capCarePanel');
@@ -6667,10 +8427,10 @@ function updateCapturePreview() {
   if (voicePanel) voicePanel.hidden = state.capMode !== 'voice';
   if (wechatDrop) wechatDrop.hidden = state.capMode !== 'wechat';
   if (carePanel) carePanel.hidden = state.capMode !== 'care';
-  if (photoDrop) photoDrop.classList.toggle('is-show', !isSilver && state.capMode === 'photo');
+  if (photoDrop) photoDrop.classList.toggle('is-show', Boolean(p && !isSilver && state.capMode === 'photo'));
 
   if (state.capMode === 'voice') {
-    if (state.capVoice.recording) startCaptureWave();
+    if (state.capVoice.recording && !state.capVoice.paused) startCaptureWave();
     else drawCaptureWaveIdle();
     syncCaptureVoiceUi();
   }
@@ -6678,8 +8438,10 @@ function updateCapturePreview() {
   const capTa = document.getElementById('capTextarea');
   if (capTa) {
     capTa.placeholder = state.capMode === 'photo'
-      ? '为这张照片写一段背面文字（正面留白，翻转照片即可阅读）…'
-      : '随口说一句、粘贴一段微信聊天，或为照片写一句轻声备注…';
+      ? '为这组照片写一段背面文字（正面留白，翻转照片即可阅读）…'
+      : (!state.people.length
+        ? '直接写下第一条朋友小事（如：刚认识的小林不吃香菜，约好下周喝咖啡）…'
+        : '随口说一句、粘贴一段微信聊天，或记下多人聚会小事…');
   }
 
   const txt = (capTa?.value || '').trim();
@@ -6687,79 +8449,278 @@ function updateCapturePreview() {
     syncCaptureCareDateFromText(txt);
   }
 
-  const hits = state.people.filter((x) => txt && txt.includes(x.name));
+  const routing = resolveCaptureEffectiveRouting(txt);
+  state.capTargetMode = routing.targetMode;
+
+  const titleEl = document.getElementById('capSheetTitle');
+  if (titleEl) {
+    titleEl.textContent = (state.capMode === 'photo' || routing.targetMode === 'current') && p
+      ? `随口记一笔 · ${p.name}`
+      : '随口记一笔 · 智能识别人物';
+  }
+
+  const btnGlobal = document.getElementById('btnCapTargetGlobal');
+  const btnLocked = document.getElementById('btnCapTargetLocked');
+  if (btnGlobal) {
+    const isGlob = routing.targetMode === 'global';
+    btnGlobal.classList.toggle('is-active', isGlob);
+    btnGlobal.setAttribute('aria-checked', isGlob ? 'true' : 'false');
+  }
+  if (btnLocked) {
+    btnLocked.hidden = !p;
+    btnLocked.disabled = !p;
+    const isLock = Boolean(p && routing.targetMode === 'current');
+    btnLocked.classList.toggle('is-active', isLock);
+    btnLocked.setAttribute('aria-checked', isLock ? 'true' : 'false');
+    if (p) btnLocked.textContent = `📌 锁定：${p.name.slice(0, 8)}`;
+  }
+
   const pv = document.getElementById('capAiRoutePreview');
   const hasRealVoice = Boolean(state.capVoice.recording || state.capVoice.recordedBlob || state.capVoice.nativeAudioUrl);
   const wechatInput = document.getElementById('capWechatFileInput');
-  const hasWechatShot = Boolean(state.capWechatFile || (wechatInput && wechatInput.files && wechatInput.files[0]));
+  const hasWechatShot = Boolean(state.capWechatFiles.length || state.capWechatFile || (wechatInput && wechatInput.files && wechatInput.files[0]));
 
   const modeLbl =
-    state.capMode === 'voice' ? (hasRealVoice ? '语音声囊' : '文字速记卡')
-      : state.capMode === 'wechat' ? (hasWechatShot ? '微信截图 OCR 拆解卡' : '微信对话拆解卡')
-        : state.capMode === 'photo' ? '相片票根卡（文字存背面）'
+    state.capMode === 'voice' ? (hasRealVoice ? '语音声囊' : '文字速记')
+      : state.capMode === 'wechat' ? (hasWechatShot ? '微信截图 OCR 对话' : '微信对话卡')
+        : state.capMode === 'photo' ? '留影票根（文字存背面）'
           : `记挂提醒（${document.getElementById('capReminderDate')?.value || formatLocalIsoDate(getDefaultFutureSolarDate(1))}）`;
 
-  if (state.capMode !== 'photo' && hits.length >= 2) {
-    pv.textContent = `多人自动拆入 → 「${hits.map((h) => h.name).join('」+「')}」· ${modeLbl}`;
-  } else {
-    const t = hits[0] || p;
-    pv.textContent = t.tier === 'silver'
-      ? `智能路由 →「${t.name}」· 银盾长虹玻璃留痕`
-      : `智能拆解 →「${t.name}」· 自动生成${modeLbl}`;
+  if (pv) {
+    if (state.capMode !== 'photo' && routing.targetMode === 'global') {
+      if (routing.hits.length >= 2) {
+        pv.textContent = `多人智能分拣 → 「${routing.hits.map((h) => h.name).join('」+「')}」· ${modeLbl}`;
+      } else if (routing.hits.length === 1) {
+        pv.textContent = `智能识别归入 → 「${routing.hits[0].name}」· ${modeLbl}（不污染其他手帐）`;
+      } else {
+        pv.textContent = `全局智能识别 → 自动匹配或新建好友手帐 · ${modeLbl}`;
+      }
+    } else if (p) {
+      pv.textContent = p.tier === 'silver'
+        ? `锁定归入 →「${p.name}」· 银盾加密边界留痕`
+        : `锁定归入 →「${p.name}」· ${modeLbl}`;
+    }
   }
+
+  setCaptureSubmittingUi(state.captureSubmitting);
 }
 
-function openCaptureSheet(initialMode = null) {
-  const p = currentPerson();
-  if (!p) return;
+function openCaptureSheet(initialMode = null, { autoStartVoice = false, forceGlobal = false } = {}) {
+  const p = (state.scale === 'moments' || forceGlobal) ? null : currentPerson();
   if (initialMode && ['voice', 'wechat', 'photo', 'care'].includes(initialMode)) {
-    state.capMode = (initialMode === 'photo' && isSilverPerson(p)) ? 'voice' : initialMode;
+    state.capMode = (initialMode === 'photo' && (!p || isSilverPerson(p))) ? 'voice' : initialMode;
+  } else if (!p && state.capMode === 'photo') {
+    state.capMode = 'voice';
   }
+  state.capTargetManualOverride = false;
+  state.capTargetMode = 'global';
   state.capReminderDateManual = false;
   const dateInp = document.getElementById('capReminderDate');
   if (dateInp) {
     dateInp.value = formatLocalIsoDate(getDefaultFutureSolarDate(1));
   }
-  document.getElementById('capSheetTitle').textContent = `随口记一笔 · ${p.name}`;
-  document.getElementById('btnCapSaveDirect').textContent = `存入「${p.name}」`;
   updateCapturePreview();
   openSheet('captureSheet');
+  if (autoStartVoice && state.capMode === 'voice' && !state.capVoice.recording) {
+    startCaptureVoice();
+  }
 }
 
 function setCaptureSubmittingUi(submitting) {
   state.captureSubmitting = Boolean(submitting);
   const btnAuto = document.getElementById('btnCapAutoRoute');
   const btnDirect = document.getElementById('btnCapSaveDirect');
-  const p = currentPerson();
+  const txt = (document.getElementById('capTextarea')?.value || '').trim();
+  const routing = resolveCaptureEffectiveRouting(txt);
+  const p = routing.person;
+
   if (btnAuto) {
     btnAuto.disabled = state.captureSubmitting;
-    btnAuto.textContent = state.captureSubmitting ? '入账中...' : '自动分析拆入';
+    btnAuto.hidden = !p || state.capMode === 'photo';
+    btnAuto.textContent = state.captureSubmitting ? '入账中...' : '智能识别拆入';
   }
   if (btnDirect) {
     btnDirect.disabled = state.captureSubmitting;
-    btnDirect.textContent = state.captureSubmitting ? '入账中...' : `存入「${p ? p.name : '当前人物'}」`;
+    if (state.captureSubmitting) {
+      btnDirect.textContent = '入账中...';
+    } else if (state.capMode === 'photo' && p) {
+      const cnt = state.capPhotoFiles.length || (state.capNativePhotoFile ? 1 : 0);
+      btnDirect.textContent = cnt > 1 ? `归档 ${cnt} 张相片至「${p.name}」` : `存入「${p.name}」`;
+    } else if (routing.targetMode === 'global' || !p) {
+      if (routing.hits.length >= 2) {
+        btnDirect.textContent = `✦ 智能拆入 ${routing.hits.length} 位好友`;
+      } else if (routing.hits.length === 1) {
+        btnDirect.textContent = `✦ 智能存入「${routing.hits[0].name}」`;
+      } else {
+        btnDirect.textContent = '✦ 智能识别落档';
+      }
+    } else {
+      btnDirect.textContent = `存入「${p.name}」`;
+    }
   }
 }
 
-async function commitSmartCapture(text, autoMulti, options = {}) {
-  const p = currentPerson();
-  if (!p) return false;
+function inferFirstFriendNameFromColdStartText(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return '新朋友';
+  const patterns = [
+    /(?:刚认识的|新认识的|朋友|同事|同学|室友)([\u4e00-\u9fa5A-Za-z0-9]{1,6}?)(?=不吃|喜欢|最爱|讨厌|对|过敏|忌口|约好|约了|说|聊|今天|明天|下周|周末|生日|，|,|。)/,
+    /(?:和|跟|陪|约了|约好和)([\u4e00-\u9fa5A-Za-z0-9]{2,4}?)(?=一起|吃|喝|聊|去|看|不吃|喜欢|对|约好|，|,)/,
+    /^([\u4e00-\u9fa5]{2,3})(?=不吃|喜欢|最爱|讨厌|对.{1,8}过敏|约好|今天|最近)/,
+  ];
+  for (const re of patterns) {
+    const m = s.match(re);
+    if (m && m[1]) {
+      const cand = m[1].trim();
+      if (cand && !['今天', '明天', '周末', '下周', '我们', '自己'].includes(cand)) {
+        return cand;
+      }
+    }
+  }
+  return '新朋友';
+}
+
+async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
+  // UX-P1-01: On a 0-person account, Stream-First capture MUST auto-create the mentioned friend + fact + note!
+  const inboxPage = await apiJson('/inbox?status=open&limit=20', { skipClearOffline: true }).catch(() => ({ items: [] }));
+  const openItems = Array.isArray(inboxPage?.items) ? inboxPage.items : [];
+  const newPersonItems = openItems.filter(
+    (it) => it && (it.kind === 'new_person_confirm' || it.kind === 'provisional_person') && it.mention,
+  );
+
+  const createdPersonIds = [];
+  if (newPersonItems.length) {
+    for (const it of newPersonItems) {
+      try {
+        await apiJson(`/inbox/${it.id}:resolve`, {
+          method: 'POST',
+          body: { action: 'create_person', displayName: it.mention, tier: 'gold' },
+        });
+      } catch (err) {
+        logDebugError('autoPromoteColdStartFirstPerson.resolveInbox', err);
+      }
+    }
+    await refreshBootstrap({ keepPersonId: false });
+    if (state.people.length) {
+      return {
+        promoted: true,
+        splits: state.people.map((sp) => ({
+          personId: sp.id,
+          personName: sp.name,
+          tier: sp.tier,
+          recordId: sp.records?.[0]?.id || null,
+          body: finalRaw,
+        })),
+        cleanupUndo: async () => {
+          if (captureResp?.captureId) {
+            await apiJson(`/captures/${captureResp.captureId}:undo`, { method: 'POST', body: {} }).catch(() => {});
+          }
+          await Promise.allSettled(
+            state.people.map((sp) => apiJson(`/persons/${sp.id}`, { method: 'DELETE' })),
+          );
+        },
+      };
+    }
+  }
+
+  // Fallback direct creation when LLM extractor had 0 existing names to match against
+  const friendName = inferFirstFriendNameFromColdStartText(finalRaw);
+  const createdPerson = await apiJson('/persons', {
+    method: 'POST',
+    body: {
+      nameCn: friendName,
+      roleTag: '朋友',
+      shortMemo: finalRaw.slice(0, 120),
+      tier: 'gold',
+    },
+  });
+  if (createdPerson?.id) {
+    createdPersonIds.push(createdPerson.id);
+    const mat = await apiJson(`/persons/${createdPerson.id}/materials`, {
+      method: 'POST',
+      body: {
+        kind: 'note',
+        title: `${friendName} · 初识随记`,
+        body: finalRaw,
+        happenedOn: formatLocalIsoDate(new Date()),
+      },
+    });
+    if (TABOO_KEYWORD_RE.test(finalRaw) || /(喜欢|爱吃|爱喝|偏好)/.test(finalRaw)) {
+      const catKey = detectFactCategoryKey(finalRaw, 'gold');
+      const spec = getFactCategorySpec(catKey);
+      await apiJson(`/persons/${createdPerson.id}/facts`, {
+        method: 'POST',
+        body: {
+          type: spec.type,
+          polarity: spec.polarity,
+          content: finalRaw.slice(0, 140),
+        },
+      }).catch((err) => logDebugError('autoPromoteColdStart.fact', err));
+    }
+    return {
+      promoted: true,
+      splits: [
+        {
+          personId: createdPerson.id,
+          personName: friendName,
+          tier: 'gold',
+          recordId: mat?.id || null,
+          body: finalRaw,
+        },
+      ],
+      cleanupUndo: async () => {
+        if (captureResp?.captureId) {
+          await apiJson(`/captures/${captureResp.captureId}:undo`, { method: 'POST', body: {} }).catch(() => {});
+        }
+        await Promise.allSettled(
+          createdPersonIds.map((pid) => apiJson(`/persons/${pid}`, { method: 'DELETE' })),
+        );
+      },
+    };
+  }
+  return { promoted: false, splits: [], cleanupUndo: null };
+}
+
+async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) {
   // MW-074: Strict in-flight guard preventing double-tap duplicate captures!
   if (state.captureSubmitting) return false;
 
   const raw = (text || '').trim();
-  const fileInput = document.getElementById('capPhotoFile');
-  const chosenFile = state.capNativePhotoFile || (fileInput && fileInput.files && fileInput.files[0]);
-  const wechatInput = document.getElementById('capWechatFileInput');
-  const chosenWechatFile = state.capWechatFile || (wechatInput && wechatInput.files && wechatInput.files[0]);
+  const hadZeroPeopleBefore = state.people.length === 0;
+  const routing = resolveCaptureEffectiveRouting(raw);
+  const p = options.fromVoiceArc ? currentPerson() : routing.person;
+  const autoMulti = explicitAutoMulti !== null
+    ? Boolean(explicitAutoMulti)
+    : (routing.targetMode === 'global' || !p);
 
-  if (state.capMode === 'photo' && !options.fromVoiceArc) {
-    if (isSilverPerson(p)) {
-      showToast('银盾模式严格零照片以守护心理边界');
+  const fileInput = document.getElementById('capPhotoFile');
+  const chosenPhotoFiles = state.capPhotoFiles.length
+    ? state.capPhotoFiles
+    : (state.capNativePhotoFile
+      ? [state.capNativePhotoFile]
+      : (fileInput && fileInput.files && fileInput.files.length ? Array.from(fileInput.files).slice(0, 9) : []));
+  const photoAsWechatOcr = Boolean(document.getElementById('capPhotoAsWechatOcr')?.checked);
+
+  const wechatInput = document.getElementById('capWechatFileInput');
+  const chosenWechatFiles = state.capWechatFiles.length
+    ? state.capWechatFiles
+    : (state.capWechatFile
+      ? [state.capWechatFile]
+      : (wechatInput && wechatInput.files && wechatInput.files.length ? Array.from(wechatInput.files).slice(0, 9) : []));
+
+  // UX-P1-04 & UX-P0-04: Multi-photo batch upload (up to 9 photos) OR 1-tap WeChat Screenshot OCR from Photo tab!
+  if (state.capMode === 'photo' && !options.fromVoiceArc && !photoAsWechatOcr) {
+    const targetP = p || currentPerson();
+    if (!targetP) {
+      showToast('请先选择一位好友再归档生活留影');
       return false;
     }
-    if (!chosenFile) {
-      showToast('请先挑选一张照片');
+    if (isSilverPerson(targetP)) {
+      showToast('银盾模式不存生活人像；请使用主页「📎 添加凭证截图」上传账单回单');
+      return false;
+    }
+    if (!chosenPhotoFiles.length) {
+      showToast('请先挑选至少一张照片（最多支持 9 张）');
       return false;
     }
     setCaptureSubmittingUi(true);
@@ -6773,40 +8734,63 @@ async function commitSmartCapture(text, autoMulti, options = {}) {
       const firstClause = raw
         ? raw.split(/[，。！？!?\n]/)[0].trim().slice(0, 14)
         : '';
-      const photoTitle = firstClause || '生活留影';
-      const fd = new FormData();
-      fd.append('photo', chosenFile);
-      fd.append('kind', 'photo');
-      fd.append('title', photoTitle);
-      fd.append('body', raw || '生活留影');
-      fd.append('happenedOn', nowIso);
-      // Store corresponding user text cleanly on the BACK of the photo card (never dumped below the photo front!)
-      fd.append('cardMeta', JSON.stringify({
-        dateLabel: shortDate,
-        title: photoTitle,
-        sceneLabel: `${shortDate} · 留影相纸`,
-        backText: raw,
-        back_text: raw,
-        backSource: '随手拍配文',
-        mediaType: 'photo',
-        mediaDuration: '',
-        ticketMeta: {
-          year: yr,
-          month: mo,
-          day: dy,
-          location: '',
-          media_type: 'photo',
-          duration: null,
-        },
-      }));
-      await apiJson(`/persons/${p.id}/materials`, { method: 'POST', body: fd });
-      state.capNativePhotoFile = null;
-      if (fileInput) fileInput.value = '';
-      document.getElementById('capPhotoName').textContent = '选择一张生活或人像照片（自动剥离 EXIF 并提取色域）';
+      const baseTitle = firstClause || '生活留影';
+      const createdMatIds = [];
+
+      const tasks = chosenPhotoFiles.map((file, idx) => async () => {
+        const photoTitle = chosenPhotoFiles.length > 1 ? `${baseTitle} (${idx + 1}/${chosenPhotoFiles.length})` : baseTitle;
+        const fd = new FormData();
+        fd.append('photo', file, file.name || `photo_${idx + 1}.jpg`);
+        fd.append('kind', 'photo');
+        fd.append('title', photoTitle);
+        fd.append('body', raw || '生活留影');
+        fd.append('happenedOn', nowIso);
+        fd.append('cardMeta', JSON.stringify({
+          dateLabel: shortDate,
+          title: photoTitle,
+          sceneLabel: `${shortDate} · 留影相纸`,
+          backText: raw,
+          back_text: raw,
+          backSource: '随手拍配文',
+          mediaType: 'photo',
+          mediaDuration: '',
+          ticketMeta: {
+            year: yr,
+            month: mo,
+            day: dy,
+            location: '',
+            media_type: 'photo',
+            duration: null,
+          },
+        }));
+        const created = await apiJson(`/persons/${targetP.id}/materials`, { method: 'POST', body: fd });
+        if (created?.id) createdMatIds.push(created.id);
+      });
+      await runWithConcurrency(tasks, 3);
+
+      clearCapturePhotoBatch();
       document.getElementById('capTextarea').value = '';
       closeAllSheets();
       await refreshBootstrap({ keepPersonId: true });
-      showToast(raw ? '✦ 相片已归档，配文已落墨于照片背面' : '✦ 已剥离 EXIF 并加密归档相片卡');
+      showDispatchReceipt({
+        captureId: createdMatIds[0] || makeUuid(),
+        receiptTitle: `✓ 已归档 ${createdMatIds.length} 张留影票根`,
+        splits: [
+          {
+            personId: targetP.id,
+            personName: targetP.name,
+            tier: targetP.tier,
+            recordId: createdMatIds[0] || null,
+            body: raw || `共 ${createdMatIds.length} 张照片（已剥离 EXIF）`,
+          },
+        ],
+        undoDeadline: new Date(Date.now() + 6000).toISOString(),
+        customUndo: async () => {
+          await Promise.allSettled(
+            createdMatIds.map((mid) => apiJson(`/materials/${mid}`, { method: 'DELETE' })),
+          );
+        },
+      }, { draftText: raw });
       return true;
     } catch (err) {
       showToast(err.message || '相片上传失败');
@@ -6876,14 +8860,17 @@ async function commitSmartCapture(text, autoMulti, options = {}) {
     ? document.getElementById('capTextarea').value
     : raw).trim() || raw;
   const hasAudioBlob = Boolean(audioBlob && audioBlob.size > 64);
-  const hasWechatShot = Boolean(!options.fromVoiceArc && state.capMode === 'wechat' && chosenWechatFile);
+  const effectiveWechatFiles = (!options.fromVoiceArc && state.capMode === 'photo' && photoAsWechatOcr)
+    ? chosenPhotoFiles
+    : (!options.fromVoiceArc && state.capMode === 'wechat' ? chosenWechatFiles : []);
+  const hasWechatShot = effectiveWechatFiles.length > 0;
 
   if (!finalRaw && !hasAudioBlob && !hasWechatShot) {
     showToast('先说一句、选择截图或键入内容后再存入');
     return false;
   }
 
-  // MW-073: Reminder mode (`记挂待办`) — inline date picker + Chinese date parsing + respects autoMulti + 5s undo!
+  // Reminder mode (`记挂待办`)
   if (state.capMode === 'care' && !options.fromVoiceArc) {
     setCaptureSubmittingUi(true);
     try {
@@ -6897,11 +8884,27 @@ async function commitSmartCapture(text, autoMulti, options = {}) {
         ? dateInpVal
         : (parsedFromText ? parsedFromText.iso : tomorrowIso);
 
-      let targetPersons = [p];
-      if (autoMulti) {
-        const sortedByLen = [...state.people].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
-        const matched = sortedByLen.filter((x) => x.name && finalRaw.includes(x.name));
-        if (matched.length) targetPersons = matched;
+      const sortedByLen = [...state.people].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
+      const matched = sortedByLen.filter((x) => x.name && finalRaw.includes(x.name));
+      let targetPersons = [];
+      if (autoMulti && matched.length) {
+        targetPersons = matched;
+      } else if (p) {
+        targetPersons = [p];
+      } else if (matched.length) {
+        targetPersons = matched;
+      }
+
+      if (!targetPersons.length) {
+        // 0-person cold-start reminder: create friend first!
+        const fname = inferFirstFriendNameFromColdStartText(finalRaw);
+        const createdP = await apiJson('/persons', {
+          method: 'POST',
+          body: { nameCn: fname, roleTag: '朋友', shortMemo: finalRaw.slice(0, 120), tier: 'gold' },
+        });
+        if (createdP?.id) {
+          targetPersons = [{ id: createdP.id, name: fname, tier: 'gold' }];
+        }
       }
 
       const createdRemIds = [];
@@ -6934,6 +8937,7 @@ async function commitSmartCapture(text, autoMulti, options = {}) {
           personId: tp.id,
           personName: tp.name,
           tier: tp.tier,
+          recordId: mat?.id || null,
           body: `${targetDate} · ${finalRaw}`,
         });
       }
@@ -6944,15 +8948,15 @@ async function commitSmartCapture(text, autoMulti, options = {}) {
       showDispatchReceipt({
         captureId: createdRemIds[0] || createdMatIds[0] || makeUuid(),
         splits,
-        undoDeadline: new Date(Date.now() + 5000).toISOString(),
+        undoDeadline: new Date(Date.now() + 6000).toISOString(),
         customUndo: async () => {
           await Promise.allSettled([
             ...createdRemIds.map((rid) => apiJson(`/reminders/${rid}`, { method: 'DELETE' })),
             ...createdMatIds.map((mid) => apiJson(`/materials/${mid}`, { method: 'DELETE' })),
           ]);
         },
-      });
-      await refreshBootstrap({ keepPersonId: true });
+      }, { draftText: finalRaw });
+      await refreshBootstrap({ keepPersonId: !hadZeroPeopleBefore });
       return true;
     } catch (err) {
       showToast(err.message || '创建记挂失败');
@@ -6962,28 +8966,48 @@ async function commitSmartCapture(text, autoMulti, options = {}) {
     }
   }
 
-  const routeMode = autoMulti ? 'global' : 'current';
+  // UX-P0-01: Eliminate activePersonId pollution!
+  // When global routing is active (default ✦ 智能识别人物, multi-person, mentions another friend, moments view, or 0-person account),
+  // NEVER pass currentPerson().id as activePersonId!
+  const finalRouting = resolveCaptureEffectiveRouting(finalRaw);
+  const useGlobalRoute = Boolean(
+    autoMulti
+    || !p
+    || (!state.capTargetManualOverride && finalRouting.mentionsOtherPerson),
+  );
+  const routeMode = useGlobalRoute ? 'global' : 'current';
+  const lockedActivePersonId = (!useGlobalRoute && p) ? p.id : null;
+
   setCaptureSubmittingUi(true);
   try {
     let res = null;
     if (hasWechatShot) {
-      // MW-073: Real WeChat screenshot upload (FormData serialized safely for iOS via serializeFormDataForIos())
-      const fd = new FormData();
-      fd.append('image', chosenWechatFile, chosenWechatFile.name || 'wechat_screenshot.jpg');
-      fd.append('source', 'image');
-      fd.append('routeMode', routeMode);
-      fd.append('activePersonId', p.id);
-      fd.append('keepOriginalMedia', 'false');
-      if (finalRaw) fd.append('text', finalRaw);
-      res = await apiJson('/captures?sync=true', { method: 'POST', body: fd });
+      const keepOrig = photoAsWechatOcr
+        ? true
+        : Boolean(document.getElementById('capWechatKeepOrig')?.checked ?? true);
+      let combinedSplits = [];
+      let lastResp = null;
+      for (const shotFile of effectiveWechatFiles) {
+        const fd = new FormData();
+        fd.append('image', shotFile, shotFile.name || 'wechat_screenshot.jpg');
+        fd.append('source', 'image');
+        fd.append('routeMode', routeMode);
+        if (lockedActivePersonId) fd.append('activePersonId', lockedActivePersonId);
+        fd.append('keepOriginalMedia', keepOrig ? 'true' : 'false');
+        if (finalRaw) fd.append('text', finalRaw);
+        lastResp = await apiJson('/captures?sync=true', { method: 'POST', body: fd });
+        if (Array.isArray(lastResp?.splits)) combinedSplits = combinedSplits.concat(lastResp.splits);
+      }
+      res = lastResp ? { ...lastResp, splits: combinedSplits } : null;
       clearCaptureWechatFile();
+      if (photoAsWechatOcr) clearCapturePhotoBatch();
     } else if (hasAudioBlob) {
       const fd = new FormData();
       const fname = audioFilename || (String(audioBlob.type || '').includes('mp4') ? 'voice.m4a' : 'voice.webm');
       fd.append('audio', audioBlob, fname);
       fd.append('source', 'voice');
       fd.append('routeMode', routeMode);
-      fd.append('activePersonId', p.id);
+      if (lockedActivePersonId) fd.append('activePersonId', lockedActivePersonId);
       fd.append('keepOriginalMedia', 'true');
       if (finalRaw) fd.append('text', finalRaw);
       try {
@@ -6991,46 +9015,53 @@ async function commitSmartCapture(text, autoMulti, options = {}) {
       } catch (audioErr) {
         logDebugError('commitSmartCapture.audioFallback', audioErr);
         if (!finalRaw) throw audioErr;
-        res = await apiJson('/captures?sync=true', {
-          method: 'POST',
-          body: {
-            source: 'text',
-            routeMode,
-            activePersonId: p.id,
-            text: finalRaw,
-          },
-        });
+        const jsonBody = { source: 'text', routeMode, text: finalRaw };
+        if (lockedActivePersonId) jsonBody.activePersonId = lockedActivePersonId;
+        res = await apiJson('/captures?sync=true', { method: 'POST', body: jsonBody });
       }
       stopCaptureVoice({ keepBlob: false, skipCancelBridge: Boolean(speechSessionId) });
     } else {
       const source = !options.fromVoiceArc && state.capMode === 'wechat' ? 'chat' : 'text';
+      const jsonBody = { source, routeMode, text: finalRaw };
+      if (lockedActivePersonId) jsonBody.activePersonId = lockedActivePersonId;
       res = await apiJson('/captures?sync=true', {
         method: 'POST',
-        body: {
-          source,
-          routeMode,
-          activePersonId: p.id,
-          text: finalRaw,
-        },
+        body: jsonBody,
       });
+    }
+
+    // UX-P1-01: Stream-First 0-Person Cold-Start Auto-Create!
+    if (hadZeroPeopleBefore && finalRaw && (!res || !Array.isArray(res.splits) || res.splits.length === 0)) {
+      const promoted = await autoPromoteColdStartFirstPerson(finalRaw, res);
+      if (promoted.promoted) {
+        res = {
+          ...(res || {}),
+          captureId: res?.captureId || makeUuid(),
+          splits: promoted.splits,
+          customUndo: promoted.cleanupUndo,
+        };
+      }
     }
 
     if (speechSessionId && isNativeIos()) {
       acknowledgeSpeechDraftUploaded(speechSessionId);
     }
-    triggerHaptic(p.tier === 'silver' ? 'memorySealSilver' : 'memorySeal', { tier: p.tier });
-    document.getElementById('capTextarea').value = '';
+    const hapticTier = p?.tier || 'gold';
+    triggerHaptic(hapticTier === 'silver' ? 'memorySealSilver' : 'memorySeal', { tier: hapticTier });
+    const taEl = document.getElementById('capTextarea');
+    if (taEl) taEl.value = '';
     closeAllSheets();
     closeVoiceArc({ clearDraft: true, skipCancelBridge: Boolean(speechSessionId) });
-    showDispatchReceipt(res);
+    showDispatchReceipt(res, { draftText: finalRaw });
+    const keepCurrent = !hadZeroPeopleBefore;
     const receiptEl = document.getElementById('dispatchReceipt');
     if (receiptEl) {
       clearTimeout(receiptEl._refreshT);
       receiptEl._refreshT = setTimeout(() => {
-        refreshBootstrap({ keepPersonId: true }).catch((err) => logDebugError('commitSmartCapture.refresh', err));
-      }, 250);
+        refreshBootstrap({ keepPersonId: keepCurrent }).catch((err) => logDebugError('commitSmartCapture.refresh', err));
+      }, 220);
     } else {
-      refreshBootstrap({ keepPersonId: true }).catch((err) => logDebugError('commitSmartCapture.refreshDirect', err));
+      refreshBootstrap({ keepPersonId: keepCurrent }).catch((err) => logDebugError('commitSmartCapture.refreshDirect', err));
     }
     return true;
   } catch (err) {
@@ -7089,7 +9120,6 @@ function removeReceiptSlot(entry) {
   if (entry.cardEl && entry.cardEl.parentNode) {
     entry.cardEl.parentNode.removeChild(entry.cardEl);
   }
-  // Ensure the newest remaining active receipt slot holds #btnUndoDispatch
   const box = document.getElementById('dispatchReceipt');
   if (box) {
     if (!state.receiptQueue.length) {
@@ -7116,7 +9146,21 @@ function clearAllDispatchReceipts() {
   }
 }
 
-function showDispatchReceipt(captureResp) {
+function restoreCaptureDraftOnUndo(draftText) {
+  const clean = String(draftText || '').trim();
+  if (!clean) return;
+  const capTa = document.getElementById('capTextarea');
+  if (capTa && !capTa.value.trim()) {
+    capTa.value = clean;
+    updateCapturePreview();
+  }
+  const vaInp = document.getElementById('voiceArcInput');
+  if (vaInp && !vaInp.value.trim()) {
+    vaInp.value = clean;
+  }
+}
+
+function showDispatchReceipt(captureResp, { draftText = '' } = {}) {
   const box = document.getElementById('dispatchReceipt');
   if (!box) return;
   if (captureResp && captureResp.crisisCard) {
@@ -7124,48 +9168,71 @@ function showDispatchReceipt(captureResp) {
     return;
   }
   const splits = (captureResp && Array.isArray(captureResp.splits)) ? captureResp.splits : [];
-  if (!splits.length) {
+  const captureId = (captureResp && (captureResp.captureId || captureResp.jobId)) || null;
+  const customUndo = typeof captureResp?.customUndo === 'function' ? captureResp.customUndo : null;
+  const isInboxFallback = !splits.length;
+
+  // UX-P0-03 & UX-P2-03: ALWAYS show interactive Sonner receipt with 6s Undo (even on Inbox fallback when splits=[])!
+  if (isInboxFallback && !captureId && !customUndo) {
     showToast('已记录入待整理收件箱');
     return;
   }
 
-  // MW-074: Maintain a non-clobbering stack of up to 3 concurrent active receipts!
-  // NEVER overwrite innerHTML or .remove() #btnUndoDispatch mid-countdown!
-  const captureId = captureResp.captureId || captureResp.jobId || null;
-  const customUndo = typeof captureResp.customUndo === 'function' ? captureResp.customUndo : null;
   const uid = makeUuid();
-
   while (state.receiptQueue.length >= 3) {
     const oldest = state.receiptQueue[state.receiptQueue.length - 1];
     removeReceiptSlot(oldest);
   }
 
-  // Demote previous primary slot's id attribute ONLY (button element stays mounted & live!)
   const prevPrimary = box.querySelector('#btnUndoDispatch');
   if (prevPrimary) prevPrimary.removeAttribute('id');
 
+  const headerTitle = captureResp?.receiptTitle
+    || (isInboxFallback
+      ? '✓ 已暂存至待确认分拣收件箱'
+      : `✓ 已落墨拆入 ${splits.length} 条手帐`);
+
+  const reassignCandidates = state.people.filter((x) => !isSilverPerson(x) || state.silverVaultUnlocked);
+
   const cardEl = document.createElement('div');
-  cardEl.className = 'receipt-card';
+  cardEl.className = 'receipt-card mw-sonner-toast';
   cardEl.dataset.receiptUid = uid;
   cardEl.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-      <strong style="font-size:13px;">✓ 已落墨拆入 ${splits.length} 条手帐</strong>
-      ${captureId ? `<button class="s-pill receipt-undo-btn" id="btnUndoDispatch" data-undo-receipt="${escapeHtml(uid)}" aria-label="撤销本次分拣" type="button" style="height:28px;min-width:68px;justify-content:center;font-size:11.5px;font-variant-numeric:tabular-nums;">撤销 5s</button>` : ''}
+      <strong style="font-size:13px;">${escapeHtml(headerTitle)}</strong>
+      ${(captureId || customUndo) ? `<button class="s-pill receipt-undo-btn mw-sonner-undo-btn" id="btnUndoDispatch" data-undo-receipt="${escapeHtml(uid)}" aria-label="撤销本次分拣" type="button" style="min-width:68px;justify-content:center;font-size:11.5px;font-variant-numeric:tabular-nums;">撤销 6s</button>` : ''}
     </div>
-    ${splits.map((sp) => {
+    ${isInboxFallback ? `
+      <div class="receipt-row mw-sonner-row">
+        <div style="min-width:0;flex:1;font-size:12px;opacity:0.82;">${escapeHtml((draftText || '新人物或待核对内容已进入收件箱').slice(0, 46))}</div>
+        <button class="s-pill" data-open-inbox-from-receipt="1" type="button">去确认 ›</button>
+      </div>
+    ` : splits.map((sp, spIdx) => {
       const target = state.people.find((x) => x.id === sp.personId);
       const isTargetSilver = Boolean((target && isSilverPerson(target)) || sp.tier === 'silver');
       const tLabel = target ? TIER_META[target.tier]?.label || '' : (sp.tier ? TIER_META[sp.tier]?.label || '' : '');
       const snippet = isTargetSilver
-        ? '边界留痕已收起 · 长虹隐私玻璃加密归档'
+        ? '边界留痕已收起 · 银盾隐私加密归档'
         : (sp.body || sp.summary || '已加密归档');
+      const matId = sp.recordId || sp.materialId || '';
+      const canReassign = Boolean(matId && UUID_RE.test(String(matId)) && reassignCandidates.length > 1);
       return `
-        <div class="receipt-row">
+        <div class="receipt-row mw-sonner-row" style="flex-wrap:wrap;">
           <div style="min-width:0;flex:1;">
-            <strong style="margin-right:6px;">${escapeHtml(sp.personName || target?.name || '手帐')} ${tLabel ? `· ${tLabel}` : ''}</strong>
+            <strong style="margin-right:6px;" data-receipt-owner-lbl="${spIdx}">${escapeHtml(sp.personName || target?.name || '手帐')} ${tLabel ? `· ${tLabel}` : ''}</strong>
             <div style="font-size:11.5px;opacity:0.74;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(snippet)}</div>
           </div>
-          ${sp.personId ? `<button class="s-pill" data-jump-person="${escapeHtml(sp.personId)}" type="button" style="height:24px;font-size:11px;">去看 ›</button>` : ''}
+          <div style="display:inline-flex;align-items:center;gap:6px;">
+            ${canReassign ? `<button class="s-pill receipt-reassign-btn mw-sonner-reassign-btn" data-toggle-reassign="${spIdx}" type="button">改归属 ▾</button>` : ''}
+            ${sp.personId ? `<button class="s-pill" data-jump-person="${escapeHtml(sp.personId)}" type="button">去看 ›</button>` : ''}
+          </div>
+          ${canReassign ? `
+            <div class="mw-sonner-reassign-picker" data-reassign-picker="${spIdx}" hidden style="width:100%;display:none;flex-wrap:wrap;gap:6px;margin-top:6px;">
+              ${reassignCandidates.filter((c) => c.id !== sp.personId).slice(0, 6).map((c) => `
+                <button class="s-pill" data-quick-reassign-mat="${escapeHtml(matId)}" data-quick-reassign-pid="${escapeHtml(c.id)}" data-quick-reassign-idx="${spIdx}" type="button">→ ${escapeHtml(c.name)}</button>
+              `).join('')}
+            </div>
+          ` : ''}
         </div>
       `;
     }).join('')}
@@ -7177,6 +9244,7 @@ function showDispatchReceipt(captureResp) {
   const entry = {
     uid,
     captureId,
+    draftText,
     cardEl,
     undoIv: null,
     dismissT: null,
@@ -7185,15 +9253,15 @@ function showDispatchReceipt(captureResp) {
   state.receiptQueue.unshift(entry);
 
   const undoBtn = cardEl.querySelector(`[data-undo-receipt="${uid}"]`);
-  if (undoBtn && captureId) {
-    const parsedDeadline = captureResp.undoDeadline ? Date.parse(captureResp.undoDeadline) : NaN;
-    const deadlineMs = Number.isFinite(parsedDeadline) ? parsedDeadline : (Date.now() + 4800);
+  if (undoBtn && (captureId || customUndo)) {
+    const parsedDeadline = captureResp?.undoDeadline ? Date.parse(captureResp.undoDeadline) : NaN;
+    const deadlineMs = Number.isFinite(parsedDeadline) ? Math.max(parsedDeadline, Date.now() + 5500) : (Date.now() + 5800);
     const syncCountdown = () => {
       const remMs = deadlineMs - Date.now();
       if (remMs <= 0) {
         clearInterval(entry.undoIv);
         entry.undoIv = null;
-        // iOS Redline: NEVER .remove() undo button mid-countdown — disable + '已入账' at 0s!
+        // iOS Redline #5: NEVER .remove() undo button mid-countdown — disable + '已入账' at 0s!
         undoBtn.disabled = true;
         if (undoBtn.textContent !== '已入账') undoBtn.textContent = '已入账';
         undoBtn.setAttribute('aria-label', '已入账');
@@ -7216,12 +9284,13 @@ function showDispatchReceipt(captureResp) {
       try {
         if (customUndo) {
           await customUndo();
-        } else {
+        } else if (captureId) {
           await apiJson(`/captures/${captureId}:undo`, { method: 'POST', body: {} });
         }
         removeReceiptSlot(entry);
+        restoreCaptureDraftOnUndo(draftText);
         await refreshBootstrap({ keepPersonId: true });
-        showToast('已撤回刚刚的分拣记录');
+        showToast(draftText ? '✓ 已撤销归档，原草稿文字已无损恢复至输入框' : '已撤回刚刚的分拣记录');
       } catch (err) {
         undoBtn.disabled = true;
         undoBtn.textContent = '已入账';
@@ -7231,6 +9300,56 @@ function showDispatchReceipt(captureResp) {
     });
   }
 
+  cardEl.querySelector('[data-open-inbox-from-receipt]')?.addEventListener('click', () => {
+    removeReceiptSlot(entry);
+    state.dirInboxExpanded = true;
+    openDirectorySheet(false);
+  });
+
+  cardEl.querySelectorAll('[data-toggle-reassign]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = btn.dataset.toggleReassign;
+      const picker = cardEl.querySelector(`[data-reassign-picker="${idx}"]`);
+      if (!picker) return;
+      const nextShow = picker.hidden;
+      picker.hidden = !nextShow;
+      picker.style.display = nextShow ? 'flex' : 'none';
+      if (nextShow && entry.dismissT) {
+        clearTimeout(entry.dismissT);
+        entry.dismissT = setTimeout(() => removeReceiptSlot(entry), 12000);
+      }
+    });
+  });
+
+  cardEl.querySelectorAll('[data-quick-reassign-mat]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const matId = btn.dataset.quickReassignMat;
+      const targetPid = btn.dataset.quickReassignPid;
+      const rowIdx = btn.dataset.quickReassignIdx;
+      const targetPerson = state.people.find((x) => x.id === targetPid);
+      if (!matId || !targetPid || !targetPerson) return;
+      btn.disabled = true;
+      try {
+        await apiJson(`/materials/${matId}`, {
+          method: 'PATCH',
+          body: { personId: targetPid },
+        });
+        const lbl = cardEl.querySelector(`[data-receipt-owner-lbl="${rowIdx}"]`);
+        if (lbl) lbl.textContent = `${targetPerson.name} · 已改归属`;
+        const picker = cardEl.querySelector(`[data-reassign-picker="${rowIdx}"]`);
+        if (picker) {
+          picker.hidden = true;
+          picker.style.display = 'none';
+        }
+        await refreshBootstrap({ keepPersonId: true });
+        showToast(`✓ 已改归属至「${targetPerson.name}」`);
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message || '改归属失败');
+      }
+    });
+  });
+
   cardEl.querySelectorAll('[data-jump-person]').forEach((b) => b.addEventListener('click', () => {
     removeReceiptSlot(entry);
     selectPerson(b.dataset.jumpPerson);
@@ -7238,32 +9357,48 @@ function showDispatchReceipt(captureResp) {
 
   entry.dismissT = setTimeout(() => {
     removeReceiptSlot(entry);
-  }, 8500);
+  }, 9000);
 }
 
 /* ============================================================================
-   SPLIT-ARC VOICE STAGE (`断弧语音` — MW-025 + iOS `mwSpeech` + Web ASR/Mic)
+   SPLIT-ARC VOICE STAGE (Slide-Left Cancel + Slide-Up Hands-Free Lock + Pause/Resume)
    ============================================================================ */
 function updateVoiceArcTimerText() {
   const va = state.voiceArc;
   const timerEl = document.getElementById('voiceArcTimer');
   const dotEl = document.getElementById('voiceArcDot');
   const levelEl = document.getElementById('voiceArcLevelFill');
+  const pauseBtn = document.getElementById('btnVoiceArcPause');
+  const hintEl = document.getElementById('voiceArcGestureHint');
   if (!timerEl) return;
 
-  const elapsedSec = va.startedAt ? Math.max(0, Math.floor((Date.now() - va.startedAt) / 1000)) : 0;
+  const activeMs = va.paused
+    ? va.pausedElapsedMs
+    : (va.pausedElapsedMs + (va.startedAt ? Math.max(0, Date.now() - va.startedAt) : 0));
+  const elapsedSec = Math.floor(activeMs / 1000);
   const clock = formatClockSeconds(elapsedSec);
   let nextText = `准备中 ${clock}`;
-  if (va.mode === 'ios_native' || va.mode === 'web_asr') {
-    nextText = `正在聆听 ${clock}`;
+  if (va.paused) {
+    nextText = `已暂停 ${clock}`;
+  } else if (va.mode === 'ios_native' || va.mode === 'web_asr') {
+    nextText = va.lockedHandsFree ? `🔒 免提录音中 ${clock}` : `正在聆听 ${clock}`;
   } else if (va.mode === 'manual') {
     nextText = `手动速记 · 可直接输入或粘贴 ${clock}`;
   }
   if (timerEl.textContent !== nextText) {
     timerEl.textContent = nextText;
   }
+  if (pauseBtn) {
+    pauseBtn.hidden = va.mode === 'manual' || va.mode === 'ios_native';
+    pauseBtn.textContent = va.paused ? '▶ 继续' : '⏸ 暂停';
+  }
+  if (hintEl) {
+    hintEl.textContent = va.lockedHandsFree
+      ? '🔒 已锁定免提 · 说完点下方按钮分拣'
+      : '上滑免提锁定 · 左滑取消';
+  }
   if (dotEl) {
-    const isManual = va.mode === 'manual';
+    const isManual = va.mode === 'manual' || va.paused;
     dotEl.classList.toggle('is-manual', isManual);
     const scale = isManual || state.reduceMotion ? 1 : (1 + Math.min(0.6, va.rms * 0.6));
     const nextTransform = `scale(${scale.toFixed(2)})`;
@@ -7272,11 +9407,42 @@ function updateVoiceArcTimerText() {
     }
   }
   if (levelEl) {
-    const pct = va.mode === 'manual' ? 10 : Math.max(8, Math.min(100, Math.round(10 + va.rms * 90)));
+    const pct = (va.mode === 'manual' || va.paused) ? 10 : Math.max(8, Math.min(100, Math.round(10 + va.rms * 90)));
     const nextWidth = `${pct}%`;
     if (levelEl.style.width !== nextWidth) {
       levelEl.style.width = nextWidth;
     }
+  }
+}
+
+function togglePauseVoiceArc() {
+  const va = state.voiceArc;
+  if (!va.open) return;
+  if (!va.paused) {
+    va.paused = true;
+    if (va.startedAt) {
+      va.pausedElapsedMs += Math.max(0, Date.now() - va.startedAt);
+      va.startedAt = 0;
+    }
+    va.committedText = (document.getElementById('voiceArcInput')?.value || va.committedText || '').trim();
+    if (va.mediaRecorder && va.mediaRecorder.state === 'recording') {
+      try { va.mediaRecorder.pause(); } catch (err) { logDebugError('togglePauseVoiceArc.pauseMr', err); }
+    }
+    if (va.speechRec) {
+      try { va.speechRec.stop(); } catch (err) { logDebugError('togglePauseVoiceArc.stopSr', err); }
+    }
+    va.rms = 0;
+    updateVoiceArcTimerText();
+  } else {
+    va.paused = false;
+    va.startedAt = Date.now();
+    if (va.mediaRecorder && va.mediaRecorder.state === 'paused') {
+      try { va.mediaRecorder.resume(); } catch (err) { logDebugError('togglePauseVoiceArc.resumeMr', err); }
+    }
+    if (va.speechRec) {
+      try { va.speechRec.start(); } catch (err) { logDebugError('togglePauseVoiceArc.startSr', err); }
+    }
+    updateVoiceArcTimerText();
   }
 }
 
@@ -7286,13 +9452,13 @@ function setVoiceArcRouteHighlight(route) {
     triggerHaptic(route === 'cancel' ? 'voiceCancelCliff' : 'selection');
   }
   va.activeRoute = route;
-  document.getElementById('btnRouteAuto')?.classList.toggle('is-gesture-hot', route === 'auto');
+  document.getElementById('btnRouteAuto')?.classList.toggle('is-gesture-hot', route === 'auto' || route === 'lock');
   document.getElementById('btnRouteCurrent')?.classList.toggle('is-gesture-hot', route === 'current');
   document.getElementById('btnRouteCancel')?.classList.toggle('is-gesture-hot', route === 'cancel');
 
   const knob = document.getElementById('voiceArcKnob');
   if (knob) {
-    if (route === 'auto') {
+    if (route === 'auto' || route === 'lock') {
       knob.setAttribute('cx', '88');
       knob.setAttribute('cy', '30');
     } else if (route === 'current') {
@@ -7369,7 +9535,7 @@ function startWebVoiceCapture() {
         updateVoiceArcTimerText();
       };
       rec.onresult = (event) => {
-        if (!va.open || va.userEdited) return;
+        if (!va.open || va.userEdited || va.paused) return;
         let finalSeg = '';
         let interimSeg = '';
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
@@ -7377,8 +9543,8 @@ function startWebVoiceCapture() {
           if (event.results[i].isFinal) finalSeg += chunk;
           else interimSeg += chunk;
         }
-        if (finalSeg) va.committedText += finalSeg;
-        const combined = `${va.committedText}${interimSeg}`.trim();
+        if (finalSeg) va.committedText = `${va.committedText} ${finalSeg}`.trim();
+        const combined = `${va.committedText}${interimSeg ? ` ${interimSeg}` : ''}`.trim();
         const inp = document.getElementById('voiceArcInput');
         if (inp && combined) {
           inp.value = combined;
@@ -7387,7 +9553,7 @@ function startWebVoiceCapture() {
         updateVoiceArcTimerText();
       };
       rec.onerror = () => {
-        if (!va.open) return;
+        if (!va.open || va.paused) return;
         enterVoiceArcManualMode('语音识别不可用或未授权，可直接键入或粘贴随记…');
       };
       rec.onend = () => {
@@ -7404,7 +9570,6 @@ function startWebVoiceCapture() {
     }
   }
 
-  // Opportunistic real MediaRecorder capture when microphone access is permitted
   if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
     navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
       if (!va.open) {
@@ -7562,8 +9727,7 @@ function handleNativeSpeechEvent(ev) {
 }
 
 function openVoiceArc() {
-  const p = currentPerson();
-  if (!p) return;
+  const p = (state.scale === 'moments') ? null : currentPerson();
   stopVoicePlayback({ resetProgress: true });
   closeArrowPopover();
   closeAllSheets();
@@ -7578,6 +9742,9 @@ function openVoiceArc() {
 
   va.open = true;
   va.submitting = false;
+  va.paused = false;
+  va.pausedElapsedMs = 0;
+  va.lockedHandsFree = false;
   va.userEdited = false;
   va.committedText = '';
   va.rms = 0;
@@ -7596,8 +9763,10 @@ function openVoiceArc() {
     inp.value = '';
     inp.placeholder = '开始说话后将实时转写，也可直接键入或粘贴随记…';
   }
+  const curBtn = document.getElementById('btnRouteCurrent');
   const curLbl = document.getElementById('routeCurrentLabel');
-  if (curLbl) curLbl.textContent = `→ 默认此人（${p.name}）`;
+  if (curBtn) curBtn.hidden = !p;
+  if (curLbl && p) curLbl.textContent = `→ 默认此人（${p.name}）`;
   setVoiceArcRouteHighlight(null);
 
   document.getElementById('voiceArcStage').classList.add('is-open');
@@ -7637,6 +9806,9 @@ function closeVoiceArc({ clearDraft = true, skipCancelBridge = false } = {}) {
   va.open = false;
   va.mode = 'idle';
   va.submitting = false;
+  va.paused = false;
+  va.pausedElapsedMs = 0;
+  va.lockedHandsFree = false;
   va.rms = 0;
   va.startedAt = 0;
   va.activeRoute = null;
@@ -8167,6 +10339,8 @@ function openSettingsSheet() {
     }
   });
 
+  const hasDemoInSettings = state.people.some((p) => p.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(p.name));
+
   body.innerHTML = `
     <div class="s-card">
       <div class="s-label"><span>光影与琉璃氛围</span><span>Lumina 实时生效</span></div>
@@ -8186,7 +10360,9 @@ function openSettingsSheet() {
         </div>
         <button class="s-pill" id="btnToggleFaceId" type="button" ${nativeBio ? '' : 'disabled aria-disabled="true"'}>${nativeBio ? (state.biometrics.enabled ? '已开启' : '已关闭') : '仅 iOS 客户端可用'}</button>
       </div>
-      <div style="display:flex;gap:8px;margin-top:4px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+        ${state.silverVaultUnlocked ? `<button class="s-pill is-active" id="btnSettingsLockSilver" type="button">🔒 立即锁定银盾档案夹</button>` : ''}
+        ${hasDemoInSettings ? `<button class="s-pill" id="btnSettingsClearDemo" type="button">🧹 清空示范数据</button>` : ''}
         <button class="s-pill" id="btnSettingsLogout" type="button">退出当前账号</button>
       </div>
     </div>
@@ -8196,7 +10372,7 @@ function openSettingsSheet() {
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
         <div>
           <div style="font-size:13px;font-weight:600;">导出全部加密手帐（.zip + SHA-256）</div>
-          <div style="font-size:11.5px;opacity:0.78;">需通过邮箱二次验证，含原文、照片、玉签与同意记录</div>
+          <div style="font-size:11.5px;opacity:0.78;">需通过邮箱二次验证，含原文、照片、喜好忌口与同意记录</div>
         </div>
         <button class="s-pill is-active" id="btnExportData" type="button">实时导出</button>
       </div>
@@ -8253,7 +10429,7 @@ function openSettingsSheet() {
 
     <div class="s-card">
       <div class="s-label"><span>双层生命安全保护通道</span><span>随时守候</span></div>
-      <div style="font-size:12px;line-height:1.62;opacity:0.82;">任何箭矢层级下，若识别到极端情绪或人身安全危机，立即固定提供 12356 / 400-161-9995 / 120 / 110 / 12338 求助通道与 12110 无声短信报警指引，永不诱导病态情感依赖。</div>
+      <div style="font-size:12px;line-height:1.62;opacity:0.82;">任何关系层级下，若识别到极端情绪或人身安全危机，立即固定提供 12356 / 400-161-9995 / 120 / 110 / 12338 求助通道与 12110 无声短信报警指引，永不诱导病态情感依赖。</div>
     </div>
   `;
 
@@ -8263,6 +10439,11 @@ function openSettingsSheet() {
     applyLightingTheme(b.dataset.setLight, { persistLocal: true, syncBackend: true });
     openSettingsSheet();
   }));
+  body.querySelector('#btnSettingsLockSilver')?.addEventListener('click', () => {
+    lockSilverVaultNow();
+    openSettingsSheet();
+  });
+  body.querySelector('#btnSettingsClearDemo')?.addEventListener('click', clearDemoDataFromBackend);
 
   const lateNightBtn = body.querySelector('#btnToggleLateNightCare');
   if (lateNightBtn) {
@@ -8424,7 +10605,6 @@ async function handleLivePiplExport(statusEl, historyContainer = null) {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      // MW-131: Keep blob URL alive 60s for slow download managers, and clean up timers on logout
       const revokeTimer = setTimeout(() => {
         state.objectUrlTimers.delete(revokeTimer);
         try { URL.revokeObjectURL(url); } catch (err) { logDebugError('piplExport.revokeUrl', err); }
@@ -8440,8 +10620,6 @@ async function handleLivePiplExport(statusEl, historyContainer = null) {
       copyBtn.type = 'button';
       copyBtn.className = 's-pill';
       copyBtn.style.marginLeft = '8px';
-      copyBtn.style.height = '24px';
-      copyBtn.style.fontSize = '11px';
       copyBtn.textContent = '复制 SHA-256';
       copyBtn.addEventListener('click', async () => {
         const res = await copyToClipboard(exp.sha256Hex, { localOnly: false });
@@ -8640,7 +10818,6 @@ function updateDateWheelPickerDom(body) {
     }));
   }
 
-  // Keep selected option scrolled into view within each scrollable wheel column (offsetParent-safe)
   const centerWheelCols = () => {
     gridHost.querySelectorAll('.wheel-col').forEach((col) => {
       const sel = col.querySelector('.wheel-opt.is-sel');
@@ -8665,7 +10842,6 @@ function openDateWheelSheet(draftRecId, editReminder = null) {
     : null;
   const body = document.getElementById('dateWheelBody');
 
-  // Always start from a valid future default date (tomorrow) if stored solar date is in the past
   const tomorrow = getDefaultFutureSolarDate(1);
   if (editingReminder) {
     state.wheelCalendar = editingReminder.isLunar ? 'lunar' : 'solar';
@@ -8856,7 +11032,7 @@ function openDateWheelSheet(draftRecId, editReminder = null) {
 }
 
 /* ============================================================================
-   9. SPOTLIGHT ⌘K & APPLE PHOTOS DARKROOM LIGHTBOX
+   9. SPOTLIGHT ⌘K (UNIFIED PERSON + PINYIN + MEMORY SEARCH) & TICKET MODAL 2.0
    ============================================================================ */
 function openSpotlight() {
   const opener = document.activeElement;
@@ -8879,6 +11055,7 @@ function openSpotlight() {
     setTimeout(() => document.getElementById('spotInput')?.focus(), 40);
   }
 }
+
 function closeSpotlight({ suppressReturnFocus = false } = {}) {
   const overlay = document.getElementById('spotlightOverlay');
   const backdrop = document.getElementById('spotlightBackdrop');
@@ -8893,7 +11070,6 @@ function closeSpotlight({ suppressReturnFocus = false } = {}) {
   if (wasOpen) syncModalAriaState({ suppressReturnFocus });
 }
 
-// MW-107: Highlight matches on RAW unescaped text first, then escape every fragment cleanly!
 function hlText(rawText, query) {
   const raw = String(rawText ?? '');
   const q = String(query || '').trim();
@@ -8923,52 +11099,52 @@ function hlText(rawText, query) {
 function renderSpotlight() {
   const q = (document.getElementById('spotInput')?.value || '').trim();
   const ql = q.toLowerCase();
-  const curP = currentPerson();
+  const curP = state.scale === 'moments' ? null : currentPerson();
   const box = document.getElementById('spotResults');
   if (!box) return;
 
-  // MW-106: Graceful zero-person Spotlight empty state (NEVER dead-blank!)
   if (!curP && !state.people.length) {
     box.innerHTML = `
       <div class="spot-empty-state">
         <div>还没有建立人物手帐</div>
-        <div class="spot-empty-sub">在欢迎页载入示范集或新添第一位人物后，即可随时全局检索。</div>
+        <div class="spot-empty-sub">在欢迎页随口记下第一条朋友小事或载入示范手帐后，即可随时全局检索。</div>
       </div>
     `;
     return;
   }
   const items = [];
 
-  // MW-078: Scan ALL persons (current person first, then every other person), ALL materials, ALL facts, ALL reminders!
-  const orderedPeople = curP
-    ? [curP, ...state.people.filter((x) => x.id !== curP.id)]
-    : [...state.people];
+  // Decision #3: Strictly exclude locked Silver Shield contacts from Spotlight to prevent shoulder-surfing leaks!
+  const searchablePeople = state.people.filter((p) => !isSilverPerson(p) || state.silverVaultUnlocked);
+  const orderedPeople = curP && searchablePeople.some((x) => x.id === curP.id)
+    ? [curP, ...searchablePeople.filter((x) => x.id !== curP.id)]
+    : [...searchablePeople];
 
-  // 1. Direct person switch hits (when searching)
-  if (q && state.spotFilter === 'all') {
+  // 1. Direct person switch hits (supports Chinese + Pinyin initials e.g. "mz" -> 满子, "lz" -> 老周!)
+  if (state.spotFilter === 'all') {
     orderedPeople.forEach((o) => {
-      if (o.id === curP?.id) return;
-      const hay = `${o.name || ''} ${o.role || ''} ${o.roleTag || ''} ${o.shortMemo || ''}`.toLowerCase();
-      if (hay.includes(ql)) {
+      if (!q && o.id === curP?.id) return;
+      const hay = `${o.name || ''} ${o.role || ''} ${o.roleTag || ''} ${o.shortMemo || ''} ${o.pinyinInitials || ''} ${o.pinyinFull || ''}`.toLowerCase();
+      if (!ql || hay.includes(ql)) {
+        if (!ql && items.length >= 4) return;
         const isSilverO = isSilverPerson(o);
-        const veiledO = isSilverO && isSilverPersonVeiled(o);
         items.push({
           icon: isSilverO ? '🛡' : '👤',
           title: `切换至「${o.name}」`,
-          sub: veiledO ? `${o.role} · 银盾边界保护中` : o.role,
+          sub: `${o.role} · ${o.records.length} 页手帐`,
           go: () => { closeSpotlight({ suppressReturnFocus: true }); selectPerson(o.id); },
         });
       }
     });
   }
 
-  // 2. Scan ALL Reminders across ALL persons
+  // 2. Scan ALL Reminders
   if (state.spotFilter === 'all' || state.spotFilter === 'reminder') {
     orderedPeople.forEach((person) => {
       const isSilverP = isSilverPerson(person);
       const veiledP = isSilverP && isSilverPersonVeiled(person);
       (person.care_days || []).forEach((cd) => {
-        const hay = `${person.name || ''} ${cd.title || ''} ${cd.date_label || ''} ${cd.lunar_label || ''} ${cd.eventDate || ''}`.toLowerCase();
+        const hay = `${person.name || ''} ${person.pinyinInitials || ''} ${cd.title || ''} ${cd.date_label || ''} ${cd.lunar_label || ''} ${cd.eventDate || ''}`.toLowerCase();
         if (!ql || hay.includes(ql)) {
           items.push({
             icon: veiledP ? '🛡' : '🔔',
@@ -8987,18 +11163,18 @@ function renderSpotlight() {
     });
   }
 
-  // 3. Scan ALL Facts across ALL persons
+  // 3. Scan ALL Facts (喜好与忌口)
   if (state.spotFilter === 'all' || state.spotFilter === 'fact') {
     orderedPeople.forEach((person) => {
       const isSilverP = isSilverPerson(person);
       const factsVeiled = isSilverP && isSilverPersonVeiled(person);
       (person.facts || []).forEach((f) => {
-        const hay = `${person.name || ''} ${f.kind || ''} ${f.text || ''}`.toLowerCase();
+        const hay = `${person.name || ''} ${person.pinyinInitials || ''} ${f.kind || ''} ${f.text || ''}`.toLowerCase();
         if (!ql || hay.includes(ql)) {
           items.push({
             icon: factsVeiled ? '🛡' : '✦',
-            title: factsVeiled ? `${person.name} · 银盾边界玉签（已收起）` : `${f.kind} · ${f.text}`,
-            sub: factsVeiled ? '银盾边界留痕 · 轻触进入查看' : `${person.name} · 人物玉签`,
+            title: factsVeiled ? `${person.name} · 银盾边界记录（已收起）` : `${f.kind} · ${f.text}`,
+            sub: factsVeiled ? '银盾边界留痕 · 轻触进入查看' : `${person.name} · 喜好与忌口`,
             go: () => {
               closeSpotlight({ suppressReturnFocus: true });
               if (person.id !== state.personId) selectPerson(person.id);
@@ -9010,18 +11186,29 @@ function renderSpotlight() {
     });
   }
 
-  // 4. Scan ALL Materials across ALL persons (NO 10-item cap; respects Silver Shield veil!)
+  // 4. Scan ALL Materials (indexing r.messages bubbles, r.location, and r.backText!)
   if (state.spotFilter !== 'fact' && state.spotFilter !== 'reminder') {
     orderedPeople.forEach((person) => {
       (person.records || []).forEach((r) => {
         const cat = r.type === 'shield-log' ? 'shield' : r.type;
         if (state.spotFilter !== 'all' && state.spotFilter !== cat) return;
+        const msgList = Array.isArray(r.messages) ? r.messages : [];
+        const messagesText = msgList.map((m) => `${m.from || m.sender || ''} ${m.text || ''}`).join(' ');
+        const locText = String(r.location || r.ticketMeta?.location || r.scene_label || '').trim();
         const body = r.backText || r.caption || (r.segments && r.segments.join('')) || r.summary || r.text || '';
-        const hay = `${person.name || ''} ${r.card_title || ''} ${r.tag || ''} ${r.date || ''} ${body}`.toLowerCase();
+        const hay = `${person.name || ''} ${person.pinyinInitials || ''} ${r.card_title || ''} ${r.tag || ''} ${r.date || ''} ${locText} ${body} ${r.text || ''} ${r.summary || ''} ${messagesText}`.toLowerCase();
         if (!ql || hay.includes(ql)) {
           const veiled = isSilverRecordVeiled(person, r.id);
           const icon = veiled ? '🛡' : (r.type === 'voice' ? '🎙' : r.type === 'photo' ? '🖼' : r.type === 'chat' ? '💬' : r.type === 'shield-log' ? '🛡' : r.type === 'draft' ? '✎' : '✦');
           const prefix = person.id !== curP?.id ? `${person.name} · ` : '';
+          const matchedMsg = ql && msgList.length
+            ? msgList.find((m) => String(m.text || '').toLowerCase().includes(ql) || String(m.from || '').toLowerCase().includes(ql))
+            : null;
+          const backHit = Boolean(ql && r.type === 'photo' && r.backText && r.backText.toLowerCase().includes(ql));
+          const frontHit = Boolean(ql && `${r.card_title || ''} ${r.tag || ''} ${locText}`.toLowerCase().includes(ql));
+          const snippetPreview = matchedMsg
+            ? `${matchedMsg.from || person.name}：${matchedMsg.text}`
+            : (backHit ? r.backText : (locText && ql && locText.toLowerCase().includes(ql) ? `${locText} · ${body}` : body));
           items.push({
             icon,
             title: veiled
@@ -9029,9 +11216,20 @@ function renderSpotlight() {
               : `${prefix}${r.card_title || r.tag || r.date}`,
             sub: veiled
               ? '银盾边界留痕 · 轻触进入查看'
-              : `${person.name} · ${r.date} · ${body.slice(0, 46)}`,
+              : `${person.name} · ${r.date}${locText ? ` · ${locText}` : ''} · ${String(snippetPreview || '').slice(0, 56)}`,
             go: () => {
-              // MW-078: Cross-person hit switches to target person, switches to 纸页, scrolls smoothly & flashes .is-jump-flash!
+              if (!veiled && r.type === 'photo' && r.img) {
+                closeSpotlight({ suppressReturnFocus: true });
+                if (person.id !== state.personId || state.scale === 'moments') selectPerson(person.id);
+                openTicketModalById(r.id);
+                if (backHit && !frontHit) {
+                  setTicketFlipped(true);
+                }
+                return;
+              }
+              if (matchedMsg) {
+                state.expandedChatIds.add(r.id);
+              }
               jumpToRecord(r.id, person.id);
             },
           });
@@ -9040,24 +11238,23 @@ function renderSpotlight() {
     });
   }
 
-  // MW-106: Never show empty quotes `含「」` when query is empty!
   if (!items.length) {
     if (!q) {
       box.innerHTML = `
         <div class="spot-empty-state">
-          <div>${state.spotFilter === 'all' ? '输入关键词，搜索全部人物的手帐、玉签与提醒' : '当前分类下暂无记录'}</div>
-          <div class="spot-empty-sub">${state.spotFilter === 'all' ? '可输入人名、食物忌口、纪念日或聊天关键词。' : '可切换上方「全部」标签，或回到主页随手记一笔。'}</div>
+          <div>${state.spotFilter === 'all' ? '输入人名、拼音首字母、忌口或关键词检索' : '当前分类下暂无记录'}</div>
+          <div class="spot-empty-sub">${state.spotFilter === 'all' ? '支持搜索好友姓名（或 mz/lz 等拼音首字母）、微信对话、喜好忌口与记挂日程。' : '可切换上方「全部」标签，或回到主页随手记一笔。'}</div>
         </div>
       `;
     } else {
-      box.innerHTML = `<div class="spot-empty-state">未在全部人物档案中找到含「${escapeHtml(q)}」的记忆</div>`;
+      box.innerHTML = `<div class="spot-empty-state">未在人物档案中找到含「${escapeHtml(q)}」的记录</div>`;
     }
     return;
   }
 
   const visibleItems = items.slice(0, 60);
   const hintBarHtml = !q
-    ? '<div class="spot-hint-bar">输入关键词，搜索全部人物的手帐、玉签与提醒</div>'
+    ? '<div class="spot-hint-bar">输入人名、拼音首字母 (如 mz / lz)、喜好忌口或对话关键词</div>'
     : '';
   box.innerHTML = hintBarHtml + visibleItems.map((it, i) => `
     <button class="spot-item" data-sp-i="${i}" type="button">
@@ -9081,10 +11278,99 @@ function setLightboxZoom(nextScale = 1) {
   }
 }
 
+function stopTicketVideoPlayback() {
+  if (state.ticketVideoTimer) {
+    clearInterval(state.ticketVideoTimer);
+    state.ticketVideoTimer = null;
+  }
+  state.ticketVideoPlaying = false;
+  state.ticketVideoElapsed = 0;
+  const videoEl = document.getElementById('mwTicketVideo');
+  if (videoEl) {
+    try { videoEl.pause(); videoEl.currentTime = 0; } catch (_) {}
+    videoEl.hidden = true;
+  }
+  const frontEl = document.getElementById('mwTicketFaceFront');
+  const cardEl = document.getElementById('mwTicketCard3d');
+  frontEl?.classList.remove('is-video-playing');
+  cardEl?.classList.remove('is-video-playing');
+  const rec = state.ticketPhotos[state.ticketIndex];
+  const vidPill = document.getElementById('btnTicketVideoToggle');
+  if (vidPill && rec) {
+    const td = getPhotoTicketData(rec);
+    if (td.mediaType === 'video_clip') {
+      vidPill.textContent = `▶ ${td.duration || '00:08'}`;
+      vidPill.setAttribute('aria-pressed', 'false');
+    }
+  }
+}
+
+function toggleTicketVideoPlayback(e = null) {
+  if (e) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+  const rec = state.ticketPhotos[state.ticketIndex];
+  if (!rec) return;
+  const td = getPhotoTicketData(rec);
+  if (td.mediaType !== 'video_clip') return;
+
+  if (state.ticketVideoPlaying) {
+    stopTicketVideoPlayback();
+    return;
+  }
+
+  if (state.ticketFlipped) {
+    setTicketFlipped(false);
+  }
+  state.ticketVideoPlaying = true;
+  state.ticketVideoElapsed = 0;
+  const frontEl = document.getElementById('mwTicketFaceFront');
+  const cardEl = document.getElementById('mwTicketCard3d');
+  const vidPill = document.getElementById('btnTicketVideoToggle');
+  const videoEl = document.getElementById('mwTicketVideo');
+  frontEl?.classList.add('is-video-playing');
+  cardEl?.classList.add('is-video-playing');
+  if (vidPill) vidPill.setAttribute('aria-pressed', 'true');
+
+  const realVideoSrc = rec.videoUrl || (/\.(mp4|webm|mov)(\?|$)/i.test(String(rec.img || '')) ? rec.img : '');
+  if (videoEl && realVideoSrc) {
+    videoEl.src = sanitizeImageUrl(realVideoSrc);
+    videoEl.hidden = false;
+    videoEl.onended = () => stopTicketVideoPlayback();
+    videoEl.play().catch((err) => {
+      logDebugError('toggleTicketVideoPlayback.videoEl', err);
+      videoEl.hidden = true;
+    });
+  }
+
+  const totalSec = Math.max(3, parseSeedDurationSeconds(td.duration || '00:08'));
+  const fmtMMSS = (s) => `00:${String(Math.max(0, Math.min(59, s))).padStart(2, '0')}`;
+  if (vidPill) vidPill.textContent = `❚❚ 00:00 / ${fmtMMSS(totalSec)}`;
+
+  state.ticketVideoTimer = setInterval(() => {
+    if (!state.ticketVideoPlaying) {
+      stopTicketVideoPlayback();
+      return;
+    }
+    state.ticketVideoElapsed += 1;
+    if (state.ticketVideoElapsed >= totalSec) {
+      stopTicketVideoPlayback();
+      return;
+    }
+    if (vidPill) {
+      vidPill.textContent = `❚❚ ${fmtMMSS(state.ticketVideoElapsed)} / ${fmtMMSS(totalSec)}`;
+    }
+  }, 1000);
+}
+
 function setTicketFlipped(nextFlipped) {
   const card = document.getElementById('mwTicketCard3d');
   const hint = document.getElementById('mwTicketHint');
   const flipped = Boolean(nextFlipped);
+  if (flipped && state.ticketVideoPlaying) {
+    stopTicketVideoPlayback();
+  }
   state.ticketFlipped = flipped;
   if (card) {
     card.classList.toggle('is-flipped', flipped);
@@ -9103,6 +11389,7 @@ function openTicketBackEditor() {
   const td = getPhotoTicketData(rec);
   const textEl = document.getElementById('mwTicketBackText');
   const editorEl = document.getElementById('mwTicketBackEditor');
+  const titleInp = document.getElementById('mwTicketEditTitleInput');
   const taEl = document.getElementById('mwTicketEditTextarea');
   const editBtn = document.getElementById('btnTicketEditBack');
   state.ticketEditing = true;
@@ -9110,6 +11397,9 @@ function openTicketBackEditor() {
   if (textEl) textEl.hidden = true;
   if (editorEl) editorEl.hidden = false;
   if (editBtn) editBtn.hidden = true;
+  if (titleInp) {
+    titleInp.value = td.title || '';
+  }
   if (taEl) {
     taEl.value = td.backText || '';
     try { taEl.focus({ preventScroll: true }); } catch (err) { logDebugError('openTicketBackEditor.focus', err); }
@@ -9130,17 +11420,22 @@ async function saveTicketBackNote() {
   if (state.ticketSaving) return;
   const p = currentPerson();
   const rec = state.ticketPhotos[state.ticketIndex];
+  const titleInp = document.getElementById('mwTicketEditTitleInput');
   const taEl = document.getElementById('mwTicketEditTextarea');
   const saveBtn = document.getElementById('btnTicketEditSave');
   if (!p || !rec || !taEl) return;
 
+  const td = getPhotoTicketData(rec);
+  const nextTitle = (titleInp ? titleInp.value.trim() : '') || td.title || '生活留影';
   const nextText = taEl.value.trim();
+  const prevTitle = rec.card_title;
   const prevBack = rec.backText;
   const prevCaption = rec.caption;
   const prevCardMeta = { ...(rec.cardMeta || {}) };
   const nextSource = rec.backSource || (rec.mediaType === 'video_clip' ? '短视频配文' : '随手拍配文');
   const nextCardMeta = {
     ...prevCardMeta,
+    title: nextTitle,
     backText: nextText,
     back_text: nextText,
     backSource: nextSource,
@@ -9152,6 +11447,8 @@ async function saveTicketBackNote() {
     saveBtn.textContent = '保存中…';
   }
 
+  rec.card_title = nextTitle;
+  rec.tag = nextTitle;
   rec.backText = nextText;
   rec.backSource = nextSource;
   rec.cardMeta = nextCardMeta;
@@ -9162,7 +11459,10 @@ async function saveTicketBackNote() {
 
   try {
     if (state.session?.accessToken && UUID_RE.test(String(rec.id || ''))) {
-      const patchBody = { cardMeta: nextCardMeta };
+      const patchBody = {
+        title: nextTitle.slice(0, 120),
+        cardMeta: nextCardMeta,
+      };
       if (nextText) patchBody.body = nextText;
       let updated = null;
       try {
@@ -9189,17 +11489,18 @@ async function saveTicketBackNote() {
     closeTicketBackEditor();
     renderTicketModal();
     renderFeed();
-    showToast(nextText ? '✓ 已将文字落墨于照片背面' : '✓ 已清空照片背面文字');
+    showToast('✓ 已保存票根标题与背面故事');
   } catch (err) {
+    rec.card_title = prevTitle;
     rec.backText = prevBack;
     rec.caption = prevCaption;
     rec.cardMeta = prevCardMeta;
-    showToast(err.message || '保存照片背面文字失败');
+    showToast(err.message || '保存照片详情失败');
   } finally {
     state.ticketSaving = false;
     if (saveBtn) {
       saveBtn.disabled = false;
-      saveBtn.textContent = '保存背面';
+      saveBtn.textContent = '保存';
     }
   }
 }
@@ -9209,7 +11510,6 @@ function withInstantTicketSwitch(fn) {
   if (card) card.classList.add('is-switching');
   fn();
   if (card) {
-    // Force layout flush so instant unflip commits before re-enabling 3D flip transition
     void card.offsetWidth;
     requestAnimationFrame(() => card.classList.remove('is-switching'));
   }
@@ -9217,6 +11517,7 @@ function withInstantTicketSwitch(fn) {
 
 function stepTicketModal(delta) {
   if (!state.ticketPhotos.length) return;
+  stopTicketVideoPlayback();
   withInstantTicketSwitch(() => {
     state.ticketEditing = false;
     state.ticketFlipped = false;
@@ -9231,6 +11532,7 @@ function openTicketModalById(recId) {
   const photos = sortRecordsChronologically(p.records || []).filter((r) => r.type === 'photo' && r.img);
   if (!photos.length) return;
   closeArrowPopover();
+  stopTicketVideoPlayback();
   state.ticketPhotos = photos;
   state.ticketIndex = Math.max(0, photos.findIndex((x) => x.id === recId));
   state.ticketFlipped = false;
@@ -9251,6 +11553,7 @@ function openTicketModalById(recId) {
 }
 
 function closeTicketModal() {
+  stopTicketVideoPlayback();
   const modal = document.getElementById('mwTicketModal');
   const card = document.getElementById('mwTicketCard3d');
   state.ticketFlipped = false;
@@ -9273,7 +11576,6 @@ function renderTicketModal() {
     closeTicketModal();
     return;
   }
-  // Keep ticket list in sync with live person records (e.g. after favorite/bg/delete)
   const livePhotos = sortRecordsChronologically(p.records || []).filter((r) => r.type === 'photo' && r.img);
   if (!livePhotos.length) {
     closeTicketModal();
@@ -9325,13 +11627,15 @@ function renderTicketModal() {
     blurEl.src = safeImg;
   }
 
-  // Hydrate live OKLab dominant color wash + WCAG >= 5.5:1 matte back on BOTH modal and 3D card
   hydrateTicketElementOklab([modal, card], imgEl, rec.palette);
 
-  const vidPill = document.getElementById('mwTicketVideoPill');
+  const vidPill = document.getElementById('btnTicketVideoToggle');
   if (vidPill) {
     vidPill.hidden = td.mediaType !== 'video_clip';
-    if (td.mediaType === 'video_clip') vidPill.textContent = `▶ ${td.duration}`;
+    if (td.mediaType === 'video_clip' && !state.ticketVideoPlaying) {
+      vidPill.textContent = `▶ ${td.duration || '00:08'}`;
+      vidPill.setAttribute('aria-pressed', 'false');
+    }
   }
   const backPill = document.getElementById('mwTicketBackPill');
   if (backPill) {
@@ -9363,7 +11667,7 @@ function renderTicketModal() {
   }
   const editBtn = document.getElementById('btnTicketEditBack');
   if (editBtn) {
-    editBtn.textContent = td.hasBack ? '✎ 编辑背面' : '✎ 补记背面';
+    editBtn.textContent = td.hasBack ? '✎ 编辑标题与背面' : '✎ 补记背面';
     editBtn.hidden = Boolean(state.ticketEditing);
   }
 
@@ -9374,7 +11678,7 @@ function renderTicketModal() {
     backTextEl.classList.toggle('mw-ticket-back-empty', !td.hasBack);
     backTextEl.textContent = td.hasBack
       ? td.backText
-      : '照片背面暂未落字，轻触右上角「补记背面」即可写下这一刻的故事。';
+      : '照片背面暂未落字，轻触右上角「补记背面」即可修改标题或写下这一刻的故事。';
   }
   if (backEditorEl) {
     backEditorEl.hidden = !state.ticketEditing;
@@ -9416,6 +11720,7 @@ function renderTicketModal() {
           e.stopPropagation();
           const idx = Number(btn.dataset.ticketDot);
           if (Number.isFinite(idx) && idx !== state.ticketIndex) {
+            stopTicketVideoPlayback();
             withInstantTicketSwitch(() => {
               state.ticketEditing = false;
               state.ticketFlipped = false;
@@ -9519,7 +11824,6 @@ async function seedDemoPackIntoBackend() {
     const bundle = await bundleResp.json();
     const personas = bundle.personas || [];
 
-    // Phase 1: Create persons in deterministic order (fast JSON POSTs)
     const seededEntries = [];
     for (let i = 0; i < personas.length; i += 1) {
       const src = personas[i];
@@ -9548,8 +11852,9 @@ async function seedDemoPackIntoBackend() {
           traits: rawFacts.slice(0, 4).map((f) => String(f.text || '').slice(0, 180)).filter(Boolean),
           tier: isSrcSilver ? 'silver' : (src.tier || 'gold'),
           visualTokens: isSrcSilver
-            ? { cupidPromptsCsv: prompts.join('|').slice(0, 240) }
+            ? { isDemoSeed: true, cupidPromptsCsv: prompts.join('|').slice(0, 240) }
             : {
+                isDemoSeed: true,
                 faceZone: heroPrint?.faceZone || 'center',
                 deskFocus: heroPrint?.deskFocus || '54% 24%',
                 phoneFocus: heroPrint?.phoneFocus || '54% 24%',
@@ -9560,12 +11865,23 @@ async function seedDemoPackIntoBackend() {
       seededEntries.push({ idx: i, src, isSrcSilver, rawFacts, pid: personDto.id, heroPrint });
     }
 
-    // Phase 2: Build parallel task queue across all personas (concurrency = 5 -> <2s total!)
     const childTasks = [];
+    const factTasks = [];
+    const seededMatsByPerson = new Map();
+    const trackSeededMat = (pid, matId, sourceCaptureId = null) => {
+      if (!pid || !matId) return;
+      let bucket = seededMatsByPerson.get(pid);
+      if (!bucket) {
+        bucket = { firstId: matId, byCaptureId: new Map() };
+        seededMatsByPerson.set(pid, bucket);
+      }
+      if (!bucket.firstId) bucket.firstId = matId;
+      if (sourceCaptureId) bucket.byCaptureId.set(String(sourceCaptureId), matId);
+    };
+
     for (const entry of seededEntries) {
       const { idx: i, src, isSrcSilver, rawFacts, pid, heroPrint } = entry;
 
-      // Hero portrait upload + versioned token PATCH (strictly skipped on Silver Shield & no-hero personas!)
       const heroUrl = !isSrcSilver ? resolveSeedAssetUrl(src.hero_url, src.hero_key) : '';
       if (!isSrcSilver && heroUrl) {
         childTasks.push(async () => {
@@ -9579,6 +11895,7 @@ async function seedDemoPackIntoBackend() {
           if (heroPrint && afterUpload) {
             const mergedTokens = {
               ...(afterUpload.visualTokens || {}),
+              isDemoSeed: true,
               faceZone: heroPrint.faceZone || afterUpload.visualTokens?.faceZone || 'center',
               deskFocus: heroPrint.deskFocus || afterUpload.visualTokens?.deskFocus || '54% 24%',
               phoneFocus: heroPrint.phoneFocus || afterUpload.visualTokens?.phoneFocus || '54% 24%',
@@ -9596,79 +11913,74 @@ async function seedDemoPackIntoBackend() {
         });
       }
 
-      // Facts
-      for (const f of rawFacts.slice(0, 4)) {
-        const text = String(f.text || f.label || '').trim();
-        if (!text) continue;
-        const mapped = LABEL_TO_FACT_TYPE[f.kind]
-          || TRAIT_KIND_TO_FACT_TYPE[String(f.kind || '').toLowerCase()]
-          || { type: isSrcSilver ? 'taboo' : 'preference', polarity: isSrcSilver ? 'negative' : 'positive' };
-        childTasks.push(() => apiJson(`/persons/${pid}/facts`, {
-          method: 'POST',
-          body: { type: mapped.type, polarity: mapped.polarity, content: text },
-        }));
-      }
-
-      // Voice memos
       for (const v of (src.voice_memos || [])) {
         const segs = Array.isArray(v.segments) && v.segments.length
           ? v.segments
           : String(v.transcript || '').split(/(?<=[。！？!?])\s*/).map((s) => s.trim()).filter(Boolean);
         const bodyTxt = String(v.transcript || segs.join('') || v.title || '语音速记').trim();
-        childTasks.push(() => apiJson(`/persons/${pid}/materials`, {
-          method: 'POST',
-          body: {
-            kind: 'voice',
-            title: v.card_title || v.title || v.tag || '语音速记',
-            body: bodyTxt,
-            isFavorite: Boolean(v.fav),
-            cardMeta: {
-              dateLabel: v.date,
-              timeLabel: v.time || '',
-              tag: v.tag || '语音速记',
-              duration: parseSeedDurationSeconds(v.duration),
-              segments: segs.length ? segs : [bodyTxt],
-              ring: v.ring || 1,
-              angle: v.angle || 54,
-              sourceCaptureId: v.source_capture_id || null,
+        const voiceIso = parseRecordIsoDate({ date: v.date });
+        childTasks.push(async () => {
+          const created = await apiJson(`/persons/${pid}/materials`, {
+            method: 'POST',
+            body: {
+              kind: 'voice',
+              title: v.card_title || v.title || v.tag || '语音速记',
+              body: bodyTxt,
+              ...(voiceIso ? { happenedOn: voiceIso } : {}),
+              isFavorite: Boolean(v.fav),
+              cardMeta: {
+                dateLabel: v.date,
+                timeLabel: v.time || '',
+                tag: v.tag || '语音速记',
+                duration: parseSeedDurationSeconds(v.duration),
+                segments: segs.length ? segs : [bodyTxt],
+                ring: v.ring || 1,
+                angle: v.angle || 54,
+                sourceCaptureId: v.source_capture_id || null,
+              },
             },
-          },
-        }));
+          });
+          trackSeededMat(pid, created?.id, v.source_capture_id);
+        });
       }
 
-      // Decomposed WeChat chats
       for (const c of (src.chat_records || [])) {
-        const msgs = (c.messages || []).slice(0, 6).map((m) => {
+        const msgs = (c.messages || []).slice(0, 24).map((m) => {
           const isMe = m.side === 'me' || m.sender === 'me' || m.sender === '我' || m.from === '我' || m.is_target === false;
           return {
             from: isMe ? '我' : (m.from || m.sender || src.name),
             sender: isMe ? 'me' : 'them',
+            time: m.time || '',
             text: m.text,
           };
         });
-        childTasks.push(() => apiJson(`/persons/${pid}/materials`, {
-          method: 'POST',
-          body: {
-            kind: 'chat',
-            title: c.card_title || c.title || c.tag || '微信片段',
-            body: c.distilled || c.summary || msgs.map((m) => `${m.from}：${m.text}`).join('\n') || '微信对话记录',
-            snippet: (c.takeaway || c.summary || '').slice(0, 120),
-            isFavorite: Boolean(c.fav),
-            cardMeta: {
-              dateLabel: c.date,
-              timeLabel: c.time || '',
-              tag: c.tag || '微信片段',
-              summary: c.takeaway || c.summary || '',
-              messages: msgs,
-              ring: c.ring || 1,
-              angle: c.angle || 168,
-              sourceCaptureId: c.source_capture_id || null,
+        const chatIso = parseRecordIsoDate({ date: c.date });
+        childTasks.push(async () => {
+          const created = await apiJson(`/persons/${pid}/materials`, {
+            method: 'POST',
+            body: {
+              kind: 'chat',
+              title: c.card_title || c.title || c.tag || '微信片段',
+              body: c.distilled || c.summary || msgs.map((m) => `${m.from}：${m.text}`).join('\n') || '微信对话记录',
+              snippet: (c.takeaway || c.summary || '').slice(0, 120),
+              ...(chatIso ? { happenedOn: chatIso } : {}),
+              isFavorite: Boolean(c.fav),
+              cardMeta: {
+                dateLabel: c.date,
+                timeLabel: c.time || '',
+                tag: c.tag || '微信片段',
+                summary: c.takeaway || c.summary || '',
+                messages: msgs,
+                ring: c.ring || 1,
+                angle: c.angle || 168,
+                sourceCaptureId: c.source_capture_id || null,
+              },
             },
-          },
-        }));
+          });
+          trackSeededMat(pid, created?.id, c.source_capture_id);
+        });
       }
 
-      // Real photo / video_clip ticket cards (strictly skipped on Silver Shield!)
       if (!isSrcSilver) {
         for (const ph of (src.photo_records || [])) {
           const photoUrl = resolveSeedAssetUrl(ph.photo_url || ph.asset, ph.media_slug || ph.photo_key);
@@ -9690,7 +12002,7 @@ async function seedDemoPackIntoBackend() {
             const tm = ph.ticket_meta || null;
             const happenedOn = tm && tm.year && tm.month && tm.day
               ? `${String(tm.year).padStart(4, '20')}-${String(tm.month).padStart(2, '0')}-${String(tm.day).padStart(2, '0')}`
-              : null;
+              : parseRecordIsoDate({ date: ph.date });
 
             const fd = new FormData();
             fd.append('photo', pBlob, fname);
@@ -9722,56 +12034,64 @@ async function seedDemoPackIntoBackend() {
               intentBucket: ph.intent_bucket || null,
               ingestionTrace: ph.ingestion_trace || null,
             }));
-            await apiJson(`/persons/${pid}/materials`, { method: 'POST', body: fd });
+            const created = await apiJson(`/persons/${pid}/materials`, { method: 'POST', body: fd });
+            trackSeededMat(pid, created?.id, ph.source_capture_id);
           });
         }
       }
 
-      // Silver shield logs
       for (const sl of (src.shield_logs || [])) {
         const logText = sl.text || [sl.fact, sl.countermeasure ? `应对：${sl.countermeasure}` : ''].filter(Boolean).join('\n') || '边界留痕';
-        childTasks.push(() => apiJson(`/persons/${pid}/materials`, {
-          method: 'POST',
-          body: {
-            kind: 'note',
-            title: sl.title || sl.tag || '边界留痕',
-            body: logText,
-            isFavorite: Boolean(sl.fav),
-            cardMeta: {
-              dateLabel: sl.date,
-              timeLabel: sl.time || '',
-              tag: sl.tag || '边界留痕',
-              ring: sl.ring || 1,
-              angle: sl.angle || 45,
-              sourceCaptureId: sl.source_capture_id || null,
+        const shieldIso = parseRecordIsoDate({ date: sl.date });
+        childTasks.push(async () => {
+          const created = await apiJson(`/persons/${pid}/materials`, {
+            method: 'POST',
+            body: {
+              kind: 'note',
+              title: sl.title || sl.tag || '边界留痕',
+              body: logText,
+              ...(shieldIso ? { happenedOn: shieldIso } : {}),
+              isFavorite: Boolean(sl.fav),
+              cardMeta: {
+                dateLabel: sl.date,
+                timeLabel: sl.time || '',
+                tag: sl.tag || '边界留痕',
+                ring: sl.ring || 1,
+                angle: sl.angle || 45,
+                sourceCaptureId: sl.source_capture_id || null,
+              },
             },
-          },
-        }));
+          });
+          trackSeededMat(pid, created?.id, sl.source_capture_id);
+        });
       }
 
-      // Draft slip
       if (src.draft_slip) {
         const dr = src.draft_slip;
-        childTasks.push(() => apiJson(`/persons/${pid}/materials`, {
-          method: 'POST',
-          body: {
-            kind: 'draft',
-            title: dr.tag || '待核对日期',
-            body: dr.text || '',
-            isFavorite: Boolean(dr.fav),
-            cardMeta: {
-              dateLabel: dr.date,
-              tag: dr.tag || '待核对日期',
-              lunarLabel: dr.lunar_label || '',
-              lunarHint: dr.lunar_hint || '待核对日期 ✎ · 轻点选择',
-              ring: dr.ring || 2,
-              angle: dr.angle || 212,
+        const draftIso = parseRecordIsoDate({ date: dr.date });
+        childTasks.push(async () => {
+          const created = await apiJson(`/persons/${pid}/materials`, {
+            method: 'POST',
+            body: {
+              kind: 'draft',
+              title: dr.tag || '待核对日期',
+              body: dr.text || '',
+              ...(draftIso ? { happenedOn: draftIso } : {}),
+              isFavorite: Boolean(dr.fav),
+              cardMeta: {
+                dateLabel: dr.date,
+                tag: dr.tag || '待核对日期',
+                lunarLabel: dr.lunar_label || '',
+                lunarHint: dr.lunar_hint || '待核对日期 ✎ · 轻点选择',
+                ring: dr.ring || 2,
+                angle: dr.angle || 212,
+              },
             },
-          },
-        }));
+          });
+          trackSeededMat(pid, created?.id, null);
+        });
       }
 
-      // Care reminders (strictly only when persona actually has explicit care_days — zero forced peer countdowns!)
       const firstCare = (src.care_days && src.care_days[0]) || null;
       if (firstCare && firstCare.title) {
         const soonDate = new Date(Date.now() + 86400000 * (4 + i)).toISOString().slice(0, 10);
@@ -9780,12 +12100,34 @@ async function seedDemoPackIntoBackend() {
           body: { personId: pid, title: firstCare.title, rule: 'once', onceDate: soonDate, leadDays: [1, 0] },
         }));
       }
+
+      for (const f of rawFacts.slice(0, 4)) {
+        const text = String(f.text || f.label || '').trim();
+        if (!text) continue;
+        const mapped = LABEL_TO_FACT_TYPE[f.kind]
+          || TRAIT_KIND_TO_FACT_TYPE[String(f.kind || '').toLowerCase()]
+          || { type: isSrcSilver ? 'taboo' : 'preference', polarity: isSrcSilver ? 'negative' : 'positive' };
+        const srcCapId = f.source_capture_id || null;
+        factTasks.push(() => {
+          const bucket = seededMatsByPerson.get(pid);
+          const linkedRecordId = (srcCapId && bucket?.byCaptureId?.get(String(srcCapId))) || bucket?.firstId || null;
+          return apiJson(`/persons/${pid}/facts`, {
+            method: 'POST',
+            body: {
+              type: mapped.type,
+              polarity: mapped.polarity,
+              content: text,
+              ...(linkedRecordId ? { recordId: linkedRecordId } : {}),
+            },
+          });
+        });
+      }
     }
 
     let doneCount = 0;
-    const totalTasks = Math.max(1, childTasks.length);
+    const totalTasks = Math.max(1, childTasks.length + factTasks.length);
     lbl.textContent = `正在并发加密写入 ${totalTasks} 项手帐与留影…`;
-    const wrappedTasks = childTasks.map((fn) => async () => {
+    const wrapTask = (fn) => async () => {
       await fn();
       doneCount += 1;
       const pct = Math.min(98, Math.round(24 + (doneCount / totalTasks) * 74));
@@ -9793,13 +12135,14 @@ async function seedDemoPackIntoBackend() {
       if (doneCount % 6 === 0 || doneCount === totalTasks) {
         lbl.textContent = `正在并发加密写入手帐（${doneCount}/${totalTasks}）…`;
       }
-    });
-    await runWithConcurrency(wrappedTasks, 5);
+    };
+    await runWithConcurrency(childTasks.map(wrapTask), 5);
+    await runWithConcurrency(factTasks.map(wrapTask), 5);
 
     fill.style.width = '100%';
     lbl.textContent = `✓ 全部 ${personas.length} 位示范人物已加密备妥，正在开启手帐…`;
     await refreshBootstrap({ keepPersonId: false });
-    showToast(`✦ 已载入 ${personas.length} 位心络日常示范人物`);
+    showToast(`✦ 已载入 ${personas.length} 位心络日常示范人物（随时可一键清空）`);
   } catch (err) {
     lbl.textContent = `载入中断：${err.message}`;
     showToast(err.message || '载入示范集失败');
@@ -9860,15 +12203,29 @@ function resetAllAccountState() {
   state.inboxItems = [];
   state.inboxCount = 0;
   state.scale = 'folio';
+  state.heroCollapseMode = 'default';
+  state.heroManualExpanded = false;
+  state.folioFilter = 'all';
+  state.seasonExpandedIds.clear();
   state.dirFilter = 'all';
+  state.dirSearchQuery = '';
+  state.dirInboxExpanded = false;
   state.showNewPersonForm = false;
   state.capMode = 'voice';
+  state.capTargetMode = 'global';
+  state.capTargetManualOverride = false;
   state.shieldGlobalOpen = false;
+  clearSilverVaultAutoRelock();
+  state.silverVaultUnlocked = false;
+  state.silverChangePinMode = false;
   state.unveiledIds.clear();
   state.dossierRevealedIds.clear();
   state.consents = [];
   state.exportHistory = [];
   state.selectedRingId = null;
+  state.cupidScope = 'person';
+  state.globalCupidMessages = [];
+  state.globalCupidAskedPrompts.clear();
   state.cupidMessages = {};
   state.cupidLoaded.clear();
   state.cupidAttachedIds.clear();
@@ -9883,6 +12240,7 @@ function resetAllAccountState() {
   state.dossierEditFactId = null;
   state.dossierDeletePersonConfirm = false;
   state.wheelEditReminderId = null;
+  state.cardActionTarget = null;
   state.lbPhotos = [];
   state.lbIndex = 0;
   state.lbZoom = 1;
@@ -9897,12 +12255,14 @@ function resetAllAccountState() {
   state.capReminderDateManual = false;
   state.folioFactsExpandedByPerson.clear();
   state.expandedRecordIds.clear();
+  state.expandedChatIds.clear();
   state.expandedInboxIds.clear();
   state.careRibbonExpanded = false;
   state.lastFadedFactByPerson.clear();
   state.inboxTierDraftById.clear();
   state.inboxRevealedIds.clear();
   stopCaptureVoice({ keepBlob: false, skipCancelBridge: false });
+  clearCapturePhotoBatch();
   clearCaptureWechatFile();
   clearAllDispatchReceipts();
   state.pendingShortcutAction = null;
@@ -9922,7 +12282,7 @@ function resetAllAccountState() {
   document.documentElement.setAttribute('data-lighting', 'daylight');
   document.documentElement.setAttribute('data-tier', 'gold');
   document.documentElement.setAttribute('data-has-photo', 'false');
-  document.documentElement.classList.remove('is-scrolled', 'mw-ticket-open');
+  document.documentElement.classList.remove('is-scrolled', 'mw-ticket-open', 'is-hero-collapsed', 'is-hero-expanded');
   closeArrowPopover();
   closeAllSheets({ suppressReturnFocus: true });
   closeCupid();
@@ -9933,6 +12293,7 @@ function resetAllAccountState() {
   closeCrisisModal();
   closeStepUpModal(null);
   closeConfirmModal(false);
+  closeSilverPinModal(false);
   renderDirectoryBadge();
   // Wipe all text & file inputs to prevent cross-account draft / photo leakage (MW-080)
   document.querySelectorAll('input[type="file"]').forEach((inp) => {
@@ -10285,9 +12646,17 @@ function wireEvents() {
     logDebugError('wireEvents.reducedMotion', err);
   }
 
-  // MW-114: Hibernate orb animation when tab is hidden, resume smoothly when visible
+  // MW-114 & Decision #3: Hibernate orb animation & auto-relock Silver Stealth Vault on app/tab hide
   document.addEventListener('visibilitychange', () => {
+    if (document.hidden && state.silverVaultUnlocked) {
+      lockSilverVaultNow({ silent: true });
+    }
     syncOrbAnimationLifecycle({ paintStatic: true });
+  });
+  ['pointerdown', 'keydown'].forEach((evName) => {
+    document.addEventListener(evName, () => {
+      if (state.silverVaultUnlocked) armSilverVaultAutoRelock();
+    }, { passive: true });
   });
 
   // Generic sheet input focus-scroll guard (#143): keep active input centered above soft keyboard
@@ -10391,6 +12760,27 @@ function wireEvents() {
     if (e.target === e.currentTarget) closeConfirmModal(false);
   });
 
+  // Reusable Silver Vault 4-Digit PIN Modal
+  const pinForm = document.getElementById('mwPinModalForm');
+  const pinInputEl = document.getElementById('mwPinModalInput');
+  attachImeEnterGuard(pinInputEl);
+  pinForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const val = (pinInputEl?.value || '').trim();
+    if (val === state.silverPin) {
+      markSilverVaultUnlocked();
+      triggerHaptic('selection');
+      closeSilverPinModal(true);
+    } else {
+      const st = document.getElementById('mwPinModalStatus');
+      if (st) st.textContent = '密码不正确，请核对后重试（初始默认 0000）';
+    }
+  });
+  document.getElementById('btnPinModalCancel')?.addEventListener('click', () => closeSilverPinModal(false));
+  document.getElementById('mwPinModal')?.addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeSilverPinModal(false);
+  });
+
   // Persistent Crisis Aid Modal (MW-021 — explicit ack only!)
   const crisisAckBtn = document.getElementById('btnCrisisAck');
   if (crisisAckBtn) {
@@ -10417,20 +12807,36 @@ function wireEvents() {
     });
   }
 
-  // Empty welcome actions
-  document.getElementById('btnLoadDemoPack').addEventListener('click', seedDemoPackIntoBackend);
-  document.getElementById('btnWelcomeCreateFirst').addEventListener('click', () => openDirectorySheet(true));
+  // Empty welcome actions (Stream-First primary quick capture + optional demo pack)
+  document.getElementById('btnWelcomeQuickCapture')?.addEventListener('click', () => {
+    openCaptureSheet('voice', { forceGlobal: true });
+  });
+  document.getElementById('btnLoadDemoPack')?.addEventListener('click', seedDemoPackIntoBackend);
+  document.getElementById('btnWelcomeCreateFirst')?.addEventListener('click', () => openDirectorySheet(true));
 
-  // Direct hero photo upload input
-  document.getElementById('dossierBgUploadInput').addEventListener('change', (e) => {
+  // Direct hero photo upload input & Silver documentary evidence file input
+  document.getElementById('dossierBgUploadInput')?.addEventListener('change', (e) => {
     const f = e.target.files && e.target.files[0];
     if (f) uploadDirectHeroPhoto(currentPerson(), f);
     e.target.value = '';
   });
+  document.getElementById('silverEvidenceFileInput')?.addEventListener('change', async (e) => {
+    const files = e.target.files;
+    if (files && files.length) {
+      await uploadSilverEvidenceFiles(currentPerson(), files);
+    }
+    e.target.value = '';
+  });
 
-  // Top bar
+  // Top bar & Hero Expand/Collapse Toggle
   document.getElementById('btnOpenSettings').addEventListener('click', openSettingsSheet);
   document.getElementById('btnOpenSpotlight').addEventListener('click', openSpotlight);
+  document.getElementById('btnHeroExpandToggle')?.addEventListener('click', () => {
+    state.heroManualExpanded = !state.heroManualExpanded;
+    if (state.heroManualExpanded) state.heroCollapseMode = 'expanded';
+    else state.heroCollapseMode = 'default';
+    syncHeroCollapseClasses();
+  });
 
   const arrowPop = document.getElementById('arrowPopover');
   const arrowPinBtn = document.getElementById('btnArrowPin');
@@ -10449,7 +12855,7 @@ function wireEvents() {
     switchPersonTier(b.dataset.tierPick);
   }));
 
-  // Masthead, Care Ribbon expand-on-truncation (MW-123) & Time Scales (MW-084 + MW-096)
+  // Masthead, Care Ribbon expand-on-truncation & Binary Time Scales (纸页 | 拾光)
   document.getElementById('btnOpenDossier').addEventListener('click', openDossierSheet);
   document.getElementById('btnCareRibbon').addEventListener('click', (e) => {
     const p = currentPerson();
@@ -10464,14 +12870,10 @@ function wireEvents() {
     state.careRibbonExpanded = false;
     openDossierSheet();
   });
-  const scaleTabs = [...document.querySelectorAll('.scale-tab')];
+  const scaleTabs = [...document.querySelectorAll('.scale-tab')].filter((t) => !t.hidden && t.dataset.scale !== 'rings');
   scaleTabs.forEach((t, idx) => {
     t.addEventListener('click', () => {
-      if (state.scale !== t.dataset.scale) {
-        stopVoicePlayback({ resetProgress: false });
-      }
-      state.scale = t.dataset.scale;
-      renderFeed();
+      setScale(t.dataset.scale);
     });
     t.addEventListener('keydown', (e) => {
       if (isImeComposing(e)) return;
@@ -10480,40 +12882,48 @@ function wireEvents() {
         const nextIdx = (idx + (e.key === 'ArrowRight' ? 1 : -1) + scaleTabs.length) % scaleTabs.length;
         const nextTab = scaleTabs[nextIdx];
         if (nextTab) {
-          if (state.scale !== nextTab.dataset.scale) stopVoicePlayback({ resetProgress: false });
-          state.scale = nextTab.dataset.scale;
-          renderFeed();
+          setScale(nextTab.dataset.scale);
           nextTab.focus();
         }
       }
     });
   });
-  document.getElementById('btnScaleRightAction').addEventListener('click', () => {
+  document.getElementById('btnScaleRightAction').addEventListener('click', async () => {
     const p = currentPerson();
     if (!p) return;
     if (isSilverPerson(p)) {
       if (state.scale !== 'folio') return;
       const anyOpen = state.shieldGlobalOpen || p.records.some((r) => state.unveiledIds.has(r.id));
       if (anyOpen) {
-        state.shieldGlobalOpen = false;
-        state.unveiledIds.clear();
-        state.dossierRevealedIds.delete(p.id);
+        lockSilverVaultNow();
       } else {
+        const ok = await ensureSilverPinUnlocked();
+        if (!ok) return;
         state.shieldGlobalOpen = true;
+        renderFeed();
       }
-      renderFeed();
     } else {
       openDossierSheet();
     }
   });
 
-  // Tri-Dock Voice Orb (Hold >=360ms -> Split-Arc + continuous slide-up / slide-right; Quick Tap -> 4-Mode Capture)
-  // Using `click` for quick-tap eliminates iOS WebKit ghost-click dismissal on `#sheetBackdrop`!
+  // Hybrid Dock: 🌐 近况 Global Cross-Friend Moments Stream toggle
+  document.getElementById('btnDockMoments')?.addEventListener('click', () => {
+    if (state.scale === 'moments') {
+      setScale('folio');
+    } else {
+      setScale('moments');
+      scrollMainToTop(false);
+    }
+  });
+
+  // Hybrid Dock Voice Orb (UX-P1-03: Hold -> Split-Arc with Slide-Left Cancel, Slide-Up Hands-Free Lock, Slide-Right Current; Quick Tap -> 1-tap immediate listening!)
   const voiceOrb = document.getElementById('dockVoiceOrb');
   let holdTimer = null, didHold = false, orbGestureActive = false, startX = 0, startY = 0;
   const clearHold = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
   const resolveSlideRoute = (dx, dy) => {
-    if (dy < -52 && Math.abs(dy) >= Math.abs(dx) * 0.75) return 'auto';
+    if (dx < -52 && Math.abs(dx) >= Math.abs(dy) * 0.75) return 'cancel';
+    if (dy < -52 && Math.abs(dy) >= Math.abs(dx) * 0.75) return 'lock';
     if (dx > 52 && dx >= Math.abs(dy) * 0.75) return 'current';
     return null;
   };
@@ -10531,11 +12941,23 @@ function wireEvents() {
     window.removeEventListener('pointercancel', onOrbWindowUp);
     const chosenRoute = state.voiceArc.activeRoute;
     setVoiceArcRouteHighlight(null);
-    if (!state.voiceArc.open || !chosenRoute) return;
+    if (!state.voiceArc.open) return;
+    if (chosenRoute === 'cancel') {
+      cancelVoiceArc();
+      return;
+    }
+    if (chosenRoute === 'lock') {
+      state.voiceArc.lockedHandsFree = true;
+      triggerHaptic('selection');
+      updateVoiceArcTimerText();
+      return;
+    }
     const txt = (document.getElementById('voiceArcInput')?.value || '').trim();
     const hasRec = Boolean(state.voiceArc.nativeAudioUrl || state.voiceArc.recordedChunks.length || state.voiceArc.mode === 'ios_native');
-    if (txt || hasRec) {
-      submitVoiceArc(chosenRoute === 'auto');
+    if (chosenRoute === 'current' && (txt || hasRec)) {
+      submitVoiceArc(false);
+    } else if (chosenRoute === 'auto' && (txt || hasRec)) {
+      submitVoiceArc(true);
     }
   };
   voiceOrb.addEventListener('pointerdown', (e) => {
@@ -10553,7 +12975,7 @@ function wireEvents() {
       window.addEventListener('pointermove', onOrbWindowMove);
       window.addEventListener('pointerup', onOrbWindowUp);
       window.addEventListener('pointercancel', onOrbWindowUp);
-    }, 360);
+    }, 340);
   });
   voiceOrb.addEventListener('pointermove', (e) => {
     if (holdTimer && Math.hypot((e.clientX || 0) - startX, (e.clientY || 0) - startY) > 14) {
@@ -10571,15 +12993,15 @@ function wireEvents() {
       didHold = false;
       return;
     }
-    openCaptureSheet('voice');
+    openCaptureSheet('voice', { autoStartVoice: true });
   });
 
-  // MW-085: Dedicated Quick-Capture `+` button inside Tri-Dock center capsule
+  // Dedicated Quick-Capture `+` button inside Hybrid Dock
   document.getElementById('dockQuickAddBtn')?.addEventListener('click', () => {
     openCaptureSheet();
   });
 
-  // Split-Arc Voice Stage (Tap buttons + direct swipe-up / swipe-right / swipe-down gestures)
+  // Split-Arc Voice Stage (Pause/Resume + Tap buttons + direct swipe gestures)
   const voiceStage = document.getElementById('voiceArcStage');
   const voiceArcInput = document.getElementById('voiceArcInput');
   if (voiceArcInput) {
@@ -10587,8 +13009,6 @@ function wireEvents() {
     voiceArcInput.addEventListener('input', () => {
       const va = state.voiceArc;
       va.userEdited = true;
-      // When user explicitly types/pastes text before ASR hears speech, release the silent mic
-      // so silent-audio ASR never overwrites their manual multi-person text and WKWebView stays fluid.
       if (
         va.open &&
         va.mode === 'ios_native' &&
@@ -10618,7 +13038,7 @@ function wireEvents() {
       if (!stageSwipeActive || !state.voiceArc.open) return;
       const dx = (e.clientX || 0) - stageStartX;
       const dy = (e.clientY || 0) - stageStartY;
-      if (dy > 86 && dy > Math.abs(dx)) {
+      if ((dy > 86 && dy > Math.abs(dx)) || (dx < -56 && Math.abs(dx) > Math.abs(dy))) {
         setVoiceArcRouteHighlight('cancel');
       } else {
         setVoiceArcRouteHighlight(resolveSlideRoute(dx, dy));
@@ -10632,6 +13052,9 @@ function wireEvents() {
       if (!state.voiceArc.open || !route) return;
       if (route === 'cancel') {
         cancelVoiceArc();
+      } else if (route === 'lock') {
+        state.voiceArc.lockedHandsFree = true;
+        updateVoiceArcTimerText();
       } else {
         submitVoiceArc(route === 'auto');
       }
@@ -10643,25 +13066,33 @@ function wireEvents() {
     });
   }
 
-  document.getElementById('btnLaunchSplitArc').addEventListener('click', openVoiceArc);
-  document.getElementById('btnRouteAuto').addEventListener('click', () => submitVoiceArc(true));
-  document.getElementById('btnRouteCurrent').addEventListener('click', () => submitVoiceArc(false));
-  document.getElementById('btnRouteCancel').addEventListener('click', cancelVoiceArc);
+  document.getElementById('btnVoiceArcPause')?.addEventListener('click', togglePauseVoiceArc);
+  document.getElementById('btnLaunchSplitArc')?.addEventListener('click', openVoiceArc);
+  document.getElementById('btnRouteAuto')?.addEventListener('click', () => submitVoiceArc(true));
+  document.getElementById('btnRouteCurrent')?.addEventListener('click', () => submitVoiceArc(false));
+  document.getElementById('btnRouteCancel')?.addEventListener('click', cancelVoiceArc);
 
-  // Tri-Dock Directory & Cupid
+  // Hybrid Dock Directory & Dual-Scope Cupid
   document.getElementById('btnOpenDirectory').addEventListener('click', () => openDirectorySheet(false));
   document.getElementById('btnToggleNewPersonForm').addEventListener('click', () => {
     state.showNewPersonForm = !state.showNewPersonForm;
     renderDirectorySheet();
   });
-  document.getElementById('dockCupidOrb').addEventListener('click', openCupid);
+  document.getElementById('dockCupidOrb').addEventListener('click', () => {
+    const defaultScope = (!currentPerson() || state.scale === 'moments') ? 'global' : 'person';
+    openCupid(defaultScope);
+  });
 
-  // Cupid Full-Screen Controls (MW-055, MW-096, MW-100: Multi-line <textarea>, Shift+Enter newline, Enter send w/ IME guard)
+  // Cupid Full-Screen Controls + Dual-Scope Switcher + Citation Peek Drawer
   document.getElementById('btnCloseCupid').addEventListener('click', closeCupid);
+  document.getElementById('btnCupidScopePerson')?.addEventListener('click', () => setCupidScope('person'));
+  document.getElementById('btnCupidScopeGlobal')?.addEventListener('click', () => setCupidScope('global'));
   document.getElementById('btnToggleMatDrawer').addEventListener('click', openMatDrawer);
   document.getElementById('btnCupidPlusMat').addEventListener('click', openMatDrawer);
   document.getElementById('btnCloseMatDrawer').addEventListener('click', closeMatDrawer);
   document.getElementById('cupidMatScrim').addEventListener('click', closeMatDrawer);
+  document.getElementById('btnCloseCitePeek')?.addEventListener('click', closeCitePeekDrawer);
+  document.getElementById('cupidCitePeekScrim')?.addEventListener('click', closeCitePeekDrawer);
   document.getElementById('btnCupidSend')?.addEventListener('click', (e) => {
     if (state.cupidThinking) {
       e.preventDefault();
@@ -10683,12 +13114,11 @@ function wireEvents() {
     e.preventDefault();
     const inp = document.getElementById('cupidChatInput');
     if (state.cupidThinking) {
-      // Preserve draft in input; NEVER drop or clear while streaming (MW-055)
       showToast('丘比特正在回复中，可点右侧「停止」或稍候再发');
       return;
     }
     const q = inp ? inp.value : '';
-    const hasPayload = Boolean((q || '').trim() || state.cupidAttachedIds.size > 0);
+    const hasPayload = Boolean((q || '').trim() || (state.cupidScope !== 'global' && state.cupidAttachedIds.size > 0));
     if (!hasPayload) return;
     if (inp) {
       inp.value = '';
@@ -10697,62 +13127,79 @@ function wireEvents() {
     sendCupidQuestion(q);
   });
 
-  // Capture Sheet (3-Mode Contract: Voice toggle, WeChat screenshot picker, Care date picker, Photo bridge — MW-073)
+  // Capture Sheet (Target Mode Switcher + Voice Pause/Resume + Multi-Photo Batch + WeChat OCR Keep-Original)
+  document.getElementById('btnCapTargetGlobal')?.addEventListener('click', () => {
+    state.capTargetManualOverride = true;
+    state.capTargetMode = 'global';
+    updateCapturePreview();
+  });
+  document.getElementById('btnCapTargetLocked')?.addEventListener('click', () => {
+    if (!currentPerson() || state.scale === 'moments') return;
+    state.capTargetManualOverride = true;
+    state.capTargetMode = 'current';
+    updateCapturePreview();
+  });
+
   document.querySelectorAll('[data-cap-mode]').forEach((b) => b.addEventListener('click', () => {
-    if (b.dataset.capMode === 'photo' && isSilverPerson(currentPerson())) {
-      showToast('银盾模式严格零照片以守护心理边界');
+    const p = state.scale === 'moments' ? null : currentPerson();
+    if (b.dataset.capMode === 'photo' && (!p || isSilverPerson(p))) {
+      showToast(!p ? '请先进入一位好友的手帐页再归档生活相纸' : '银盾模式不存生活人像；请使用主页「📎 添加凭证截图」');
       return;
     }
     state.capMode = b.dataset.capMode;
     updateCapturePreview();
   }));
   document.getElementById('btnCapVoiceToggle')?.addEventListener('click', toggleCaptureVoice);
+  document.getElementById('btnCapVoicePause')?.addEventListener('click', togglePauseCaptureVoice);
+
   const capWechatLabel = document.getElementById('capWechatPickLabel');
   if (capWechatLabel) {
     capWechatLabel.addEventListener('click', async (e) => {
       if (!isNativeIos() || !hasNativeChannel('mwNativeUI')) return;
       e.preventDefault();
-      const res = await pickNativePhoto({ tier: 'crystal', maxCount: 1, maxPixelSize: 1600 });
-      if (res && res.ok && !res.cancelled && Array.isArray(res.images) && res.images[0]?.base64) {
-        const img = res.images[0];
-        const blob = base64ToBlob(img.base64, img.mimeType || 'image/jpeg');
-        setCaptureWechatFile(new File([blob], 'wechat_screenshot.jpg', { type: img.mimeType || 'image/jpeg' }));
+      const res = await pickNativePhoto({ tier: 'crystal', maxCount: 9, maxPixelSize: 1600 });
+      if (res && res.ok && !res.cancelled && Array.isArray(res.images) && res.images.length) {
+        const files = res.images.map((img, i) => {
+          const blob = base64ToBlob(img.base64, img.mimeType || 'image/jpeg');
+          return new File([blob], `wechat_screenshot_${i + 1}.jpg`, { type: img.mimeType || 'image/jpeg' });
+        });
+        setCaptureWechatFile(files);
       } else if (res && res.unavailable) {
         document.getElementById('capWechatFileInput')?.click();
       }
     });
   }
   document.getElementById('capWechatFileInput')?.addEventListener('change', (e) => {
-    const f = e.target.files && e.target.files[0];
-    setCaptureWechatFile(f || null);
+    setCaptureWechatFile(e.target.files || null);
   });
   document.getElementById('btnClearWechatFile')?.addEventListener('click', () => {
     clearCaptureWechatFile();
     updateCapturePreview();
   });
+  document.getElementById('capWechatKeepOrig')?.addEventListener('change', updateCapturePreview);
   document.getElementById('capReminderDate')?.addEventListener('change', (e) => {
     state.capReminderDateManual = Boolean(e.target.value);
     updateCapturePreview();
   });
 
-  const capPhotoDrop = document.getElementById('capPhotoDrop');
-  const capPhotoLabel = capPhotoDrop ? capPhotoDrop.querySelector('label') : null;
+  const capPhotoLabel = document.getElementById('capPhotoPickLabel') || document.querySelector('#capPhotoDrop label');
   if (capPhotoLabel) {
     capPhotoLabel.addEventListener('click', async (e) => {
       const p = currentPerson();
       if (isSilverPerson(p)) {
         e.preventDefault();
-        showToast('银盾模式严格零照片以守护心理边界');
+        showToast('银盾模式不存生活人像');
         return;
       }
       if (!isNativeIos() || !hasNativeChannel('mwNativeUI')) return;
       e.preventDefault();
-      const res = await pickNativePhoto({ tier: p?.tier || 'gold', maxCount: 1, maxPixelSize: 1600 });
-      if (res && res.ok && !res.cancelled && Array.isArray(res.images) && res.images[0]?.base64) {
-        const img = res.images[0];
-        const blob = base64ToBlob(img.base64, img.mimeType || 'image/jpeg');
-        state.capNativePhotoFile = new File([blob], 'capture.jpg', { type: img.mimeType || 'image/jpeg' });
-        document.getElementById('capPhotoName').textContent = `✓ 已选相片（${img.width || 0}×${img.height || 0}）`;
+      const res = await pickNativePhoto({ tier: p?.tier || 'gold', maxCount: 9, maxPixelSize: 1600 });
+      if (res && res.ok && !res.cancelled && Array.isArray(res.images) && res.images.length) {
+        const files = res.images.map((img, i) => {
+          const blob = base64ToBlob(img.base64, img.mimeType || 'image/jpeg');
+          return new File([blob], `capture_${i + 1}.jpg`, { type: img.mimeType || 'image/jpeg' });
+        });
+        setCapturePhotoBatch(files);
       } else if (res && res.error && !res.unavailable) {
         showToast(res.error);
       } else if (res && res.unavailable) {
@@ -10760,11 +13207,11 @@ function wireEvents() {
       }
     });
   }
-  document.getElementById('capPhotoFile').addEventListener('change', (e) => {
-    const f = e.target.files && e.target.files[0];
-    state.capNativePhotoFile = null;
-    document.getElementById('capPhotoName').textContent = f ? `✓ 已选相片：${f.name}` : '选择一张生活或人像照片（自动剥离 EXIF 并提取色域）';
+  document.getElementById('capPhotoFile')?.addEventListener('change', (e) => {
+    setCapturePhotoBatch(e.target.files || []);
   });
+  document.getElementById('capPhotoAsWechatOcr')?.addEventListener('change', updateCapturePreview);
+
   const capTextareaEl = document.getElementById('capTextarea');
   attachImeEnterGuard(capTextareaEl);
   capTextareaEl.addEventListener('input', updateCapturePreview);
@@ -10772,8 +13219,8 @@ function wireEvents() {
     document.getElementById('capTextarea').value = b.dataset.capSample;
     updateCapturePreview();
   }));
-  document.getElementById('btnCapAutoRoute').addEventListener('click', () => commitSmartCapture(document.getElementById('capTextarea').value, true));
-  document.getElementById('btnCapSaveDirect').addEventListener('click', () => commitSmartCapture(document.getElementById('capTextarea').value, false));
+  document.getElementById('btnCapAutoRoute')?.addEventListener('click', () => commitSmartCapture(document.getElementById('capTextarea').value, true));
+  document.getElementById('btnCapSaveDirect')?.addEventListener('click', () => commitSmartCapture(document.getElementById('capTextarea').value, null));
 
   // Sheets close (debounced against iOS touch ghost-clicks right after openSheet)
   document.getElementById('sheetBackdrop').addEventListener('click', () => {
@@ -10782,7 +13229,7 @@ function wireEvents() {
   });
   document.querySelectorAll('[data-close-sheet]').forEach((b) => b.addEventListener('click', closeAllSheets));
 
-  // Spotlight + Backdrop + IME Enter guard (MW-096 & MW-106)
+  // Spotlight + Backdrop + IME Enter guard
   const spotInputEl = document.getElementById('spotInput');
   attachImeEnterGuard(spotInputEl, (e) => {
     e.preventDefault();
@@ -10802,7 +13249,7 @@ function wireEvents() {
     renderSpotlight();
   }));
 
-  // Lightbox + Touch Swipe Left/Right + Double-Tap/Double-Click 1x <-> 2x Zoom (MW-105)
+  // Lightbox + Touch Swipe Left/Right + Double-Tap/Double-Click 1x <-> 2x Zoom
   const lbOverlay = document.getElementById('lightboxOverlay');
   const lbMainImg = document.getElementById('lbMainImg');
   document.getElementById('btnLbClose').addEventListener('click', closeLightbox);
@@ -10880,19 +13327,24 @@ function wireEvents() {
     if (r) confirmAndDeleteMaterial(currentPerson(), r.id, { fromLightbox: true });
   });
 
-  // 「在目 / Frame」 Ticket-Stub Photo 3D Flip Detail Modal (#mwTicketModal)
+  // 「在目 / Frame」 Ticket-Stub Photo 3D Flip Detail Modal (#mwTicketModal 2.0)
   const ticketModal = document.getElementById('mwTicketModal');
   const ticketCard3d = document.getElementById('mwTicketCard3d');
+  const ticketEditTitleInp = document.getElementById('mwTicketEditTitleInput');
   const ticketEditTa = document.getElementById('mwTicketEditTextarea');
+  if (ticketEditTitleInp) attachImeEnterGuard(ticketEditTitleInp);
   if (ticketEditTa) attachImeEnterGuard(ticketEditTa);
 
   let ticketTouchStartX = 0;
   let ticketTouchStartY = 0;
+  let ticketPointerDownX = 0;
+  let ticketPointerDownY = 0;
   let ticketSuppressClickUntil = 0;
 
   document.getElementById('btnTicketClose')?.addEventListener('click', closeTicketModal);
   document.getElementById('btnTicketPrev')?.addEventListener('click', () => stepTicketModal(-1));
   document.getElementById('btnTicketNext')?.addEventListener('click', () => stepTicketModal(1));
+  document.getElementById('btnTicketVideoToggle')?.addEventListener('click', toggleTicketVideoPlayback);
   document.getElementById('btnTicketFav')?.addEventListener('click', () => {
     const r = state.ticketPhotos[state.ticketIndex];
     if (r) toggleMaterialFavorite(currentPerson(), r.id);
@@ -10926,37 +13378,47 @@ function wireEvents() {
     });
     ticketModal.addEventListener('touchstart', (e) => {
       if (e.touches.length !== 1 || state.ticketEditing) return;
-      if (e.target?.closest?.('.mw-ticket-back-editor, textarea, input, button')) return;
+      if (e.target?.closest?.('.mw-ticket-back-editor, textarea, input, button, video')) return;
       ticketTouchStartX = e.touches[0].clientX;
       ticketTouchStartY = e.touches[0].clientY;
     }, { passive: true });
     ticketModal.addEventListener('touchend', (e) => {
       if (!e.changedTouches.length || state.ticketEditing) return;
-      if (e.target?.closest?.('.mw-ticket-back-editor, textarea, input, button')) return;
+      if (e.target?.closest?.('.mw-ticket-back-editor, textarea, input, button, video')) return;
       const dx = e.changedTouches[0].clientX - ticketTouchStartX;
       const dy = e.changedTouches[0].clientY - ticketTouchStartY;
       if (state.ticketPhotos.length > 1 && Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.25) {
         ticketSuppressClickUntil = Date.now() + 360;
         stepTicketModal(dx < 0 ? 1 : -1);
       } else if (Math.abs(dy) > 22) {
-        // User scrolled the back story body vertically; prevent accidental flip on touchend
         ticketSuppressClickUntil = Date.now() + 260;
       }
     }, { passive: true });
   }
 
   if (ticketCard3d) {
+    ticketCard3d.addEventListener('pointerdown', (e) => {
+      ticketPointerDownX = e.clientX || 0;
+      ticketPointerDownY = e.clientY || 0;
+    });
+    ticketCard3d.addEventListener('pointerup', (e) => {
+      const dist = Math.hypot((e.clientX || 0) - ticketPointerDownX, (e.clientY || 0) - ticketPointerDownY);
+      if (dist > 12) {
+        ticketSuppressClickUntil = Date.now() + 260;
+      }
+    });
     const handleTicketFlipTrigger = (e) => {
       if (Date.now() < ticketSuppressClickUntil) return;
       if (state.ticketEditing) return;
-      if (e?.target?.closest?.('button, textarea, input, a, .mw-ticket-back-editor')) return;
+      if (typeof window !== 'undefined' && window.getSelection && String(window.getSelection()).trim().length > 0) return;
+      if (e?.target?.closest?.('button, textarea, input, a, video, .mw-ticket-back-editor')) return;
       setTicketFlipped(!state.ticketFlipped);
     };
     ticketCard3d.addEventListener('click', handleTicketFlipTrigger);
     makeKeyboardActivatable(ticketCard3d, handleTicketFlipTrigger);
   }
 
-  // MW-083 & MW-096: Complete Keyboard Navigation — Tab Focus Trap, Ctrl/Cmd+K Guard, LIFO Escape Stack, Lightbox/Ticket Arrows
+  // Complete Keyboard Navigation — Tab Focus Trap, Ctrl/Cmd+K Guard, LIFO Escape Stack, Lightbox/Ticket Arrows
   window.addEventListener('keydown', (e) => {
     if (isImeComposing(e)) return;
 
@@ -10968,6 +13430,7 @@ function wireEvents() {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       const blockedByModal = Boolean(
         document.getElementById('authGateOverlay')?.classList.contains('is-open')
+        || document.getElementById('mwPinModal')?.classList.contains('is-open')
         || document.getElementById('cupidFullscreen')?.classList.contains('is-open')
         || document.getElementById('crisisModalOverlay')?.classList.contains('is-open')
         || document.getElementById('stepUpOtpModal')?.classList.contains('is-open')
@@ -10990,7 +13453,6 @@ function wireEvents() {
       return;
     }
 
-    // Ticket-Stub Detail Modal ArrowLeft / ArrowRight navigation (ignored while typing in back editor)
     const ticketOpen = Boolean(document.getElementById('mwTicketModal')?.classList.contains('is-open'));
     if (ticketOpen && getActiveTopModal()?.id === 'mwTicketModal' && !state.ticketEditing && state.ticketPhotos.length > 1) {
       const tagName = document.activeElement?.tagName;
@@ -11008,7 +13470,6 @@ function wireEvents() {
       }
     }
 
-    // Lightbox ArrowLeft / ArrowRight navigation
     const lbOpen = Boolean(document.getElementById('lightboxOverlay')?.classList.contains('is-open'));
     if (lbOpen && getActiveTopModal()?.id === 'lightboxOverlay' && state.lbPhotos.length > 1) {
       if (e.key === 'ArrowLeft') {
@@ -11026,6 +13487,11 @@ function wireEvents() {
     }
 
     if (e.key === 'Escape') {
+      if (state.pinModalState || document.getElementById('mwPinModal')?.classList.contains('is-open')) {
+        e.preventDefault();
+        closeSilverPinModal(false);
+        return;
+      }
       if (state.confirmModalState || document.getElementById('mwConfirmModal')?.classList.contains('is-open')) {
         e.preventDefault();
         closeConfirmModal(false);
@@ -11071,6 +13537,11 @@ function wireEvents() {
         cancelVoiceArc();
         return;
       }
+      if (document.getElementById('cupidCitePeekDrawer')?.classList.contains('is-open')) {
+        e.preventDefault();
+        closeCitePeekDrawer();
+        return;
+      }
       if (document.getElementById('cupidMatDrawer')?.classList.contains('is-open')) {
         e.preventDefault();
         closeMatDrawer();
@@ -11088,7 +13559,7 @@ function wireEvents() {
     }
   });
 
-  // MW-119 & MW-130: Progressive backdrop softening (.is-scrolled) + 120ms debounced resize with 768px scroll-ratio preservation
+  // Progressive backdrop softening (.is-scrolled) + Scroll-driven 64px sticky hero collapse + 120ms debounced resize
   const mainScrollerEl = document.getElementById('mainScroller');
   let lastResizeIsMobile = isMobileScrollMode();
   let lastKnownScrollRatio = 0;
@@ -11112,19 +13583,90 @@ function wireEvents() {
     scrollSyncRaf = null;
     const { top, max } = readActiveScrollMetrics();
     document.documentElement.classList.toggle('is-scrolled', top > 40);
+    let nextCollapseMode = state.heroCollapseMode;
+    if (state.heroCollapseMode === 'collapsed') {
+      if (top < 20) {
+        nextCollapseMode = state.heroManualExpanded ? 'expanded' : 'default';
+      }
+    } else if (top > 64) {
+      nextCollapseMode = 'collapsed';
+    } else {
+      nextCollapseMode = state.heroManualExpanded ? 'expanded' : 'default';
+    }
+    if (state.heroCollapseMode !== nextCollapseMode) {
+      state.heroCollapseMode = nextCollapseMode;
+      syncHeroCollapseClasses();
+    }
     if (max > 0) {
       lastKnownScrollRatio = Math.min(1, Math.max(0, top / max));
     } else {
       lastKnownScrollRatio = 0;
     }
   };
+  let scrollOrbResumeTimer = null;
   const onAnyScroll = () => {
-    if (scrollSyncRaf === null) {
-      scrollSyncRaf = requestAnimationFrame(syncScrollAtmosphere);
-    }
+    stopOrbAnimation();
+    if (scrollOrbResumeTimer) clearTimeout(scrollOrbResumeTimer);
+    scrollOrbResumeTimer = setTimeout(() => {
+      scrollOrbResumeTimer = null;
+      syncOrbAnimationLifecycle({ paintStatic: false });
+    }, 220);
+    syncScrollAtmosphere();
   };
   window.addEventListener('scroll', onAnyScroll, { passive: true });
   mainScrollerEl?.addEventListener('scroll', onAnyScroll, { passive: true });
+
+  // Vaul drag-to-dismiss wired on every .glass-sheet .sheet-handle
+  document.querySelectorAll('.glass-sheet .sheet-handle').forEach((handle) => {
+    const sheet = handle.closest('.glass-sheet');
+    if (!sheet) return;
+    let dragging = false;
+    let dragStartY = 0;
+    let dragStartAt = 0;
+    let lastDy = 0;
+    let activePointerId = null;
+
+    const endDrag = (shouldEvaluate) => {
+      if (!dragging) return;
+      dragging = false;
+      sheet.classList.remove('is-dragging');
+      sheet.style.transform = '';
+      if (activePointerId !== null && typeof handle.releasePointerCapture === 'function') {
+        try { handle.releasePointerCapture(activePointerId); } catch (_) {}
+      }
+      activePointerId = null;
+      if (shouldEvaluate) {
+        const dt = Math.max(1, Date.now() - dragStartAt);
+        const velocity = lastDy / dt;
+        if (lastDy > 90 || (lastDy > 42 && velocity > 0.45)) {
+          closeAllSheets();
+        }
+      }
+      lastDy = 0;
+    };
+
+    handle.addEventListener('pointerdown', (e) => {
+      if (!sheet.classList.contains('is-open')) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      dragging = true;
+      dragStartY = e.clientY || 0;
+      dragStartAt = Date.now();
+      lastDy = 0;
+      activePointerId = e.pointerId;
+      sheet.classList.add('is-dragging');
+      if (typeof handle.setPointerCapture === 'function') {
+        try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+    });
+    handle.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const dy = Math.max(0, (e.clientY || 0) - dragStartY);
+      lastDy = dy;
+      sheet.style.transform = dy > 0 ? `translateY(${Math.round(dy)}px)` : '';
+    });
+    handle.addEventListener('pointerup', () => endDrag(true));
+    handle.addEventListener('pointercancel', () => endDrag(false));
+  });
 
   window.addEventListener('resize', () => {
     if (resizeStartMobile === null) {

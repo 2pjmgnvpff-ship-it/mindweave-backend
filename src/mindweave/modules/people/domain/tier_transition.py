@@ -147,6 +147,18 @@ def partition_person_ids(
     )
 
 
+def partition_dock_and_vault_ids(
+    entries: Sequence[PersonRankEntry],
+    *,
+    include_provisional: bool = True,
+) -> tuple[list[UUID], list[UUID]]:
+    """Separate non-Silver dock/directory contacts from stealth Silver Shield vault contacts."""
+    core, casual = _split_sorted_buckets(entries, include_provisional=include_provisional)
+    dock_eligible = [e.person_id for e in (*core, *casual) if e.tier is not Tier.SILVER]
+    silver_vault = [e.person_id for e in (*core, *casual) if e.tier is Tier.SILVER]
+    return dock_eligible, silver_vault
+
+
 def compute_new_person_rank(
     entries: Sequence[PersonRankEntry],
     *,

@@ -9,6 +9,7 @@ from typing import Any
 from uuid import UUID
 
 from mindweave.core.dependencies import AppContainer
+from mindweave.core.dto import strip_forbidden_dev_jargon
 from mindweave.core.errors import (
     ConflictError,
     NotFoundError,
@@ -30,6 +31,14 @@ from mindweave.modules.people.domain.copy_policy import (
     validate_traits,
     validate_visual_tokens,
 )
+from mindweave.modules.people.domain.dispute_ledger import (
+    BuiltDisputeLedger,
+    DisputeLedgerEntry,
+    build_dispute_ledger_export,
+    extract_cny_amounts,
+    extract_countermeasure,
+    is_documentary_evidence_card_meta,
+)
 from mindweave.modules.people.domain.entities import (
     PHOTO_VISUAL_TOKEN_KEYS,
     CopyPolicyViolationError,
@@ -50,7 +59,7 @@ from mindweave.modules.people.domain.tier_transition import (
 )
 from mindweave.modules.people.infra.media import verify_and_strip_exif
 from mindweave.modules.people.infra.repository import PeopleRepository
-from mindweave.shared.enums import UNASSIGNED_PERSON_SLUG, AliasKind, PersonState, Tier
+from mindweave.shared.enums import UNASSIGNED_PERSON_SLUG, AliasKind, PersonState, RecordKind, Tier
 from mindweave.shared.scopes import UserScope
 
 
@@ -404,7 +413,11 @@ class PeopleService:
                     )
 
                 if "visual_tokens" in patch_fields and patch_fields["visual_tokens"] is not None:
-                    row.visual_tokens = validate_visual_tokens(patch_fields["visual_tokens"])
+                    existing_vault = (row.visual_tokens or {}).get("_silver_vault")
+                    validated_tokens = validate_visual_tokens(patch_fields["visual_tokens"])
+                    if isinstance(existing_vault, dict):
+                        validated_tokens = {**validated_tokens, "_silver_vault": existing_vault}
+                    row.visual_tokens = validated_tokens
             except CopyPolicyViolationError as exc:
                 raise _translate_domain_error(exc) from exc
 
@@ -493,6 +506,15 @@ class PeopleService:
                 session, idem_row, status_code=204, response_body={"deleted": True}
             )
 
+    @staticmethod
+    def _extract_blob_ext(object_key: str, fallback: str = "png") -> str:
+        tail = object_key.rsplit("/", 1)[-1]
+        if "." in tail:
+            ext = tail.rsplit(".", 1)[-1].strip().lower()
+            if ext and ext.isalnum():
+                return ext
+        return fallback
+
     async def transition_tier(
         self,
         scope: UserScope,
@@ -501,9 +523,13 @@ class PeopleService:
         target_tier: Tier,
         idem_key: str,
         serialize_outcome: Any,
+        purge_media: bool = False,
     ) -> tuple[dict[str, Any], int]:
         path = f"/v1/persons/{person_id}/tier"
-        req_hash = hash_request_payload({"tier": target_tier.value})
+        hash_body: dict[str, Any] = {"tier": target_tier.value}
+        if purge_media:
+            hash_body["purgeMedia"] = True
+        req_hash = hash_request_payload(hash_body)
         blobs_to_delete: list[str] = []
 
         async with self._container.db.user_session(scope) as session:
@@ -535,30 +561,156 @@ class PeopleService:
 
             now = self._container.clock.now()
             cleared_photos = False
+            raw_tokens = dict(target_row.visual_tokens or {})
+            existing_vault_raw = raw_tokens.get("_silver_vault")
+            existing_vault: dict[str, Any] = (
+                dict(existing_vault_raw) if isinstance(existing_vault_raw, dict) else {}
+            )
+
             if plan.new_tier is Tier.SILVER:
-                for key in (
-                    target_row.avatar_object_key,
-                    target_row.main_photo_object_key,
-                    target_row.sub_photo_object_key,
-                ):
-                    if key:
+                active_slots = (
+                    ("avatar", target_row.avatar_object_key),
+                    ("main", target_row.main_photo_object_key),
+                    ("sub", target_row.sub_photo_object_key),
+                )
+                if purge_media:
+                    for _slot_name, key in active_slots:
+                        if key:
+                            blobs_to_delete.append(key)
+                            cleared_photos = True
+                    for slot_name in ("avatar", "main", "sub"):
+                        vkey = existing_vault.get(slot_name)
+                        if isinstance(vkey, str) and vkey:
+                            blobs_to_delete.append(vkey)
+                            cleared_photos = True
+                    if target_row.has_photo or "_silver_vault" in raw_tokens:
+                        cleared_photos = True
+                    cleaned_tokens = {
+                        k: v
+                        for k, v in raw_tokens.items()
+                        if k not in PHOTO_VISUAL_TOKEN_KEYS and k != "_silver_vault"
+                    }
+                    target_row.visual_tokens = cleaned_tokens
+                else:
+                    # UX-P0-02: Soft-vault encrypted portraits under `{uid}/vault/persons/{id}/...`
+                    # so Silver Shield renders ZERO portraits & ZERO active `/persons/` files while
+                    # allowing 100% lossless restoration when switching back to GOLD or CRYSTAL.
+                    has_active_keys = any(k for _, k in active_slots)
+                    dek: bytes | None = None
+                    if has_active_keys:
+                        dek = await self._container.load_user_dek(session, scope)
+                    for slot_name, key in active_slots:
+                        if not key or dek is None:
+                            continue
+                        try:
+                            plaintext, content_type = await self._container.storage.get_decrypted(
+                                user_id=scope.user_id,
+                                dek=dek,
+                                object_key=key,
+                            )
+                            ext = self._extract_blob_ext(key)
+                            vault_key = (
+                                f"{scope.user_id}/vault/persons/{person_id}/"
+                                f"{slot_name}_{new_id()}.{ext}"
+                            )
+                            await self._container.storage.put_encrypted(
+                                user_id=scope.user_id,
+                                dek=dek,
+                                object_key=vault_key,
+                                plaintext=plaintext,
+                                content_type=content_type,
+                            )
+                            prev_vkey = existing_vault.get(slot_name)
+                            if isinstance(prev_vkey, str) and prev_vkey and prev_vkey != vault_key:
+                                blobs_to_delete.append(prev_vkey)
+                            existing_vault[slot_name] = vault_key
+                        except NotFoundError:
+                            pass
                         blobs_to_delete.append(key)
                         cleared_photos = True
-                if target_row.has_photo:
-                    cleared_photos = True
+
+                    stashed_photo_tokens = dict(existing_vault.get("photo_tokens") or {})
+                    for pk in PHOTO_VISUAL_TOKEN_KEYS:
+                        if pk in raw_tokens:
+                            stashed_photo_tokens[pk] = raw_tokens[pk]
+                    if stashed_photo_tokens:
+                        existing_vault["photo_tokens"] = stashed_photo_tokens
+                    if target_row.has_photo or any(
+                        existing_vault.get(s) for s in ("avatar", "main", "sub")
+                    ):
+                        existing_vault["has_photo"] = bool(
+                            target_row.has_photo or existing_vault.get("has_photo")
+                        )
+
+                    if target_row.has_photo:
+                        cleared_photos = True
+                    cleaned_tokens = {
+                        k: v
+                        for k, v in raw_tokens.items()
+                        if k not in PHOTO_VISUAL_TOKEN_KEYS and k != "_silver_vault"
+                    }
+                    if existing_vault:
+                        cleaned_tokens["_silver_vault"] = existing_vault
+                    if cleaned_tokens != raw_tokens:
+                        target_row.visual_tokens = cleaned_tokens
+                        cleared_photos = True
+
                 target_row.avatar_object_key = None
                 target_row.main_photo_object_key = None
                 target_row.sub_photo_object_key = None
                 target_row.has_photo = False
-                if target_row.visual_tokens:
-                    cleaned_tokens = {
-                        k: v
-                        for k, v in target_row.visual_tokens.items()
-                        if k not in PHOTO_VISUAL_TOKEN_KEYS
-                    }
-                    if len(cleaned_tokens) != len(target_row.visual_tokens):
-                        target_row.visual_tokens = cleaned_tokens
-                        cleared_photos = True
+
+            elif existing_vault:
+                # Transitioning back to GOLD or CRYSTAL -> automatically restore soft-vaulted portraits!
+                dek = await self._container.load_user_dek(session, scope)
+                restored_slots: dict[str, str] = {}
+                for slot_name in ("avatar", "main", "sub"):
+                    vkey = existing_vault.get(slot_name)
+                    if not isinstance(vkey, str) or not vkey:
+                        continue
+                    try:
+                        plaintext, content_type = await self._container.storage.get_decrypted(
+                            user_id=scope.user_id,
+                            dek=dek,
+                            object_key=vkey,
+                        )
+                        ext = self._extract_blob_ext(vkey)
+                        restored_key = (
+                            f"{scope.user_id}/persons/{person_id}/{slot_name}_{new_id()}.{ext}"
+                        )
+                        await self._container.storage.put_encrypted(
+                            user_id=scope.user_id,
+                            dek=dek,
+                            object_key=restored_key,
+                            plaintext=plaintext,
+                            content_type=content_type,
+                        )
+                        restored_slots[slot_name] = restored_key
+                    except NotFoundError:
+                        pass
+                    blobs_to_delete.append(vkey)
+
+                if "avatar" in restored_slots and not target_row.avatar_object_key:
+                    target_row.avatar_object_key = restored_slots["avatar"]
+                if "main" in restored_slots and not target_row.main_photo_object_key:
+                    target_row.main_photo_object_key = restored_slots["main"]
+                if "sub" in restored_slots and not target_row.sub_photo_object_key:
+                    target_row.sub_photo_object_key = restored_slots["sub"]
+
+                has_any_restored = bool(
+                    target_row.avatar_object_key
+                    or target_row.main_photo_object_key
+                    or target_row.sub_photo_object_key
+                )
+                target_row.has_photo = has_any_restored
+                restored_tokens = {k: v for k, v in raw_tokens.items() if k != "_silver_vault"}
+                raw_photo_tokens = existing_vault.get("photo_tokens")
+                if has_any_restored and isinstance(raw_photo_tokens, dict):
+                    for pk, pv in raw_photo_tokens.items():
+                        if pk in PHOTO_VISUAL_TOKEN_KEYS and pk not in restored_tokens:
+                            restored_tokens[pk] = pv
+                target_row.visual_tokens = restored_tokens
+                cleared_photos = True
 
             if plan.previous_tier is not plan.new_tier or plan.rank_updates or cleared_photos:
                 target_row.tier = plan.new_tier.value
@@ -774,7 +926,7 @@ class PeopleService:
             person_row = await self._repo.get_person_row(session, scope, person_id, for_update=True)
             if Tier.from_any(person_row.tier) is Tier.SILVER:
                 raise ValidationFailedError(
-                    "银箭人物遵循零照片隐私护盾，不可上传照片或人像。",
+                    "银盾人物遵循零照片隐私护盾，不可上传照片或人像。",
                     error_code="silver_tier_photo_forbidden",
                     extensions={"field": "tier", "slot": slot.value},
                 )
@@ -885,7 +1037,7 @@ class PeopleService:
             person_row = await self._repo.get_person_row(session, scope, person_id, for_update=True)
             if Tier.from_any(person_row.tier) is Tier.SILVER:
                 raise ValidationFailedError(
-                    "银箭人物遵循零照片隐私护盾，不可设置背景摄影。",
+                    "银盾人物遵循零照片隐私护盾，不可设置背景摄影。",
                     error_code="silver_tier_photo_forbidden",
                     extensions={"field": "tier"},
                 )
@@ -980,4 +1132,174 @@ class PeopleService:
                 user_id=scope.user_id,
                 dek=dek,
                 object_key=object_key,
+            )
+
+    async def get_dispute_ledger(
+        self,
+        scope: UserScope,
+        person_id: UUID,
+    ) -> BuiltDisputeLedger:
+        """Assemble chronological boundary logs, extracted CNY totals, SHA-256 manifest, and Markdown."""
+        prefix = self._container.settings.api_prefix.rstrip("/")
+        async with self._container.db.user_session(scope) as session:
+            person_row = await self._repo.get_person_row(session, scope, person_id)
+            dek = await self._container.load_user_dek(session, scope)
+            now = self._container.clock.now()
+            profile = self._repo.decrypt_person_row(person_row, scope=scope, dek=dek)
+            records, facts = await self._repo.list_person_ledger_rows(
+                session, scope, person_id=person_id
+            )
+
+            facts_by_record: dict[UUID, list[str]] = {}
+            standalone_facts: list[tuple[Any, str]] = []
+            for frow in facts:
+                f_text = strip_forbidden_dev_jargon(
+                    self._container.cipher.decrypt_str(
+                        dek,
+                        frow.content_enc,
+                        user_id=scope.user_id,
+                        table="facts",
+                        column="content_enc",
+                        row_id=frow.id,
+                    )
+                ).strip()
+                if not f_text:
+                    continue
+                if frow.record_id is not None:
+                    facts_by_record.setdefault(frow.record_id, []).append(f_text)
+                else:
+                    standalone_facts.append((frow, f_text))
+
+            entries: list[DisputeLedgerEntry] = []
+            covered_summaries: list[str] = []
+
+            for rec in records:
+                raw_title = self._container.cipher.decrypt_str(
+                    dek,
+                    rec.title_enc,
+                    user_id=scope.user_id,
+                    table="records",
+                    column="title_enc",
+                    row_id=rec.id,
+                )
+                raw_body = self._container.cipher.decrypt_str(
+                    dek,
+                    rec.body_enc,
+                    user_id=scope.user_id,
+                    table="records",
+                    column="body_enc",
+                    row_id=rec.id,
+                )
+                card_meta: dict[str, Any] = {}
+                if rec.card_meta_enc is not None:
+                    dec_meta = self._container.cipher.decrypt_json(
+                        dek,
+                        rec.card_meta_enc,
+                        user_id=scope.user_id,
+                        table="records",
+                        column="card_meta_enc",
+                        row_id=rec.id,
+                    )
+                    if isinstance(dec_meta, dict):
+                        card_meta = dec_meta
+
+                clean_title = strip_forbidden_dev_jargon(raw_title).strip() or "留痕记录"
+                clean_body = strip_forbidden_dev_jargon(raw_body).strip()
+                linked_facts = facts_by_record.get(rec.id, [])
+                if not clean_body and linked_facts:
+                    clean_body = "；".join(linked_facts)
+
+                summary = clean_body or clean_title
+                covered_summaries.append(summary)
+
+                is_ev = is_documentary_evidence_card_meta(card_meta)
+                is_silver = profile.tier is Tier.SILVER
+                if is_silver and rec.kind == RecordKind.PHOTO.value and not is_ev:
+                    # Non-evidence emotional photo on Silver is excluded from media exposure
+                    media_url = None
+                elif rec.media_object_key:
+                    media_url = self._container.tokens.sign_media_path(
+                        f"{prefix}/materials/{rec.id}/media",
+                        user_id=scope.user_id,
+                        now=now,
+                    )
+                else:
+                    media_url = None
+
+                # Extract CNY amounts from body first (avoiding double-counting title + body)
+                amounts = extract_cny_amounts(clean_body, card_meta=card_meta)
+                if not amounts:
+                    amounts = extract_cny_amounts(clean_title, card_meta=card_meta)
+                if not amounts and linked_facts:
+                    amounts = extract_cny_amounts("；".join(linked_facts), card_meta=card_meta)
+
+                countermeasure = extract_countermeasure(
+                    f"{clean_body} {'；'.join(linked_facts)}".strip(),
+                    card_meta=card_meta,
+                )
+                happened_str = (
+                    rec.happened_on.isoformat()
+                    if rec.happened_on is not None
+                    else rec.created_at.date().isoformat()
+                )
+                ev_kind_raw = card_meta.get("evidenceKind")
+                ev_sha_raw = card_meta.get("evidenceSha256")
+                ev_ts_raw = card_meta.get("evidenceIngestedAt")
+
+                entries.append(
+                    DisputeLedgerEntry(
+                        id=rec.id,
+                        record_id=rec.id,
+                        kind="evidence" if is_ev else rec.kind,
+                        happened_on=happened_str,
+                        recorded_at=rec.created_at,
+                        title=clean_title,
+                        summary=summary,
+                        amounts=amounts,
+                        amount_total=round(sum(amounts), 2),
+                        countermeasure=countermeasure,
+                        is_evidence=is_ev,
+                        evidence_kind=str(ev_kind_raw) if ev_kind_raw else None,
+                        evidence_sha256=str(ev_sha_raw) if ev_sha_raw else None,
+                        evidence_ingested_at=str(ev_ts_raw) if ev_ts_raw else None,
+                        media_url=media_url,
+                    )
+                )
+
+            for frow, f_text in standalone_facts:
+                if any(f_text in prev or prev in f_text for prev in covered_summaries):
+                    continue
+                amounts = extract_cny_amounts(f_text)
+                happened_str = (
+                    frow.trigger_date.isoformat()
+                    if frow.trigger_date is not None
+                    else frow.created_at.date().isoformat()
+                )
+                entries.append(
+                    DisputeLedgerEntry(
+                        id=frow.id,
+                        record_id=None,
+                        kind="fact",
+                        happened_on=happened_str,
+                        recorded_at=frow.created_at,
+                        title="客观事项留痕",
+                        summary=f_text,
+                        amounts=amounts,
+                        amount_total=round(sum(amounts), 2),
+                        countermeasure=extract_countermeasure(f_text),
+                        is_evidence=False,
+                        evidence_kind=None,
+                        evidence_sha256=None,
+                        evidence_ingested_at=None,
+                        media_url=None,
+                    )
+                )
+
+            return build_dispute_ledger_export(
+                person_id=profile.id,
+                person_name=profile.name_cn,
+                role_tag=profile.role_tag,
+                tier=profile.tier,
+                generated_at=now,
+                entries=entries,
             )

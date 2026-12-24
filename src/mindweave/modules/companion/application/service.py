@@ -28,7 +28,9 @@ from mindweave.core.orm import (
     BackgroundJobRow,
     ChatMessageRow,
     ChatThreadRow,
+    FactRow,
     IdempotencyKeyRow,
+    RecordRow,
     TelemetryEventRow,
 )
 from mindweave.modules.companion.application.dto import (
@@ -37,8 +39,10 @@ from mindweave.modules.companion.application.dto import (
     ChatTurnResponse,
     ClearChatHistoryResponse,
     CrisisCardDto,
+    WritebackFactItemDto,
 )
 from mindweave.modules.companion.application.safety_fallback import BuiltinSafetyFallback
+from mindweave.modules.companion.application.writeback import writeback_facts_from_chat_message
 from mindweave.modules.companion.domain.citation_processor import (
     StreamingCitationProcessor,
     VerifiedCitation,
@@ -74,8 +78,8 @@ from mindweave.modules.companion.infra.repository import (
     CompanionRepository,
     HydratedCitation,
 )
-from mindweave.shared.enums import ChatRole, SafetyCategory, Tier
-from mindweave.shared.scopes import PersonScope
+from mindweave.shared.enums import UNASSIGNED_PERSON_SLUG, ChatRole, SafetyCategory, Tier
+from mindweave.shared.scopes import PersonScope, UserScope
 from mindweave.workers.ports import (
     TASK_SUMMARIZE_THREAD,
     TASK_WRITEBACK_CHAT_FACTS,
@@ -92,6 +96,7 @@ def format_sse_event(event: str, data: dict[str, Any]) -> str:
 
 def _build_sse_done_payload(turn: ChatTurnResponse) -> dict[str, Any]:
     asst = turn.assistant_message
+    wb_wire = [w.to_wire_dict() for w in turn.writeback_facts]
     if turn.crisis_card is not None:
         return {
             "messageId": str(turn.message_id),
@@ -101,6 +106,8 @@ def _build_sse_done_payload(turn: ChatTurnResponse) -> dict[str, Any]:
             "safetyCategory": asst.safety_category.value,
             "safetyLevel": asst.safety_level,
             "crisisCard": turn.crisis_card.model_dump(mode="json", by_alias=True),
+            "writebackFacts": [],
+            "writeback_facts": [],
         }
     return {
         "messageId": str(turn.message_id),
@@ -114,6 +121,8 @@ def _build_sse_done_payload(turn: ChatTurnResponse) -> dict[str, Any]:
         "suggestions": asst.suggestions,
         "citations": [c.model_dump(mode="json", by_alias=True) for c in asst.citations],
         "crisisCard": None,
+        "writebackFacts": wb_wire,
+        "writeback_facts": wb_wire,
     }
 
 
@@ -243,6 +252,44 @@ class CompanionService:
             has_more=has_more,
         )
 
+    async def list_global_messages(
+        self,
+        *,
+        user_scope: UserScope,
+        cursor: str | None = None,
+        limit: int = 20,
+        order: Literal["asc", "desc"] = "asc",
+    ) -> ChatMessagePage:
+        from mindweave.core.orm import PersonRow
+
+        async with self._container.db.user_session(user_scope) as session:
+            anchor = await session.scalar(
+                select(PersonRow)
+                .where(
+                    PersonRow.user_id == user_scope.user_id,
+                    PersonRow.slug == UNASSIGNED_PERSON_SLUG,
+                )
+                .order_by(PersonRow.created_at.asc(), PersonRow.id.asc())
+                .limit(1)
+            )
+            if anchor is None:
+                return ChatMessagePage(items=[], next_cursor=None, has_more=False)
+            dek = await self._container.load_user_dek(session, user_scope)
+            hydrated, next_cursor, has_more = await self._repo.list_messages(
+                session,
+                scope=user_scope.person(anchor.id),
+                dek=dek,
+                cursor=cursor,
+                limit=limit,
+                order=order,
+                is_global=True,
+            )
+        return ChatMessagePage(
+            items=[ChatMessageDto.from_hydrated(m) for m in hydrated],
+            next_cursor=next_cursor,
+            has_more=has_more,
+        )
+
     async def clear_history(
         self,
         *,
@@ -280,6 +327,50 @@ class CompanionService:
                 )
             return resp
 
+    async def clear_global_history(
+        self,
+        *,
+        user_scope: UserScope,
+        idem_key: str | None = None,
+        idem_path: str = "",
+    ) -> ClearChatHistoryResponse:
+        now = self._container.clock.now()
+        async with self._container.db.user_session(user_scope) as session:
+            idem_row: IdempotencyKeyRow | None = None
+            if idem_key is not None:
+                effective_path = idem_path or "/v1/companion/global/chat/messages"
+                req_hash = hash_request_payload(
+                    {"scope": "global", "action": "clear_global_chat_history"}
+                )
+                idem_row, hit = await self._container.idempotency.claim_or_replay(
+                    session,
+                    scope=user_scope,
+                    idem_key=idem_key,
+                    method="DELETE",
+                    path=effective_path,
+                    request_hash=req_hash,
+                )
+                if hit is not None:
+                    return ClearChatHistoryResponse.model_validate(hit.response_body)
+
+            dek = await self._container.load_user_dek(session, user_scope)
+            anchor = await self._repo.get_or_create_global_anchor_person(
+                session, user_scope, dek=dek, now=now
+            )
+            g_scope = user_scope.person(anchor.id)
+            deleted = await self._repo.clear_history(
+                session, scope=g_scope, now=now, allow_global_anchor=True
+            )
+            resp = ClearChatHistoryResponse(person_id=anchor.id, deleted_count=deleted)
+            if idem_row is not None:
+                await self._container.idempotency.complete(
+                    session,
+                    idem_row,
+                    status_code=200,
+                    response_body=resp.model_dump(mode="json", by_alias=True),
+                )
+            return resp
+
     def _hydrate_citations(
         self,
         citations: Sequence[VerifiedCitation],
@@ -297,6 +388,8 @@ class CompanionService:
                     title=meta.title,
                     snippet=meta.snippet,
                     happened_on=meta.happened_on,
+                    person_id=meta.person_id,
+                    person_name=meta.person_name,
                 )
             )
         return hydrated
@@ -304,7 +397,9 @@ class CompanionService:
     async def _prepare_turn(
         self,
         *,
-        scope: PersonScope,
+        scope: PersonScope | None = None,
+        user_scope: UserScope | None = None,
+        is_global: bool = False,
         message: str,
         referenced_material_ids: Sequence[UUID],
         client_message_id: str | None,
@@ -315,15 +410,24 @@ class CompanionService:
         if not cleaned_msg:
             raise ValidationFailedError("Chat message must not be blank")
 
+        resolved_user_scope = (
+            user_scope
+            if user_scope is not None
+            else (scope.user_scope if scope is not None else None)
+        )
+        assert resolved_user_scope is not None
         safety_svc = self._resolve_safety()
 
-        async with self._container.db.user_session(scope.user_scope) as session:
+        async with self._container.db.user_session(resolved_user_scope) as session:
             # 1. Idempotency claim or replay (Invariant I11)
             idem_row: IdempotencyKeyRow | None = None
             if idem_key is not None:
+                scope_hash_key = (
+                    "global" if is_global else str(scope.person_id if scope is not None else "")
+                )
                 req_hash = hash_request_payload(
                     {
-                        "personId": str(scope.person_id),
+                        "personId": scope_hash_key,
                         "message": cleaned_msg,
                         "referencedMaterialIds": [str(m) for m in referenced_material_ids],
                         "clientMessageId": client_message_id,
@@ -331,7 +435,7 @@ class CompanionService:
                 )
                 idem_row, hit = await self._container.idempotency.claim_or_replay(
                     session,
-                    scope=scope.user_scope,
+                    scope=resolved_user_scope,
                     idem_key=idem_key,
                     method="POST",
                     path=idem_path,
@@ -350,7 +454,16 @@ class CompanionService:
                         safety_decision=None,
                     )
 
-            dek = await self._container.load_user_dek(session, scope.user_scope)
+            dek = await self._container.load_user_dek(session, resolved_user_scope)
+            now = self._container.clock.now()
+            if is_global:
+                anchor = await self._repo.get_or_create_global_anchor_person(
+                    session, resolved_user_scope, dek=dek, now=now
+                )
+                effective_scope = resolved_user_scope.person(anchor.id)
+            else:
+                assert scope is not None
+                effective_scope = scope
 
             norm_client_msg_id = (
                 client_message_id.strip()
@@ -362,8 +475,8 @@ class CompanionService:
                 latest_msg = await session.scalar(
                     select(ChatMessageRow)
                     .where(
-                        ChatMessageRow.user_id == scope.user_id,
-                        ChatMessageRow.person_id == scope.person_id,
+                        ChatMessageRow.user_id == effective_scope.user_id,
+                        ChatMessageRow.person_id == effective_scope.person_id,
                     )
                     .order_by(ChatMessageRow.created_at.desc(), ChatMessageRow.id.desc())
                     .limit(1)
@@ -375,27 +488,42 @@ class CompanionService:
                 ):
                     reused_user_row = latest_msg
 
-            # 2. Build person-isolated context (verifies PersonRow & referenced_material_ids ownership!)
-            context = await self._ctx_builder.build(
-                session,
-                scope=scope,
-                dek=dek,
-                user_message=cleaned_msg,
-                referenced_material_ids=referenced_material_ids,
-                exclude_message_id=reused_user_row.id if reused_user_row is not None else None,
-            )
+            # 2. Build person-isolated OR global cross-friend context
+            if is_global:
+                context = await self._ctx_builder.build_global(
+                    session,
+                    user_scope=resolved_user_scope,
+                    global_anchor_id=effective_scope.person_id,
+                    dek=dek,
+                    user_message=cleaned_msg,
+                    referenced_material_ids=referenced_material_ids,
+                    exclude_message_id=reused_user_row.id if reused_user_row is not None else None,
+                )
+            else:
+                context = await self._ctx_builder.build(
+                    session,
+                    scope=effective_scope,
+                    dek=dek,
+                    user_message=cleaned_msg,
+                    referenced_material_ids=referenced_material_ids,
+                    exclude_message_id=reused_user_row.id if reused_user_row is not None else None,
+                )
 
             # 3. Enforce daily chat quota BEFORE saving new user message (skip if reusing unanswered row)
             if reused_user_row is None:
                 await self._container.quotas.check_chat_quota(
                     session,
-                    scope.user_scope,
+                    effective_scope.user_scope,
                     tz_name=context.timezone,
                 )
 
             # 4. Update continuous session window & late-night care check on ChatThreadRow
-            now = self._container.clock.now()
-            thread = await self._repo.get_or_create_thread_for_update(session, scope, now=now)
+            thread = await self._repo.get_or_create_thread_for_update(
+                session,
+                effective_scope,
+                now=now,
+                allow_global_anchor=is_global,
+            )
             prev_msg_count = (
                 max(0, thread.message_count - 1)
                 if reused_user_row is not None
@@ -420,7 +548,7 @@ class CompanionService:
 
             # 5. Evaluate independent Safety channel FIRST (Invariant I5)
             safety_decision = await safety_svc.evaluate(
-                scope=scope.user_scope,
+                scope=effective_scope.user_scope,
                 text=cleaned_msg,
                 session=session,
             )
@@ -434,7 +562,7 @@ class CompanionService:
             else:
                 user_msg_row = await self._repo.insert_message(
                     session,
-                    scope=scope,
+                    scope=effective_scope,
                     dek=dek,
                     thread_id=thread.id,
                     role=ChatRole.USER,
@@ -446,7 +574,7 @@ class CompanionService:
                     client_message_id=norm_client_msg_id,
                 )
             user_hydrated = self._repo.decrypt_message_row(
-                user_msg_row, scope=scope, dek=dek, citations=[]
+                user_msg_row, scope=effective_scope, dek=dek, citations=[]
             )
             user_msg_dto = ChatMessageDto.from_hydrated(user_hydrated)
 
@@ -462,7 +590,7 @@ class CompanionService:
                 asst_now = self._container.clock.now()
                 assistant_row = await self._repo.insert_message(
                     session,
-                    scope=scope,
+                    scope=effective_scope,
                     dek=dek,
                     thread_id=thread.id,
                     role=ChatRole.ASSISTANT,
@@ -480,7 +608,7 @@ class CompanionService:
                 session.add(
                     TelemetryEventRow(
                         id=new_id(),
-                        user_id=scope.user_id,
+                        user_id=effective_scope.user_id,
                         event_name="crisis_flow_entered",
                         metadata_json={
                             "triggerCategory": safety_decision.category.value,
@@ -493,7 +621,7 @@ class CompanionService:
                 await session.flush()
 
                 asst_hydrated = self._repo.decrypt_message_row(
-                    assistant_row, scope=scope, dek=dek, citations=[]
+                    assistant_row, scope=effective_scope, dek=dek, citations=[]
                 )
                 crisis_dto = CrisisCardDto.from_payload(card_payload)
                 asst_dto = ChatMessageDto.from_hydrated(asst_hydrated).model_copy(
@@ -545,6 +673,188 @@ class CompanionService:
                 safety_decision=safety_decision,
             )
 
+    def _should_execute_inline_writeback(self) -> bool:
+        """Run writeback synchronously in API turns unless a custom test RecordingJobQueue is injected."""
+        queue = self._resolve_job_queue()
+        return (queue is None) or (type(queue).__name__ == "PostgresJobQueue")
+
+    async def _execute_inline_writeback(
+        self,
+        *,
+        ctx: BuiltCompanionContext,
+        raw_message: str,
+        user_msg_id: UUID,
+    ) -> list[WritebackFactItemDto]:
+        """Synchronously extract & persist chat writeback facts and return UI receipt items (`UX-P0-09`)."""
+        try:
+            gateway = self._resolve_gateway()
+        except Exception:
+            return []
+
+        if not ctx.is_global:
+            try:
+                wb_res = await writeback_facts_from_chat_message(
+                    self._container,
+                    scope=ctx.scope,
+                    message_id=user_msg_id,
+                    model_gateway=gateway,
+                )
+            except Exception as exc:
+                logger.warning("companion.writeback.inline_failed", error=str(exc))
+                return []
+
+            all_fact_ids = [*wb_res.confirmed_fact_ids, *wb_res.pending_fact_ids]
+            items: list[WritebackFactItemDto] = []
+            async with self._container.db.user_session(ctx.scope.user_scope) as session:
+                dek = await self._container.load_user_dek(session, ctx.scope.user_scope)
+                if all_fact_ids:
+                    frows = list(
+                        (
+                            await session.scalars(
+                                select(FactRow).where(
+                                    FactRow.user_id == ctx.scope.user_id,
+                                    FactRow.id.in_(all_fact_ids),
+                                )
+                            )
+                        ).all()
+                    )
+                    by_fid = {f.id: f for f in frows}
+                    for fid in all_fact_ids:
+                        frow = by_fid.get(fid)
+                        if frow is None or frow.person_id is None:
+                            continue
+                        f_text = self._container.cipher.decrypt_str(
+                            dek,
+                            frow.content_enc,
+                            user_id=ctx.scope.user_id,
+                            table="facts",
+                            column="content_enc",
+                            row_id=frow.id,
+                        )
+                        clean_f = sanitize_text(f_text, allow_empty=True).cleaned_text
+                        if clean_f:
+                            items.append(
+                                WritebackFactItemDto(
+                                    id=frow.id,
+                                    person_id=frow.person_id,
+                                    person_name=ctx.person_name,
+                                    content=clean_f,
+                                    kind=frow.type,
+                                    status=frow.status,
+                                )
+                            )
+                elif wb_res.record_ids:
+                    rrows = list(
+                        (
+                            await session.scalars(
+                                select(RecordRow).where(
+                                    RecordRow.user_id == ctx.scope.user_id,
+                                    RecordRow.id.in_(wb_res.record_ids),
+                                )
+                            )
+                        ).all()
+                    )
+                    for rrow in rrows:
+                        r_body = self._container.cipher.decrypt_str(
+                            dek,
+                            rrow.body_enc,
+                            user_id=ctx.scope.user_id,
+                            table="records",
+                            column="body_enc",
+                            row_id=rrow.id,
+                        )
+                        clean_b = sanitize_text(r_body, allow_empty=True).cleaned_text
+                        if clean_b:
+                            items.append(
+                                WritebackFactItemDto(
+                                    id=rrow.id,
+                                    person_id=rrow.person_id,
+                                    person_name=ctx.person_name,
+                                    content=clean_b[:120],
+                                    kind="note",
+                                    status="confirmed",
+                                )
+                            )
+            return items
+
+        # Global Cupid mode: if a single known friend is explicitly named in `raw_message`,
+        # write back via MemoryService.create_fact / extract_record onto that friend!
+        if not ctx.global_person_aliases:
+            return []
+        lowered = raw_message.lower()
+        matched_target: tuple[UUID, str] | None = None
+        for alias_norm, (pid, pname) in sorted(
+            ctx.global_person_aliases.items(),
+            key=lambda kv: len(kv[0]),
+            reverse=True,
+        ):
+            if len(alias_norm) >= 1 and alias_norm in lowered:
+                matched_target = (pid, pname)
+                break
+        if matched_target is None:
+            return []
+
+        target_pid, target_pname = matched_target
+        from mindweave.ai.schemas.contracts import ExtractRecordInput, KnownPersonRef
+        from mindweave.modules.memory.application.dto import FactCreateRequest
+        from mindweave.modules.memory.application.service import MemoryService
+        from mindweave.shared.enums import FactType, Polarity
+        from mindweave.shared.pii import mask_hard_pii
+
+        try:
+            local_today = to_user_local(self._container.clock.now(), ctx.timezone).date()
+            ext_out, _pv, _mp = await gateway.extract_record(
+                scope=ctx.scope.user_scope,
+                payload=ExtractRecordInput(
+                    text=mask_hard_pii(raw_message).masked_text,
+                    current_date=local_today.isoformat(),
+                    route_mode="current",
+                    scoped_person_id=target_pid,
+                    scoped_person_tier=Tier.GOLD,
+                    input_source="chat",
+                    known_persons=[
+                        KnownPersonRef(
+                            person_id=target_pid,
+                            display_name=mask_hard_pii(target_pname).masked_text,
+                            tier=Tier.GOLD,
+                        )
+                    ],
+                ),
+                session=None,
+            )
+            mem_svc = MemoryService(self._container)
+            global_items: list[WritebackFactItemDto] = []
+            for idx, ef in enumerate(ext_out.facts[:3]):
+                clean_c = sanitize_text(ef.content, allow_empty=True).cleaned_text
+                if not clean_c:
+                    continue
+                created_fact, _hit = await mem_svc.create_fact(
+                    scope=ctx.scope.user_scope,
+                    person_id=target_pid,
+                    req=FactCreateRequest(
+                        type=FactType(ef.fact_type),
+                        polarity=Polarity(ef.polarity),
+                        content=clean_c,
+                    ),
+                    idem_key=f"global-chat-wb:{user_msg_id}:{idx}",
+                    route_path=f"/v1/persons/{target_pid}/facts",
+                )
+                if created_fact is not None:
+                    global_items.append(
+                        WritebackFactItemDto(
+                            id=created_fact.id,
+                            person_id=target_pid,
+                            person_name=target_pname,
+                            content=created_fact.content,
+                            kind=created_fact.type.value,
+                            status=created_fact.status.value,
+                        )
+                    )
+            return global_items
+        except Exception as exc:
+            logger.warning("companion.global_writeback.inline_failed", error=str(exc))
+            return []
+
     async def _finalize_and_persist_assistant_turn(
         self,
         *,
@@ -581,18 +891,26 @@ class CompanionService:
             final_whisper = sanitize_text(final_whisper, allow_empty=True).cleaned_text or None
 
         final_perspectives = (
-            list(sanitized.alternative_perspectives) if ctx.tier is Tier.GOLD else []
+            list(sanitized.alternative_perspectives)
+            if (ctx.tier is Tier.GOLD and not ctx.is_global)
+            else []
         )
         final_suggestions = list(sanitized.actionable_suggestions)
 
-        # Keep only citations whose record_id exists in this turn's PersonScope catalog
+        # Keep only citations whose record_id exists in this turn's scope catalog
         valid_citations = [c for c in citations if c.record_id in ctx.allowed_record_ids]
         hydrated_cits = self._hydrate_citations(valid_citations, ctx.record_catalog)
+        should_wb = should_writeback_chat_message(raw_message, sanitized.safety_flag)
 
         async with self._container.db.user_session(scope.user_scope) as session:
             dek = await self._container.load_user_dek(session, scope.user_scope)
             now = self._container.clock.now()
-            thread = await self._repo.get_or_create_thread_for_update(session, scope, now=now)
+            thread = await self._repo.get_or_create_thread_for_update(
+                session,
+                scope,
+                now=now,
+                allow_global_anchor=ctx.is_global,
+            )
 
             assistant_row = await self._repo.insert_message(
                 session,
@@ -640,8 +958,8 @@ class CompanionService:
                 )
             )
 
-            # Enqueue async fact write-back when user message contains declarative statements
-            if should_writeback_chat_message(raw_message, sanitized.safety_flag):
+            # Enqueue async fact write-back on single-person turns (worker handler is idempotent!)
+            if should_wb and not ctx.is_global:
                 await self._enqueue_job(
                     session,
                     scope=scope,
@@ -654,8 +972,8 @@ class CompanionService:
                     idempotency_key=f"chat-writeback:{prepared.user_msg_dto.id}",
                 )
 
-            # Enqueue rolling thread summarization every 12 messages
-            if (prev_total // 12) < (new_total // 12):
+            # Enqueue rolling thread summarization every 12 messages on single-person threads
+            if not ctx.is_global and (prev_total // 12) < (new_total // 12):
                 bucket = new_total // 12
                 await self._enqueue_job(
                     session,
@@ -677,27 +995,38 @@ class CompanionService:
                 citations=hydrated_cits,
             )
             asst_dto = ChatMessageDto.from_hydrated(asst_hydrated)
-            turn_resp = ChatTurnResponse(
-                message_id=asst_dto.id,
-                user_message=prepared.user_msg_dto,
-                assistant_message=asst_dto,
-                tier_snapshot=ctx.tier,
-                has_unrecorded_gap=asst_dto.has_unrecorded_gap,
-                cited_material_ids=asst_dto.cited_material_ids,
-                crisis_card=None,
+
+        writeback_items: list[WritebackFactItemDto] = []
+        if should_wb and self._should_execute_inline_writeback():
+            writeback_items = await self._execute_inline_writeback(
+                ctx=ctx,
+                raw_message=raw_message,
+                user_msg_id=prepared.user_msg_dto.id,
             )
 
-            if prepared.idem_row_id is not None:
-                idem_row = await session.get(IdempotencyKeyRow, prepared.idem_row_id)
+        turn_resp = ChatTurnResponse(
+            message_id=asst_dto.id,
+            user_message=prepared.user_msg_dto,
+            assistant_message=asst_dto,
+            tier_snapshot=ctx.tier,
+            has_unrecorded_gap=asst_dto.has_unrecorded_gap,
+            cited_material_ids=asst_dto.cited_material_ids,
+            crisis_card=None,
+            writeback_facts=writeback_items,
+        )
+
+        if prepared.idem_row_id is not None:
+            async with self._container.db.user_session(scope.user_scope) as idem_sess:
+                idem_row = await idem_sess.get(IdempotencyKeyRow, prepared.idem_row_id)
                 if idem_row is not None:
                     await self._container.idempotency.complete(
-                        session,
+                        idem_sess,
                         idem_row,
                         status_code=200,
                         response_body=turn_resp.to_idempotency_payload(),
                     )
 
-            return turn_resp
+        return turn_resp
 
     async def _release_failed_idempotency(
         self,
@@ -770,24 +1099,14 @@ class CompanionService:
         with anyio.CancelScope(shield=True):
             await asyncio.wait_for(_do_release(), timeout=5.0)
 
-    async def send_message_json(
+    async def _execute_json_turn(
         self,
         *,
-        scope: PersonScope,
+        prepared: _PreparedChatTurn,
         message: str,
-        referenced_material_ids: Sequence[UUID] = (),
-        client_message_id: str | None = None,
         idem_key: str,
         idem_path: str,
     ) -> ChatTurnResponse:
-        prepared = await self._prepare_turn(
-            scope=scope,
-            message=message,
-            referenced_material_ids=referenced_material_ids,
-            client_message_id=client_message_id,
-            idem_key=idem_key,
-            idem_path=idem_path,
-        )
         if prepared.replayed_turn is not None:
             return prepared.replayed_turn
         if prepared.completed_crisis_turn is not None:
@@ -796,6 +1115,7 @@ class CompanionService:
         assert prepared.context is not None
         assert prepared.safety_decision is not None
         ctx = prepared.context
+        effective_scope = ctx.scope
 
         # Short-circuit public shaming/doxxing card requests without risking unsafe generation
         if is_public_shaming_request(message):
@@ -823,10 +1143,10 @@ class CompanionService:
         call_exc: Exception | None = None
         raw_out: CompanionChatOutput | None = None
         prompt_ver: str | None = None
-        async with self._container.db.user_session(scope.user_scope) as meter_session:
+        async with self._container.db.user_session(effective_scope.user_scope) as meter_session:
             try:
                 raw_out, prompt_ver, _model_prof = await gateway.generate_companion_reply(
-                    scope=scope.user_scope,
+                    scope=effective_scope.user_scope,
                     payload=ctx.chat_input,
                     session=meter_session,
                 )
@@ -834,7 +1154,7 @@ class CompanionService:
                 call_exc = exc
         if call_exc is not None:
             await self._release_failed_idempotency(
-                scope,
+                effective_scope,
                 prepared.idem_row_id,
                 idem_key=idem_key,
                 idem_path=idem_path,
@@ -863,6 +1183,57 @@ class CompanionService:
             prompt_version=prompt_ver,
         )
 
+    async def send_message_json(
+        self,
+        *,
+        scope: PersonScope,
+        message: str,
+        referenced_material_ids: Sequence[UUID] = (),
+        client_message_id: str | None = None,
+        idem_key: str,
+        idem_path: str,
+    ) -> ChatTurnResponse:
+        prepared = await self._prepare_turn(
+            scope=scope,
+            message=message,
+            referenced_material_ids=referenced_material_ids,
+            client_message_id=client_message_id,
+            idem_key=idem_key,
+            idem_path=idem_path,
+        )
+        return await self._execute_json_turn(
+            prepared=prepared,
+            message=message,
+            idem_key=idem_key,
+            idem_path=idem_path,
+        )
+
+    async def send_global_message_json(
+        self,
+        *,
+        user_scope: UserScope,
+        message: str,
+        referenced_material_ids: Sequence[UUID] = (),
+        client_message_id: str | None = None,
+        idem_key: str,
+        idem_path: str,
+    ) -> ChatTurnResponse:
+        prepared = await self._prepare_turn(
+            user_scope=user_scope,
+            is_global=True,
+            message=message,
+            referenced_material_ids=referenced_material_ids,
+            client_message_id=client_message_id,
+            idem_key=idem_key,
+            idem_path=idem_path,
+        )
+        return await self._execute_json_turn(
+            prepared=prepared,
+            message=message,
+            idem_key=idem_key,
+            idem_path=idem_path,
+        )
+
     @staticmethod
     def _replay_turn_as_sse(turn: ChatTurnResponse) -> AsyncIterator[str]:
         async def _gen() -> AsyncIterator[str]:
@@ -883,6 +1254,9 @@ class CompanionService:
                     {
                         "index": cit.index,
                         "materialId": str(cit.material_id),
+                        "recordId": str(cit.record_id or cit.material_id),
+                        "personId": str(cit.person_id) if cit.person_id else None,
+                        "personName": cit.person_name,
                         "title": cit.title,
                         "snippet": cit.snippet,
                         "happenedOn": cit.happened_on,
@@ -918,6 +1292,52 @@ class CompanionService:
             idem_key=idem_key,
             idem_path=idem_path,
         )
+        return await self._build_sse_stream_from_prepared(
+            prepared=prepared,
+            sse_started=sse_started,
+            message=message,
+            idem_key=idem_key,
+            idem_path=idem_path,
+        )
+
+    async def prepare_global_sse_stream(
+        self,
+        *,
+        user_scope: UserScope,
+        message: str,
+        referenced_material_ids: Sequence[UUID] = (),
+        client_message_id: str | None = None,
+        idem_key: str | None = None,
+        idem_path: str,
+    ) -> AsyncIterator[str]:
+        """Validate & prepare global cross-friend chat turn, then return async SSE frame iterator."""
+        sse_started = time.perf_counter()
+        prepared = await self._prepare_turn(
+            user_scope=user_scope,
+            is_global=True,
+            message=message,
+            referenced_material_ids=referenced_material_ids,
+            client_message_id=client_message_id,
+            idem_key=idem_key,
+            idem_path=idem_path,
+        )
+        return await self._build_sse_stream_from_prepared(
+            prepared=prepared,
+            sse_started=sse_started,
+            message=message,
+            idem_key=idem_key,
+            idem_path=idem_path,
+        )
+
+    async def _build_sse_stream_from_prepared(
+        self,
+        *,
+        prepared: _PreparedChatTurn,
+        sse_started: float,
+        message: str,
+        idem_key: str | None,
+        idem_path: str,
+    ) -> AsyncIterator[str]:
         prepare_ms = round((time.perf_counter() - sse_started) * 1000.0, 2)
         logger.info(
             "companion.sse.prepared",
@@ -959,6 +1379,7 @@ class CompanionService:
             assert prepared.context is not None
             assert prepared.safety_decision is not None
             ctx = prepared.context
+            effective_scope = ctx.scope
 
             reply_extractor = StreamingReplyExtractor()
             citation_proc = StreamingCitationProcessor(ctx.allowed_record_ids)
@@ -981,6 +1402,9 @@ class CompanionService:
                     {
                         "index": cit.index,
                         "materialId": str(cit.record_id),
+                        "recordId": str(cit.record_id),
+                        "personId": str(meta.person_id) if meta.person_id else None,
+                        "personName": meta.person_name,
                         "title": meta.title,
                         "snippet": meta.snippet,
                         "happenedOn": meta.happened_on,
@@ -997,7 +1421,7 @@ class CompanionService:
                 )
                 try:
                     maybe_iter: Any = gateway.stream_companion_reply(
-                        scope=scope.user_scope,
+                        scope=effective_scope.user_scope,
                         payload=ctx.chat_input,
                         session=None,
                     )
@@ -1048,7 +1472,7 @@ class CompanionService:
                     )
                 except NotImplementedError:
                     gen_out, prompt_ver, _m = await gateway.generate_companion_reply(
-                        scope=scope.user_scope,
+                        scope=effective_scope.user_scope,
                         payload=ctx.chat_input,
                         session=None,
                     )
@@ -1079,12 +1503,12 @@ class CompanionService:
                     pending_meter = [
                         r
                         for r in meter_obj.recent_records
-                        if r.id not in pre_meter_ids and r.user_id == scope.user_id
+                        if r.id not in pre_meter_ids and r.user_id == effective_scope.user_id
                     ]
                     if pending_meter:
                         with anyio.CancelScope(shield=True):
                             async with self._container.db.user_session(
-                                scope.user_scope
+                                effective_scope.user_scope
                             ) as meter_sess:
                                 for entry in pending_meter:
                                     await meter_obj.persist_record(meter_sess, entry)
@@ -1206,7 +1630,7 @@ class CompanionService:
                 yield format_sse_event("done", _build_sse_done_payload(persisted_turn))
             except AppError as exc:
                 await self._release_failed_idempotency(
-                    scope,
+                    effective_scope,
                     prepared.idem_row_id,
                     idem_key=idem_key,
                     idem_path=idem_path,
@@ -1220,7 +1644,7 @@ class CompanionService:
                 )
             except Exception:
                 await self._release_failed_idempotency(
-                    scope,
+                    effective_scope,
                     prepared.idem_row_id,
                     idem_key=idem_key,
                     idem_path=idem_path,
@@ -1238,7 +1662,7 @@ class CompanionService:
             finally:
                 if not stream_completed and not stream_released:
                     await self._release_failed_idempotency(
-                        scope,
+                        effective_scope,
                         prepared.idem_row_id,
                         idem_key=idem_key,
                         idem_path=idem_path,

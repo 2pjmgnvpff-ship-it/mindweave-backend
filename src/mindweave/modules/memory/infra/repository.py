@@ -281,7 +281,7 @@ async def create_person_with_primary_alias(
     now: datetime,
     slug: str | None = None,
 ) -> PersonRow:
-    from mindweave.modules.capture.domain.routing import derive_monogram
+    from mindweave.modules.people.domain.copy_policy import derive_monogram
 
     cleaned_name = strip_forbidden_dev_jargon(display_name.strip()) or "未命名角色"
     person_id = new_id()

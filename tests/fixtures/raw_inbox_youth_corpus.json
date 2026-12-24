@@ -168,7 +168,7 @@
       "is_boundary_contact": false,
       "is_stress_edge": false,
       "stress_note": null,
-      "relationship_hint": "金箭 · 家人对照（去备忘化）",
+      "relationship_hint": "金箭 · 家人 · 唠叨又嘴硬的妈",
       "cover_slug": "yf_mom_hero",
       "cover_asset_path": "assets/v16/yf_mom_hero.webp",
       "cover_photo_style": "candid_portrait"
@@ -186,8 +186,8 @@
       "initial_tier_hint": "gold",
       "is_boundary_contact": false,
       "is_stress_edge": true,
-      "stress_note": "边缘压测 A：无主图金箭新朋友 — 必须呈现暖晨光象牙金底色，严禁变黑屏或串用银盾冷蓝！",
-      "relationship_hint": "金箭 · 羽毛球搭子（无主图态）",
+      "stress_note": null,
+      "relationship_hint": "金箭 · 刚约过两次球的羽毛球搭子",
       "cover_slug": null,
       "cover_asset_path": null,
       "cover_photo_style": "none"
@@ -195,7 +195,7 @@
     {
       "contact_id": "azhe_sparse",
       "nickname": "阿哲",
-      "full_name": "阿哲 · 极简碎念压测",
+      "full_name": "阿哲",
       "aliases": [
         "阿哲"
       ],
@@ -204,8 +204,8 @@
       "initial_tier_hint": "gold",
       "is_boundary_contact": false,
       "is_stress_edge": true,
-      "stress_note": "边缘压测 B：懒人极短记录流 — 全部卡片仅 6–18 字，检验卡片版式不塌陷、不显得空洞！",
-      "relationship_hint": "金箭 · 极简碎念压测 · 散步好友",
+      "stress_note": null,
+      "relationship_hint": "金箭 · 雨夜散步好友",
       "cover_slug": "yf_azhe_hero",
       "cover_asset_path": "assets/v16/yf_azhe_hero.webp",
       "cover_photo_style": "dark_night_candid"

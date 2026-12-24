@@ -102,6 +102,7 @@ class TierTransitionRequest(CamelModel):
     """Request body for `PATCH /persons/{person_id}/tier`."""
 
     tier: Tier
+    purge_media: bool = False
 
     @field_validator("tier", mode="before")
     @classmethod
@@ -171,3 +172,55 @@ class SetBackgroundFromMaterialRequest(CamelModel):
     phone_focus: str | None = Field(
         default=None, max_length=32, pattern=CSS_OBJECT_POSITION_PATTERN
     )
+
+
+class DisputeLedgerEntryDTO(CamelModel):
+    """Chronological boundary/dispute log entry with extracted CNY amounts and receipt digest."""
+
+    id: UUID
+    record_id: UUID | None = None
+    kind: str
+    happened_on: str
+    recorded_at: datetime
+    title: str
+    summary: str
+    amounts: list[float] = Field(default_factory=list)
+    amount_total: float = 0.0
+    countermeasure: str | None = None
+    is_evidence: bool = False
+    evidence_kind: str | None = None
+    evidence_sha256: str | None = None
+    evidence_ingested_at: str | None = None
+    media_url: str | None = None
+
+
+class DisputeEvidenceManifestItemDTO(CamelModel):
+    """Cryptographic SHA-256 manifest item for an encrypted documentary receipt attachment."""
+
+    material_id: UUID
+    title: str
+    happened_on: str
+    evidence_kind: str
+    evidence_sha256: str | None = None
+    evidence_ingested_at: str | None = None
+    media_url: str | None = None
+
+
+class DisputeLedgerResponse(CamelModel):
+    """Response body for `GET /persons/{person_id}/dispute-ledger`."""
+
+    person_id: UUID
+    person_name: str
+    role_tag: str
+    tier: Tier
+    generated_at: datetime
+    currency: str = "CNY"
+    total_amount: float = 0.0
+    formatted_total_amount: str = "¥0.00"
+    entry_count: int = 0
+    evidence_count: int = 0
+    entries: list[DisputeLedgerEntryDTO] = Field(default_factory=list)
+    evidence_manifest: list[DisputeEvidenceManifestItemDTO] = Field(default_factory=list)
+    countermeasures: list[str] = Field(default_factory=list)
+    markdown: str = ""
+    plain_text: str = ""

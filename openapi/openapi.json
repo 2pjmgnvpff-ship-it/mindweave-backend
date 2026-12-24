@@ -1012,6 +1012,41 @@
             "title": "Materialid",
             "type": "string"
           },
+          "personId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Personid"
+          },
+          "personName": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Personname"
+          },
+          "recordId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recordid"
+          },
           "snippet": {
             "title": "Snippet",
             "type": "string"
@@ -1212,6 +1247,13 @@
           },
           "userMessage": {
             "$ref": "#/components/schemas/ChatMessageDto"
+          },
+          "writebackFacts": {
+            "items": {
+              "$ref": "#/components/schemas/WritebackFactItemDto"
+            },
+            "title": "Writebackfacts",
+            "type": "array"
           }
         },
         "required": [
@@ -1806,6 +1848,288 @@
           "updatedAt"
         ],
         "title": "DeviceResponse",
+        "type": "object"
+      },
+      "DisputeEvidenceManifestItemDTO": {
+        "additionalProperties": false,
+        "description": "Cryptographic SHA-256 manifest item for an encrypted documentary receipt attachment.",
+        "properties": {
+          "evidenceIngestedAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidenceingestedat"
+          },
+          "evidenceKind": {
+            "title": "Evidencekind",
+            "type": "string"
+          },
+          "evidenceSha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidencesha256"
+          },
+          "happenedOn": {
+            "title": "Happenedon",
+            "type": "string"
+          },
+          "materialId": {
+            "format": "uuid",
+            "title": "Materialid",
+            "type": "string"
+          },
+          "mediaUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mediaurl"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "materialId",
+          "title",
+          "happenedOn",
+          "evidenceKind"
+        ],
+        "title": "DisputeEvidenceManifestItemDTO",
+        "type": "object"
+      },
+      "DisputeLedgerEntryDTO": {
+        "additionalProperties": false,
+        "description": "Chronological boundary/dispute log entry with extracted CNY amounts and receipt digest.",
+        "properties": {
+          "amountTotal": {
+            "default": 0.0,
+            "title": "Amounttotal",
+            "type": "number"
+          },
+          "amounts": {
+            "items": {
+              "type": "number"
+            },
+            "title": "Amounts",
+            "type": "array"
+          },
+          "countermeasure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Countermeasure"
+          },
+          "evidenceIngestedAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidenceingestedat"
+          },
+          "evidenceKind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidencekind"
+          },
+          "evidenceSha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidencesha256"
+          },
+          "happenedOn": {
+            "title": "Happenedon",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "isEvidence": {
+            "default": false,
+            "title": "Isevidence",
+            "type": "boolean"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "mediaUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mediaurl"
+          },
+          "recordId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recordid"
+          },
+          "recordedAt": {
+            "format": "date-time",
+            "title": "Recordedat",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "happenedOn",
+          "recordedAt",
+          "title",
+          "summary"
+        ],
+        "title": "DisputeLedgerEntryDTO",
+        "type": "object"
+      },
+      "DisputeLedgerResponse": {
+        "additionalProperties": false,
+        "description": "Response body for `GET /persons/{person_id}/dispute-ledger`.",
+        "properties": {
+          "countermeasures": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Countermeasures",
+            "type": "array"
+          },
+          "currency": {
+            "default": "CNY",
+            "title": "Currency",
+            "type": "string"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/DisputeLedgerEntryDTO"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "entryCount": {
+            "default": 0,
+            "title": "Entrycount",
+            "type": "integer"
+          },
+          "evidenceCount": {
+            "default": 0,
+            "title": "Evidencecount",
+            "type": "integer"
+          },
+          "evidenceManifest": {
+            "items": {
+              "$ref": "#/components/schemas/DisputeEvidenceManifestItemDTO"
+            },
+            "title": "Evidencemanifest",
+            "type": "array"
+          },
+          "formattedTotalAmount": {
+            "default": "¥0.00",
+            "title": "Formattedtotalamount",
+            "type": "string"
+          },
+          "generatedAt": {
+            "format": "date-time",
+            "title": "Generatedat",
+            "type": "string"
+          },
+          "markdown": {
+            "default": "",
+            "title": "Markdown",
+            "type": "string"
+          },
+          "personId": {
+            "format": "uuid",
+            "title": "Personid",
+            "type": "string"
+          },
+          "personName": {
+            "title": "Personname",
+            "type": "string"
+          },
+          "plainText": {
+            "default": "",
+            "title": "Plaintext",
+            "type": "string"
+          },
+          "roleTag": {
+            "title": "Roletag",
+            "type": "string"
+          },
+          "tier": {
+            "$ref": "#/components/schemas/Tier"
+          },
+          "totalAmount": {
+            "default": 0.0,
+            "title": "Totalamount",
+            "type": "number"
+          }
+        },
+        "required": [
+          "personId",
+          "personName",
+          "roleTag",
+          "tier",
+          "generatedAt"
+        ],
+        "title": "DisputeLedgerResponse",
         "type": "object"
       },
       "Edition": {
@@ -3059,6 +3383,18 @@
               }
             ],
             "title": "Isfavorite"
+          },
+          "personId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Personid"
           },
           "pinned": {
             "anyOf": [
@@ -4488,6 +4824,11 @@
         "additionalProperties": false,
         "description": "Request body for `PATCH /persons/{person_id}/tier`.",
         "properties": {
+          "purgeMedia": {
+            "default": false,
+            "title": "Purgemedia",
+            "type": "boolean"
+          },
           "tier": {
             "$ref": "#/components/schemas/Tier"
           }
@@ -4903,6 +5244,48 @@
           "transcriptHtml"
         ],
         "title": "VoiceIngestResponse",
+        "type": "object"
+      },
+      "WritebackFactItemDto": {
+        "additionalProperties": false,
+        "description": "Inline writeback receipt item returned synchronously on declarative chat turns.",
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "personId": {
+            "format": "uuid",
+            "title": "Personid",
+            "type": "string"
+          },
+          "personName": {
+            "default": "",
+            "title": "Personname",
+            "type": "string"
+          },
+          "status": {
+            "default": "confirmed",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "personId",
+          "content",
+          "kind"
+        ],
+        "title": "WritebackFactItemDto",
         "type": "object"
       }
     },
@@ -5486,6 +5869,390 @@
         "summary": "Undo Capture",
         "tags": [
           "capture"
+        ]
+      }
+    },
+    "/v1/companion/global/chat": {
+      "post": {
+        "operationId": "send_global_chat_message_v1_companion_global_chat_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "stream",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Stream"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Accept",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Accept"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendChatMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTurnResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Send a global cross-friend Cupid query (JSON or SSE stream)",
+        "tags": [
+          "companion"
+        ]
+      }
+    },
+    "/v1/companion/global/chat/messages": {
+      "delete": {
+        "operationId": "clear_global_chat_messages_v1_companion_global_chat_messages_delete",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClearChatHistoryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Clear global cross-friend Cupid chat history",
+        "tags": [
+          "companion"
+        ]
+      },
+      "get": {
+        "operationId": "list_global_chat_messages_v1_companion_global_chat_messages_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "asc",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "title": "Order",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CursorPage_ChatMessageDto_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List cursor-paginated global cross-friend Cupid chat messages",
+        "tags": [
+          "companion"
+        ]
+      },
+      "post": {
+        "operationId": "send_global_chat_message_v1_companion_global_chat_messages_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "stream",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Stream"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Accept",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Accept"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendChatMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTurnResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Send a global cross-friend Cupid message (SSE stream or JSON when stream=false)",
+        "tags": [
+          "companion"
+        ]
+      }
+    },
+    "/v1/companion/global/chat/stream": {
+      "post": {
+        "operationId": "stream_global_chat_v1_companion_global_chat_stream_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StreamChatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Stream global cross-friend Cupid reply over SSE",
+        "tags": [
+          "companion"
         ]
       }
     },
@@ -7906,6 +8673,54 @@
         ]
       }
     },
+    "/v1/persons/{person_id}/dispute-ledger": {
+      "get": {
+        "operationId": "get_person_dispute_ledger_v1_persons__person_id__dispute_ledger_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "person_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Person Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DisputeLedgerResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Export chronological boundary timeline and receipt ledger for a person",
+        "tags": [
+          "people"
+        ]
+      }
+    },
     "/v1/persons/{person_id}/facts": {
       "get": {
         "operationId": "list_person_facts_v1_persons__person_id__facts_get",
@@ -8247,6 +9062,18 @@
                     ],
                     "title": "Cardmeta"
                   },
+                  "evidenceKind": {
+                    "anyOf": [
+                      {
+                        "maxLength": 64,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Evidencekind"
+                  },
                   "happenedOn": {
                     "anyOf": [
                       {
@@ -8270,6 +9097,11 @@
                       }
                     ],
                     "title": "Id"
+                  },
+                  "isEvidence": {
+                    "default": false,
+                    "title": "Isevidence",
+                    "type": "boolean"
                   },
                   "isFavorite": {
                     "default": false,
@@ -8304,6 +9136,18 @@
                     "default": true,
                     "title": "Pinned",
                     "type": "boolean"
+                  },
+                  "recordKind": {
+                    "anyOf": [
+                      {
+                        "maxLength": 32,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Recordkind"
                   },
                   "snippet": {
                     "anyOf": [
@@ -8356,6 +9200,10 @@
                     "description": "Optional JSON-encoded metadata object.",
                     "type": "string"
                   },
+                  "evidenceKind": {
+                    "maxLength": 64,
+                    "type": "string"
+                  },
                   "file": {
                     "description": "Optional alias field for uploaded photo image file.",
                     "format": "binary",
@@ -8374,6 +9222,10 @@
                     "format": "binary",
                     "type": "string"
                   },
+                  "isEvidence": {
+                    "default": false,
+                    "type": "boolean"
+                  },
                   "isFavorite": {
                     "default": false,
                     "type": "boolean"
@@ -8385,7 +9237,8 @@
                       "note",
                       "voice",
                       "chat",
-                      "draft"
+                      "draft",
+                      "evidence"
                     ],
                     "type": "string"
                   },
@@ -8397,6 +9250,10 @@
                   "pinned": {
                     "default": true,
                     "type": "boolean"
+                  },
+                  "recordKind": {
+                    "maxLength": 32,
+                    "type": "string"
                   },
                   "snippet": {
                     "maxLength": 300,

@@ -10,13 +10,25 @@ Enables the 「在目 / Frame」 photo card design:
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from mindweave.shared.enums import Tier
+
+DOCUMENTARY_EVIDENCE_KINDS: frozenset[str] = frozenset(
+    {
+        "transfer_receipt",
+        "utility_bill",
+        "chat_evidence",
+        "contract",
+        "documentary_receipt",
+        "evidence",
+    }
+)
 
 _ISO_DT_RE = re.compile(
     r"(?P<y>20\d{2})[-/.年](?P<m>\d{1,2})[-/.月](?P<d>\d{1,2})"
@@ -24,6 +36,93 @@ _ISO_DT_RE = re.compile(
 )
 _MD_RE = re.compile(r"(?<!\d)(?P<m>\d{1,2})[·\-/.月](?P<d>\d{1,2})")
 _TIME_RE = re.compile(r"(?<!\d)(?P<hh>\d{1,2}):(?P<mm>\d{2})(?!\d)")
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentaryEvidenceMetadata:
+    """Cryptographic provenance metadata for Silver Shield documentary receipts (`FC-06`)."""
+
+    evidence_sha256: str
+    evidence_ingested_at: str
+    evidence_kind: str = "documentary_receipt"
+    mime_type: str | None = None
+    width: int | None = None
+    height: int | None = None
+
+    def to_card_meta_dict(self) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "isEvidence": True,
+            "recordKind": "evidence",
+            "evidenceKind": self.evidence_kind,
+            "evidenceSha256": self.evidence_sha256,
+            "evidenceIngestedAt": self.evidence_ingested_at,
+        }
+        if self.mime_type:
+            meta["evidenceMimeType"] = self.mime_type
+        if self.width is not None:
+            meta["evidenceWidth"] = self.width
+        if self.height is not None:
+            meta["evidenceHeight"] = self.height
+        return meta
+
+
+def is_documentary_evidence_flag(
+    *,
+    is_evidence: bool = False,
+    record_kind: str | None = None,
+    evidence_kind: str | None = None,
+    card_meta: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if explicit documentary boundary evidence metadata was supplied."""
+    if is_evidence:
+        return True
+    if record_kind and record_kind.strip().lower() == "evidence":
+        return True
+    if evidence_kind and evidence_kind.strip().lower() in DOCUMENTARY_EVIDENCE_KINDS:
+        return True
+    if card_meta:
+        if card_meta.get("isEvidence") is True or card_meta.get("is_evidence") is True:
+            return True
+        rk = str(card_meta.get("recordKind") or card_meta.get("record_kind") or "").strip().lower()
+        if rk == "evidence":
+            return True
+        ek = (
+            str(card_meta.get("evidenceKind") or card_meta.get("evidence_kind") or "")
+            .strip()
+            .lower()
+        )
+        if ek in DOCUMENTARY_EVIDENCE_KINDS:
+            return True
+    return False
+
+
+def build_documentary_evidence_card_meta(
+    raw_bytes: bytes,
+    *,
+    ingested_at: datetime,
+    evidence_kind: str | None = None,
+    mime_type: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+) -> DocumentaryEvidenceMetadata:
+    """Compute SHA-256 hex digest + UTC ISO-8601 `ingestedAt` for documentary boundary evidence."""
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    utc_dt = (
+        ingested_at.astimezone(UTC)
+        if ingested_at.tzinfo is not None
+        else ingested_at.replace(tzinfo=UTC)
+    )
+    norm_kind = (evidence_kind or "").strip().lower()
+    if norm_kind not in DOCUMENTARY_EVIDENCE_KINDS or norm_kind == "evidence":
+        norm_kind = "documentary_receipt"
+    return DocumentaryEvidenceMetadata(
+        evidence_sha256=digest,
+        evidence_ingested_at=utc_dt.isoformat(),
+        evidence_kind=norm_kind,
+        mime_type=mime_type,
+        width=width,
+        height=height,
+    )
 
 
 @dataclass(frozen=True, slots=True)

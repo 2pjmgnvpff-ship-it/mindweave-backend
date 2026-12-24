@@ -840,8 +840,8 @@ def _build_grounded_cupid(
     elif st.raw_contact.get("is_stress_edge"):
         fact_snippet = "、".join(f.concise_label for f in deduped_facts[:2]) or "极简日常切片"
         summary = (
-            f"目前关于{name}只记下了 {total_cards} 条轻松小记录（{fact_snippet}），"
-            "保持自然舒服的节奏就好，不必强行编造深交总结。"
+            f"刚记下和{name}的 {total_cards} 条日常小片段（{fact_snippet}），"
+            "顺着共同兴趣慢慢熟络就很自然。"
         )
         prompts = [
             f"翻翻我之前记过关于{name}的几条简短记录",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
@@ -177,6 +179,22 @@ async def _parse_capture_ingest_request(
         keep_orig = _parse_optional_bool(
             form.get("keepOriginalMedia") or form.get("keep_original_media")
         )
+        is_ev = _parse_optional_bool(form.get("isEvidence") or form.get("is_evidence"))
+        rec_kind_raw = form.get("recordKind") or form.get("record_kind")
+        rec_kind = str(rec_kind_raw).strip() if rec_kind_raw is not None else None
+        ev_kind_raw = form.get("evidenceKind") or form.get("evidence_kind")
+        ev_kind = str(ev_kind_raw).strip() if ev_kind_raw is not None else None
+        card_meta_dict: dict[str, Any] | None = None
+        raw_cm = form.get("cardMeta") or form.get("card_meta")
+        if isinstance(raw_cm, str) and raw_cm.strip():
+            try:
+                parsed_cm = json.loads(raw_cm)
+            except ValueError as exc:
+                raise ValidationFailedError("Invalid cardMeta JSON object") from exc
+            if not isinstance(parsed_cm, dict):
+                raise ValidationFailedError("cardMeta must be a JSON object")
+            card_meta_dict = parsed_cm
+
         form_sync = _parse_optional_bool(form.get("sync"))
         effective_sync = sync_query if sync_query is not None else form_sync
 
@@ -189,6 +207,10 @@ async def _parse_capture_ingest_request(
             audio_bytes=audio_bytes,
             image_bytes=image_bytes,
             keep_original_media=bool(keep_orig),
+            is_evidence=bool(is_ev),
+            record_kind=rec_kind or None,
+            evidence_kind=ev_kind or None,
+            card_meta=card_meta_dict,
             sync=effective_sync,
             client_capture_id=client_id,
             idem_key=idem_key,
@@ -238,6 +260,10 @@ async def _parse_capture_ingest_request(
         audio_bytes=audio_b,
         image_bytes=image_b,
         keep_original_media=dto.keep_original_media,
+        is_evidence=dto.is_evidence,
+        record_kind=dto.record_kind,
+        evidence_kind=dto.evidence_kind,
+        card_meta=dto.card_meta,
         sync=effective_sync,
         client_capture_id=dto.id,
         idem_key=idem_key,

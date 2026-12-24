@@ -91,7 +91,7 @@ def _build_create_material_openapi_extra() -> dict[str, Any]:
             "id": {"type": "string", "format": "uuid"},
             "kind": {
                 "type": "string",
-                "enum": [k.value for k in RecordKind],
+                "enum": [*(k.value for k in RecordKind), "evidence"],
                 "default": RecordKind.NOTE.value,
             },
             "title": {"type": "string", "minLength": 1, "maxLength": 160},
@@ -101,6 +101,9 @@ def _build_create_material_openapi_extra() -> dict[str, Any]:
             "happenedOn": {"type": "string", "format": "date"},
             "pinned": {"type": "boolean", "default": True},
             "isFavorite": {"type": "boolean", "default": False},
+            "isEvidence": {"type": "boolean", "default": False},
+            "recordKind": {"type": "string", "maxLength": 32},
+            "evidenceKind": {"type": "string", "maxLength": 64},
             "cardMeta": {
                 "type": "string",
                 "description": "Optional JSON-encoded metadata object.",
@@ -189,7 +192,24 @@ async def _parse_material_create_request(
                 break
 
         raw_id = form.get("id")
-        raw_kind = form.get("kind") or ("photo" if photo_bytes is not None else "note")
+        raw_is_evidence = form.get("isEvidence") or form.get("is_evidence")
+        raw_record_kind = form.get("recordKind") or form.get("record_kind")
+        raw_evidence_kind = form.get("evidenceKind") or form.get("evidence_kind")
+        is_ev_flag = _parse_bool_flag(raw_is_evidence, default=False)
+        raw_kind_val = str(form.get("kind") or "").strip().lower()
+        if raw_kind_val == "evidence":
+            is_ev_flag = True
+            raw_record_kind = raw_record_kind or "evidence"
+            resolved_kind_str = RecordKind.NOTE.value
+        elif raw_kind_val:
+            resolved_kind_str = raw_kind_val
+        else:
+            resolved_kind_str = (
+                RecordKind.NOTE.value
+                if is_ev_flag
+                else ("photo" if photo_bytes is not None else "note")
+            )
+
         raw_title = form.get("title")
         raw_body = form.get("body")
         raw_snippet = form.get("snippet")
@@ -213,7 +233,7 @@ async def _parse_material_create_request(
         try:
             dto = MaterialCreateRequest(
                 id=UUID(str(raw_id)) if raw_id else None,
-                kind=RecordKind(str(raw_kind)),
+                kind=RecordKind(resolved_kind_str),
                 title=str(raw_title or ""),
                 body=str(raw_body or ""),
                 snippet=str(raw_snippet) if raw_snippet is not None else None,
@@ -222,6 +242,9 @@ async def _parse_material_create_request(
                 pinned=_parse_bool_flag(raw_pinned, default=True),
                 is_favorite=_parse_bool_flag(raw_fav, default=False),
                 card_meta=parsed_meta,
+                is_evidence=is_ev_flag,
+                record_kind=str(raw_record_kind) if raw_record_kind is not None else None,
+                evidence_kind=str(raw_evidence_kind) if raw_evidence_kind is not None else None,
             )
         except (ValueError, ValidationError) as exc:
             raise ValidationFailedError("Invalid material form parameters") from exc
