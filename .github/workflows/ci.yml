@@ -85,22 +85,27 @@ jobs:
       - name: Hexagonal & vendor-neutrality import contracts
         run: uv run lint-imports
 
-      - name: Unit tests & Wave 2/3 iOS/CI gate invariants
-        run: uv run pytest tests/unit -q
-
       - name: Bootstrap PostgreSQL 16 least-privilege RLS roles & run Alembic migrations
         env:
           PGPASSWORD: postgres_ci_password
         run: |
-          psql -h 127.0.0.1 -p 55432 -U postgres -d mindweave_test <<'SQL'
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55432 -U postgres -d mindweave_test <<'SQL'
           CREATE ROLE mindweave_owner LOGIN PASSWORD 'mindweave_owner' CREATEDB;
           CREATE ROLE mindweave_app LOGIN PASSWORD 'mindweave_app' NOSUPERUSER NOBYPASSRLS;
           CREATE ROLE mindweave_system LOGIN PASSWORD 'mindweave_system' NOSUPERUSER BYPASSRLS;
           ALTER DATABASE mindweave_test OWNER TO mindweave_owner;
           ALTER SCHEMA public OWNER TO mindweave_owner;
           GRANT USAGE ON SCHEMA public TO mindweave_app, mindweave_system;
+          ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mindweave_app, mindweave_system;
+          ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+            GRANT USAGE, SELECT ON SEQUENCES TO mindweave_app, mindweave_system;
           SQL
           uv run alembic upgrade head
+
+      - name: Unit tests & Wave 2/3 iOS/CI gate invariants
+        run: uv run pytest tests/unit -q
 
       - name: Architecture invariant & live PostgreSQL integration tests
         run: uv run pytest tests/architecture tests/integration tests/contract -q
