@@ -203,7 +203,9 @@ def select_conformal_fdr_threshold(
 ) -> float:
     """Select smallest probability threshold controlling `FDR <= target_fdr` via MAPIE LTT."""
     max_feasible = max(0.60, float(np.quantile(calibrated_probs, 0.92)))
-    grid = np.unique(np.round(np.linspace(0.55, max_feasible, 28), 4))
+    q_low = float(np.quantile(calibrated_probs, 0.01))
+    min_feasible = min(max_feasible - 0.05, max(0.55, min(0.80, round(q_low - 0.05, 4))))
+    grid = np.unique(np.round(np.linspace(min_feasible, max_feasible, 28), 4))
     controller = BinaryClassificationController(
         predict_function=lambda x: np.column_stack([1.0 - np.asarray(x), np.asarray(x)]),
         risk=precision,
@@ -432,13 +434,28 @@ def fit_and_export_calibration(
     iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
     iso_x_in = _apply_temp(p_iso_fit)
     if empirical_jsonl_path is not None:
-        # Anchor (0.0, 0.0) with tiny weight so unpopulated low-confidence tails interpolate from 0.0
-        iso_x_aug = np.concatenate([np.array([0.0], dtype=np.float64), iso_x_in])
+        # Anchor unpopulated low-confidence tails strictly below empirical support with tiny-weight
+        # conservative prior knots (t -> 0.75*t) so unobserved low-confidence inputs (e.g. 0.55)
+        # are never linearly inflated into AUTO_COMMIT while empirical support remains untouched.
+        min_emp_x = float(np.min(iso_x_in))
+        emp_mean_y = float(np.mean(y_iso_fit))
+        prior_xs: list[float] = [0.0]
+        prior_ys: list[float] = [0.0]
+        for raw_t in (0.20, 0.40, 0.60, 0.75):
+            xt = float(_apply_temp(np.array([raw_t], dtype=np.float64))[0])
+            yt = round(0.75 * raw_t, 5)
+            if xt < min_emp_x - 0.03 and yt <= emp_mean_y:
+                prior_xs.append(xt)
+                prior_ys.append(yt)
+        iso_x_aug = np.concatenate([np.asarray(prior_xs, dtype=np.float64), iso_x_in])
         iso_y_aug = np.concatenate(
-            [np.array([0.0], dtype=np.float64), y_iso_fit.astype(np.float64)]
+            [np.asarray(prior_ys, dtype=np.float64), y_iso_fit.astype(np.float64)]
         )
         iso_w_aug = np.concatenate(
-            [np.array([1e-3], dtype=np.float64), np.ones(len(iso_x_in), dtype=np.float64)]
+            [
+                np.full(len(prior_xs), 1e-3, dtype=np.float64),
+                np.ones(len(iso_x_in), dtype=np.float64),
+            ]
         )
         iso.fit(iso_x_aug, iso_y_aug, sample_weight=iso_w_aug)
     else:

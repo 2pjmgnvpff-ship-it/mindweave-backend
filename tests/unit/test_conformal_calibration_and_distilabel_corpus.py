@@ -264,6 +264,8 @@ def test_empirical_jsonl_conformal_calibration_preserves_unresampled_holdout_and
     hi_cal = RuntimeConfidenceCalibrator(hi_out)
     assert hi_cal.should_auto_commit(0.99, target_fdr=0.05) is True
     assert hi_cal.should_auto_commit(0.20, target_fdr=0.05) is False
+    assert hi_cal.should_auto_commit(0.55, target_fdr=0.05) is False
+    assert hi_cal.calibrate(0.55) < hi_cal.hold_threshold()
 
 
 # ============================================================================
