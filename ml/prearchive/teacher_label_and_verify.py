@@ -276,6 +276,21 @@ def _build_teacher_only_prompt(
     hints: list[str] = []
 
     if task == "extract_record":
+        has_chat_bubbles = (
+            "[RIGHT_BUBBLE" in candidate.input_text
+            or "[LEFT_BUBBLE" in candidate.input_text
+            or "<bubble" in candidate.input_text
+        )
+        if not has_chat_bubbles and candidate.task_family in (
+            "V2_lifestyle_photo",
+            "V3_receipt_ticket",
+            "T1_noisy_voice_asr",
+        ):
+            hints.append(
+                "本样本为非聊天对话气泡的第一人称照片配文/票据/语音速记：提取 event/note/preference/taboo/wish/date 时 "
+                "source_speaker 必须填 'narrator'（或 'target_person'），严禁填 'user_self'（'user_self' 仅限搭配 fact_type='promise'）；"
+                "facts[].person_mention 必须填写具体目标人物姓名/昵称，严禁填 '用户'/'我'/'本人'！"
+            )
         if candidate.extra_meta.get("expect_pure_life_record") is True:
             hints.append(
                 "本样本为纯生活共同记忆片段（expect_pure_life_record=true）：请仅提取真实共同经历与状态为 "
