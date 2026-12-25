@@ -1,0 +1,17 @@
+### MindWeave Organ-1 Multimodal Pre-Archive VLM-LoRA Merge & Export Manifest (LLaMA-Factory >= 0.9.5)
+### Merges LoRA adapters + unfrozen multimodal projector (`modules_to_save`) into standalone bf16 weights for vLLM.
+
+### Model & Adapter Source
+model_name_or_path: Qwen/Qwen3-VL-8B-Instruct
+adapter_name_or_path: /mnt/local-scratch/mw_work/checkpoints/mw-extract-safety-qwen3vl-8b-lora
+template: qwen3_vl_nothink
+finetuning_type: lora
+trust_remote_code: true
+image_max_pixels: 786432
+image_min_pixels: 16384
+
+### Standalone bf16 Export Destination
+export_dir: /mnt/local-scratch/mw_work/merged/mw-extract-safety-qwen3vl-8b-merged
+export_size: 5
+export_device: auto
+export_legacy_format: false

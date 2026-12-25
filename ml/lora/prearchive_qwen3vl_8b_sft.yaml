@@ -1,0 +1,56 @@
+### MindWeave Organ-1 Multimodal Pre-Archive VLM-LoRA SFT Manifest (LLaMA-Factory >= 0.9.5, Apache-2.0)
+### Target Hardware: Single NVIDIA A100 80GB (Full unquantized bf16, ~30 GB peak VRAM)
+
+### Model & Multimodal Resolution Guardrails
+model_name_or_path: Qwen/Qwen3-VL-8B-Instruct
+image_max_pixels: 786432
+image_min_pixels: 16384
+trust_remote_code: true
+
+### Training Stage
+stage: sft
+do_train: true
+finetuning_type: lora
+
+### LoRA, Unfrozen Multimodal Projector & Memory-Fused Kernels
+lora_rank: 32
+lora_alpha: 64
+lora_dropout: 0.05
+lora_target: all
+freeze_vision_tower: true
+freeze_multi_modal_projector: false
+use_rslora: true
+gradient_checkpointing: true
+enable_liger_kernel: true
+flash_attn: fa2
+bf16: true
+
+### Zero-Thinking Multimodal + Pure-Text Co-Training Template & Corpora
+template: qwen3_vl_nothink
+dataset_dir: /mnt/local-scratch/mw_work/lf_data
+dataset: mw_prearchive_vision_train,mw_prearchive_text_train
+eval_dataset: mw_prearchive_vision_val,mw_prearchive_text_val
+cutoff_len: 4096
+packing: false
+overwrite_cache: true
+preprocessing_num_workers: 8
+dataloader_num_workers: 4
+
+### Optimization & Cosine Schedule (Effective Batch Size = 16)
+output_dir: /mnt/local-scratch/mw_work/checkpoints/mw-extract-safety-qwen3vl-8b-lora
+logging_steps: 10
+save_steps: 150
+save_total_limit: 3
+eval_strategy: steps
+eval_steps: 150
+per_device_train_batch_size: 4
+per_device_eval_batch_size: 4
+gradient_accumulation_steps: 4
+learning_rate: 1.0e-4
+num_train_epochs: 2.5
+lr_scheduler_type: cosine
+warmup_ratio: 0.06
+ddp_timeout: 180000000
+plot_loss: true
+overwrite_output_dir: true
+report_to: none

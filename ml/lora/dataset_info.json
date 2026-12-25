@@ -36,5 +36,35 @@
       "messages": "conversations",
       "system": "system"
     }
+  },
+  "mw_prearchive_vision_train": {
+    "file_name": "sft_prearchive_vision_train.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations",
+      "images": "images"
+    }
+  },
+  "mw_prearchive_vision_val": {
+    "file_name": "sft_prearchive_vision_val.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations",
+      "images": "images"
+    }
+  },
+  "mw_prearchive_text_train": {
+    "file_name": "sft_prearchive_text_train.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations"
+    }
+  },
+  "mw_prearchive_text_val": {
+    "file_name": "sft_prearchive_text_val.jsonl",
+    "formatting": "sharegpt",
+    "columns": {
+      "messages": "conversations"
+    }
   }
 }
