@@ -174,7 +174,10 @@ def render_production_prompt(
             }
             for p in candidate.known_persons
         ]
-        if candidate.image_rel_path or candidate.task_family in VISION_FAMILIES:
+        override_src = candidate.extra_meta.get("input_source_override")
+        if isinstance(override_src, str) and override_src in ("text", "voice", "image", "chat"):
+            input_source = override_src
+        elif candidate.image_rel_path or candidate.task_family in VISION_FAMILIES:
             input_source = "image"
         elif candidate.task_family == "T1_noisy_voice_asr":
             input_source = "voice"
@@ -433,7 +436,7 @@ def _verify_semantic_and_anti_memo(
                 for kp in candidate.known_persons:
                     if _is_person_anchored_in_source(
                         [kp.display_name, *kp.aliases],
-                        f"{candidate.input_text}\n{candidate.clean_speech_script or ''}",
+                        grounding,
                     ):
                         anchored_ids.add(kp.person_id)
                 bound_ids = {

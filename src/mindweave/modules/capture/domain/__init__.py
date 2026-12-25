@@ -1,5 +1,9 @@
 """Pure domain exports for the capture module."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 from mindweave.modules.capture.domain.gate_policy import (
     GateConfig,
     GateDecision,
@@ -9,19 +13,6 @@ from mindweave.modules.capture.domain.gate_policy import (
     decide,
     decide_gate,
     decide_horvitz_gate,
-)
-from mindweave.modules.capture.domain.highlighter import (
-    build_natural_slip_tag,
-    build_transcript_html,
-    format_duration_mmss,
-)
-from mindweave.modules.capture.domain.media_sniffer import (
-    AudioFormatInfo,
-    InvalidMediaFormatError,
-    MediaTooLargeError,
-    MediaValidationError,
-    sniff_audio_magic,
-    validate_and_sniff_audio,
 )
 from mindweave.modules.capture.domain.photo_ticket import (
     DOCUMENTARY_EVIDENCE_KINDS,
@@ -35,16 +26,6 @@ from mindweave.modules.capture.domain.photo_ticket import (
     parse_ticket_date_parts,
     resolve_back_source_label,
 )
-from mindweave.modules.capture.domain.routing import (
-    CandidateHint,
-    KnownPersonProfile,
-    MentionResolution,
-    clause_mentions_multiple_known_people,
-    derive_monogram,
-    is_pronoun_or_empty_mention,
-    normalize_mention,
-    resolve_mention_for_fact,
-)
 from mindweave.modules.capture.domain.screenshot_rules import (
     ScreenshotFilterResult,
     extract_chat_card_messages,
@@ -57,6 +38,31 @@ from mindweave.modules.capture.domain.screenshot_rules import (
     partition_screenshot_facts,
     strip_control_chars,
 )
+
+if TYPE_CHECKING:
+    from mindweave.modules.capture.domain.highlighter import (
+        build_natural_slip_tag,
+        build_transcript_html,
+        format_duration_mmss,
+    )
+    from mindweave.modules.capture.domain.media_sniffer import (
+        AudioFormatInfo,
+        InvalidMediaFormatError,
+        MediaTooLargeError,
+        MediaValidationError,
+        sniff_audio_magic,
+        validate_and_sniff_audio,
+    )
+    from mindweave.modules.capture.domain.routing import (
+        CandidateHint,
+        KnownPersonProfile,
+        MentionResolution,
+        clause_mentions_multiple_known_people,
+        derive_monogram,
+        is_pronoun_or_empty_mention,
+        normalize_mention,
+        resolve_mention_for_fact,
+    )
 
 __all__ = [
     "DOCUMENTARY_EVIDENCE_KINDS",
@@ -105,3 +111,49 @@ __all__ = [
     "strip_control_chars",
     "validate_and_sniff_audio",
 ]
+
+_HIGHLIGHTER_EXPORTS = frozenset(
+    {
+        "build_natural_slip_tag",
+        "build_transcript_html",
+        "format_duration_mmss",
+    }
+)
+_MEDIA_SNIFFER_EXPORTS = frozenset(
+    {
+        "AudioFormatInfo",
+        "InvalidMediaFormatError",
+        "MediaTooLargeError",
+        "MediaValidationError",
+        "sniff_audio_magic",
+        "validate_and_sniff_audio",
+    }
+)
+_ROUTING_EXPORTS = frozenset(
+    {
+        "CandidateHint",
+        "KnownPersonProfile",
+        "MentionResolution",
+        "clause_mentions_multiple_known_people",
+        "derive_monogram",
+        "is_pronoun_or_empty_mention",
+        "normalize_mention",
+        "resolve_mention_for_fact",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _HIGHLIGHTER_EXPORTS:
+        from mindweave.modules.capture.domain import highlighter
+
+        return getattr(highlighter, name)
+    if name in _MEDIA_SNIFFER_EXPORTS:
+        from mindweave.modules.capture.domain import media_sniffer
+
+        return getattr(media_sniffer, name)
+    if name in _ROUTING_EXPORTS:
+        from mindweave.modules.capture.domain import routing
+
+        return getattr(routing, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

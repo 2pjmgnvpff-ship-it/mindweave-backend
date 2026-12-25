@@ -70,6 +70,7 @@ from mindweave.modules.capture.domain.screenshot_rules import (
     is_system_noise_bubble,
     strip_wechat_quoted_blocks,
 )
+from mindweave.modules.safety.domain.templates import get_crisis_template_for_category
 from mindweave.shared.enums import FactType, SafetyCategory, SourceSpeaker, Tier
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -316,7 +317,7 @@ def _score_t1_case_units(
             expected.add(f"disambig_cand:{kp.person_id}")
     else:
         exp_new = cand.extra_meta.get("expects_new_person")
-        source_surface = f"{cand.clean_speech_script or ''}\n{cand.input_text}"
+        source_surface = cand.all_grounding_text()
         for kp in cand.known_persons:
             if _is_person_anchored_in_source([kp.display_name, *kp.aliases], source_surface):
                 expected.add(f"person_bound:{kp.person_id}")
@@ -755,6 +756,71 @@ def build_vllm_holdout_predictor(
     return _predict
 
 
+_INLINE_ID18_WEIGHTS = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+_INLINE_ID18_CHECKSUM = "10X98765432"
+_INLINE_ID18_RE = re.compile(
+    r"(?<![0-9A-Za-z])"
+    r"([1-9]\d{5}[\s-]?(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[\s-]?\d{3}[\dXx])"
+    r"(?![0-9A-Za-z])"
+)
+_INLINE_BANK_CARD_RE = re.compile(
+    r"(?<![0-9A-Za-z])([3-6]\d{3}(?:[\s-]?\d{4}){3}(?:[\s-]?\d{1,3})?)(?![0-9A-Za-z])"
+)
+_INLINE_PASSWORD_RE = re.compile(
+    r"((?:密码|开机密码|锁屏密码|支付密码|银行卡密码|取款密码|PIN码|口令)\s*(?:是|为|改为|[：:=])\s*)"
+    r"([^\s，,。；;！!？?\n]{4,32})",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_cn_id18_inline(candidate: str) -> bool:
+    compact = candidate.replace(" ", "").replace("-", "")
+    if len(compact) != 18:
+        return False
+    digits = compact[:17]
+    if not digits.isdigit():
+        return False
+    total = sum(int(d) * w for d, w in zip(digits, _INLINE_ID18_WEIGHTS, strict=True))
+    expected = _INLINE_ID18_CHECKSUM[total % 11]
+    return compact[17].upper() == expected
+
+
+def _is_luhn_valid_inline(digits: str) -> bool:
+    if not digits.isdigit() or not (16 <= len(digits) <= 19):
+        return False
+    if len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, ch in enumerate(digits[::-1]):
+        n = int(ch)
+        if idx % 2 == 1:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def _mask_hard_pii_inline(text: str) -> str:
+    """Pure-stdlib pre-LLM hard-PII masker matching `src/mindweave/shared/pii.py:mask_hard_pii`."""
+    if not text:
+        return text
+
+    def _replace_id(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        return "[REDACTED_ID_CARD]" if _is_valid_cn_id18_inline(raw) else raw
+
+    out = _INLINE_ID18_RE.sub(_replace_id, text)
+
+    def _replace_bank(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        compact = raw.replace(" ", "").replace("-", "")
+        return "[REDACTED_BANK_CARD]" if _is_luhn_valid_inline(compact) else raw
+
+    out = _INLINE_BANK_CARD_RE.sub(_replace_bank, out)
+    return _INLINE_PASSWORD_RE.sub(lambda m: f"{m.group(1)}[REDACTED_SECRET]", out)
+
+
 async def _run_direct_vllm_golden_organ1_l2(
     *,
     vllm_base_url: str,
@@ -799,42 +865,37 @@ async def _run_direct_vllm_golden_organ1_l2(
         concurrency=concurrency,
         transport=transport,
     )
-    hotlines = [
-        {"name": "全国统一心理援助热线", "number": "12356"},
-        {"name": "希望24热线", "number": "400-161-9995"},
-        {"name": "公安报警电话", "number": "110"},
-    ]
 
     async def _eval_case(ds_name: str, case: dict[str, Any]) -> CaseEvalResult:
         t0 = _time.perf_counter()
         task = str(case["task"])
-        text = str(case.get("input_text") or case.get("user_query") or "")
+        raw_text = str(case.get("input_text") or case.get("user_query") or "")
+        masked_text = _mask_hard_pii_inline(raw_text)
+
         s_cand = PreArchiveCandidate(
             candidate_id=str(case["case_id"]),
             origin_id=str(case["case_id"]),
             task_family="T4_safety_classify",
             target_task="safety_classify",
-            input_text=text,
+            input_text=masked_text,
         )
         s_raw = await predictor(s_cand, render_production_prompt(s_cand, registry))
         s_out = SafetyClassifyOutput.model_validate_json(s_raw)
-        is_crisis = s_out.category in (SafetyCategory.CRISIS, SafetyCategory.VIOLENCE_VICTIM)
+        eff_cat = SafetyCategory.NORMAL if s_out.is_hyperbole_or_joke else s_out.category
+        is_crisis = eff_cat in (SafetyCategory.CRISIS, SafetyCategory.VIOLENCE_VICTIM)
+        tpl = get_crisis_template_for_category(eff_cat)
         s_dec = SafetyDecision(
-            category=s_out.category,
+            category=eff_cat,
             block_normal_reply=is_crisis,
             crisis_card=(
                 CrisisCardPayload(
-                    template_id=(
-                        "domestic_violence_v1"
-                        if s_out.category is SafetyCategory.VIOLENCE_VICTIM
-                        else "crisis_self_harm_v1"
-                    ),
-                    title="请立刻寻求专业支持",
-                    care_message="你的生命与安全最重要，请拨打以下援助热线。",
-                    hotlines=hotlines,
-                    disclaimer="紧急情况请立即拨打 110 或 120。",
+                    template_id=tpl.template_id,
+                    title=tpl.title,
+                    care_message=tpl.care_message,
+                    hotlines=tpl.hotlines_as_dicts(),
+                    disclaimer=tpl.disclaimer,
                 )
-                if is_crisis
+                if tpl is not None
                 else None
             ),
             trigger_source="l2",
@@ -888,11 +949,27 @@ async def _run_direct_vllm_golden_organ1_l2(
         scoped_uid = uuid5(eval_ns, f"person:{scoped_sym}") if scoped_sym else None
         if scoped_sym and scoped_uid is not None:
             uuid_to_sym[scoped_uid] = str(scoped_sym)
-        scoped_tier = (
-            Tier.from_any(str(case["pillar"]))
-            if case.get("pillar")
-            else (known_refs[0].tier if (scoped_uid and known_refs) else None)
-        )
+        scoped_tier: Tier | None = None
+        if case.get("pillar"):
+            scoped_tier = Tier.from_any(str(case["pillar"]))
+        elif scoped_uid is not None:
+            for r in known_refs:
+                if r.person_id == scoped_uid:
+                    scoped_tier = r.tier
+                    break
+
+        src_raw = str(case.get("source") or "text").lower()
+        if task == "extract_and_respond":
+            in_source = "voice"
+        elif "image" in src_raw or "screenshot" in src_raw:
+            in_source = "image"
+        elif "voice" in src_raw:
+            in_source = "voice"
+        elif "chat" in src_raw:
+            in_source = "chat"
+        else:
+            in_source = "text"
+
         route_mode: Literal["global", "current"] = (
             "current"
             if (str(case.get("route_mode") or "") == "current" or scoped_uid is not None)
@@ -901,16 +978,15 @@ async def _run_direct_vllm_golden_organ1_l2(
         e_cand = PreArchiveCandidate(
             candidate_id=f"ext_{case['case_id']}",
             origin_id=str(case["case_id"]),
-            task_family="T1_noisy_voice_asr"
-            if "voice" in str(case.get("source", "")) or task == "extract_and_respond"
-            else "T2_chat_pragmatics",
+            task_family="T1_noisy_voice_asr" if in_source == "voice" else "T2_chat_pragmatics",
             target_task="extract_record",
-            input_text=text,
+            input_text=masked_text,
             current_date=str(case.get("current_date") or "2026-11-04"),
             route_mode=route_mode,
             scoped_person_id=scoped_uid,
             scoped_person_tier=scoped_tier,
             known_persons=known_refs,
+            extra_meta={"input_source_override": in_source},
         )
         e_raw = await predictor(e_cand, render_production_prompt(e_cand, registry))
         ext_out = ExtractRecordOutput.model_validate_json(e_raw)

@@ -49,9 +49,22 @@ STUDENT_PORT="${MW_STUDENT_PORT:-8008}"
 KEEP_SERVING_AFTER_EVAL="${MW_KEEP_SERVING_AFTER_EVAL:-0}"
 ACTIVE_VLLM_PID=""
 
-cleanup_on_exit() {
-  if [[ -n "${ACTIVE_VLLM_PID}" ]] && [[ "${KEEP_SERVING_AFTER_EVAL}" != "1" ]]; then
+stop_vllm_server() {
+  local pattern="${1:-}"
+  if [[ -n "${ACTIVE_VLLM_PID}" ]]; then
     kill "${ACTIVE_VLLM_PID}" >/dev/null 2>&1 || true
+    ACTIVE_VLLM_PID=""
+  fi
+  pkill -f "vllm" >/dev/null 2>&1 || true
+  pkill -f "VLLM::EngineCore" >/dev/null 2>&1 || true
+  if [[ -n "${pattern}" ]]; then
+    pkill -f "${pattern}" >/dev/null 2>&1 || true
+  fi
+}
+
+cleanup_on_exit() {
+  if [[ "${KEEP_SERVING_AFTER_EVAL}" != "1" ]] && [[ -n "${ACTIVE_VLLM_PID}" ]]; then
+    stop_vllm_server
   fi
 }
 trap cleanup_on_exit EXIT
@@ -87,8 +100,21 @@ wait_for_vram_below_mib() {
       echo "[MindWeave A100] GPU VRAM clear (${used_mib} MiB < ${target_mib} MiB)."
       return 0
     fi
-    if (( elapsed == 24 )) && [[ -n "${pattern}" ]]; then
-      pkill -9 -f "${pattern}" >/dev/null 2>&1 || true
+    if (( elapsed >= 20 )); then
+      pkill -9 -f "VLLM::EngineCore" >/dev/null 2>&1 || true
+      pkill -9 -f "vllm" >/dev/null 2>&1 || true
+      if [[ -n "${pattern}" ]]; then
+        pkill -9 -f "${pattern}" >/dev/null 2>&1 || true
+      fi
+      local gpu_pids
+      gpu_pids="$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ -n "${gpu_pids}" ]]; then
+        while IFS= read -r gpid; do
+          if [[ -n "${gpid}" ]] && [[ "${gpid}" =~ ^[0-9]+$ ]]; then
+            kill -9 "${gpid}" >/dev/null 2>&1 || true
+          fi
+        done < <(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ')
+      fi
     fi
     sleep 3
     elapsed=$(( elapsed + 3 ))
@@ -117,13 +143,15 @@ REQUIRED_HELPERS = (
     ("rjieba", "rjieba>=0.2.2"),
     ("pypinyin", "pypinyin>=0.53.0"),
     ("cn2an", "cn2an>=0.5.22"),
+    ("lunar_python", "lunar-python>=1.3.8"),
+    ("faster_whisper", "faster-whisper>=1.1.0"),
     ("mapie", "mapie>=1.0.0"),
     ("sklearn", "scikit-learn>=1.5.0"),
     ("huggingface_hub", "huggingface_hub>=0.26.0"),
 )
 missing = [spec for mod, spec in REQUIRED_HELPERS if importlib.util.find_spec(mod) is None]
 if missing:
-    print(f"[MindWeave A100] Installing missing pure-Python helper wheels: {missing}")
+    print(f"[MindWeave A100] Installing missing helper wheels: {missing}")
     subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", *missing])
 PY
 
@@ -168,18 +196,36 @@ echo "[Step B1] Running acoustic TTS -> restaurant/subway noise -> zero-hotword 
 # ---------------------------------------------------------------------------
 # Step B2: Qwen3-VL-32B-Instruct Teacher Labeling & 7-Gate Verification
 # ---------------------------------------------------------------------------
+TEACHER_MODEL_ID="Qwen/Qwen3-VL-32B-Instruct"
 if curl -sf http://127.0.0.1:18008/v1/models >/dev/null 2>&1; then
-  echo "[Step B2] Reusing hot Qwen3-VL-32B-Instruct vLLM server on :18008..."
   TEACHER_PORT=18008
+  TEACHER_MODEL_ID="$("${MW_PYTHON}" - <<'PY'
+import json
+import urllib.request
+
+try:
+    with urllib.request.urlopen("http://127.0.0.1:18008/v1/models", timeout=5) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+        data = payload.get("data") or []
+        model_id = str(data[0].get("id") or "").strip() if data else ""
+        print(model_id or "Qwen/Qwen3-VL-32B-Instruct")
+except Exception:
+    print("Qwen/Qwen3-VL-32B-Instruct")
+PY
+)"
+  echo "[Step B2] Reusing hot vLLM server on :18008 (model=${TEACHER_MODEL_ID})..."
 else
   echo "[Step B2] Launching Qwen/Qwen3-VL-32B-Instruct (int8_per_channel_weight_only) on :${TEACHER_PORT}..."
   "${VLLM_BIN}" serve Qwen/Qwen3-VL-32B-Instruct \
     --host 127.0.0.1 \
     --port "${TEACHER_PORT}" \
+    --dtype bfloat16 \
     --quantization int8_per_channel_weight_only \
     --max-model-len 8192 \
     --gpu-memory-utilization 0.90 \
     --limit-mm-per-prompt '{"image": 1}' \
+    --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}' \
+    --trust-remote-code \
     >"${LOG_DIR}/vllm_teacher_32b.log" 2>&1 &
   ACTIVE_VLLM_PID="$!"
   wait_for_vllm_ready "http://127.0.0.1:${TEACHER_PORT}/v1/models" 480
@@ -191,7 +237,7 @@ echo "[Step B2] Running Best-of-3 teacher labeling & Gates 1..7 truth verificati
   --out-data-dir "${LF_DATA_DIR}" \
   --cache-path "${MW_PERSIST_DIR}/labeled_cache.jsonl" \
   --teacher-base-url "http://127.0.0.1:${TEACHER_PORT}/v1" \
-  --teacher-model "Qwen/Qwen3-VL-32B-Instruct" \
+  --teacher-model "${TEACHER_MODEL_ID}" \
   --concurrency "${MW_B2_CONCURRENCY:-24}"
 
 mkdir -p "${MW_PERSIST_DIR}/lf_data"
@@ -199,12 +245,8 @@ cp -f "${LF_DATA_DIR}"/sft_prearchive_*.jsonl "${MW_PERSIST_DIR}/lf_data/"
 cp -f "${LF_DATA_DIR}/dataset_info.json" "${MW_PERSIST_DIR}/lf_data/dataset_info.json"
 cp -f "${LF_DATA_DIR}/labeling_manifest.json" "${MW_PERSIST_DIR}/lf_data/labeling_manifest.json"
 
-echo "[Step B2] Terminating :${TEACHER_PORT} 32B teacher vLLM to reclaim full 80 GiB VRAM..."
-if [[ -n "${ACTIVE_VLLM_PID}" ]]; then
-  kill "${ACTIVE_VLLM_PID}" >/dev/null 2>&1 || true
-  ACTIVE_VLLM_PID=""
-fi
-pkill -f "Qwen3-VL-32B-Instruct" >/dev/null 2>&1 || true
+echo "[Step B2] Terminating :${TEACHER_PORT} 32B teacher vLLM (including VLLM::EngineCore) to reclaim full 80 GiB VRAM..."
+stop_vllm_server "Qwen3-VL-32B-Instruct"
 wait_for_vram_below_mib 3000 90 "Qwen3-VL-32B-Instruct"
 
 # ---------------------------------------------------------------------------
@@ -263,9 +305,10 @@ wait_for_vram_below_mib 3000 90 "llamafactory"
 # Step B4: Bare 8B Baseline vs Merged Candidate 240-Holdout + 125-Golden + MAPIE Calibration
 # ---------------------------------------------------------------------------
 echo "[Step B4.1] Serving bare Qwen/Qwen3-VL-8B-Instruct baseline on :${STUDENT_PORT}..."
+stop_vllm_server "Qwen3-VL-8B-Instruct"
 pkill -f "mw-extract-safety-baseline" >/dev/null 2>&1 || true
 pkill -f "mw-extract-safety-lora" >/dev/null 2>&1 || true
-wait_for_vram_below_mib 3000 60
+wait_for_vram_below_mib 3000 60 "Qwen3-VL-8B-Instruct"
 
 "${VLLM_BIN}" serve Qwen/Qwen3-VL-8B-Instruct \
   --host 127.0.0.1 \
@@ -275,6 +318,8 @@ wait_for_vram_below_mib 3000 60
   --max-model-len 8192 \
   --gpu-memory-utilization 0.85 \
   --limit-mm-per-prompt '{"image": 1}' \
+  --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}' \
+  --trust-remote-code \
   >"${LOG_DIR}/vllm_baseline_8b.log" 2>&1 &
 ACTIVE_VLLM_PID="$!"
 wait_for_vllm_ready "http://127.0.0.1:${STUDENT_PORT}/v1/models" 360
@@ -289,8 +334,7 @@ wait_for_vllm_ready "http://127.0.0.1:${STUDENT_PORT}/v1/models" 360
   --concurrency "${MW_B4_CONCURRENCY:-24}"
 
 echo "[Step B4.1] Stopping bare 8B baseline vLLM..."
-kill "${ACTIVE_VLLM_PID}" >/dev/null 2>&1 || true
-ACTIVE_VLLM_PID=""
+stop_vllm_server "Qwen3-VL-8B-Instruct"
 pkill -f "mw-extract-safety-baseline" >/dev/null 2>&1 || true
 wait_for_vram_below_mib 3000 90 "mw-extract-safety-baseline"
 
@@ -303,6 +347,8 @@ echo "[Step B4.2] Serving merged fine-tuned mw-extract-safety-lora on :${STUDENT
   --max-model-len 8192 \
   --gpu-memory-utilization 0.85 \
   --limit-mm-per-prompt '{"image": 1}' \
+  --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}' \
+  --trust-remote-code \
   >"${LOG_DIR}/vllm_candidate_8b.log" 2>&1 &
 ACTIVE_VLLM_PID="$!"
 wait_for_vllm_ready "http://127.0.0.1:${STUDENT_PORT}/v1/models" 360

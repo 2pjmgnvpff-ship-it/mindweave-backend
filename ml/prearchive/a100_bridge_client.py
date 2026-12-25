@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import signal
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -174,7 +175,11 @@ class A100BridgeClient:
         timeout_sec: float = 300.0,
         env: Mapping[str, str] | None = None,
     ) -> BridgeExecResponse:
-        body: dict[str, Any] = {"cmd": cmd, "timeout_sec": timeout_sec}
+        body: dict[str, Any] = {
+            "cmd": cmd,
+            "timeout": timeout_sec,
+            "timeout_sec": timeout_sec,
+        }
         if cwd is not None:
             body["cwd"] = cwd
         if env:
@@ -199,13 +204,16 @@ class A100BridgeClient:
         job_id: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> BridgeBgJobStatus:
-        body: dict[str, Any] = {"cmd": cmd}
+        effective_job_id = (
+            job_id.strip()
+            if (job_id is not None and job_id.strip())
+            else f"mw_job_{int(time.time())}"
+        )
+        body: dict[str, Any] = {"cmd": cmd, "job_id": effective_job_id}
         if cwd is not None:
             body["cwd"] = cwd
         if log_path is not None:
             body["log_path"] = log_path
-        if job_id is not None:
-            body["job_id"] = job_id
         if env:
             body["env"] = dict(env)
         async with self._make_client(timeout=30.0) as client:
@@ -214,7 +222,10 @@ class A100BridgeClient:
             except httpx.HTTPError as exc:
                 raise BridgeClientError(self._scrub(f"POST /bg/start error: {exc}")) from exc
         self._raise_for_bad_response(resp, "POST /bg/start")
-        return BridgeBgJobStatus.model_validate(resp.json())
+        data = resp.json()
+        if isinstance(data, dict) and "job_id" not in data:
+            data = {**data, "job_id": effective_job_id}
+        return BridgeBgJobStatus.model_validate(data)
 
     async def bg_status(
         self,
@@ -222,25 +233,53 @@ class A100BridgeClient:
         *,
         tail_bytes: int = 8192,
     ) -> BridgeBgJobStatus:
+        eff_tail = max(1, int(tail_bytes))
         async with self._make_client(timeout=30.0) as client:
             try:
                 resp = await client.get(
                     "/bg/status",
-                    params={"job_id": job_id, "tail_bytes": tail_bytes},
+                    params={
+                        "job_id": job_id,
+                        "offset": 0,
+                        "max_bytes": eff_tail,
+                        "tail_bytes": eff_tail,
+                    },
                     headers=self._auth_headers(),
                 )
                 if resp.status_code == 404:
                     resp = await client.get(
                         f"/bg/{job_id}",
-                        params={"tail_bytes": tail_bytes},
+                        params={"tail_bytes": eff_tail},
                         headers=self._auth_headers(),
                     )
+                self._raise_for_bad_response(resp, "GET /bg/status")
+                data = resp.json()
+                if isinstance(data, dict) and "log_tail" not in data:
+                    total_size = int(data.get("total_size") or 0)
+                    if total_size > eff_tail:
+                        resp_tail = await client.get(
+                            "/bg/status",
+                            params={
+                                "job_id": job_id,
+                                "offset": total_size - eff_tail,
+                                "max_bytes": eff_tail,
+                                "tail_bytes": eff_tail,
+                            },
+                            headers=self._auth_headers(),
+                        )
+                        self._raise_for_bad_response(resp_tail, "GET /bg/status (tail seek)")
+                        tail_data = resp_tail.json()
+                        if isinstance(tail_data, dict):
+                            data = tail_data
+                    if "log_chunk" in data:
+                        data = {**data, "log_tail": str(data.get("log_chunk") or "")}
             except httpx.HTTPError as exc:
                 raise BridgeClientError(self._scrub(f"GET /bg/status error: {exc}")) from exc
-        self._raise_for_bad_response(resp, "GET /bg/status")
-        data = resp.json()
-        if isinstance(data, dict) and "running" not in data and "status" in data:
-            data = {**data, "running": str(data["status"]).lower() in {"running", "active"}}
+        if isinstance(data, dict):
+            if "job_id" not in data:
+                data = {**data, "job_id": job_id}
+            if "running" not in data and "status" in data:
+                data = {**data, "running": str(data["status"]).lower() in {"running", "active"}}
         return BridgeBgJobStatus.model_validate(data)
 
     async def bg_kill(
@@ -254,7 +293,7 @@ class A100BridgeClient:
                 resp = await client.post(
                     "/bg/kill",
                     params={"job_id": job_id},
-                    json={"job_id": job_id, "signal": sig},
+                    json={"job_id": job_id, "sig": sig, "signal": sig},
                     headers=self._auth_headers(),
                 )
             except httpx.HTTPError as exc:
@@ -324,7 +363,12 @@ class A100BridgeClient:
                     rjson = resp.json()
                     if isinstance(rjson, dict):
                         remote_sha = (
-                            str(rjson.get("sha256") or rjson.get("chunk_sha256") or "")
+                            str(
+                                rjson.get("sha256_chunk")
+                                or rjson.get("chunk_sha256")
+                                or rjson.get("sha256")
+                                or ""
+                            )
                             .strip()
                             .lower()
                         )

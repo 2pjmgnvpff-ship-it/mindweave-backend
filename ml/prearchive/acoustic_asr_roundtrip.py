@@ -23,6 +23,7 @@ import json
 import math
 import re
 import shutil
+import sys
 import wave
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -322,41 +323,76 @@ def _decode_wav_bytes_to_16k_mono(audio_bytes: bytes) -> npt.NDArray[np.float32]
     return pcm
 
 
+def _decode_with_pyav_sync(audio_bytes: bytes) -> npt.NDArray[np.float32]:
+    """In-process compressed audio decoder via `av` (PyAV, bundled with `faster-whisper`)."""
+    av_mod: Any = importlib.import_module("av")
+    pcm_chunks: list[npt.NDArray[np.float32]] = []
+    with av_mod.open(io.BytesIO(audio_bytes)) as container:
+        resampler = av_mod.AudioResampler(
+            format="flt",
+            layout="mono",
+            rate=TARGET_SAMPLE_RATE,
+        )
+        for frame in container.decode(audio=0):
+            resampled = resampler.resample(frame)
+            frames_list = resampled if isinstance(resampled, list) else [resampled]
+            for rframe in frames_list:
+                if rframe is not None:
+                    arr = np.asarray(rframe.to_ndarray(), dtype=np.float32).reshape(-1)
+                    if arr.size > 0:
+                        pcm_chunks.append(arr)
+        flushed = resampler.resample(None)
+        flushed_list = flushed if isinstance(flushed, list) else [flushed]
+        for rframe in flushed_list:
+            if rframe is not None:
+                arr = np.asarray(rframe.to_ndarray(), dtype=np.float32).reshape(-1)
+                if arr.size > 0:
+                    pcm_chunks.append(arr)
+    if not pcm_chunks:
+        raise RuntimeError("PyAV decoded 0 audio samples from payload")
+    return np.concatenate(pcm_chunks).astype(np.float32, copy=False)
+
+
 async def decode_audio_bytes_to_16k_mono(audio_bytes: bytes) -> npt.NDArray[np.float32]:
-    """Decode WAV or MP3 (`edge_tts`) bytes into `16,000 Hz` mono `float32` PCM."""
+    """Decode WAV or MP3 (`edge_tts`) bytes into `16,000 Hz` mono `float32` PCM (`ffmpeg` or `PyAV`)."""
     if not audio_bytes:
         raise ValueError("Cannot decode empty audio payload")
     if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
         return _decode_wav_bytes_to_16k_mono(audio_bytes)
 
+    ffmpeg_err: str | None = None
     ffmpeg_bin = shutil.which("ffmpeg")
-    if ffmpeg_bin is None:
-        raise RuntimeError("ffmpeg binary is required to decode compressed MP3 audio bytes")
+    if ffmpeg_bin is not None:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_bin,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            str(TARGET_SAMPLE_RATE),
+            "pipe:1",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out_bytes, err_bytes = await proc.communicate(audio_bytes)
+        if proc.returncode == 0 and out_bytes:
+            return np.frombuffer(out_bytes, dtype=np.float32).copy()
+        ffmpeg_err = f"rc={proc.returncode}: {err_bytes.decode('utf-8', errors='replace').strip()}"
 
-    proc = await asyncio.create_subprocess_exec(
-        ffmpeg_bin,
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        "pipe:0",
-        "-f",
-        "f32le",
-        "-ac",
-        "1",
-        "-ar",
-        str(TARGET_SAMPLE_RATE),
-        "pipe:1",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    out_bytes, err_bytes = await proc.communicate(audio_bytes)
-    if proc.returncode != 0 or not out_bytes:
-        err_msg = err_bytes.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg decode failed (rc={proc.returncode}): {err_msg}")
-    return np.frombuffer(out_bytes, dtype=np.float32).copy()
+    try:
+        return await asyncio.to_thread(_decode_with_pyav_sync, audio_bytes)
+    except Exception as av_exc:
+        raise RuntimeError(
+            f"Compressed audio decode failed (ffmpeg={ffmpeg_err!r}, pyav={av_exc!r})"
+        ) from av_exc
 
 
 async def synthesize_edge_tts_bytes(text: str, voice: str, rate: str) -> bytes:
@@ -384,7 +420,7 @@ async def synthesize_edge_tts_bytes(text: str, voice: str, rate: str) -> bytes:
 
 
 class FasterWhisperZeroHotwordTranscriber:
-    """GPU `faster-whisper` transcriber enforcing `initial_prompt=None` and `hotwords=None`."""
+    """`faster-whisper` transcriber enforcing `initial_prompt=None, hotwords=None` + CPU `int8` fallback."""
 
     def __init__(
         self,
@@ -393,12 +429,44 @@ class FasterWhisperZeroHotwordTranscriber:
         device: str = "cuda",
         compute_type: str = "float16",
     ) -> None:
+        self._model_name = model_name
+        self._device = device
+        self._compute_type = compute_type
         fw_mod: Any = importlib.import_module("faster_whisper")
-        self._model: Any = fw_mod.WhisperModel(
-            model_name,
-            device=device,
-            compute_type=compute_type,
+        try:
+            self._model: Any = fw_mod.WhisperModel(
+                model_name,
+                device=device,
+                compute_type=compute_type,
+            )
+        except Exception as exc:
+            if device == "cpu":
+                raise
+            print(
+                f"[MindWeave Step B1] WARNING: faster-whisper {device}/{compute_type} init failed "
+                f"({type(exc).__name__}: {exc}); falling back to CPU int8...",
+                file=sys.stderr,
+            )
+            self._device = "cpu"
+            self._compute_type = "int8"
+            self._model = fw_mod.WhisperModel(
+                model_name,
+                device="cpu",
+                compute_type="int8",
+            )
+
+    def _run_transcribe_once(self, pcm_16k: npt.NDArray[np.float32]) -> str:
+        segments, _info = self._model.transcribe(
+            pcm_16k,
+            language="zh",
+            beam_size=3,
+            vad_filter=True,
+            initial_prompt=None,
+            hotwords=None,
+            condition_on_previous_text=False,
         )
+        parts = [str(seg.text).strip() for seg in segments if str(seg.text).strip()]
+        return " ".join(parts).strip()
 
     def __call__(
         self,
@@ -411,17 +479,27 @@ class FasterWhisperZeroHotwordTranscriber:
             raise ValueError(
                 "Zero-hotword acoustic round-trip strictly forbids initial_prompt or hotwords!"
             )
-        segments, _info = self._model.transcribe(
-            pcm_16k,
-            language="zh",
-            beam_size=3,
-            vad_filter=True,
-            initial_prompt=None,
-            hotwords=None,
-            condition_on_previous_text=False,
-        )
-        parts = [str(seg.text).strip() for seg in segments if str(seg.text).strip()]
-        return " ".join(parts).strip()
+        try:
+            return self._run_transcribe_once(pcm_16k)
+        except Exception as exc:
+            if self._device == "cpu":
+                raise
+            print(
+                f"[MindWeave Step B1] WARNING: faster-whisper {self._device} execution failed "
+                f"({type(exc).__name__}: {exc}); switching to CPU int8 and retrying...",
+                file=sys.stderr,
+            )
+            fw_mod: Any = importlib.import_module("faster_whisper")
+            self._model = None
+            gc.collect()
+            self._device = "cpu"
+            self._compute_type = "int8"
+            self._model = fw_mod.WhisperModel(
+                self._model_name,
+                device="cpu",
+                compute_type="int8",
+            )
+            return self._run_transcribe_once(pcm_16k)
 
     def close(self) -> None:
         self._model = None
@@ -479,6 +557,7 @@ async def run_acoustic_asr_roundtrip(
     device: str = "cuda",
     compute_type: str = "float16",
     concurrency: int = 24,
+    max_fallback_ratio: float = 0.25,
     tts_fn: TtsCallable | None = None,
     asr_fn: AsrCallable | None = None,
 ) -> AcousticRoundtripSummary:
@@ -513,10 +592,11 @@ async def run_acoustic_asr_roundtrip(
     cache_hits = 0
     acoustic_ok = 0
     fallback_cnt = 0
+    logged_first_error = False
     snr_values: list[float] = []
 
     async def _process_t1(seq_idx: int, cand: PreArchiveCandidate) -> PreArchiveCandidate:
-        nonlocal total_t1, cache_hits, acoustic_ok, fallback_cnt
+        nonlocal total_t1, cache_hits, acoustic_ok, fallback_cnt, logged_first_error
         cid = cand.candidate_id
         clean_script = (cand.clean_speech_script or cand.input_text).strip()
 
@@ -588,7 +668,14 @@ async def run_acoustic_asr_roundtrip(
                         )
                 if not transcript.strip():
                     raise RuntimeError("ASR returned empty transcript")
-            except Exception:
+            except Exception as exc:
+                if not logged_first_error:
+                    logged_first_error = True
+                    print(
+                        f"[MindWeave Step B1] WARNING: first T1 acoustic round-trip error on "
+                        f"{cid} ({type(exc).__name__}: {exc}); falling back to phonetic degrade.",
+                        file=sys.stderr,
+                    )
                 acoustic_mode = "fallback_phonetic"
                 transcript = fallback_phonetic_asr_degrade(clean_script, seed=seed_int)
 
@@ -645,6 +732,12 @@ async def run_acoustic_asr_roundtrip(
     finally:
         if whisper_inst is not None:
             whisper_inst.close()
+
+    if total_t1 >= 10 and (fallback_cnt / float(total_t1)) > max_fallback_ratio:
+        raise RuntimeError(
+            f"Acoustic ASR round-trip fallback ratio {fallback_cnt}/{total_t1} "
+            f"({fallback_cnt / float(total_t1):.1%}) exceeded max_fallback_ratio={max_fallback_ratio:.0%}"
+        )
 
     mean_snr = round(sum(snr_values) / len(snr_values), 3) if snr_values else 0.0
     return AcousticRoundtripSummary(
