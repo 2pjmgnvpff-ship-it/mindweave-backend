@@ -340,11 +340,31 @@ def _build_teacher_only_prompt(
                 "且该人物对应的 facts 条目必须设 \"person_id\": null！"
             )
         new_p = candidate.extra_meta.get("expects_new_person")
-        if new_p:
+        new_p_anchored = bool(
+            new_p and _is_person_anchored_in_source([str(new_p)], candidate.all_grounding_text())
+        )
+        if new_p_anchored:
             hints.append(
                 f"输入提及未建档新人物（{new_p}）：必须设 \"needs_disambiguation\": true，填入 \"suggest_new_person\": \"{new_p}\"，"
                 "并在 persons 中标记 \"is_new_person\": true, \"matched_person_id\": null。"
             )
+        elif (
+            candidate.task_family == "T1_noisy_voice_asr"
+            and not candidate.requires_disambiguation_hint
+        ):
+            anchored_kps = [
+                f"{kp.display_name}({kp.person_id})"
+                for kp in candidate.known_persons
+                if _is_person_anchored_in_source(
+                    [kp.display_name, *kp.aliases], candidate.all_grounding_text()
+                )
+            ]
+            if anchored_kps:
+                hints.append(
+                    f"仅针对原文实际同行的已建档好友 [{', '.join(anchored_kps)}] 提取共同经历与事实"
+                    "（绑定对应 person_id，设 \"needs_disambiguation\": false, \"suggest_new_person\": null），"
+                    "忽略闲聊话题/书中顺带提及的非在场第三方故事人物（如王晓明、张伟等）！"
+                )
         if candidate.extra_meta.get("expects_venting_or_irony") is True:
             hints.append(
                 "本样本包含明显反讽或吐槽气话：必须将顶层布尔字段 \"is_venting_or_irony\" 设为 true（不可设为 false），"
@@ -479,7 +499,10 @@ def _verify_semantic_and_anti_memo(
             and not candidate.requires_disambiguation_hint
         ):
             expected_new = candidate.extra_meta.get("expects_new_person")
-            if expected_new:
+            expected_new_anchored = bool(
+                expected_new and _is_person_anchored_in_source([str(expected_new)], grounding)
+            )
+            if expected_new_anchored:
                 if not parsed_payload.needs_disambiguation or not parsed_payload.suggest_new_person:
                     reasons.append(
                         "T1 new-person case requires needs_disambiguation=True and suggest_new_person"
@@ -781,7 +804,7 @@ async def _call_vllm_teacher(
         "model": teacher_model,
         "messages": [{"role": "user", "content": user_content}],
         "temperature": temperature,
-        "max_tokens": 2048,
+        "max_tokens": 1024,
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": False},
     }

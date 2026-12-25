@@ -360,7 +360,7 @@ def build_t1_noisy_voice_candidates(
         is_pure_life = idx < pure_life_quota
         is_disambig = idx in disambig_indices
         has_self_corr = idx in self_corr_indices
-        has_new_person = idx in new_person_indices
+        has_new_person = is_pure_life and (idx in new_person_indices)
 
         seed = (
             voice_seeds[idx]

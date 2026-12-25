@@ -1183,10 +1183,13 @@ def _is_person_anchored_in_source(candidate_names: Sequence[str], source_pool: s
                 # 1. Exact tone-agnostic pinyin syllable sequence match (e.g. 陈宇 <-> 陈屿)
                 if all(bool(win_py[k] & target_py[k]) for k in range(name_len)):
                     return True
-                # 2. Near-homophone retroflex/nasal match when >=1 character literally matches
+                # 2. Near-homophone retroflex/nasal match when >=1 syllable matches literally or exact pinyin
                 win_str = run_str[start : start + name_len]
-                has_char_anchor = any(win_str[k] == cjk_only[k] for k in range(name_len))
-                if has_char_anchor and all(
+                has_strong_syllable_anchor = any(
+                    win_str[k] == cjk_only[k] or bool(win_py[k] & target_py[k])
+                    for k in range(name_len)
+                )
+                if has_strong_syllable_anchor and all(
                     bool({_fuzzy_asr_syllable(s) for s in win_py[k]} & target_fuzzy[k])
                     for k in range(name_len)
                 ):
