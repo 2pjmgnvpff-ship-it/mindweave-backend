@@ -20,7 +20,7 @@ lora_target: all
 freeze_vision_tower: true
 freeze_multi_modal_projector: false
 use_rslora: true
-gradient_checkpointing: false
+disable_gradient_checkpointing: true
 enable_liger_kernel: true
 flash_attn: fa2
 bf16: true
