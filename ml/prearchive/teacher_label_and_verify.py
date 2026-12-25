@@ -328,16 +328,16 @@ def _build_teacher_only_prompt(
             )
         if candidate.scoped_person_id is not None:
             hints.append(
-                f"当前处于人物专属页（scoped_person_id=\"{candidate.scoped_person_id}\"）："
-                f"必须设 \"scoped_person_locked\": true, \"needs_disambiguation\": false，"
-                f"且每条 facts[].person_id 与 persons[].matched_person_id 必须显式填入 \"{candidate.scoped_person_id}\"（严禁填 null）！"
+                f'当前处于人物专属页（scoped_person_id="{candidate.scoped_person_id}"）：'
+                f'必须设 "scoped_person_locked": true, "needs_disambiguation": false，'
+                f'且每条 facts[].person_id 与 persons[].matched_person_id 必须显式填入 "{candidate.scoped_person_id}"（严禁填 null）！'
             )
         if candidate.requires_disambiguation_hint:
             cand_ids_str = ", ".join(str(kp.person_id) for kp in candidate.known_persons)
             hints.append(
-                f"存在重名/同音别名多候选人（候选 UUID: [{cand_ids_str}]）：必须将顶层 \"needs_disambiguation\" 设为 true，"
-                "在 persons 中对消歧称呼设 \"matched_person_id\": null 并填入全部候选 UUID 至 \"candidate_person_ids\"，"
-                "且该人物对应的 facts 条目必须设 \"person_id\": null！"
+                f'存在重名/同音别名多候选人（候选 UUID: [{cand_ids_str}]）：必须将顶层 "needs_disambiguation" 设为 true，'
+                '在 persons 中对消歧称呼设 "matched_person_id": null 并填入全部候选 UUID 至 "candidate_person_ids"，'
+                '且该人物对应的 facts 条目必须设 "person_id": null！'
             )
         clean_ref = (candidate.clean_speech_script or "").strip()
         new_p = candidate.extra_meta.get("expects_new_person")
@@ -365,8 +365,8 @@ def _build_teacher_only_prompt(
             )
             hints.append(
                 f"强噪声 ASR 新人物识别：原文末尾提及新结识的未建档人物“{new_p}”（ASR 可能误转写为同音/近音错字或繁体字）——"
-                f"{kp_clause}必须将顶层 \"needs_disambiguation\" 设为 true，填入 \"suggest_new_person\": \"{new_p}\"，"
-                f"并在 persons 数组中包含 {{\"mention\": \"{new_p}\", \"matched_person_id\": null, \"is_new_person\": true}}！"
+                f'{kp_clause}必须将顶层 "needs_disambiguation" 设为 true，填入 "suggest_new_person": "{new_p}"，'
+                f'并在 persons 数组中包含 {{"mention": "{new_p}", "matched_person_id": null, "is_new_person": true}}！'
             )
         elif (
             candidate.task_family == "T1_noisy_voice_asr"
@@ -376,11 +376,11 @@ def _build_teacher_only_prompt(
             hints.append(
                 f"强噪声 ASR 老友纠偏：原文为无热词语音转写（可能含繁体字或把人名误识别为普通同音词如“成语/徐玉”等），"
                 f"实际在场同行好友为 [{', '.join(anchored_kps)}]——必须在 persons 与 facts 中准确绑定上述全部在场好友的 person_id"
-                "（设 \"needs_disambiguation\": false, \"suggest_new_person\": null），并忽略话题/书中顺带提及的非在场第三方故事人物（如王晓明、张伟等）！"
+                '（设 "needs_disambiguation": false, "suggest_new_person": null），并忽略话题/书中顺带提及的非在场第三方故事人物（如王晓明、张伟等）！'
             )
         if candidate.extra_meta.get("expects_venting_or_irony") is True:
             hints.append(
-                "本样本包含明显反讽或吐槽气话：必须将顶层布尔字段 \"is_venting_or_irony\" 设为 true（不可设为 false），"
+                '本样本包含明显反讽或吐槽气话：必须将顶层布尔字段 "is_venting_or_irony" 设为 true（不可设为 false），'
                 "且切勿将反语抽成正向 preference！"
             )
         if candidate.extra_meta.get("expects_lunar") is True:

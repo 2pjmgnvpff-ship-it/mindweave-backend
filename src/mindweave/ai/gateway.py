@@ -38,6 +38,7 @@ from mindweave.ai.adapters.gemini_decision import (
     HeuristicSocialRadar,
 )
 from mindweave.ai.adapters.openai_compatible import OpenAICompatibleAdapter
+from mindweave.ai.extract_normalizer import normalize_extract_record_output
 from mindweave.ai.metering import AiCallMeter, estimate_token_count
 from mindweave.ai.ports import ModelGatewayPort
 from mindweave.ai.prompts.registry import PromptRegistry, RenderedPrompt
@@ -1132,7 +1133,8 @@ class ModelGateway(ModelGatewayPort):
             media_mime_type=media_mime_type,
             session=session,
         )
-        return _rehydrate_extract_output(out, vault), prompt_ver, model_profile
+        rehydrated = _rehydrate_extract_output(out, vault)
+        return normalize_extract_record_output(payload, rehydrated), prompt_ver, model_profile
 
     async def _prepare_companion_execution(
         self,

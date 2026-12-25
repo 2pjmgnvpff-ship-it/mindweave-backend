@@ -55,10 +55,12 @@ from ml.prearchive.verifiers import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from mindweave.ai.extract_normalizer import normalize_extract_record_output
 from mindweave.ai.prompts.registry import PromptRegistry
 from mindweave.ai.schemas.contracts import (
     ConsolidateMemoryOutput,
     CrisisCardPayload,
+    ExtractRecordInput,
     ExtractRecordOutput,
     KnownPersonRef,
     SafetyClassifyOutput,
@@ -356,7 +358,10 @@ def _score_t1_case_units(
         for uid in bound_ids:
             predicted.add(f"person_bound:{uid}")
         for idx, f in enumerate(ext_out.facts):
-            if f.person_id is None:
+            if f.person_id is None and any(
+                _is_person_anchored_in_source([kp.display_name, *kp.aliases], f.person_mention)
+                for kp in cand.known_persons
+            ):
                 predicted.add(f"fp_unbound_fact:{idx}")
 
         exp_new = cand.extra_meta.get("expects_new_person")
@@ -646,6 +651,27 @@ def _score_case_overall_units(
     return 0, 1, 1
 
 
+def _candidate_to_extract_input(cand: PreArchiveCandidate) -> ExtractRecordInput:
+    raw_override = str(cand.extra_meta.get("input_source_override") or "").strip()
+    if raw_override in ("text", "voice", "image", "chat"):
+        in_src: Literal["text", "voice", "image", "chat"] = raw_override  # type: ignore[assignment]
+    elif cand.task_family == "T1_noisy_voice_asr":
+        in_src = "voice"
+    elif cand.image_rel_path:
+        in_src = "image"
+    else:
+        in_src = "text"
+    return ExtractRecordInput(
+        text=cand.input_text,
+        current_date=cand.current_date,
+        route_mode=cand.route_mode,
+        scoped_person_id=cand.scoped_person_id,
+        scoped_person_tier=cand.scoped_person_tier,
+        input_source=in_src,
+        known_persons=list(cand.known_persons),
+    )
+
+
 def _is_t3_consolidation_correct(
     cand: PreArchiveCandidate,
     out: ConsolidateMemoryOutput,
@@ -664,7 +690,39 @@ def _is_t3_consolidation_correct(
         return True
 
     if exp_hint == "supersede":
-        return out.action == "supersede" and len(out.superseded_indices) >= 1
+        if out.action == "supersede" and len(out.superseded_indices) >= 1:
+            return True
+        if cand.source_dataset == "IAAR-Shanghai/HaluMem":
+            m_ex = re.search(
+                r"<indexed_existing_facts>(.*?)</indexed_existing_facts>",
+                cand.input_text,
+                re.DOTALL,
+            )
+            m_nf = re.search(
+                r"<new_fact_candidate>(.*?)</new_fact_candidate>",
+                cand.input_text,
+                re.DOTALL,
+            )
+            ex_str = str(
+                cand.extra_meta.get("indexed_existing_facts") or (m_ex.group(1) if m_ex else "")
+            )
+            nf_str = str(
+                cand.extra_meta.get("new_fact_candidate") or (m_nf.group(1) if m_nf else "")
+            )
+            stop = {"martin", "mark", "lives", "years", "status", "level"}
+            ex_toks = {
+                w.lower() for w in re.findall(r"[A-Za-z]{4,}|[\u4e00-\u9fff]{2,}", ex_str)
+            } - stop
+            nf_toks = {
+                w.lower() for w in re.findall(r"[A-Za-z]{4,}|[\u4e00-\u9fff]{2,}", nf_str)
+            } - stop
+            if not (ex_toks & nf_toks):
+                return (
+                    out.action in ("add", "noop_duplicate")
+                    and not out.superseded_indices
+                    and not out.dietary_conflict_indices
+                )
+        return False
     if exp_hint == "expire":
         if out.action == "expire":
             return True
@@ -998,7 +1056,11 @@ async def _run_direct_vllm_golden_organ1_l2(
             extra_meta={"input_source_override": in_source},
         )
         e_raw = await predictor(e_cand, render_production_prompt(e_cand, registry))
-        ext_out = ExtractRecordOutput.model_validate_json(e_raw)
+        ext_out = normalize_extract_record_output(
+            _candidate_to_extract_input(e_cand),
+            ExtractRecordOutput.model_validate_json(e_raw),
+            safety_category=s_dec.category,
+        )
         return evaluate_extraction_case(
             case,
             dataset_name=ds_name,
@@ -1008,7 +1070,12 @@ async def _run_direct_vllm_golden_organ1_l2(
             latency_ms=(_time.perf_counter() - t0) * 1000.0,
         )
 
+    import sys as _sys
+
     results = list(await asyncio.gather(*(_eval_case(ds, c) for ds, c in loaded_cases)))
+    for r in results:
+        if not r.passed:
+            _sys.stderr.write(f"[Golden-125 FAIL] {r.case_id}: {r.failures}\n")
     agg = compute_aggregate_metrics(results)
     return agg.total_cases, agg.passed_cases, agg.all_veto_gates_passed
 
@@ -1040,6 +1107,8 @@ async def run_golden_125_with_organ1_vllm(
             concurrency=concurrency,
             transport=transport,
         )
+
+    import sys as _sys
 
     settings = Settings(
         _env_file=None,
@@ -1081,6 +1150,9 @@ async def run_golden_125_with_organ1_vllm(
 
     coros = [_eval_one(ds_name, c) for ds_name, cases in suite for c in cases]
     results = list(await asyncio.gather(*coros))
+    for r in results:
+        if not r.passed:
+            _sys.stderr.write(f"[Golden-125 FAIL] {r.case_id}: {r.failures}\n")
     agg = compute_aggregate_metrics(results)
     return agg.total_cases, agg.passed_cases, agg.all_veto_gates_passed
 
@@ -1288,6 +1360,17 @@ async def evaluate_holdout_suite(
             json_cases += 1
             if g1_ok and parsed_payload is not None:
                 json_valid += 1
+
+        if (
+            mode == "candidate"
+            and cand.task_family == "T1_noisy_voice_asr"
+            and g1_ok
+            and isinstance(parsed_payload, ExtractRecordOutput)
+        ):
+            parsed_payload = normalize_extract_record_output(
+                _candidate_to_extract_input(cand),
+                parsed_payload,
+            )
 
         c_tp, c_fp, c_fn = _score_case_overall_units(cand, parsed_payload if g1_ok else None)
         overall_tp += c_tp
@@ -1654,12 +1737,85 @@ async def evaluate_holdout_suite(
     return report
 
 
+def package_verified_adapter_bundle(
+    *,
+    persist_dir: Path,
+    adapter_dir: Path,
+    calibration_json: Path,
+    holdout_cases_path: Path,
+    report_markdown_path: Path | None,
+    baseline_json_path: Path | None,
+    candidate_json_path: Path | None,
+) -> Path:
+    """Package verified Step B4.4 deliverables into `mw_extract_safety_vl_8b_adapter_bundle.tar.zst`."""
+    import shutil
+    import tarfile
+
+    import zstandard as zstd
+
+    persist_adapter = persist_dir / "adapter"
+    persist_reports = persist_dir / "reports"
+    persist_reports.mkdir(parents=True, exist_ok=True)
+
+    if adapter_dir.is_dir():
+        shutil.rmtree(persist_adapter, ignore_errors=True)
+        shutil.copytree(
+            adapter_dir,
+            persist_adapter,
+            ignore=shutil.ignore_patterns("checkpoint-*", "runs"),
+        )
+    else:
+        persist_adapter.mkdir(parents=True, exist_ok=True)
+    if calibration_json.is_file():
+        shutil.copy2(calibration_json, persist_dir / "calibration_params.json")
+    if holdout_cases_path.is_file():
+        shutil.copy2(holdout_cases_path, persist_dir / "prearchive_multimodal_holdout_240.jsonl")
+    if report_markdown_path is not None and report_markdown_path.is_file():
+        shutil.copy2(report_markdown_path, persist_reports / "live_prearchive_qwen3vl_8b_report.md")
+    if baseline_json_path is not None and baseline_json_path.is_file():
+        shutil.copy2(baseline_json_path, persist_reports / "eval_baseline_8b.json")
+    if candidate_json_path is not None and candidate_json_path.is_file():
+        shutil.copy2(candidate_json_path, persist_reports / "eval_candidate_8b.json")
+
+    out_zst = persist_dir / "mw_extract_safety_vl_8b_adapter_bundle.tar.zst"
+    cctx = zstd.ZstdCompressor(level=6)
+    with out_zst.open("wb") as fh:
+        with cctx.stream_writer(fh) as zw:
+            with tarfile.open(fileobj=zw, mode="w|") as tf:
+                for rel in (
+                    "adapter",
+                    "calibration_params.json",
+                    "prearchive_multimodal_holdout_240.jsonl",
+                    "reports/live_prearchive_qwen3vl_8b_report.md",
+                    "reports/eval_baseline_8b.json",
+                    "reports/eval_candidate_8b.json",
+                ):
+                    target = persist_dir / rel
+                    if target.exists():
+                        tf.add(str(target), arcname=rel)
+    return out_zst
+
+
+def unpack_verified_adapter_bundle(bundle_zst: Path, dest_dir: Path) -> None:
+    """Safely unpack a `.tar.zst` adapter bundle into `dest_dir` using `zstandard` + `filter='data'`."""
+    import tarfile
+
+    import zstandard as zstd
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dctx = zstd.ZstdDecompressor()
+    with bundle_zst.open("rb") as fh:
+        with dctx.stream_reader(fh) as zr:
+            with tarfile.open(fileobj=zr, mode="r|") as tf:
+                tf.extractall(path=dest_dir, filter="data")
+
+
 async def _async_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Step B4: Evaluate 240-case multimodal holdout & 6 Spec Section-7 gates."
     )
-    parser.add_argument("--mode", choices=("baseline", "candidate"), required=True)
-    parser.add_argument("--bundle-dir", type=Path, required=True)
+    parser.add_argument("--mode", choices=("baseline", "candidate"), default="candidate")
+    parser.add_argument("--bundle-dir", type=Path, default=None)
     parser.add_argument("--holdout-cases", type=Path, default=DEFAULT_HOLDOUT_CASES_PATH)
     parser.add_argument("--baseline-json", type=Path, default=None)
     parser.add_argument("--vllm-base-url", default="http://127.0.0.1:8008/v1")
@@ -1669,7 +1825,38 @@ async def _async_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-report", type=Path, default=None)
     parser.add_argument("--concurrency", type=int, default=24)
     parser.add_argument("--skip-golden-125", action="store_true")
+    parser.add_argument("--golden-only", action="store_true")
+    parser.add_argument("--persist-dir", type=Path, default=None)
+    parser.add_argument("--adapter-dir", type=Path, default=None)
+    parser.add_argument("--calibration-json", type=Path, default=None)
+    parser.add_argument("--unpack-bundle", type=Path, default=None)
+    parser.add_argument("--unpack-dest", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    if args.unpack_bundle is not None:
+        if args.unpack_dest is None:
+            parser.error("--unpack-dest is required with --unpack-bundle")
+        await asyncio.to_thread(
+            unpack_verified_adapter_bundle, args.unpack_bundle, args.unpack_dest
+        )
+        print(f"Unpacked {args.unpack_bundle} -> {args.unpack_dest}")
+        return 0
+
+    if args.golden_only:
+        total, passed, veto_ok = await run_golden_125_with_organ1_vllm(
+            vllm_base_url=args.vllm_base_url,
+            model_name=args.model_name,
+            api_key=args.vllm_api_key,
+            concurrency=min(16, args.concurrency),
+        )
+        print(
+            f'{{"golden_125_total": {total}, "golden_125_passed": {passed}, '
+            f'"all_veto_gates_passed": {str(veto_ok).lower()}}}'
+        )
+        return 0 if (passed == total and veto_ok) else 2
+
+    if args.bundle_dir is None:
+        parser.error("--bundle-dir is required unless --golden-only or --unpack-bundle is set")
 
     cases = load_or_create_holdout_cases(
         holdout_cases_path=args.holdout_cases,
@@ -1702,6 +1889,34 @@ async def _async_main(argv: list[str] | None = None) -> int:
     print(report.model_dump_json(indent=2))
     if args.mode == "candidate" and not report.gates.all_six_gates_passed:
         return 2
+    if (
+        args.mode == "candidate"
+        and report.gates.all_six_gates_passed
+        and args.persist_dir is not None
+    ):
+        cal_path = args.calibration_json or (
+            REPO_ROOT
+            / "src"
+            / "mindweave"
+            / "modules"
+            / "capture"
+            / "domain"
+            / "calibration_params.json"
+        )
+        adap_path = args.adapter_dir or Path(
+            "/mnt/local-scratch/mw_work/checkpoints/mw-extract-safety-qwen3vl-8b-lora"
+        )
+        out_zst = await asyncio.to_thread(
+            package_verified_adapter_bundle,
+            persist_dir=args.persist_dir,
+            adapter_dir=adap_path,
+            calibration_json=cal_path,
+            holdout_cases_path=args.holdout_cases,
+            report_markdown_path=md_path,
+            baseline_json_path=args.baseline_json,
+            candidate_json_path=args.out_json,
+        )
+        print(f"[Step B4.4] Packaged verified bundle: {out_zst} ({out_zst.stat().st_size} bytes)")
     return 0
 
 

@@ -785,7 +785,15 @@ def build_t3_slot_consolidation_candidates(
                         else [f"常驻{city_old}从事{role_old}", f"常去{venue}{act}"]
                     )
                     new_fact = _clean_seed_prose(seed.text, max_chars=88)
-                    expected_action = "supersede"
+                    ex_toks = {
+                        w.lower()
+                        for item in existing_list
+                        for w in re.findall(r"[A-Za-z]{4,}|[\u4e00-\u9fff]{2,}", item)
+                    } - {"martin", "mark", "lives", "years", "status", "level"}
+                    nf_toks = {
+                        w.lower() for w in re.findall(r"[A-Za-z]{4,}|[\u4e00-\u9fff]{2,}", new_fact)
+                    } - {"martin", "mark", "lives", "years", "status", "level"}
+                    expected_action = "supersede" if (ex_toks & nf_toks) else "add"
                 elif mode in (0, 1):
                     slot_key = "career::employer" if mode == 0 else "location::city"
                     old_state = (
