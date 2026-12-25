@@ -111,8 +111,10 @@ def test_qwen3vl_sft_and_export_manifests_enforce_spec_invariants() -> None:
     assert sft_cfg["flash_attn"] == "fa2"
     assert sft_cfg["cutoff_len"] == 4096
     assert sft_cfg["packing"] is False
-    assert sft_cfg["per_device_train_batch_size"] == 4
-    assert sft_cfg["gradient_accumulation_steps"] == 4
+    assert sft_cfg["group_by_length"] is True
+    assert sft_cfg["save_steps"] == 100
+    assert sft_cfg["per_device_train_batch_size"] in (2, 4)
+    assert sft_cfg["per_device_train_batch_size"] * sft_cfg["gradient_accumulation_steps"] == 16
     assert float(sft_cfg["learning_rate"]) == pytest.approx(1.0e-4)
     assert float(sft_cfg["num_train_epochs"]) == pytest.approx(2.5)
     assert sft_cfg["lr_scheduler_type"] == "cosine"
@@ -1775,3 +1777,124 @@ async def test_direct_vllm_golden_pii_masking_hyperbole_and_t1_catch22_parity(
     assert sem_ok is True, f"Semantic check Catch-22 triggered: {sem_reasons}"
     tp, fp, fn = _score_t1_case_units(cand_t1_garbled, valid_t1_out)
     assert tp == 1 and fp == 0 and fn == 0
+
+
+def test_qwen3vl_liger_hook_fuses_training_loss_without_materializing_logits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Qwen3-VL Liger launcher patches LLaMA-Factory 0.9.5 and skips lm_head in train mode."""
+    import sys
+    import types
+
+    from ml.lora import train_qwen3vl_sft
+
+    calls: list[str] = []
+
+    class _FakeArray:
+        def __getitem__(self, item: object) -> _FakeArray:
+            return self
+
+        def contiguous(self) -> _FakeArray:
+            return self
+
+    class _FakeOutputs:
+        past_key_values = None
+        hidden_states = None
+        attentions = None
+        rope_deltas = "rd"
+
+        def __getitem__(self, idx: int) -> _FakeArray:
+            assert idx == 0
+            return _FakeArray()
+
+    class _FakeOutputCls:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+    class _FakeModelCls:
+        def forward(self, **kwargs: object) -> object:
+            calls.append("orig_forward")
+            return _FakeOutputCls(loss=1.5, logits="full_logits")
+
+    liger_pkg = types.ModuleType("liger_kernel")
+    liger_tf = types.ModuleType("liger_kernel.transformers")
+    liger_model = types.ModuleType("liger_kernel.transformers.model")
+    liger_loss = types.ModuleType("liger_kernel.transformers.model.loss_utils")
+    tf_pkg = types.ModuleType("transformers")
+    tf_models = types.ModuleType("transformers.models")
+    tf_qwen3vl_pkg = types.ModuleType("transformers.models.qwen3_vl")
+    tf_qwen3vl_mod = types.ModuleType("transformers.models.qwen3_vl.modeling_qwen3_vl")
+
+    def _fake_apply(**kwargs: object) -> None:
+        assert kwargs["fused_linear_cross_entropy"] is False
+        assert kwargs["rms_norm"] is True
+        assert kwargs["rope"] is True
+        calls.append("apply_liger_qwen3vl")
+
+    def _fake_lce(**kwargs: object) -> tuple[float, None, None, None]:
+        calls.append("liger_lce")
+        return (0.25, None, None, None)
+
+    liger_tf.apply_liger_kernel_to_qwen3_vl = _fake_apply  # type: ignore[attr-defined]
+    liger_loss.LigerForCausalLMLoss = _fake_lce  # type: ignore[attr-defined]
+    liger_loss.unpack_cross_entropy_result = lambda r: r  # type: ignore[attr-defined]
+    tf_qwen3vl_mod.Qwen3VLForConditionalGeneration = _FakeModelCls  # type: ignore[attr-defined]
+    tf_qwen3vl_mod.Qwen3VLCausalLMOutputWithPast = _FakeOutputCls  # type: ignore[attr-defined]
+
+    lf_pkg = types.ModuleType("llamafactory")
+    lf_model_pkg = types.ModuleType("llamafactory.model")
+    lf_loader = types.ModuleType("llamafactory.model.loader")
+    lf_mu_pkg = types.ModuleType("llamafactory.model.model_utils")
+    lf_lk = types.ModuleType("llamafactory.model.model_utils.liger_kernel")
+
+    def _orig_lf_apply(
+        config: object, model_args: object, is_trainable: bool, require_logits: bool
+    ) -> None:
+        calls.append("orig_lf_apply")
+
+    lf_lk.apply_liger_kernel = _orig_lf_apply  # type: ignore[attr-defined]
+    lf_loader.apply_liger_kernel = _orig_lf_apply  # type: ignore[attr-defined]
+
+    for mod_name, mod_obj in (
+        ("liger_kernel", liger_pkg),
+        ("liger_kernel.transformers", liger_tf),
+        ("liger_kernel.transformers.model", liger_model),
+        ("liger_kernel.transformers.model.loss_utils", liger_loss),
+        ("transformers", tf_pkg),
+        ("transformers.models", tf_models),
+        ("transformers.models.qwen3_vl", tf_qwen3vl_pkg),
+        ("transformers.models.qwen3_vl.modeling_qwen3_vl", tf_qwen3vl_mod),
+        ("llamafactory", lf_pkg),
+        ("llamafactory.model", lf_model_pkg),
+        ("llamafactory.model.loader", lf_loader),
+        ("llamafactory.model.model_utils", lf_mu_pkg),
+        ("llamafactory.model.model_utils.liger_kernel", lf_lk),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    assert train_qwen3vl_sft.install_llamafactory_qwen3vl_liger_hook() is True
+    cfg = types.SimpleNamespace(
+        model_type="qwen3_vl",
+        text_config=types.SimpleNamespace(hidden_size=4096),
+    )
+    margs = types.SimpleNamespace(enable_liger_kernel=True)
+    lf_loader.apply_liger_kernel(cfg, margs, True, False)
+    assert "apply_liger_qwen3vl" in calls
+    assert "orig_lf_apply" not in calls
+
+    dummy_self = types.SimpleNamespace(
+        training=True,
+        config=cfg,
+        lm_head=types.SimpleNamespace(weight="w"),
+        model=lambda **kw: _FakeOutputs(),
+    )
+    train_out = _FakeModelCls.forward(dummy_self, input_ids="ids", labels="lbls")
+    assert isinstance(train_out, _FakeOutputCls)
+    assert train_out.kwargs["loss"] == 0.25
+    assert train_out.kwargs["logits"] is None
+    assert "liger_lce" in calls
+
+    dummy_self.training = False
+    eval_out = _FakeModelCls.forward(dummy_self, input_ids="ids", labels="lbls")
+    assert isinstance(eval_out, _FakeOutputCls)
+    assert eval_out.kwargs["logits"] == "full_logits"

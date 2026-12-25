@@ -39,13 +39,14 @@ dataloader_num_workers: 4
 ### Optimization & Cosine Schedule (Effective Batch Size = 16)
 output_dir: /mnt/local-scratch/mw_work/checkpoints/mw-extract-safety-qwen3vl-8b-lora
 logging_steps: 10
-save_steps: 150
+save_steps: 100
 save_total_limit: 3
 eval_strategy: steps
-eval_steps: 150
-per_device_train_batch_size: 4
-per_device_eval_batch_size: 4
-gradient_accumulation_steps: 4
+eval_steps: 200
+group_by_length: true
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 8
 learning_rate: 1.0e-4
 num_train_epochs: 2.5
 lr_scheduler_type: cosine
