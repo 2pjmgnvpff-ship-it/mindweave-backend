@@ -17,6 +17,7 @@ import argparse
 import bisect
 import json
 import math
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -211,7 +212,18 @@ def select_conformal_fdr_threshold(
         list_predict_params=grid,
         fwer_method="bonferroni_holm",
     )
-    controller.calibrate(calibrated_probs, labels)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="No predict parameters were found to control the risk.*",
+            category=UserWarning,
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message="All provided predict_params control the risk.*",
+            category=UserWarning,
+        )
+        controller.calibrate(calibrated_probs, labels)
     if controller.best_predict_param is not None:
         return round(float(controller.best_predict_param), 4)
 
@@ -274,9 +286,123 @@ def _synthesize_overconfident_extraction_splits(
     )
 
 
+def load_empirical_calibration_splits(
+    jsonl_path: Path,
+    *,
+    seed: int = 20261224,
+) -> tuple[
+    tuple[np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray],
+]:
+    """Load `(raw_prob, label)` JSONL and split off an un-resampled 25% held-out test set."""
+    if not jsonl_path.is_file():
+        raise FileNotFoundError(f"Empirical calibration JSONL not found: {jsonl_path}")
+
+    probs_list: list[float] = []
+    labels_list: list[int] = []
+    for raw_line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        if not isinstance(obj, Mapping):
+            continue
+        rp_raw = obj.get("raw_prob")
+        lbl_raw = obj.get("label")
+        if (
+            isinstance(rp_raw, bool)
+            or not isinstance(rp_raw, int | float)
+            or isinstance(lbl_raw, bool)
+            or not isinstance(lbl_raw, int)
+        ):
+            continue
+        rp = float(rp_raw)
+        if not math.isfinite(rp) or not (0.0 < rp < 1.0) or lbl_raw not in (0, 1):
+            continue
+        probs_list.append(rp)
+        labels_list.append(int(lbl_raw))
+
+    n_total = len(probs_list)
+    if n_total < 40:
+        raise ValueError(
+            f"Empirical calibration requires >= 40 valid (raw_prob, label) rows, got {n_total}"
+        )
+
+    rng = np.random.default_rng(seed)
+    raw_probs = np.asarray(probs_list, dtype=np.float64)
+    labels = np.asarray(labels_list, dtype=np.int64)
+
+    # Deterministic stratified 25% held-out test split (100% genuine, un-bootstrapped, un-jittered)
+    pos_idx = rng.permutation(np.flatnonzero(labels == 1))
+    neg_idx = rng.permutation(np.flatnonzero(labels == 0))
+    n_test_target = max(10, round(n_total * 0.25))
+    if len(pos_idx) > 0 and len(neg_idx) > 0:
+        n_test_pos = round(n_test_target * (len(pos_idx) / n_total))
+        if len(pos_idx) > 1:
+            n_test_pos = max(1, min(len(pos_idx) - 1, n_test_pos))
+        n_test_neg = n_test_target - n_test_pos
+        if len(neg_idx) > 1:
+            n_test_neg = max(1, min(len(neg_idx) - 1, n_test_neg))
+            n_test_pos = max(1, min(len(pos_idx) - 1, n_test_target - n_test_neg))
+        test_idx = rng.permutation(np.concatenate([pos_idx[:n_test_pos], neg_idx[:n_test_neg]]))
+        fit_idx = rng.permutation(np.concatenate([pos_idx[n_test_pos:], neg_idx[n_test_neg:]]))
+    else:
+        perm = rng.permutation(n_total)
+        test_idx = perm[:n_test_target]
+        fit_idx = perm[n_test_target:]
+
+    p_test = raw_probs[test_idx].copy()
+    y_test = labels[test_idx].copy()
+    p_pool = raw_probs[fit_idx]
+    y_pool = labels[fit_idx]
+
+    if n_total < 1600:
+        n_fit = 2400
+        pool_pos = np.flatnonzero(y_pool == 1)
+        pool_neg = np.flatnonzero(y_pool == 0)
+
+        def _balanced_draw(indices: np.ndarray, target_k: int) -> np.ndarray:
+            reps, rem = divmod(target_k, len(indices))
+            parts = [rng.permutation(indices) for _ in range(reps)]
+            if rem > 0:
+                parts.append(rng.choice(indices, size=rem, replace=False))
+            return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+
+        if len(pool_pos) > 0 and len(pool_neg) > 0:
+            n_boot_pos = max(1, min(n_fit - 1, round(n_fit * (len(pool_pos) / len(y_pool)))))
+            n_boot_neg = n_fit - n_boot_pos
+            boot_pos = _balanced_draw(pool_pos, n_boot_pos)
+            boot_neg = _balanced_draw(pool_neg, n_boot_neg)
+            boot_idx = rng.permutation(np.concatenate([boot_pos, boot_neg]))
+        else:
+            boot_idx = rng.permutation(_balanced_draw(np.arange(len(y_pool)), n_fit))
+        p_fit = np.clip(
+            p_pool[boot_idx] + rng.normal(0.0, 1e-4, size=n_fit),
+            1e-4,
+            1.0 - 1e-4,
+        )
+        y_fit = y_pool[boot_idx].copy()
+    else:
+        p_fit = p_pool.copy()
+        y_fit = y_pool.copy()
+
+    n_f = len(p_fit)
+    i1 = round(n_f * 0.25)
+    i2 = round(n_f * 0.55)
+    return (
+        (p_fit[:i1], y_fit[:i1]),
+        (p_fit[i1:i2], y_fit[i1:i2]),
+        (p_fit[i2:], y_fit[i2:]),
+        (p_test, y_test),
+    )
+
+
 def fit_and_export_calibration(
     *,
     output_path: Path = DEFAULT_CALIBRATION_OUTPUT_PATH,
+    empirical_jsonl_path: Path | None = None,
     target_fdr: float = 0.05,
     confidence_level: float = 0.99,
     seed: int = 20261224,
@@ -287,9 +413,14 @@ def fit_and_export_calibration(
     if not (0.5 < confidence_level < 1.0):
         raise ValueError(f"confidence_level must be in (0.5, 1.0), got {confidence_level}")
 
-    (p_temp_fit, y_temp_fit), (p_iso_fit, y_iso_fit), (p_ltt, y_ltt), (p_test, y_test) = (
-        _synthesize_overconfident_extraction_splits(seed=seed)
-    )
+    if empirical_jsonl_path is not None:
+        (p_temp_fit, y_temp_fit), (p_iso_fit, y_iso_fit), (p_ltt, y_ltt), (p_test, y_test) = (
+            load_empirical_calibration_splits(empirical_jsonl_path, seed=seed)
+        )
+    else:
+        (p_temp_fit, y_temp_fit), (p_iso_fit, y_iso_fit), (p_ltt, y_ltt), (p_test, y_test) = (
+            _synthesize_overconfident_extraction_splits(seed=seed)
+        )
 
     temperature = round(fit_temperature_scaling(p_temp_fit, y_temp_fit), 5)
 
@@ -299,7 +430,19 @@ def fit_and_export_calibration(
         return 1.0 / (1.0 + np.exp(-z))
 
     iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
-    iso.fit(_apply_temp(p_iso_fit), y_iso_fit)
+    iso_x_in = _apply_temp(p_iso_fit)
+    if empirical_jsonl_path is not None:
+        # Anchor (0.0, 0.0) with tiny weight so unpopulated low-confidence tails interpolate from 0.0
+        iso_x_aug = np.concatenate([np.array([0.0], dtype=np.float64), iso_x_in])
+        iso_y_aug = np.concatenate(
+            [np.array([0.0], dtype=np.float64), y_iso_fit.astype(np.float64)]
+        )
+        iso_w_aug = np.concatenate(
+            [np.array([1e-3], dtype=np.float64), np.ones(len(iso_x_in), dtype=np.float64)]
+        )
+        iso.fit(iso_x_aug, iso_y_aug, sample_weight=iso_w_aug)
+    else:
+        iso.fit(iso_x_in, y_iso_fit)
     isotonic_x, isotonic_y = _compress_isotonic_knots(iso, max_knots=16)
 
     partial_params: dict[str, Any] = {
@@ -406,6 +549,12 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_CALIBRATION_OUTPUT_PATH,
         help="Destination path for compact calibration_params.json",
     )
+    parser.add_argument(
+        "--empirical-jsonl",
+        type=Path,
+        default=None,
+        help="Optional empirical (raw_prob, label) JSONL exported from holdout evaluation",
+    )
     parser.add_argument("--target-fdr", type=float, default=0.05)
     parser.add_argument("--confidence-level", type=float, default=0.99)
     parser.add_argument("--seed", type=int, default=20261224)
@@ -413,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
 
     rep = fit_and_export_calibration(
         output_path=args.output,
+        empirical_jsonl_path=args.empirical_jsonl,
         target_fdr=args.target_fdr,
         confidence_level=args.confidence_level,
         seed=args.seed,

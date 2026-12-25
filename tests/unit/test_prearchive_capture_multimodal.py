@@ -1087,3 +1087,207 @@ async def test_extract_failure_still_wipes_ephemeral_and_purges_silver_lifestyle
             assert _list_blob_files(container, uid) == []
     finally:
         await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_silver_scoped_lifestyle_photo_with_gold_cross_person_purges_blob_and_downgrades_all_records(
+    tmp_path: Path,
+) -> None:
+    """Silver-scoped (`routeMode='current'`) `lifestyle_photo` upload whose caption also mentions
+    a `Tier.GOLD` friend (and an ambiguous homonym) downgrades ALL records to `RecordKind.NOTE`,
+    sets `media_object_key=None`, mints zero `RecordKind.PHOTO` / `ticketMeta`, and deletes
+    `capture.image_object_key` from storage.
+    """
+    gateway = _RecordingMultimodalGateway(
+        parsed_shot=ScreenshotParseOutput(
+            is_group_chat=False,
+            bubbles=[],
+            formatted_transcript="",
+            image_kind="lifestyle_photo",
+            visual_summary="合租客厅夜宵烧烤聚餐桌面照片",
+            ocr_text="",
+            detected_date="2026-11-12",
+            detected_location="合租公寓客厅",
+        ),
+        use_fake_extract=False,
+    )
+    container, db, _ = await _build_container(tmp_path, gateway=gateway)
+    try:
+        uid, scope, token, dek = await _provision_user(container)
+        app = _build_test_app(container)
+        png_bytes = _make_png((145, 160, 180))
+
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            s_resp = await client.post(
+                "/v1/persons",
+                headers=_auth(token, idem="create-silver-zk-cross"),
+                json={"nameCn": "室友赵凯", "roleTag": "合租室友", "tier": "silver"},
+            )
+            assert s_resp.status_code == 201
+            zhaokai_id = UUID(s_resp.json()["id"])
+
+            g_resp = await client.post(
+                "/v1/persons",
+                headers=_auth(token, idem="create-gold-lz-cross"),
+                json={"nameCn": "老周", "roleTag": "大学挚友", "tier": "gold"},
+            )
+            assert g_resp.status_code == 201
+            laozhou_id = UUID(g_resp.json()["id"])
+
+            c1_resp = await client.post(
+                "/v1/persons",
+                headers=_auth(token, idem="create-gold-chen1"),
+                json={"nameCn": "陈明", "aliases": ["老陈"], "roleTag": "球友", "tier": "gold"},
+            )
+            c2_resp = await client.post(
+                "/v1/persons",
+                headers=_auth(token, idem="create-gold-chen2"),
+                json={"nameCn": "陈远", "aliases": ["老陈"], "roleTag": "老乡", "tier": "gold"},
+            )
+            assert c1_resp.status_code == 201 and c2_resp.status_code == 201
+
+            gateway._facts = [
+                ExtractedFactItem(
+                    person_mention="室友赵凯",
+                    person_id=zhaokai_id,
+                    fact_type=FactType.EVENT,
+                    polarity=Polarity.NEGATIVE,
+                    source_speaker=SourceSpeaker.NARRATOR,
+                    title="夜宵未收拾",
+                    content="室友赵凯晚上吃烧烤没收拾餐桌",
+                    confidence=0.93,
+                ),
+                ExtractedFactItem(
+                    person_mention="老周",
+                    person_id=laozhou_id,
+                    fact_type=FactType.TABOO,
+                    polarity=Polarity.NEGATIVE,
+                    source_speaker=SourceSpeaker.NARRATOR,
+                    title="老周忌夜宵油腻",
+                    content="老周肠胃不适不能吃重油烧烤夜宵",
+                    confidence=0.94,
+                ),
+                ExtractedFactItem(
+                    person_mention="老陈",
+                    person_id=None,
+                    fact_type=FactType.NOTE,
+                    polarity=Polarity.NEUTRAL,
+                    source_speaker=SourceSpeaker.NARRATOR,
+                    title="老陈路过提醒",
+                    content="老陈路过客厅提醒早点休息",
+                    confidence=0.82,
+                ),
+            ]
+
+            resp = await client.post(
+                "/v1/captures",
+                headers=_auth(token, idem="silver-scoped-cross-gold-photo"),
+                data={
+                    "source": "image",
+                    "routeMode": "current",
+                    "activePersonId": str(zhaokai_id),
+                    "text": "室友赵凯晚上吃烧烤没收拾餐桌，老周肠胃不适不能吃重油烧烤，老陈也提醒早点休息",
+                    "keepOriginalMedia": "true",
+                    "isEvidence": "true",
+                    "sync": "true",
+                },
+                files={"image": ("cross_bbq.png", png_bytes, "image/png")},
+            )
+            assert resp.status_code == 201, resp.text
+            cap_id = UUID(resp.json()["captureId"])
+
+            async with container.db.user_session(scope) as sess:
+                c_row = await sess.get(CaptureRow, cap_id)
+                assert c_row is not None
+                assert c_row.image_object_key is None
+                assert c_row.keep_original_media is False
+
+                recs = (
+                    await sess.scalars(select(RecordRow).where(RecordRow.capture_id == cap_id))
+                ).all()
+                assert len(recs) >= 2
+                for rec in recs:
+                    assert rec.kind == RecordKind.NOTE.value
+                    assert rec.media_object_key is None
+                    if rec.card_meta_enc is not None:
+                        cm = container.cipher.decrypt_json(
+                            dek,
+                            rec.card_meta_enc,
+                            user_id=uid,
+                            table="records",
+                            column="card_meta_enc",
+                            row_id=rec.id,
+                        )
+                        assert "ticketMeta" not in cm
+                        assert "isEvidence" not in cm
+
+            assert _list_blob_files(container, uid) == []
+    finally:
+        await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gold_photo_pre_2000_iso_detected_date_preserves_true_year(
+    tmp_path: Path,
+) -> None:
+    """Pre-2000 ISO dates (e.g. '1998-05-20') on vintage scanned Gold photos retain their true year."""
+    gateway = _RecordingMultimodalGateway(
+        parsed_shot=ScreenshotParseOutput(
+            image_kind="lifestyle_photo",
+            visual_summary="童年老院子槐树下合影扫描件",
+            detected_date="1998-05-20",
+            detected_location="青岛老城院子",
+        ),
+        use_fake_extract=True,
+    )
+    container, db, _ = await _build_container(tmp_path, gateway=gateway)
+    try:
+        uid, scope, token, dek = await _provision_user(container)
+        app = _build_test_app(container)
+        png_bytes = _make_png((190, 170, 140))
+
+        async with httpx.AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            p_resp = await client.post(
+                "/v1/persons",
+                headers=_auth(token, idem="create-gold-vintage"),
+                json={"nameCn": "发小阿泽", "roleTag": "童年发小", "tier": "gold"},
+            )
+            assert p_resp.status_code == 201
+            aze_id = p_resp.json()["id"]
+
+            cap_resp = await client.post(
+                "/v1/captures",
+                headers=_auth(token, idem="vintage-1998-photo"),
+                data={
+                    "source": "image",
+                    "routeMode": "current",
+                    "activePersonId": aze_id,
+                    "text": "翻出和发小阿泽在老院子槐树下的老照片",
+                    "keepOriginalMedia": "true",
+                    "sync": "true",
+                },
+                files={"photo": ("vintage_1998.png", png_bytes, "image/png")},
+            )
+            assert cap_resp.status_code == 201, cap_resp.text
+            mat_id = UUID(cap_resp.json()["splits"][0]["materialId"])
+
+            async with container.db.user_session(scope) as sess:
+                rec = await sess.get(RecordRow, mat_id)
+                assert rec is not None and rec.card_meta_enc is not None
+                cm = container.cipher.decrypt_json(
+                    dek,
+                    rec.card_meta_enc,
+                    user_id=uid,
+                    table="records",
+                    column="card_meta_enc",
+                    row_id=rec.id,
+                )
+            assert cm["ticketMeta"]["year"] == "1998"
+            assert cm["ticketMeta"]["month"] == "05"
+            assert cm["ticketMeta"]["day"] == "20"
+    finally:
+        await db.dispose()

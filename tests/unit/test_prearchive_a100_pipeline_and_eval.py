@@ -1897,3 +1897,226 @@ def test_qwen3vl_liger_hook_fuses_training_loss_without_materializing_logits(
     eval_out = _FakeModelCls.forward(dummy_self, input_ids="ids", labels="lbls")
     assert isinstance(eval_out, _FakeOutputCls)
     assert eval_out.kwargs["logits"] == "full_logits"
+
+
+@pytest.mark.asyncio
+async def test_symmetric_t1_holdout_norm_empirical_export_pooled_vllm_client_and_clean_venues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify:
+    - Symmetric T1 normalization in `evaluate_holdout_suite` across `mode='baseline'` & `mode='candidate'`;
+    - `--export-empirical-calibration-jsonl` writes `(raw_prob, label)` rows across `extract_record`,
+      `parse_screenshot`, and `consolidate_memory`;
+    - `build_vllm_holdout_predictor` reuses a single `httpx.AsyncClient` connection pool;
+    - `run_prearchive_a100.sh` exports empirical pairs & passes `--empirical-jsonl`;
+    - `pack_raw_bundle._ORAL_VENUES` strips leading city prefixes (zero dual-city strings).
+    """
+    import ml.prearchive.evaluate_holdout as eval_mod
+    from ml.prearchive.evaluate_holdout import (
+        build_vllm_holdout_predictor,
+        evaluate_holdout_suite,
+    )
+    from ml.prearchive.pack_raw_bundle import (
+        _CITIES_AND_DISTRICTS,
+        _ORAL_VENUES,
+        build_t1_noisy_voice_candidates,
+    )
+    from ml.prearchive.verifiers import BenchmarkLeakageBlocker, NgramDeduplicator
+
+    # 1. Zero leading city prefixes in _ORAL_VENUES & zero dual-city strings in generated candidates
+    city_prefixes = {
+        "北京",
+        "上海",
+        "广州",
+        "深圳",
+        "成都",
+        "杭州",
+        "重庆",
+        "武汉",
+        "南京",
+        "厦门",
+        "西安",
+        "苏州",
+        "青岛",
+        "长沙",
+        "昆明",
+        "大理",
+        "天津",
+        "福州",
+        "贵阳",
+        "宁波",
+        "珠海",
+        "扬州",
+        *{c[:2] for c in _CITIES_AND_DISTRICTS},
+    }
+    assert len(_ORAL_VENUES) == 23
+    for venue in _ORAL_VENUES:
+        assert venue[:2] not in city_prefixes, f"City prefix remained on venue: {venue}"
+
+    t1_samples = build_t1_noisy_voice_candidates(
+        split="train",
+        target_count=30,
+        split_seeds=[],
+        blocker=BenchmarkLeakageBlocker(),
+        dedup=NgramDeduplicator(),
+    )
+    for sample in t1_samples:
+        for c1 in _CITIES_AND_DISTRICTS:
+            for cp in city_prefixes:
+                if cp != c1[:2]:
+                    assert f"{c1}{cp}" not in sample.input_text
+
+    # 2. Symmetric T1 normalization + empirical calibration JSONL export
+    p_han = _det_uuid("sym:han_jiashu")
+    p_zhao = _det_uuid("sym:zhao_jiashu")
+    kp_han = KnownPersonRef(person_id=p_han, display_name="韩嘉树", tier=Tier.GOLD)
+    kp_zhao = KnownPersonRef(person_id=p_zhao, display_name="赵嘉树", tier=Tier.CRYSTAL)
+    t1_cand = PreArchiveCandidate(
+        candidate_id="t1_sym_0000",
+        origin_id="orig_t1_sym",
+        split="holdout",
+        task_family="T1_noisy_voice_asr",
+        target_task="extract_record",
+        clean_speech_script="昨晚跟韩嘉树在东湖绿道夜骑吹风特别开心。",
+        input_text="昨晚跟汉甲叔在东湖绿道夜骑吹风特别开心",
+        known_persons=[kp_han, kp_zhao],
+        extra_meta={"expect_pure_life_record": True},
+    )
+    v1_rel = "images/v1_chat/holdout/v1_sym.webp"
+    _write_dummy_webp(tmp_path / v1_rel)
+    v1_cand = PreArchiveCandidate(
+        candidate_id="v1_sym_0000",
+        origin_id="orig_v1_sym",
+        split="holdout",
+        task_family="V1_chat_screenshot",
+        target_task="parse_screenshot",
+        image_rel_path=v1_rel,
+        render_ground_truth=RenderGroundTruth(
+            is_group_chat=False,
+            bubbles=[
+                ScreenshotBubble(
+                    speaker=SourceSpeaker.TARGET_PERSON,
+                    speaker_label="韩嘉树",
+                    text="周末去骑车",
+                )
+            ],
+            expected_image_kind="chat_screenshot",
+        ),
+    )
+    t3_cand = PreArchiveCandidate(
+        candidate_id="t3_sym_0000",
+        origin_id="orig_t3_sym",
+        split="holdout",
+        task_family="T3_slot_consolidation",
+        target_task="consolidate_memory",
+        input_text="[0] 常驻上海",
+        existing_facts_count=1,
+        extra_meta={"expected_action_hint": "add"},
+    )
+
+    async def _unanchored_person_t1_predictor(cand: PreArchiveCandidate, _prompt: str) -> str:
+        if cand.target_task == "parse_screenshot":
+            return ScreenshotParseOutput(
+                image_kind="chat_screenshot",
+                bubbles=[
+                    ScreenshotBubble(
+                        speaker=SourceSpeaker.TARGET_PERSON,
+                        speaker_label="韩嘉树",
+                        text="周末去骑车",
+                    )
+                ],
+            ).model_dump_json()
+        if cand.target_task == "consolidate_memory":
+            return ConsolidateMemoryOutput(action="add", reason="新增记录").model_dump_json()
+        # Raw VLM binds both 韩嘉树 and homophone distractor 赵嘉树 -> symmetric Stage 5 prunes 赵嘉树 in both modes!
+        return ExtractRecordOutput(
+            facts=[
+                ExtractedFactItem(
+                    person_mention="韩嘉树",
+                    person_id=p_han,
+                    fact_type=FactType.EVENT,
+                    content="昨晚跟韩嘉树在东湖绿道夜骑吹风",
+                    confidence=0.89,
+                ),
+                ExtractedFactItem(
+                    person_mention="赵嘉树",
+                    person_id=p_zhao,
+                    fact_type=FactType.EVENT,
+                    content="昨晚跟赵嘉树在东湖绿道夜骑吹风",
+                    confidence=0.76,
+                ),
+            ]
+        ).model_dump_json()
+
+    emp_export_path = tmp_path / "exported_empirical_pairs.jsonl"
+    rep_base = await evaluate_holdout_suite(
+        candidates=[t1_cand, v1_cand, t3_cand],
+        images_root=tmp_path,
+        mode="baseline",
+        predictor=_unanchored_person_t1_predictor,
+        run_golden_125=False,
+    )
+    rep_cand = await evaluate_holdout_suite(
+        candidates=[t1_cand, v1_cand, t3_cand],
+        images_root=tmp_path,
+        mode="candidate",
+        predictor=_unanchored_person_t1_predictor,
+        run_golden_125=False,
+        empirical_calibration_jsonl_path=emp_export_path,
+    )
+    assert (
+        rep_base.metrics.t1_voice_asr_homophone_and_multiclause_f1
+        == rep_cand.metrics.t1_voice_asr_homophone_and_multiclause_f1
+        == 1.0
+    )
+    assert emp_export_path.is_file()
+    exported_rows = [
+        json.loads(ln)
+        for ln in emp_export_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(exported_rows) >= 3
+    assert any(abs(r["raw_prob"] - 0.89) < 1e-4 and r["label"] == 1 for r in exported_rows)
+
+    # 3. Verify shared httpx.AsyncClient pooling in build_vllm_holdout_predictor (not 1 client per call!)
+    client_inits = 0
+    orig_async_client = httpx.AsyncClient
+
+    class _CountingAsyncClient(orig_async_client):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal client_inits
+            client_inits += 1
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(eval_mod.httpx, "AsyncClient", _CountingAsyncClient)
+
+    async def _mock_vllm(request: httpx.Request) -> httpx.Response:
+        del request
+        out = ConsolidateMemoryOutput(action="add", reason="ok").model_dump_json()
+        return httpx.Response(200, json={"choices": [{"message": {"content": out}}]})
+
+    pred = build_vllm_holdout_predictor(
+        vllm_base_url="http://127.0.0.1:8008/v1",
+        model_name="mw-extract-safety-lora",
+        images_root=tmp_path,
+        concurrency=4,
+        transport=httpx.MockTransport(_mock_vllm),
+    )
+    try:
+        for _ in range(5):
+            await pred(t3_cand, "prompt")
+        assert client_inits == 1, f"Expected 1 shared pooled AsyncClient, got {client_inits}"
+    finally:
+        aclose_fn = getattr(pred, "aclose", None)
+        if callable(aclose_fn):
+            await aclose_fn()
+
+    # 4. Verify run_prearchive_a100.sh wires empirical JSONL calibration before bundle packaging
+    sh_text = (ML_LORA_DIR / "run_prearchive_a100.sh").read_text(encoding="utf-8")
+    assert "--export-empirical-calibration-jsonl" in sh_text
+    assert "--empirical-jsonl" in sh_text
+    assert sh_text.index("--export-empirical-calibration-jsonl") < sh_text.index(
+        "--empirical-jsonl"
+    )
+    assert sh_text.index("--empirical-jsonl") < sh_text.index("Step B4.4")

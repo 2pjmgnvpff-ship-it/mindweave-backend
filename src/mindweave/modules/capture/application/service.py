@@ -1328,12 +1328,22 @@ class CapturePipelineService:
                 has_chat_messages=bool(parsed_chat_messages),
             )
             media_key = capture.audio_object_key or capture.image_object_key
-            silver_purged_image = bool(
-                is_silver_forbidden_photo_kind
-                and scoped_person_id is not None
-                and scoped_person_id in profiles_by_id
-                and profiles_by_id[scoped_person_id].tier is Tier.SILVER
+            scoped_prof_for_silver = (
+                profiles_by_id.get(scoped_person_id)
+                if (route_mode is RouteMode.CURRENT and scoped_person_id is not None)
+                else None
             )
+            is_silver_scoped_forbidden_photo = bool(
+                is_silver_forbidden_photo_kind
+                and scoped_prof_for_silver is not None
+                and scoped_prof_for_silver.tier is Tier.SILVER
+            )
+            silver_purged_image = is_silver_scoped_forbidden_photo
+            if is_silver_scoped_forbidden_photo:
+                evidence_meta = None
+                media_key = capture.audio_object_key
+                if record_kind is RecordKind.PHOTO:
+                    record_kind = RecordKind.NOTE
             image_key_retained = False
 
             splits: list[CaptureSplitDto] = []
@@ -1530,12 +1540,10 @@ class CapturePipelineService:
                             )
                         else:
                             back_text_candidate = effective_text.strip() or slip_body
-                        ticket_captured_at: str | datetime = (
-                            detected_date.strip()
-                            if (
-                                detected_date
-                                and _parse_detected_date_hint(detected_date) is not None
-                            )
+                        parsed_detected_hint = _parse_detected_date_hint(detected_date)
+                        ticket_captured_at: date | datetime = (
+                            parsed_detected_hint
+                            if parsed_detected_hint is not None
                             else now.astimezone(ZoneInfo(tz_name))
                         )
                         ticket_meta = build_photo_ticket_metadata(

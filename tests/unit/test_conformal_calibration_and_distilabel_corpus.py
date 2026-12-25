@@ -172,6 +172,100 @@ def test_tracked_domain_calibration_params_json_exists_and_valid() -> None:
     assert runtime_cal.should_auto_commit(0.20, target_fdr=0.05) is False
 
 
+def test_empirical_jsonl_conformal_calibration_preserves_unresampled_holdout_and_meets_ece_gate(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+    from ml.lora.fit_conformal_calibration import (
+        fit_and_export_calibration,
+        load_empirical_calibration_splits,
+    )
+    from ml.lora.fit_conformal_calibration import (
+        main as fit_cli_main,
+    )
+
+    from mindweave.modules.capture.domain.calibration import RuntimeConfidenceCalibrator
+
+    too_small = tmp_path / "too_small.jsonl"
+    too_small.write_text(
+        "\n".join(json.dumps({"raw_prob": 0.9, "label": 1}) for _ in range(12)) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="40"):
+        load_empirical_calibration_splits(too_small, seed=20261224)
+
+    rng = np.random.default_rng(20261225)
+    n_emp = 1400
+    true_z = rng.choice([-1.15, 0.95, 4.45], size=n_emp, p=[0.14, 0.18, 0.68]) + rng.normal(
+        0.0, 0.45, size=n_emp
+    )
+    true_p = 1.0 / (1.0 + np.exp(-true_z))
+    emp_labels = (rng.uniform(0.0, 1.0, size=n_emp) < true_p).astype(int).tolist()
+    emp_raw = np.round(
+        np.clip(1.0 / (1.0 + np.exp(-(1.85 * true_z + 0.72))), 1e-3, 1.0 - 1e-3),
+        6,
+    ).tolist()
+
+    emp_jsonl = tmp_path / "empirical_pairs.jsonl"
+    emp_jsonl.write_text(
+        "\n".join(
+            json.dumps({"raw_prob": p, "label": y})
+            for p, y in zip(emp_raw, emp_labels, strict=True)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (p_temp, _), (p_iso, _), (p_ltt, _), (p_test, y_test) = load_empirical_calibration_splits(
+        emp_jsonl,
+        seed=20261224,
+    )
+    assert len(p_temp) + len(p_iso) + len(p_ltt) == 2400
+    assert len(p_test) == 350
+    # Held-out test rows must be 100% un-bootstrapped, un-jittered real empirical rows!
+    original_multiset = list(zip(emp_raw, emp_labels, strict=True))
+    remaining = list(original_multiset)
+    for rp, lbl in zip(p_test.tolist(), y_test.tolist(), strict=True):
+        pair = (round(float(rp), 6), int(lbl))
+        assert pair in remaining, f"Held-out test row {pair} was jittered or resampled!"
+        remaining.remove(pair)
+
+    out_cal = tmp_path / "emp_calibration_params.json"
+    rep = fit_and_export_calibration(
+        output_path=out_cal,
+        empirical_jsonl_path=emp_jsonl,
+        target_fdr=0.05,
+        confidence_level=0.99,
+        seed=20261224,
+    )
+    assert out_cal.is_file()
+    assert len(out_cal.read_bytes()) < 2048
+    assert len(rep.held_out_labels) == 350
+    assert rep.ece_after < 0.05
+    assert rep.ece_after < rep.ece_before
+
+    # High-accuracy candidate VLM regime (~98.5% correct, raw confidences concentrated in [0.78, 0.95])
+    hi_jsonl = tmp_path / "high_acc_candidate.jsonl"
+    hi_rows = [
+        {"raw_prob": round(0.84 + (i % 11) * 0.01, 4), "label": 0 if i % 65 == 0 else 1}
+        for i in range(260)
+    ]
+    hi_jsonl.write_text(
+        "\n".join(json.dumps(r) for r in hi_rows) + "\n",
+        encoding="utf-8",
+    )
+    hi_out = tmp_path / "hi_calibration_params.json"
+    rc = fit_cli_main(["--empirical-jsonl", str(hi_jsonl), "--output", str(hi_out)])
+    assert rc == 0
+    assert hi_out.is_file()
+    assert len(hi_out.read_bytes()) < 2048
+    hi_params = json.loads(hi_out.read_text(encoding="utf-8"))
+    assert hi_params["ece_after"] < 0.05
+    hi_cal = RuntimeConfidenceCalibrator(hi_out)
+    assert hi_cal.should_auto_commit(0.99, target_fdr=0.05) is True
+    assert hi_cal.should_auto_commit(0.20, target_fdr=0.05) is False
+
+
 # ============================================================================
 # 2. Commercial-Safe `4,200` SFT + DPO Distillation Pipeline Tests
 # ============================================================================

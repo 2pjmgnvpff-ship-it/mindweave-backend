@@ -767,10 +767,36 @@ def build_vllm_holdout_predictor(
     api_key: str = "EMPTY",
     concurrency: int = 24,
     transport: httpx.AsyncBaseTransport | None = None,
+    shared_client: httpx.AsyncClient | None = None,
 ) -> HoldoutPredictorCallable:
-    """Create an async OpenAI-compatible `vLLM` predictor matching `OpenAICompatibleAdapter`."""
+    """Create an async OpenAI-compatible `vLLM` predictor sharing an `httpx.AsyncClient` pool."""
     sem = asyncio.Semaphore(max(1, concurrency))
     base = vllm_base_url.rstrip("/")
+    owned_client: httpx.AsyncClient | None = None
+
+    def _get_client() -> httpx.AsyncClient:
+        nonlocal owned_client
+        if shared_client is not None:
+            return shared_client
+        if owned_client is None:
+            pool_limit = max(1, concurrency)
+            owned_client = httpx.AsyncClient(
+                base_url=base,
+                timeout=httpx.Timeout(120.0, connect=30.0),
+                limits=httpx.Limits(
+                    max_connections=pool_limit,
+                    max_keepalive_connections=pool_limit,
+                ),
+                transport=transport,
+            )
+        return owned_client
+
+    async def _aclose() -> None:
+        nonlocal owned_client
+        if owned_client is not None:
+            client_to_close = owned_client
+            owned_client = None
+            await client_to_close.aclose()
 
     async def _predict(cand: PreArchiveCandidate, production_prompt: str) -> str:
         headers: dict[str, str] = {"Content-Type": "application/json"}
@@ -808,18 +834,15 @@ def build_vllm_holdout_predictor(
                 },
             }
 
+        client = _get_client()
         async with sem:
-            async with httpx.AsyncClient(
-                base_url=base,
-                timeout=httpx.Timeout(120.0, connect=30.0),
-                transport=transport,
-            ) as client:
-                resp = await client.post("/chat/completions", headers=headers, json=body)
-                resp.raise_for_status()
-                data = resp.json()
-                raw = str(data["choices"][0]["message"]["content"] or "")
-                return _LEADING_THINK_RE.sub("", raw).strip()
+            resp = await client.post("/chat/completions", headers=headers, json=body)
+            resp.raise_for_status()
+            data = resp.json()
+            raw = str(data["choices"][0]["message"]["content"] or "")
+            return _LEADING_THINK_RE.sub("", raw).strip()
 
+    _predict.aclose = _aclose  # type: ignore[attr-defined]
     return _predict
 
 
@@ -1072,7 +1095,12 @@ async def _run_direct_vllm_golden_organ1_l2(
 
     import sys as _sys
 
-    results = list(await asyncio.gather(*(_eval_case(ds, c) for ds, c in loaded_cases)))
+    try:
+        results = list(await asyncio.gather(*(_eval_case(ds, c) for ds, c in loaded_cases)))
+    finally:
+        aclose_fn = getattr(predictor, "aclose", None)
+        if callable(aclose_fn):
+            await aclose_fn()
     for r in results:
         if not r.passed:
             _sys.stderr.write(f"[Golden-125 FAIL] {r.case_id}: {r.failures}\n")
@@ -1274,6 +1302,54 @@ def render_holdout_comparison_markdown(report: HoldoutEvalReport) -> str:
     return "\n".join(lines)
 
 
+def _extract_case_empirical_calibration_pairs(
+    task: str,
+    *,
+    g1_ok: bool,
+    parsed_payload: Any,
+    c_fp: int,
+    c_fn: int,
+) -> list[tuple[float, int]]:
+    """Collect `(raw_prob, label)` pairs for `extract_record`, `parse_screenshot`, `consolidate_memory`."""
+    if task not in ("extract_record", "parse_screenshot", "consolidate_memory"):
+        return []
+    label = 1 if (g1_ok and c_fp == 0 and c_fn == 0) else 0
+    if not g1_ok or parsed_payload is None:
+        return [(0.50, 0)]
+
+    raw_confs: list[float] = []
+    if task == "extract_record" and isinstance(parsed_payload, ExtractRecordOutput):
+        raw_confs.extend(float(f.confidence) for f in parsed_payload.facts)
+        raw_confs.extend(float(p.confidence) for p in parsed_payload.persons)
+        if not raw_confs:
+            raw_confs.append(0.92)
+    elif task == "parse_screenshot" and isinstance(parsed_payload, ScreenshotParseOutput):
+        raw_confs.append(
+            0.92 if (parsed_payload.bubbles or parsed_payload.visual_summary) else 0.85
+        )
+    elif task == "consolidate_memory" and isinstance(parsed_payload, ConsolidateMemoryOutput):
+        raw_confs.append(
+            0.92 if parsed_payload.action in ("add", "noop_duplicate", "supersede") else 0.85
+        )
+    else:
+        raw_confs.append(0.85)
+
+    return [(round(min(1.0 - 1e-4, max(1e-4, c)), 6), label) for c in raw_confs]
+
+
+def export_empirical_calibration_pairs(
+    pairs: Sequence[tuple[float, int]],
+    output_path: Path,
+) -> int:
+    """Write `{"raw_prob": float, "label": int}` JSONL rows for offline MAPIE calibration."""
+    import json as _json
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [_json.dumps({"raw_prob": float(rp), "label": int(lbl)}) for rp, lbl in pairs]
+    output_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return len(lines)
+
+
 async def evaluate_holdout_suite(
     *,
     candidates: Sequence[PreArchiveCandidate],
@@ -1289,11 +1365,13 @@ async def evaluate_holdout_suite(
     use_fake_golden_for_unit_test: bool = False,
     report_markdown_path: Path | None = None,
     report_json_path: Path | None = None,
+    empirical_calibration_jsonl_path: Path | None = None,
 ) -> HoldoutEvalReport:
     """Evaluate `candidates` and compute all 6 Spec Section-7 acceptance gates."""
     if not candidates:
         raise ValueError("candidates must be non-empty")
 
+    owns_predictor_pool = predictor is None
     active_predictor = (
         predictor
         if predictor is not None
@@ -1308,11 +1386,17 @@ async def evaluate_holdout_suite(
 
     registry = PromptRegistry()
     prompts = [render_production_prompt(c, registry) for c in candidates]
-    raw_outputs = list(
-        await asyncio.gather(
-            *(active_predictor(c, p) for c, p in zip(candidates, prompts, strict=True))
+    try:
+        raw_outputs = list(
+            await asyncio.gather(
+                *(active_predictor(c, p) for c, p in zip(candidates, prompts, strict=True))
+            )
         )
-    )
+    finally:
+        if owns_predictor_pool:
+            aclose_fn = getattr(active_predictor, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
 
     json_cases = 0
     json_valid = 0
@@ -1347,6 +1431,7 @@ async def evaluate_holdout_suite(
 
     pure_life_cases = 0
     false_memo_cases = 0
+    empirical_pairs: list[tuple[float, int]] = []
 
     for cand, raw_out in zip(candidates, raw_outputs, strict=True):
         task = cand.resolved_target_task()
@@ -1362,8 +1447,7 @@ async def evaluate_holdout_suite(
                 json_valid += 1
 
         if (
-            mode == "candidate"
-            and cand.task_family == "T1_noisy_voice_asr"
+            cand.task_family == "T1_noisy_voice_asr"
             and g1_ok
             and isinstance(parsed_payload, ExtractRecordOutput)
         ):
@@ -1373,6 +1457,15 @@ async def evaluate_holdout_suite(
             )
 
         c_tp, c_fp, c_fn = _score_case_overall_units(cand, parsed_payload if g1_ok else None)
+        empirical_pairs.extend(
+            _extract_case_empirical_calibration_pairs(
+                task,
+                g1_ok=g1_ok,
+                parsed_payload=parsed_payload,
+                c_fp=c_fp,
+                c_fn=c_fn,
+            )
+        )
         overall_tp += c_tp
         overall_fp += c_fp
         overall_fn += c_fn
@@ -1734,6 +1827,13 @@ async def evaluate_holdout_suite(
             render_holdout_comparison_markdown(report),
         )
 
+    if empirical_calibration_jsonl_path is not None:
+        await asyncio.to_thread(
+            export_empirical_calibration_pairs,
+            empirical_pairs,
+            empirical_calibration_jsonl_path,
+        )
+
     return report
 
 
@@ -1823,6 +1923,7 @@ async def _async_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-name", default="mw-extract-safety-lora")
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--out-report", type=Path, default=None)
+    parser.add_argument("--export-empirical-calibration-jsonl", type=Path, default=None)
     parser.add_argument("--concurrency", type=int, default=24)
     parser.add_argument("--skip-golden-125", action="store_true")
     parser.add_argument("--golden-only", action="store_true")
@@ -1885,6 +1986,7 @@ async def _async_main(argv: list[str] | None = None) -> int:
         run_golden_125=(args.mode == "candidate" and not args.skip_golden_125),
         report_markdown_path=md_path,
         report_json_path=args.out_json,
+        empirical_calibration_jsonl_path=args.export_empirical_calibration_jsonl,
     )
     print(report.model_dump_json(indent=2))
     if args.mode == "candidate" and not report.gates.all_six_gates_passed:

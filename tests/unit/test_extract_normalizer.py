@@ -28,13 +28,18 @@ _NS = uuid5(NAMESPACE_URL, "https://mindweave.local/test/extract_normalizer")
 
 
 def _kp(
-    sym: str, name: str, aliases: list[str] | None = None, tier: Tier = Tier.GOLD
+    sym: str,
+    name: str,
+    aliases: list[str] | None = None,
+    tier: Tier = Tier.GOLD,
+    role_tag: str = "",
 ) -> KnownPersonRef:
     return KnownPersonRef(
         person_id=uuid5(_NS, sym),
         display_name=name,
         aliases=aliases or [],
         tier=tier,
+        role_tag=role_tag,
     )
 
 
@@ -445,3 +450,247 @@ def test_explicit_most_wanted_wish_preserved_alongside_gift_promise() -> None:
     assert len(wishes) == 1
     assert wishes[0].polarity is Polarity.POSITIVE
     assert "乐高千年隼号" in wishes[0].content
+
+
+def test_right_bubble_self_most_wanted_emits_zero_wish_on_scoped_capture() -> None:
+    sutang = _kp("sutang", "苏棠", tier=Tier.GOLD)
+    payload = ExtractRecordInput(
+        text=(
+            "[LEFT_BUBBLE/苏棠]: 周末咱们去滨江公园走走吹吹风呀\n"
+            "[RIGHT_BUBBLE/我]: 我生日最想要那台富士相机"
+        ),
+        current_date="2026-11-11",
+        route_mode="current",
+        scoped_person_id=sutang.person_id,
+        scoped_person_tier=Tier.GOLD,
+        input_source="image",
+        known_persons=[sutang],
+    )
+    raw = ExtractRecordOutput(
+        scoped_person_locked=True,
+        facts=[
+            ExtractedFactItem(
+                person_mention="苏棠",
+                person_id=sutang.person_id,
+                fact_type=FactType.EVENT,
+                title="约去公园走走",
+                content="周末约去滨江公园走走吹风",
+            )
+        ],
+    )
+    norm = normalize_extract_record_output(payload, raw)
+    assert [f for f in norm.facts if f.fact_type is FactType.WISH] == []
+    assert all("富士相机" not in f.content for f in norm.facts)
+
+
+def test_unknown_and_group_bubbles_trigger_group_isolation_zero_bystander_bleed() -> None:
+    from mindweave.ai.extract_normalizer import _parse_bubbles
+
+    sutang = _kp("sutang", "苏棠", tier=Tier.GOLD)
+    ajie = _kp("ajie", "阿杰", tier=Tier.CRYSTAL)
+    transcript = (
+        "[UNKNOWN_BUBBLE/阿杰]: 我痛风不能吃海鲜，最想要露营椅\n"
+        "[GROUP_BUBBLE/小刘]: 我周六上午等顺丰快递，估计要晚半小时到营地\n"
+        "[LEFT_BUBBLE/苏棠]: 毕业答辩终于顺利通过啦，这次聚餐她最想吃潮汕牛肉火锅！"
+    )
+    left_b, right_b, is_group = _parse_bubbles(transcript)
+    assert is_group is True
+    assert len(left_b) == 3
+    assert right_b == []
+
+    payload = ExtractRecordInput(
+        text=transcript,
+        current_date="2026-11-04",
+        route_mode="current",
+        scoped_person_id=sutang.person_id,
+        scoped_person_tier=Tier.GOLD,
+        input_source="image",
+        known_persons=[sutang, ajie],
+    )
+    raw = ExtractRecordOutput(
+        scoped_person_locked=True,
+        persons=[
+            ExtractedPersonCandidate(mention="阿杰", matched_person_id=ajie.person_id),
+            ExtractedPersonCandidate(mention="小刘", matched_person_id=None),
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="苏棠",
+                person_id=sutang.person_id,
+                fact_type=FactType.TABOO,
+                title="痛风忌海鲜",
+                content="我痛风不能吃海鲜，最想要露营椅",
+            ),
+            ExtractedFactItem(
+                person_mention="小刘",
+                person_id=None,
+                fact_type=FactType.NOTE,
+                title="晚到营地",
+                content="周六上午等顺丰快递，估计要晚半小时到营地",
+            ),
+            ExtractedFactItem(
+                person_mention="苏棠",
+                person_id=sutang.person_id,
+                fact_type=FactType.NOTE,
+                title="答辩通过想吃火锅",
+                content="苏棠毕业答辩终于顺利通过啦，这次聚餐她最想吃潮汕牛肉火锅。",
+            ),
+        ],
+    )
+    norm = normalize_extract_record_output(payload, raw)
+    assert all(p.mention not in {"阿杰", "小刘"} for p in norm.persons)
+    assert all(
+        "痛风" not in f.content and "露营椅" not in f.content and "顺丰" not in f.content
+        for f in norm.facts
+    )
+    types = {(f.fact_type, f.polarity) for f in norm.facts}
+    assert (FactType.EVENT, Polarity.NEUTRAL) in types
+    assert (FactType.WISH, Polarity.POSITIVE) in types
+
+
+def test_silver_scoped_chat_screenshot_never_fabricates_right_bubble_promise_or_wish() -> None:
+    mgr = _kp("mgr", "张主管", tier=Tier.SILVER)
+    payload = ExtractRecordInput(
+        text=(
+            "[LEFT_BUBBLE/张主管]: 周一上午十点开季度预算评审会\n"
+            "[RIGHT_BUBBLE/我]: 明早九点我帮你带早餐，我最近最想要那台新显示器"
+        ),
+        current_date="2026-11-11",
+        route_mode="current",
+        scoped_person_id=mgr.person_id,
+        scoped_person_tier=Tier.SILVER,
+        input_source="image",
+        known_persons=[mgr],
+    )
+    raw = ExtractRecordOutput(
+        scoped_person_locked=True,
+        facts=[
+            ExtractedFactItem(
+                person_mention="张主管",
+                person_id=mgr.person_id,
+                fact_type=FactType.EVENT,
+                title="预算评审会",
+                content="周一上午十点开季度预算评审会",
+            )
+        ],
+    )
+    norm = normalize_extract_record_output(payload, raw)
+    assert len(norm.facts) == 1
+    assert all(f.fact_type not in (FactType.PROMISE, FactType.WISH) for f in norm.facts)
+
+    # Non-interrogative check on Gold 1:1 chat: questions with '你' must not become promises
+    gold_friend = _kp("lin", "林晓", tier=Tier.GOLD)
+    q_payload = ExtractRecordInput(
+        text=(
+            "[LEFT_BUBBLE/林晓]: 明天上午要去医院拆线\n"
+            "[RIGHT_BUBBLE/我]: 明天需要我陪你去吗？下班后我开车送你回家！"
+        ),
+        current_date="2026-11-11",
+        route_mode="current",
+        scoped_person_id=gold_friend.person_id,
+        scoped_person_tier=Tier.GOLD,
+        input_source="image",
+        known_persons=[gold_friend],
+    )
+    q_norm = normalize_extract_record_output(q_payload, ExtractRecordOutput(facts=[]))
+    promises = [f for f in q_norm.facts if f.fact_type is FactType.PROMISE]
+    assert len(promises) == 1
+    assert "开车送你回家" in promises[0].content
+    assert "陪你去吗" not in promises[0].content
+    assert promises[0].source_speaker is SourceSpeaker.USER_SELF
+
+
+def test_multi_person_voice_preserves_role_tag_and_asr_drift_while_pruning_homophone_distractor() -> (
+    None
+):
+    lin = _kp("lin", "林晓", tier=Tier.GOLD)
+    mom = _kp("mom", "王秀兰", tier=Tier.GOLD, role_tag="妈妈")
+    zhou = _kp("zhou", "周哲", tier=Tier.GOLD, role_tag="发小")
+    han = _kp("han", "韩嘉树", tier=Tier.GOLD)
+    zhao = _kp("zhao", "赵嘉树", tier=Tier.CRYSTAL)
+
+    payload = ExtractRecordInput(
+        text=(
+            "今天下午跟林晓和汉甲叔喝了手冲咖啡，路上偶遇了邹泽聊他搬新家的事，"
+            "晚上回家顺路给妈妈带了低糖山药糕。"
+        ),
+        current_date="2026-11-04",
+        route_mode="global",
+        input_source="voice",
+        known_persons=[lin, mom, zhou, han, zhao],
+    )
+    raw = ExtractRecordOutput(
+        persons=[
+            ExtractedPersonCandidate(mention="林晓", matched_person_id=lin.person_id),
+            ExtractedPersonCandidate(mention="妈妈", matched_person_id=mom.person_id),
+            ExtractedPersonCandidate(mention="邹泽", matched_person_id=zhou.person_id),
+            ExtractedPersonCandidate(mention="韩嘉树", matched_person_id=han.person_id),
+            ExtractedPersonCandidate(mention="赵嘉树", matched_person_id=zhao.person_id),
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="林晓",
+                person_id=lin.person_id,
+                fact_type=FactType.EVENT,
+                title="喝手冲咖啡",
+                content="下午跟林晓喝了手冲咖啡",
+            ),
+            ExtractedFactItem(
+                person_mention="妈妈",
+                person_id=mom.person_id,
+                fact_type=FactType.EVENT,
+                title="带山药糕",
+                content="晚上回家给妈妈带了低糖山药糕",
+            ),
+            ExtractedFactItem(
+                person_mention="邹泽",
+                person_id=zhou.person_id,
+                fact_type=FactType.EVENT,
+                title="偶遇聊搬家",
+                content="路上偶遇周哲聊他搬新家的事",
+            ),
+            ExtractedFactItem(
+                person_mention="韩嘉树",
+                person_id=han.person_id,
+                fact_type=FactType.EVENT,
+                title="喝手冲咖啡",
+                content="下午跟韩嘉树喝了手冲咖啡",
+            ),
+            ExtractedFactItem(
+                person_mention="赵嘉树",
+                person_id=zhao.person_id,
+                fact_type=FactType.EVENT,
+                title="误绑同行",
+                content="下午跟赵嘉树喝了手冲咖啡",
+            ),
+        ],
+    )
+    norm = normalize_extract_record_output(payload, raw)
+    kept_fact_uids = {f.person_id for f in norm.facts}
+    assert kept_fact_uids == {lin.person_id, mom.person_id, zhou.person_id, han.person_id}
+    assert zhao.person_id not in {p.matched_person_id for p in norm.persons}
+
+
+def test_explicit_month_day_forward_year_rollover_on_promise() -> None:
+    lin = _kp("lin", "林晓", tier=Tier.GOLD)
+    payload = ExtractRecordInput(
+        text="答应林晓1月5日陪她去看摄影展",
+        current_date="2026-12-25",
+        known_persons=[lin],
+    )
+    raw = ExtractRecordOutput(
+        facts=[
+            ExtractedFactItem(
+                person_mention="林晓",
+                person_id=lin.person_id,
+                fact_type=FactType.PROMISE,
+                trigger_date="2026-01-05",
+                title="陪看摄影展",
+                content="答应林晓1月5日陪她去看摄影展",
+            )
+        ]
+    )
+    norm = normalize_extract_record_output(payload, raw)
+    assert len(norm.facts) == 1
+    assert norm.facts[0].fact_type is FactType.PROMISE
+    assert norm.facts[0].trigger_date == "2027-01-05"

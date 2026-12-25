@@ -451,18 +451,7 @@ echo "[Step B4.2] Serving merged fine-tuned mw-extract-safety-lora on :${STUDENT
 ACTIVE_VLLM_PID="$!"
 wait_for_vllm_ready "http://127.0.0.1:${STUDENT_PORT}/v1/models" 360
 
-echo "[Step B4.2] Fitting MAPIE conformal calibration & verifying ECE < 0.05..."
-"${MW_PYTHON}" -m ml.lora.fit_conformal_calibration --output "${CALIBRATION_JSON}"
-"${MW_PYTHON}" - "${CALIBRATION_JSON}" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-cal = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-ece_after = float(cal["ece_after"])
-if ece_after >= 0.05:
-    raise SystemExit(f"Calibration ECE {ece_after:.5f} >= 0.05 gate!")
-PY
+EMPIRICAL_CAL_JSONL="${MW_WORK_DIR}/empirical_calibration_pairs.jsonl"
 
 echo "[Step B4.3] Evaluating merged candidate across all 6 Spec Section-7 gates + 125 golden benchmark..."
 "${MW_PYTHON}" -m ml.prearchive.evaluate_holdout \
@@ -474,7 +463,23 @@ echo "[Step B4.3] Evaluating merged candidate across all 6 Spec Section-7 gates 
   --model-name "mw-extract-safety-lora" \
   --out-json "${CANDIDATE_EVAL_JSON}" \
   --out-report "${HOLDOUT_REPORT_MD}" \
+  --export-empirical-calibration-jsonl "${EMPIRICAL_CAL_JSONL}" \
   --concurrency "${MW_B4_CONCURRENCY:-24}"
+
+echo "[Step B4.3] Fitting empirical MAPIE conformal calibration & verifying ECE < 0.05..."
+"${MW_PYTHON}" -m ml.lora.fit_conformal_calibration \
+  --empirical-jsonl "${EMPIRICAL_CAL_JSONL}" \
+  --output "${CALIBRATION_JSON}"
+"${MW_PYTHON}" - "${CALIBRATION_JSON}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+cal = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+ece_after = float(cal["ece_after"])
+if ece_after >= 0.05:
+    raise SystemExit(f"Calibration ECE {ece_after:.5f} >= 0.05 gate!")
+PY
 
 # ---------------------------------------------------------------------------
 # Step B4.4: Persist Verified Artifacts & Optional Private Hugging Face Push
