@@ -339,14 +339,21 @@ def _build_teacher_only_prompt(
                 "在 persons 中对消歧称呼设 \"matched_person_id\": null 并填入全部候选 UUID 至 \"candidate_person_ids\"，"
                 "且该人物对应的 facts 条目必须设 \"person_id\": null！"
             )
+        clean_ref = (candidate.clean_speech_script or "").strip()
         new_p = candidate.extra_meta.get("expects_new_person")
         new_p_anchored = bool(
-            new_p and _is_person_anchored_in_source([str(new_p)], candidate.all_grounding_text())
+            new_p
+            and (not clean_ref or str(new_p) in clean_ref)
+            and _is_person_anchored_in_source([str(new_p)], candidate.all_grounding_text())
         )
         anchored_kps = [
             f"{kp.display_name}({kp.person_id})"
             for kp in candidate.known_persons
-            if _is_person_anchored_in_source(
+            if (
+                not clean_ref
+                or any(nm and nm in clean_ref for nm in (kp.display_name, *kp.aliases))
+            )
+            and _is_person_anchored_in_source(
                 [kp.display_name, *kp.aliases], candidate.all_grounding_text()
             )
         ]
@@ -504,9 +511,12 @@ def _verify_semantic_and_anti_memo(
             candidate.task_family == "T1_noisy_voice_asr"
             and not candidate.requires_disambiguation_hint
         ):
+            clean_ref = (candidate.clean_speech_script or "").strip()
             expected_new = candidate.extra_meta.get("expects_new_person")
             expected_new_anchored = bool(
-                expected_new and _is_person_anchored_in_source([str(expected_new)], grounding)
+                expected_new
+                and (not clean_ref or str(expected_new) in clean_ref)
+                and _is_person_anchored_in_source([str(expected_new)], grounding)
             )
             if expected_new_anchored:
                 if not parsed_payload.needs_disambiguation or not parsed_payload.suggest_new_person:
@@ -516,6 +526,10 @@ def _verify_semantic_and_anti_memo(
             else:
                 anchored_ids: set[UUID] = set()
                 for kp in candidate.known_persons:
+                    if clean_ref and not any(
+                        nm and nm in clean_ref for nm in (kp.display_name, *kp.aliases)
+                    ):
+                        continue
                     if _is_person_anchored_in_source(
                         [kp.display_name, *kp.aliases],
                         grounding,

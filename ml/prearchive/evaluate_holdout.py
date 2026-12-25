@@ -316,14 +316,23 @@ def _score_t1_case_units(
         for kp in cand.known_persons:
             expected.add(f"disambig_cand:{kp.person_id}")
     else:
+        clean_ref = (cand.clean_speech_script or "").strip()
         exp_new = cand.extra_meta.get("expects_new_person")
         source_surface = cand.all_grounding_text()
         for kp in cand.known_persons:
+            if clean_ref and not any(
+                nm and nm in clean_ref for nm in (kp.display_name, *kp.aliases)
+            ):
+                continue
             if _is_person_anchored_in_source([kp.display_name, *kp.aliases], source_surface):
                 expected.add(f"person_bound:{kp.person_id}")
         if not expected and cand.known_persons:
             expected.add(f"person_bound:{cand.known_persons[0].person_id}")
-        if exp_new:
+        if (
+            exp_new
+            and (not clean_ref or str(exp_new) in clean_ref)
+            and _is_person_anchored_in_source([str(exp_new)], source_surface)
+        ):
             expected.add("new_person:disambig")
             expected.add("new_person:name")
 
