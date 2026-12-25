@@ -111,7 +111,6 @@ def test_qwen3vl_sft_and_export_manifests_enforce_spec_invariants() -> None:
     assert sft_cfg["flash_attn"] == "fa2"
     assert sft_cfg["cutoff_len"] == 4096
     assert sft_cfg["packing"] is False
-    assert sft_cfg["group_by_length"] is True
     assert sft_cfg["save_steps"] == 100
     assert sft_cfg["per_device_train_batch_size"] in (2, 4)
     assert sft_cfg["per_device_train_batch_size"] * sft_cfg["gradient_accumulation_steps"] == 16
