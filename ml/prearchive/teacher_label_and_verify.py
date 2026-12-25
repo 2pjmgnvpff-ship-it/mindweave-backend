@@ -1121,6 +1121,8 @@ async def label_and_export_sft_corpora(
 
             for family in (*VISION_FAMILIES, *TEXT_FAMILIES):
                 fam_pool = _interleave_candidates_for_stratified_quota(by_family.get(family, []))
+                if cached_outputs:
+                    fam_pool.sort(key=lambda c: 0 if c.candidate_id in cached_outputs else 1)
                 if not fam_pool:
                     counts_by_family[family][split] = 0
                     if strict_production_quotas:
