@@ -133,11 +133,12 @@ fi
 
 echo "[MindWeave A100] Verifying pure-Python helper wheels (preserving existing CUDA/vLLM/LLaMA-Factory)..."
 "${MW_PYTHON}" - <<'PY'
+import ctypes
 import importlib.util
 import subprocess
 import sys
 
-REQUIRED_HELPERS = (
+REQUIRED_HELPERS = [
     ("zstandard", "zstandard>=0.23.0"),
     ("edge_tts", "edge-tts>=7.0.0"),
     ("rjieba", "rjieba>=0.2.2"),
@@ -148,7 +149,16 @@ REQUIRED_HELPERS = (
     ("mapie", "mapie>=1.0.0"),
     ("sklearn", "scikit-learn>=1.5.0"),
     ("huggingface_hub", "huggingface_hub>=0.26.0"),
-)
+]
+try:
+    ctypes.CDLL("libcublas.so.12")
+except OSError:
+    REQUIRED_HELPERS.extend(
+        [
+            ("nvidia.cublas", "nvidia-cublas-cu12"),
+            ("nvidia.cudnn", "nvidia-cudnn-cu12"),
+        ]
+    )
 missing = [spec for mod, spec in REQUIRED_HELPERS if importlib.util.find_spec(mod) is None]
 if missing:
     print(f"[MindWeave A100] Installing missing helper wheels: {missing}")
@@ -185,7 +195,26 @@ fi
 # Step B1: GPU Acoustic TTS -> Ambient Reverb/Noise -> Zero-Hotword faster-whisper
 # ---------------------------------------------------------------------------
 echo "[Step B1] Running acoustic TTS -> restaurant/subway noise -> zero-hotword faster-whisper..."
-"${MW_PYTHON}" -m ml.prearchive.acoustic_asr_roundtrip \
+B1_CU12_LIB_DIRS="$("${MW_PYTHON}" - <<'PY'
+import importlib.util
+from pathlib import Path
+
+dirs: list[str] = []
+for pkg_name in ("nvidia.cublas", "nvidia.cudnn"):
+    spec = importlib.util.find_spec(pkg_name)
+    if spec is not None and spec.submodule_search_locations:
+        for loc in spec.submodule_search_locations:
+            lib_dir = Path(loc) / "lib"
+            if lib_dir.is_dir():
+                dirs.append(str(lib_dir))
+print(":".join(dirs))
+PY
+)"
+B1_LD_PATH="${LD_LIBRARY_PATH:-}"
+if [[ -n "${B1_CU12_LIB_DIRS}" ]]; then
+  B1_LD_PATH="${B1_LD_PATH:+${B1_LD_PATH}:}${B1_CU12_LIB_DIRS}"
+fi
+LD_LIBRARY_PATH="${B1_LD_PATH}" "${MW_PYTHON}" -m ml.prearchive.acoustic_asr_roundtrip \
   --bundle-dir "${RAW_BUNDLE_DIR}" \
   --cache-path "${MW_PERSIST_DIR}/t1_acoustic_cache.jsonl" \
   --whisper-model "Systran/faster-whisper-medium" \
