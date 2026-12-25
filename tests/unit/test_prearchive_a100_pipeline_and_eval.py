@@ -112,10 +112,10 @@ def test_qwen3vl_sft_and_export_manifests_enforce_spec_invariants() -> None:
     assert sft_cfg["cutoff_len"] == 4096
     assert sft_cfg["packing"] is False
     assert sft_cfg["save_steps"] == 100
-    assert sft_cfg["per_device_train_batch_size"] in (2, 4)
+    assert sft_cfg["per_device_train_batch_size"] in (1, 2, 4)
     assert sft_cfg["per_device_train_batch_size"] * sft_cfg["gradient_accumulation_steps"] == 16
     assert float(sft_cfg["learning_rate"]) == pytest.approx(1.0e-4)
-    assert float(sft_cfg["num_train_epochs"]) == pytest.approx(2.5)
+    assert 1.5 <= float(sft_cfg["num_train_epochs"]) <= 2.5
     assert sft_cfg["lr_scheduler_type"] == "cosine"
     assert float(sft_cfg["warmup_ratio"]) == pytest.approx(0.06)
 

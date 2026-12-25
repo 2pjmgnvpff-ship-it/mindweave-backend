@@ -20,7 +20,7 @@ lora_target: all
 freeze_vision_tower: true
 freeze_multi_modal_projector: false
 use_rslora: true
-gradient_checkpointing: true
+gradient_checkpointing: false
 enable_liger_kernel: true
 flash_attn: fa2
 bf16: true
@@ -32,7 +32,7 @@ dataset: mw_prearchive_vision_train,mw_prearchive_text_train
 eval_dataset: mw_prearchive_vision_val,mw_prearchive_text_val
 cutoff_len: 4096
 packing: false
-overwrite_cache: true
+overwrite_cache: false
 preprocessing_num_workers: 8
 dataloader_num_workers: 4
 
@@ -43,11 +43,11 @@ save_steps: 100
 save_total_limit: 3
 eval_strategy: steps
 eval_steps: 200
-per_device_train_batch_size: 2
+per_device_train_batch_size: 1
 per_device_eval_batch_size: 2
-gradient_accumulation_steps: 8
+gradient_accumulation_steps: 16
 learning_rate: 1.0e-4
-num_train_epochs: 2.5
+num_train_epochs: 1.6
 lr_scheduler_type: cosine
 warmup_ratio: 0.06
 ddp_timeout: 180000000
