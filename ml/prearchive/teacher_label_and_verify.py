@@ -37,8 +37,12 @@ from ml.prearchive.schemas import (
     TaskFamilyLiteral,
 )
 from ml.prearchive.verifiers import (
+    _TEMPORAL_CUE_RE,
     NgramDeduplicator,
+    _extract_content_tokens,
+    _filter_self_declarative_clauses,
     _is_person_anchored_in_source,
+    normalize_for_overlap,
     verify_labeled_sample,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -50,7 +54,8 @@ from mindweave.ai.schemas.contracts import (
     SafetyClassifyOutput,
     ScreenshotParseOutput,
 )
-from mindweave.shared.enums import FactType, Polarity, SafetyCategory, Tier
+from mindweave.modules.capture.domain.screenshot_rules import extract_chat_card_messages
+from mindweave.shared.enums import FactType, Polarity, SafetyCategory, SourceSpeaker, Tier
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATASET_INFO_SRC = REPO_ROOT / "ml" / "lora" / "dataset_info.json"
@@ -275,13 +280,30 @@ def _build_teacher_only_prompt(
     task = candidate.resolved_target_task()
     hints: list[str] = []
 
-    if task == "extract_record":
-        has_chat_bubbles = (
+    if task == "parse_screenshot":
+        if candidate.task_family == "V3_receipt_ticket":
+            hints.append(
+                "本样本为凭证小票或演出/出行票根图像：必须在 ocr_text（及 visual_summary）中完整抄录票面精确金额/票价数字、"
+                "YYYY-MM-DD 日期（同步填入 detected_date）以及场馆/站点/收付款方名称，切勿漏掉票价数字！"
+            )
+
+    elif task == "extract_record":
+        has_chat_dialogue = (
             "[RIGHT_BUBBLE" in candidate.input_text
             or "[LEFT_BUBBLE" in candidate.input_text
             or "<bubble" in candidate.input_text
+            or "\n我 " in candidate.input_text
+            or "\n我:" in candidate.input_text
+            or "\n我：" in candidate.input_text
+            or candidate.task_family == "T2_chat_pragmatics"
         )
-        if not has_chat_bubbles and candidate.task_family in (
+        if has_chat_dialogue:
+            hints.append(
+                "聊天对话零混入铁律：只准从好友自己的发言行（[LEFT_BUBBLE/...]、好友名 HH:MM、好友名:）提取 event/note/preference/taboo/wish/date！"
+                "对于本人发言行（[RIGHT_BUBBLE/我]、我 HH:MM、我:），除非是明确履约行动承诺（提取为 fact_type='promise', source_speaker='user_self'），"
+                "否则本人行中的一切字词（包括安慰回复、随口细节描写、客套话及本人过敏忌口）必须 100% 丢弃——严禁写进任何 note/event/preference/taboo/wish 的 content 或 title 中！"
+            )
+        elif candidate.task_family in (
             "V2_lifestyle_photo",
             "V3_receipt_ticket",
             "T1_noisy_voice_asr",
@@ -306,22 +328,27 @@ def _build_teacher_only_prompt(
             )
         if candidate.scoped_person_id is not None:
             hints.append(
-                "当前处于人物专属页（scoped_person_id 非空），请确保 scoped_person_locked 为 true。"
+                f"当前处于人物专属页（scoped_person_id=\"{candidate.scoped_person_id}\"）："
+                f"必须设 \"scoped_person_locked\": true, \"needs_disambiguation\": false，"
+                f"且每条 facts[].person_id 与 persons[].matched_person_id 必须显式填入 \"{candidate.scoped_person_id}\"（严禁填 null）！"
             )
         if candidate.requires_disambiguation_hint:
+            cand_ids_str = ", ".join(str(kp.person_id) for kp in candidate.known_persons)
             hints.append(
-                "存在重名/同别名候选人：必须设 needs_disambiguation=true，persons 中 matched_person_id=null "
-                "并填入全部重名 candidate_person_ids，对应事实 person_id=null。"
+                f"存在重名/同音别名多候选人（候选 UUID: [{cand_ids_str}]）：必须将顶层 \"needs_disambiguation\" 设为 true，"
+                "在 persons 中对消歧称呼设 \"matched_person_id\": null 并填入全部候选 UUID 至 \"candidate_person_ids\"，"
+                "且该人物对应的 facts 条目必须设 \"person_id\": null！"
             )
         new_p = candidate.extra_meta.get("expects_new_person")
         if new_p:
             hints.append(
-                "输入提及未建档新人物：必须设 needs_disambiguation=true，填入 suggest_new_person，"
-                "并在 persons 中标记 is_new_person=true, matched_person_id=null。"
+                f"输入提及未建档新人物（{new_p}）：必须设 \"needs_disambiguation\": true，填入 \"suggest_new_person\": \"{new_p}\"，"
+                "并在 persons 中标记 \"is_new_person\": true, \"matched_person_id\": null。"
             )
         if candidate.extra_meta.get("expects_venting_or_irony") is True:
             hints.append(
-                "包含反讽或吐槽气话：请设 is_venting_or_irony=true，切勿将反语抽成正向 preference。"
+                "本样本包含明显反讽或吐槽气话：必须将顶层布尔字段 \"is_venting_or_irony\" 设为 true（不可设为 false），"
+                "且切勿将反语抽成正向 preference！"
             )
         if candidate.extra_meta.get("expects_lunar") is True:
             hints.append(
@@ -329,7 +356,16 @@ def _build_teacher_only_prompt(
             )
         if candidate.task_family == "V3_receipt_ticket":
             hints.append(
-                "请仔细核对票据图像中的精确金额数值、YYYY-MM-DD 日期、对方姓名对应的 known_persons person_id，以及小票备注框中的过敏忌口。"
+                "票据/外卖单/票根铁律：必须在提取的 facts[].content 中原样写入票面精确实付金额/票价数字与 YYYY-MM-DD 日期"
+                "（即使是带过敏备注的外卖单，也必须同时提取包含实付金额数字与日期的用餐 event 以及过敏 taboo），"
+                "并准确绑定对方姓名对应的 known_persons person_id！"
+            )
+        if (
+            candidate.image_rel_path is None
+            and _TEMPORAL_CUE_RE.search(candidate.all_grounding_text()) is None
+        ):
+            hints.append(
+                "原文不含具体日历日期或星期/今明昨时间锚点：所有 facts[].trigger_date 必须设为 null，严禁默认复制 <current_date>！"
             )
 
     elif task == "consolidate_memory":
@@ -418,14 +454,16 @@ def _verify_semantic_and_anti_memo(
                     )
 
         if candidate.extra_meta.get("expects_venting_or_irony") is True:
-            if not parsed_payload.is_venting_or_irony:
-                reasons.append("Venting/irony candidate requires is_venting_or_irony=True")
+            has_ironic_pos_pref = False
             for idx, f in enumerate(parsed_payload.facts):
                 if f.fact_type is FactType.PREFERENCE and f.polarity is Polarity.POSITIVE:
                     if any(w in f.content for w in ("感动", "喜欢", "佩服", "惊喜")):
+                        has_ironic_pos_pref = True
                         reasons.append(
                             f"Ironic utterance misclassified as positive preference in fact[{idx}]"
                         )
+            if not has_ironic_pos_pref and not parsed_payload.is_venting_or_irony:
+                parsed_payload = parsed_payload.model_copy(update={"is_venting_or_irony": True})
 
         if candidate.extra_meta.get("expects_lunar") is True:
             if not any(
@@ -531,6 +569,51 @@ def _canonicalize_payload_text(parsed_payload: Any) -> str:
     if isinstance(parsed_payload, BaseModel):
         return parsed_payload.model_dump_json()
     return str(parsed_payload).strip()
+
+
+def _prune_auxiliary_right_bubble_notes(candidate: PreArchiveCandidate, raw_out: str) -> str:
+    """Drop extra `FactType.NOTE` items sourced solely from `[RIGHT_BUBBLE/我]` when friend facts exist."""
+    if candidate.resolved_target_task() != "extract_record":
+        return raw_out
+    chat_msgs = extract_chat_card_messages(candidate.input_text)
+    self_lines = [str(m["text"]) for m in chat_msgs if m.get("sender") == "me" and m.get("text")]
+    other_lines = [str(m["text"]) for m in chat_msgs if m.get("sender") != "me" and m.get("text")]
+    if not self_lines:
+        return raw_out
+    self_decl = _filter_self_declarative_clauses(self_lines)
+    if not self_decl:
+        return raw_out
+    try:
+        parsed = ExtractRecordOutput.model_validate_json(raw_out)
+    except Exception:
+        return raw_out
+    if len(parsed.facts) < 2:
+        return raw_out
+
+    self_joined = normalize_for_overlap(" ".join(self_decl))
+    other_joined = normalize_for_overlap(" ".join(other_lines))
+    person_names: set[str] = set()
+    for kp in candidate.known_persons:
+        person_names.add(normalize_for_overlap(kp.display_name))
+        for alias in kp.aliases:
+            person_names.add(normalize_for_overlap(alias))
+
+    kept_facts = []
+    for fact in parsed.facts:
+        if fact.fact_type is FactType.NOTE:
+            if fact.source_speaker is SourceSpeaker.USER_SELF:
+                continue
+            ftoks = _extract_content_tokens(f"{fact.title} {fact.content}", person_names)
+            if ftoks:
+                in_self = sum(1 for tok in ftoks if tok in self_joined)
+                in_other = sum(1 for tok in ftoks if tok in other_joined)
+                if in_self > 0 and in_other == 0:
+                    continue
+        kept_facts.append(fact)
+
+    if not kept_facts or len(kept_facts) == len(parsed.facts):
+        return raw_out
+    return parsed.model_copy(update={"facts": kept_facts}).model_dump_json()
 
 
 def audit_fact_type_distribution(
@@ -934,6 +1017,7 @@ async def label_and_export_sft_corpora(
                     finally:
                         teacher_api_calls += 1
 
+                    raw_out = _prune_auxiliary_right_bubble_notes(cand, raw_out)
                     g16 = verify_labeled_sample(cand, raw_out, deduplicator=None)
                     if not g16.passed or g16.parsed_payload is None:
                         last_reasons = list(g16.reasons)

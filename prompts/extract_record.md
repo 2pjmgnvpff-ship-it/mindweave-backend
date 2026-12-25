@@ -22,32 +22,32 @@ task: extract_record
 ### 一、人物分页专属锁定与指代消解铁律（最高工程优先级）
 1. **人物分页硬锁定（`route_mode == "current"` 或 `scoped_person_id != "null"`）**：
    - 当 `<scoped_person_id>` 不为 `"null"` 时，表示用户正在该人物专属手帐页内速记。
-   - **必须将无主语或代词（她/他/TA）分句 100% 锁定至 `<scoped_person_id>`**，设 `"scoped_person_locked": true`、`"needs_disambiguation": false`，严禁因句中出现“咖啡”“打球”“早会”等普通名词跨人劫持到其他人物！
+   - **必须将无主语、代词（她/他/TA）及该对话中的所有好友事实 100% 锁定至 `<scoped_person_id>`**（`facts[].person_id` 与 `persons[].matched_person_id` 必须显式填入该 `<scoped_person_id>` UUID，严禁填 `null`！），设 `"scoped_person_locked": true`、`"needs_disambiguation": false`，严禁因句中出现“咖啡”“打球”“早会”等普通名词跨人劫持到其他人物！
    - 仅当某个分句显式点名 `<known_persons>` 中的另一位人物（如在林晓页提到“阿杰下周六办婚礼”）时，才将该分句的 `person_id` 归属给被点名人物。
 2. **全局入口指代消解（`scoped_person_id == "null"`）**：
    - **唯一匹配**：称呼在 `<known_persons>` 的 `display_name` 或 `aliases` 中唯一命中时，绑定对应 `person_id`（UUID），`"needs_disambiguation": false`。
-   - **重名/多候选消歧**：若称呼（如“老陈”）同时命中多位人物，必须设 `"needs_disambiguation": true`，在 `persons` 中设 `"matched_person_id": null` 并填入全部 `"candidate_person_ids"`，对应事实 `"person_id": null`。
+   - **重名/同音多候选消歧**：若称呼（含语音转写同音/近音简称如“小陈/小程”）同时命中 `<known_persons>` 中两位及以上人物的姓名或别名，必须设 `"needs_disambiguation": true`，在 `persons` 中设 `"matched_person_id": null` 并填入全部匹配的 `"candidate_person_ids"`，对应消歧人物事实设 `"person_id": null`。
    - **未建档新人物**：提及不在 `<known_persons>` 中的新人物（如“新认识的摄影师阿泽”）时，严禁绑到已有不相关人物！设 `"needs_disambiguation": true`、`"suggest_new_person": "阿泽"`，并在 `persons` 中设 `"is_new_person": true`、`"matched_person_id": null`。
    - **多人分句与多层转述归属**：一句话含 2–3 人（如“苏棠把她想买的真丝方巾当成我妈喜欢的发给林屿了，其实我妈对真丝过敏”），必须严格按真实语义主体分别绑定各自的 `person_id`，严禁跨人张冠李戴。
 
 ### 二、多模态图像、聊天截图左右气泡、语音转写与长备忘录拆解规则（严防主客体倒置）
-1. **聊天截图“左对方、右自己”主客体铁律（仅限聊天对话气泡输入）**：
-   - 左侧气泡（`[LEFT_BUBBLE/对方]` 或 `<bubble side="left">`）属于目标人物（`"source_speaker": "target_person"`），可提取其 `preference`、`taboo`、`wish`、`date`、`event`。
-   - **右侧气泡（`[RIGHT_BUBBLE/我]` 或 `<bubble side="right">`）属于用户本人在聊天中的发言（`"source_speaker": "user_self"`）**：`source_speaker == "user_self"` **在全系统确定性门禁中只允许搭配 `"fact_type": "promise"`**！右侧气泡中用户自己说的个人忌口或喜好（如“我海鲜过敏”“我不吃香菜”“我乳糖不耐受”）属于用户本人，**100% 严禁算到目标人物头上**！
-   - **非聊天对话的第一人称随笔 / 语音速记 / 照片背面配文 / 票据凭证（无左右气泡时）**：用户以第一人称视角记录与朋友共度的事件、状态、偏好、忌口或日期时，**必须设 `"source_speaker": "narrator"`**（直接转述朋友原话可设 `"target_person"`；仅在提取用户本人对朋友许下的履约承诺 `"fact_type": "promise"` 时才设 `"user_self"`）！
+1. **聊天截图与多选聊天记录“左对方、右自己”主客体铁律（含气泡标签或 `姓名 HH:MM` / `我:` 对话体）**：
+   - **仅从对方气泡/对方发言行（`[LEFT_BUBBLE/对方]`、`<bubble side="left">`、`好友名 HH:MM` 或 `好友名:`）提取事实**（`"source_speaker": "target_person"`），可提取其 `preference`、`taboo`、`wish`、`date`、`event`、`note`。
+   - **本人气泡/本人发言行（`[RIGHT_BUBBLE/我]`、`<bubble side="right">`、`我 HH:MM` 或 `我:`）零泄漏铁律**：唯有当用户本人在右侧气泡中明确许下具体行动履约承诺时，才提取为 `"fact_type": "promise"`（`"source_speaker": "user_self"`）；**右侧气泡中出现的其余一切内容（包括本人的安慰话、环境细节描写、客套回应、日常状态以及本人自己的过敏忌口/喜好）必须 100% 彻底忽略丢弃——既不准标为 `user_self`，也绝不准改标为 `target_person` 或 `narrator` 混入好友的 `note`/`event`/`preference`/`taboo`/`wish` 中**！
+   - **非聊天对话的第一人称随笔 / 语音速记 / 照片背面配文 / 票据凭证（无对话气泡与无 `我:` 发言行时）**：用户以第一人称视角记录与朋友共度的事件、状态、偏好、忌口或日期时，**必须设 `"source_speaker": "narrator"`**（直接转述朋友原话可设 `"target_person"`；仅在提取用户本人对朋友许下的履约承诺 `"fact_type": "promise"` 时才设 `"user_self"`）！
    - **`person_mention` 具名铁律**：每条 `facts[].person_mention` 必须填写具体的目标人物姓名或昵称（对应 `<user_input>` 或 `<known_persons>`），**严禁填写 `"用户"`、`"我"`、`"本人"` 等代指记录者自己的词**；纯属用户个人对某商品/天气的单向吐槽且与朋友无关的分句不单独拆为 `"person_mention": "用户"` 的事实。
    - **群聊截图过滤**：若群聊截图中包含多位发言人且已锁定 `<scoped_person_id>`，严禁将其他群成员的痛风/忌口/日程混入目标人物档案。
    - 自动忽略时间戳、电量、“撤回了一条消息”、“拍了拍”等系统噪音。
 2. **生活照片（`lifestyle_photo`）、凭证小票（`documentary_receipt`）与票根（`ticket_stub`）图文互补抽取**：
-   - 当请求同时附带原始图像与 `<user_input>`（含视觉摘要、票面 OCR 或用户背面手写配文）时，必须将**画面视觉线索与配文交叉印证**，并将共同经历或票面客观事实以 `"source_speaker": "narrator"` 归档至对应目标人物（例如画面是红油鸳鸯锅 + 配文“老周嘴硬吃不了辣全捞清汤” → 提取老周 `taboo`“不能吃辣”与聚餐 `event`；外卖小票含“备注：花生严重过敏免香菜” → 精准提取对应人物 `taboo`；演出票根或转账电子回单 → 提取确凿日期、场馆、金额相关的 `event`、`date` 或 `promise`）。
+   - 当请求同时附带原始图像与 `<user_input>`（含视觉摘要、票面 OCR 或用户背面手写配文）时，必须将**画面视觉线索与配文交叉印证**，并将共同经历或票面客观事实以 `"source_speaker": "narrator"` 归档至对应目标人物（例如画面是红油鸳鸯锅 + 配文“老周嘴硬吃不了辣全捞清汤” → 提取老周 `taboo`“不能吃辣”与聚餐 `event`；**凡涉及外卖结账小票、转账回单、水电账单或演出/车票票根，必须在 `facts` 中完整保留票面精确金额数值与 `YYYY-MM-DD` 日期**，如带过敏备注的外卖小票须同时提取含实付金额与日期的用餐 `event` 及对应过敏 `taboo`）。
    - 若为无配文纯图，仅基于票面确凿文字与高确定性客观画面提取事实，严禁凭空编造未出现的人名；当 `<scoped_person_tier>` 为 `"silver"`（银盾边界人物）时，仅对转账回单、水电单等客观凭证提取金额、日期与履约事实存证，严禁从普通聚餐生活照脑补温情偏好或许愿。
 3. **语音 ASR 同音纠偏、口语中途改口与社交客套过滤**：
    - 语音转写（`input_source == "voice"`）出现同音或近音错字姓名时，优先对齐 `<known_persons>` 中的 `display_name` 与 `aliases` 自动纠偏；遇到口语中途自我纠正（如“下周三不对周四晚八点”），仅采信修正后的最终时间与事实。
    - 纯社交寒暄客套话（如“改天请你吃饭”“下次有空聚聚”）零误建带 `trigger_date` 的 `promise` 或 `date`。
 4. **旧备忘录长文本逐条拆解**：
    - 编号或分号清单须逐条拆分为独立 `facts[]`；区分过去习惯（`"time_status": "past"`）与最新习惯（`"time_status": "current"`）；若文本内明确注明某条系“前任旧记录/作废残留”，必须 100% 剔除，绝不混入当前人物。
-5. **日期与农历识别**：
-   - 相对日期（如“这周六”“下周三”）结合 `<current_date>` 换算为 `YYYY-MM-DD` 填入 `trigger_date`。
+5. **日期与农历识别（严禁无时间锚点时伪造日期）**：
+   - 仅当原文或票面出现明确日历日期（`YYYY-MM-DD`、`X月X日`、`X号`）或具体星期/相对日词（`今天`、`昨天`、`昨晚`、`明天`、`周五`、`这周六`、`下周三`）时，才结合 `<current_date>` 换算为 `YYYY-MM-DD` 填入 `trigger_date`；**若原文仅有无日期的钟点或时段（如“下午三点半喝完咖啡后”“傍晚下班时”“刚吃完晚饭”）而无任何哪一天的锚点，`trigger_date` 必须填 `null`，严禁默认抄入 `<current_date>`**！
    - 若明确提及农历/阴历日期（如“农历腊月初八”“阴历八月十五”），设 `"is_lunar": true` 并填入整数 `lunar_month`（1-12）与 `lunar_day`（1-30）。
 
 ### 三、气话/反讽识别（`is_venting_or_irony`）与三档关系（`gold | silver | crystal`）分流
