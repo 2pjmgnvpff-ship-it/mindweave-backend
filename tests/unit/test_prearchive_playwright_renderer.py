@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import io
 import subprocess
 import sys
@@ -21,6 +22,9 @@ from ml.prearchive.render_multimodal_assets import (
     MIN_IMAGE_PIXELS,
     RECEIPT_KINDS,
     pair_lifestyle_photos_batch,
+    plan_chat_screenshot_scenarios,
+    plan_documentary_receipt_scenarios,
+    plan_lifestyle_photo_scenarios,
     render_chat_screenshot_batch,
     render_documentary_receipt_batch,
     verify_cjk_fonts_available,
@@ -286,7 +290,12 @@ async def test_playwright_renders_non_empty_webp_chat_and_receipt_with_exact_v1_
     assert observed_skins == set(CHAT_SKINS)
     assert any(c.extra_meta.get("has_quote_noise") for c in v1_candidates)
     assert any(c.extra_meta.get("has_system_noise") for c in v1_candidates)
-    assert any(c.extra_meta.get("has_transfer_card") for c in v1_candidates)
+    transfer_skins = {
+        str(c.extra_meta.get("skin"))
+        for c in v1_candidates
+        if c.extra_meta.get("has_transfer_card")
+    }
+    assert {"wechat_light", "wechat_dark"} <= transfer_skins
     assert any(
         isinstance(c.render_ground_truth, RenderGroundTruth)
         and c.render_ground_truth.is_group_chat is True
@@ -390,6 +399,20 @@ async def test_playwright_renders_non_empty_webp_chat_and_receipt_with_exact_v1_
     assert bad_verdict.failed_gate == "gate2_render_gt"
 
 
+def _assert_v2_production_silver_stratification_sync(seeds_dir: Path) -> None:
+    for hr in (0.0, 0.15):
+        planned = plan_lifestyle_photo_scenarios(seeds_dir=seeds_dir, headroom_ratio=hr)
+        for sp in ("train", "val", "holdout"):
+            sp_cands = [c for c, _, _ in planned if c.split == sp]
+            sp_silver = [c for c in sp_cands if c.scoped_person_tier is Tier.SILVER]
+            assert len(sp_silver) >= 9
+            silver_extract = [c for c in sp_silver if c.resolved_target_task() == "extract_record"]
+            assert len(silver_extract) / len(sp_silver) >= 0.60, (
+                f"Expected >=60% Silver V2 on extract_record for split={sp} headroom={hr}, "
+                f"got {len(silver_extract)}/{len(sp_silver)}"
+            )
+
+
 @pytest.mark.asyncio
 async def test_pair_lifestyle_photos_enforces_caption_silver_and_pure_life_record_ratios(
     tmp_path: Path,
@@ -397,12 +420,13 @@ async def test_pair_lifestyle_photos_enforces_caption_silver_and_pure_life_recor
     seeds_dir = _seed_fixture_dir(tmp_path)
     out_dir = tmp_path / "rendered_v2"
 
+    # Explicitly test 60-size split where parse_quota (18) == 2 * silver_quota (9)
     v2_candidates = await pair_lifestyle_photos_batch(
         seeds_dir=seeds_dir,
         out_dir=out_dir,
-        split_counts={"train": 30, "val": 5, "holdout": 5},
+        split_counts={"train": 60, "val": 5, "holdout": 5},
     )
-    assert len(v2_candidates) == 40
+    assert len(v2_candidates) == 70
     for cand in v2_candidates:
         assert cand.image_rel_path is not None
         _assert_valid_webp_and_pixels(out_dir / cand.image_rel_path)
@@ -417,10 +441,21 @@ async def test_pair_lifestyle_photos_enforces_caption_silver_and_pure_life_recor
     assert 0.10 <= len(silver) / len(v2_candidates) <= 0.22
     assert 0.22 <= len(parse_mode) / len(v2_candidates) <= 0.38
 
+    train_60_silver = [c for c in silver if c.split == "train"]
+    assert len(train_60_silver) == 9
+    train_60_silver_extract = [
+        c for c in train_60_silver if c.resolved_target_task() == "extract_record"
+    ]
+    assert len(train_60_silver_extract) >= 6
+    assert len(train_60_silver_extract) / len(train_60_silver) >= 0.60
+
     pure_life_captioned = [
         c for c in captioned if c.extra_meta.get("expect_pure_life_record") is True
     ]
     assert len(pure_life_captioned) / len(captioned) >= 0.80
+
+    # Also verify production 540/60/60 and +15% headroom 621/69/69 splits
+    _assert_v2_production_silver_stratification_sync(seeds_dir)
 
 
 def _read_bundle_and_verify_sidecar_sync(
@@ -601,7 +636,9 @@ def test_cli_entrypoints_run_help_with_zero_runpy_warnings() -> None:
         )
 
 
-def test_full_scale_text_candidate_pools_pass_gate7_dedup_and_name_cap() -> None:
+def test_full_scale_text_candidate_pools_pass_gate7_dedup_and_name_cap(
+    tmp_path: Path,
+) -> None:
     from collections import Counter
 
     from ml.prearchive.pack_raw_bundle import (
@@ -613,11 +650,86 @@ def test_full_scale_text_candidate_pools_pass_gate7_dedup_and_name_cap() -> None
         build_t5_summarize_thread_candidates,
     )
 
+    empty_seeds_dir = tmp_path / "empty_seeds"
+    empty_seeds_dir.mkdir(parents=True, exist_ok=True)
+
     blocker = BenchmarkLeakageBlocker.from_repo_defaults()
     builder_dedup = NgramDeduplicator(threshold=0.68)
     verifier_dedup = NgramDeduplicator(threshold=0.72)
 
-    all_cands: list[PreArchiveCandidate] = []
+    # 1. Plan full-scale V1 (880), V2 (759 w/ +15% headroom), and V3 (506 w/ +15% headroom)
+    v1_jobs = plan_chat_screenshot_scenarios(seeds_dir=empty_seeds_dir)
+    v2_jobs = plan_lifestyle_photo_scenarios(seeds_dir=empty_seeds_dir, headroom_ratio=0.15)
+    v3_jobs = plan_documentary_receipt_scenarios(seeds_dir=empty_seeds_dir, headroom_ratio=0.15)
+
+    assert len(v1_jobs) == 880
+    assert len(v2_jobs) == 759
+    assert len(v3_jobs) == 506
+
+    # Verify V1 HTML <-> ScreenshotParseOutput JSON 1:1 parity & wechat_light/wechat_dark [转账] coverage
+    v1_transfer_by_skin: Counter[str] = Counter()
+    v1_gate_dedup = NgramDeduplicator(threshold=0.72)
+    for cand, html_doc in v1_jobs:
+        assert cand.deterministic_output_json is not None
+        parsed = ScreenshotParseOutput.model_validate_json(cand.deterministic_output_json)
+        for bubble in parsed.bubbles:
+            assert html.escape(bubble.text) in html_doc, (
+                f"V1 HTML/JSON desync in {cand.candidate_id}: {bubble.text!r} missing from HTML"
+            )
+        if cand.extra_meta.get("has_transfer_card"):
+            v1_transfer_by_skin[str(cand.extra_meta.get("skin"))] += 1
+            assert 'class="transfer-card"' in html_doc
+        verdict = verify_labeled_sample(
+            cand,
+            cand.deterministic_output_json,
+            deduplicator=v1_gate_dedup,
+        )
+        assert verdict.passed, (
+            f"Full-scale V1 {cand.candidate_id} failed {verdict.failed_gate}: {verdict.reasons}"
+        )
+
+    assert v1_transfer_by_skin["wechat_light"] >= 35
+    assert v1_transfer_by_skin["wechat_dark"] >= 35
+
+    # Verify V3 506-scale full subtype diversity (12306 train, cinema, electricity/gas/water, all 8 allergens)
+    v3_12306_cnt = 0
+    v3_cinema_cnt = 0
+    v3_elec_cnt = 0
+    v3_gas_cnt = 0
+    v3_water_cnt = 0
+    v3_allergens: set[str] = set()
+    for cand, html_doc, _, _ in v3_jobs:
+        ocr = cand.ocr_ground_truth_text
+        for line in ocr.splitlines():
+            assert html.escape(line) in html_doc, (
+                f"V3 HTML/OCR desync in {cand.candidate_id}: {line!r} missing from HTML"
+            )
+        if "12306" in ocr:
+            v3_12306_cnt += 1
+        if "电影" in ocr:
+            v3_cinema_cnt += 1
+        if "电费" in ocr:
+            v3_elec_cnt += 1
+        if "燃气" in ocr:
+            v3_gas_cnt += 1
+        if "水费" in ocr:
+            v3_water_cnt += 1
+        if isinstance(cand.render_ground_truth, RenderGroundTruth):
+            v3_allergens.update(cand.render_ground_truth.allergy_keywords)
+
+    assert v3_12306_cnt >= 25
+    assert v3_cinema_cnt >= 8
+    assert v3_elec_cnt >= 30
+    assert v3_gas_cnt >= 15
+    assert v3_water_cnt >= 15
+    assert v3_allergens == {"花生", "海鲜", "香菜", "芒果", "乳糖", "芝麻", "酒精", "芹菜"}
+
+    # 2. Build full-scale T1..T5 (3,735) and combine with V1..V3 (2,145) -> 5,880 total candidates
+    all_cands: list[PreArchiveCandidate] = [
+        *(c for c, _ in v1_jobs),
+        *(c for c, _, _ in v2_jobs),
+        *(c for c, _, _, _ in v3_jobs),
+    ]
     offsets = {"t1": 0, "t2": 0, "t3": 0, "t4": 0, "t5": 0}
     for split in ("train", "val", "holdout"):
         for key, fam, fn in (
@@ -639,19 +751,42 @@ def test_full_scale_text_candidate_pools_pass_gate7_dedup_and_name_cap() -> None
             offsets[key] += n
             all_cands.extend(batch)
 
-    assert len(all_cands) >= 3700
-    name_counter: Counter[str] = Counter()
-    gate7_passes = 0
+    assert len(all_cands) == 5880
+    primary_name_counter: Counter[str] = Counter()
+    all_ref_name_counter: Counter[str] = Counter()
+    fam_eligible: Counter[str] = Counter()
+    fam_passes: Counter[str] = Counter()
+
     for c in all_cands:
         assert not blocker.is_leaked(c.all_grounding_text())
-        is_uniq, _ = verifier_dedup.check_and_register(c.task_family, c.dedup_text())
-        if is_uniq:
-            gate7_passes += 1
+        surface = c.dedup_text()
+        if surface.strip():
+            fam_eligible[c.task_family] += 1
+            is_uniq, _ = verifier_dedup.check_and_register(c.task_family, surface)
+            if is_uniq:
+                fam_passes[c.task_family] += 1
         if c.known_persons:
-            name_counter[c.known_persons[0].display_name] += 1
+            primary_name_counter[c.known_persons[0].display_name] += 1
+            for kp in c.known_persons:
+                all_ref_name_counter[kp.display_name] += 1
 
-    # >= 99% Gate-7 uniqueness even at 3,735 candidates with 0 upstream seeds
-    assert gate7_passes / len(all_cands) >= 0.99
-    # Spec Anti-Goal 2.3.1: no single hardcoded contact name > 1.5% of corpus
-    most_common_cnt = name_counter.most_common(1)[0][1]
-    assert most_common_cnt / len(all_cands) <= 0.015
+    # >= 99% Gate-7 (< 0.72 Jaccard) uniqueness overall AND in every individual V1..V3 + T1..T5 family
+    total_eligible = sum(fam_eligible.values())
+    total_passes = sum(fam_passes.values())
+    assert total_passes / total_eligible >= 0.99
+    for fam, elig in fam_eligible.items():
+        assert fam_passes[fam] / elig >= 0.99, (
+            f"Family {fam} Gate-7 pass rate {fam_passes[fam]}/{elig} < 99%"
+        )
+
+    # Spec Anti-Goal 2.3.1: combined V1..V3 + T1..T5 single contact-name share <= 1.5%
+    most_common_primary_name, most_common_primary_cnt = primary_name_counter.most_common(1)[0]
+    assert most_common_primary_cnt / len(all_cands) <= 0.015, (
+        f"Combined primary contact name {most_common_primary_name!r} share "
+        f"{most_common_primary_cnt}/{len(all_cands)} exceeds 1.5%"
+    )
+    most_common_ref_name, most_common_ref_cnt = all_ref_name_counter.most_common(1)[0]
+    assert most_common_ref_cnt / len(all_cands) <= 0.015, (
+        f"Combined all-ref contact name {most_common_ref_name!r} share "
+        f"{most_common_ref_cnt}/{len(all_cands)} exceeds 1.5%"
+    )

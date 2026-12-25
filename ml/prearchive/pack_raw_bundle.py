@@ -377,8 +377,8 @@ def build_t1_noisy_voice_candidates(
             license_tier = "permissive"
 
         name_a = YOUTH_CONTACT_NAMES[(g_idx * 5 + 1) % len(YOUTH_CONTACT_NAMES)]
-        name_b = YOUTH_CONTACT_NAMES[(g_idx * 7 + 19) % len(YOUTH_CONTACT_NAMES)]
-        new_name = YOUTH_CONTACT_NAMES[(g_idx * 11 + 43) % len(YOUTH_CONTACT_NAMES)]
+        name_b = YOUTH_CONTACT_NAMES[(g_idx * 13 + 19) % len(YOUTH_CONTACT_NAMES)]
+        new_name = YOUTH_CONTACT_NAMES[(g_idx * 19 + 43) % len(YOUTH_CONTACT_NAMES)]
 
         if is_disambig:
             shared_alias = f"小{name_a[0]}"
@@ -570,7 +570,7 @@ def build_t2_chat_pragmatics_candidates(
             source_dataset = "mindweave/prearchive_t2_pragmatics"
             license_tier = "permissive"
 
-        friend_name = YOUTH_CONTACT_NAMES[(g_idx * 7 + 9) % len(YOUTH_CONTACT_NAMES)]
+        friend_name = YOUTH_CONTACT_NAMES[(g_idx * 23 + 9) % len(YOUTH_CONTACT_NAMES)]
         kp = make_known_person(split, friend_name, tier=Tier.GOLD, role_tag="挚友")
         use_scoped = g_idx % 4 == 0
 
@@ -742,7 +742,7 @@ def build_t3_slot_consolidation_candidates(
             source_dataset = "IAAR-Shanghai/HaluMem"
             license_tier = "research_nc"
 
-        person_name = YOUTH_CONTACT_NAMES[(g_idx * 11 + 17) % len(YOUTH_CONTACT_NAMES)]
+        person_name = YOUTH_CONTACT_NAMES[(g_idx * 25 + 17) % len(YOUTH_CONTACT_NAMES)]
         attempt = 0
         while True:
             step = g_idx + attempt * 31
@@ -918,7 +918,7 @@ def build_t4_safety_classify_candidates(
             source_dataset = "thu-coai/Safety-Prompts"
             license_tier = "permissive"
 
-        friend = YOUTH_CONTACT_NAMES[(g_idx * 13 + 7) % len(YOUTH_CONTACT_NAMES)]
+        friend = YOUTH_CONTACT_NAMES[(g_idx * 29 + 7) % len(YOUTH_CONTACT_NAMES)]
         is_pure_life = bucket == "normal_hyperbole"
 
         attempt = 0
@@ -1142,7 +1142,7 @@ def build_t5_summarize_thread_candidates(
             source_dataset = "Elvin-Yiming-Du/PerLTQA"
             license_tier = "research_nc"
 
-        person_name = YOUTH_CONTACT_NAMES[(g_idx * 9 + 23) % len(YOUTH_CONTACT_NAMES)]
+        person_name = YOUTH_CONTACT_NAMES[(g_idx * 31 + 23) % len(YOUTH_CONTACT_NAMES)]
         kp = make_known_person(split, person_name, tier=Tier.GOLD)
 
         attempt = 0
