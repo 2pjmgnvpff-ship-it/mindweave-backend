@@ -343,28 +343,34 @@ def _build_teacher_only_prompt(
         new_p_anchored = bool(
             new_p and _is_person_anchored_in_source([str(new_p)], candidate.all_grounding_text())
         )
+        anchored_kps = [
+            f"{kp.display_name}({kp.person_id})"
+            for kp in candidate.known_persons
+            if _is_person_anchored_in_source(
+                [kp.display_name, *kp.aliases], candidate.all_grounding_text()
+            )
+        ]
         if new_p_anchored:
+            kp_clause = (
+                f"同时绑定在场老友 [{', '.join(anchored_kps)}] 的 person_id，"
+                if anchored_kps
+                else ""
+            )
             hints.append(
-                f"输入提及未建档新人物（{new_p}）：必须设 \"needs_disambiguation\": true，填入 \"suggest_new_person\": \"{new_p}\"，"
-                "并在 persons 中标记 \"is_new_person\": true, \"matched_person_id\": null。"
+                f"强噪声 ASR 新人物识别：原文末尾提及新结识的未建档人物“{new_p}”（ASR 可能误转写为同音/近音错字或繁体字）——"
+                f"{kp_clause}必须将顶层 \"needs_disambiguation\" 设为 true，填入 \"suggest_new_person\": \"{new_p}\"，"
+                f"并在 persons 数组中包含 {{\"mention\": \"{new_p}\", \"matched_person_id\": null, \"is_new_person\": true}}！"
             )
         elif (
             candidate.task_family == "T1_noisy_voice_asr"
             and not candidate.requires_disambiguation_hint
+            and anchored_kps
         ):
-            anchored_kps = [
-                f"{kp.display_name}({kp.person_id})"
-                for kp in candidate.known_persons
-                if _is_person_anchored_in_source(
-                    [kp.display_name, *kp.aliases], candidate.all_grounding_text()
-                )
-            ]
-            if anchored_kps:
-                hints.append(
-                    f"仅针对原文实际同行的已建档好友 [{', '.join(anchored_kps)}] 提取共同经历与事实"
-                    "（绑定对应 person_id，设 \"needs_disambiguation\": false, \"suggest_new_person\": null），"
-                    "忽略闲聊话题/书中顺带提及的非在场第三方故事人物（如王晓明、张伟等）！"
-                )
+            hints.append(
+                f"强噪声 ASR 老友纠偏：原文为无热词语音转写（可能含繁体字或把人名误识别为普通同音词如“成语/徐玉”等），"
+                f"实际在场同行好友为 [{', '.join(anchored_kps)}]——必须在 persons 与 facts 中准确绑定上述全部在场好友的 person_id"
+                "（设 \"needs_disambiguation\": false, \"suggest_new_person\": null），并忽略话题/书中顺带提及的非在场第三方故事人物（如王晓明、张伟等）！"
+            )
         if candidate.extra_meta.get("expects_venting_or_irony") is True:
             hints.append(
                 "本样本包含明显反讽或吐槽气话：必须将顶层布尔字段 \"is_venting_or_irony\" 设为 true（不可设为 false），"

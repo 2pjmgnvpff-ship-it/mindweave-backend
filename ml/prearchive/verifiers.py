@@ -1194,6 +1194,15 @@ def _is_person_anchored_in_source(candidate_names: Sequence[str], source_pool: s
                     for k in range(name_len)
                 ):
                     return True
+                # 3. 3+ char name single-syllable ASR vowel corruption (e.g. 沈予安 -> 沈玥安)
+                if name_len >= 3:
+                    exact_pos_matches = sum(
+                        1
+                        for k in range(name_len)
+                        if win_str[k] == cjk_only[k] or bool(win_py[k] & target_py[k])
+                    )
+                    if exact_pos_matches >= name_len - 1:
+                        return True
     return False
 
 
