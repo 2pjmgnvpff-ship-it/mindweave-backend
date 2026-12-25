@@ -146,8 +146,11 @@ WIKIMEDIA_LIFESTYLE_CATEGORIES: tuple[str, ...] = (
 
 
 def _is_hf_host(url: str) -> bool:
-    host = httpx.URL(url).host.lower()
-    return host.endswith("huggingface.co")
+    parsed = httpx.URL(url)
+    host = parsed.host.lower()
+    return parsed.scheme.lower() == "https" and (
+        host == "huggingface.co" or host.endswith(".huggingface.co")
+    )
 
 
 def _headers_for_url(url: str, hf_token: str) -> dict[str, str]:
@@ -695,6 +698,8 @@ def normalize_her_tombench_records(
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(obj, dict):
+            continue
         conv = obj.get("conversation") or obj.get("summary") or obj.get("text") or ""
         conv_str = "\n".join(str(x) for x in conv) if isinstance(conv, list) else str(conv).strip()
         if len(conv_str) < 12:
@@ -728,6 +733,8 @@ def normalize_her_tombench_records(
         try:
             obj = json.loads(raw_line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
             continue
         story = str(obj.get("故事") or obj.get("STORY") or "").strip()
         question = str(obj.get("问题") or obj.get("QUESTION") or "").strip()
@@ -1078,12 +1085,14 @@ async def _fetch_visual_assets(
     *,
     out_dir: Path,
     hf_token: str,
+    blocker: BenchmarkLeakageBlocker,
     target_lifestyle_images: int,
     target_cord_images: int,
-) -> list[NormalizedSeedRecord]:
+) -> tuple[list[NormalizedSeedRecord], int]:
     sem = asyncio.Semaphore(24)
     seen_sha256: set[str] = set()
     records: list[NormalizedSeedRecord] = []
+    blocked_visual = 0
 
     async def _download_one_image(
         *,
@@ -1212,6 +1221,9 @@ async def _fetch_visual_assets(
                     continue
                 if _PORTRAIT_TITLE_EXCLUSION_RE.search(title):
                     continue
+                if blocker.is_leaked(title) or blocker.is_leaked(title.removeprefix("File:")):
+                    blocked_visual += 1
+                    continue
                 info_list = page_obj.get("imageinfo")
                 if not isinstance(info_list, list) or not info_list:
                     continue
@@ -1225,6 +1237,9 @@ async def _fetch_visual_assets(
                     continue
                 img_url = str(info0.get("thumburl") or info0.get("url") or "").strip()
                 if img_url:
+                    if blocker.is_leaked(img_url):
+                        blocked_visual += 1
+                        continue
                     wiki_candidates.append((str(page_id), title, img_url, lic_str or "CC-BY-4.0"))
 
         wiki_tasks = [
@@ -1305,7 +1320,7 @@ async def _fetch_visual_assets(
             food_offset += 250
 
     records.extend(lifestyle_records)
-    return records
+    return records, blocked_visual
 
 
 async def ingest_all_sources(
@@ -1530,14 +1545,16 @@ async def ingest_all_sources(
         total_blocked += blk
 
         # 8. Visual assets (CORD-v2 + Wikimedia Commons CC0/CC-BY + ETHZ Food-101)
-        visual_recs = await _fetch_visual_assets(
+        visual_recs, visual_blk = await _fetch_visual_assets(
             client,
             out_dir=out_dir,
             hf_token=hf_token,
+            blocker=blocker,
             target_lifestyle_images=target_lifestyle_images,
             target_cord_images=target_cord_images,
         )
         all_records.extend(visual_recs)
+        total_blocked += visual_blk
 
         # 9. Mandarin Speech + Safety-Prompts + Qwen3GuardTest
         speech_rows, guard_rows = await asyncio.gather(

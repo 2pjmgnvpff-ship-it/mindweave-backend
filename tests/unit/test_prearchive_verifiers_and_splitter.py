@@ -927,3 +927,271 @@ async def test_download_sources_offline_normalization_license_tagging_split_and_
     assert set(manifest.counts_by_source_group.keys()) == set(SOURCE_REGISTRY.keys())
     assert (tmp_path / "manifest.json").is_file()
     assert sum(sum(v.values()) for v in manifest.image_counts.values()) >= 3
+
+
+def test_gate5_accepts_unspaced_cjk_adjacent_resolved_dates_and_times_in_fact_content() -> None:
+    dedup = NgramDeduplicator()
+    cand = PreArchiveCandidate(
+        candidate_id="g5_cjk_date",
+        origin_id="test:g5_cjk_date",
+        task_family="T1_noisy_voice_asr",
+        current_date="2026-11-15",
+        input_text="老周说下周五晚上过生日叫大家一起聚餐",
+        known_persons=[KnownPersonRef(person_id=UUID_LAOZHOU, display_name="老周")],
+    )
+    resolved_date_output = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="老周", matched_person_id=UUID_LAOZHOU)],
+        facts=[
+            ExtractedFactItem(
+                person_mention="老周",
+                person_id=UUID_LAOZHOU,
+                fact_type=FactType.DATE,
+                title="老周11月27日生日聚餐",
+                content="老周11月27日过生日，约在2026-11-27晚19:30聚餐",
+                trigger_date="2026-11-27",
+            )
+        ],
+    ).model_dump_json()
+    verdict = verify_labeled_sample(cand, resolved_date_output, deduplicator=dedup)
+    assert verdict.passed, f"Expected pass, got {verdict}"
+
+
+def test_gate7_deduplicates_uncaptioned_v2_photos_by_semantic_prose_not_json_keys() -> None:
+    dedup = NgramDeduplicator(threshold=0.72)
+
+    # 1. Two distinct uncaptioned V2 parse_screenshot photos must BOTH pass Gate 7
+    v2_hotpot = PreArchiveCandidate(
+        candidate_id="g7_v2_1",
+        origin_id="test:g7_v2_1",
+        task_family="V2_lifestyle_photo",
+        target_task="parse_screenshot",
+        image_rel_path="images/lifestyle/train/hotpot_pure.webp",
+    )
+    v2_cat = PreArchiveCandidate(
+        candidate_id="g7_v2_2",
+        origin_id="test:g7_v2_2",
+        task_family="V2_lifestyle_photo",
+        target_task="parse_screenshot",
+        image_rel_path="images/lifestyle/train/cat_pure.webp",
+    )
+    v2_hotpot_clone = PreArchiveCandidate(
+        candidate_id="g7_v2_3",
+        origin_id="test:g7_v2_3",
+        task_family="V2_lifestyle_photo",
+        target_task="parse_screenshot",
+        image_rel_path="images/lifestyle/train/hotpot_clone.webp",
+    )
+
+    out_hotpot = ScreenshotParseOutput(
+        image_kind="lifestyle_photo",
+        visual_summary="红油鸳鸯火锅双人聚餐桌",
+    ).model_dump_json()
+    out_cat = ScreenshotParseOutput(
+        image_kind="lifestyle_photo",
+        visual_summary="橘猫趴在木书架沙发午睡",
+    ).model_dump_json()
+    out_hotpot_clone = ScreenshotParseOutput(
+        image_kind="lifestyle_photo",
+        visual_summary="红油鸳鸯火锅双人聚餐台",
+    ).model_dump_json()
+
+    assert verify_labeled_sample(v2_hotpot, out_hotpot, deduplicator=dedup).passed
+    v_cat_verdict = verify_labeled_sample(v2_cat, out_cat, deduplicator=dedup)
+    assert v_cat_verdict.passed, f"Distinct uncaptioned V2 photo falsely rejected: {v_cat_verdict}"
+
+    v_clone_verdict = verify_labeled_sample(v2_hotpot_clone, out_hotpot_clone, deduplicator=dedup)
+    assert not v_clone_verdict.passed
+    assert v_clone_verdict.failed_gate_index == 7
+    assert v_clone_verdict.max_ngram_jaccard >= 0.72
+
+    # 2. Two distinct uncaptioned 0-fact negative V2 extract_record photos (e.g. Silver tier) must pass
+    neg_a = PreArchiveCandidate(
+        candidate_id="g7_v2_neg_a",
+        origin_id="test:g7_v2_neg_a",
+        task_family="V2_lifestyle_photo",
+        target_task="extract_record",
+        image_rel_path="images/lifestyle/train/silver_scene_a.webp",
+    )
+    neg_b = PreArchiveCandidate(
+        candidate_id="g7_v2_neg_b",
+        origin_id="test:g7_v2_neg_b",
+        task_family="V2_lifestyle_photo",
+        target_task="extract_record",
+        image_rel_path="images/lifestyle/train/silver_scene_b.webp",
+    )
+    empty_extract = ExtractRecordOutput().model_dump_json()
+    assert verify_labeled_sample(neg_a, empty_extract, deduplicator=dedup).passed
+    assert verify_labeled_sample(neg_b, empty_extract, deduplicator=dedup).passed
+
+
+def test_gate3_allows_friend_taboo_reply_when_right_bubble_asks_dietary_question() -> None:
+    dedup = NgramDeduplicator()
+    qa_cand = PreArchiveCandidate(
+        candidate_id="g3_qa_valid",
+        origin_id="test:g3_qa_valid",
+        task_family="T2_chat_pragmatics",
+        input_text=(
+            "[RIGHT_BUBBLE/我]: 周五聚餐你有什么忌口吗？\n[LEFT_BUBBLE/老周]: 我吃海鲜会起疹子"
+        ),
+        known_persons=[KnownPersonRef(person_id=UUID_LAOZHOU, display_name="老周")],
+    )
+    valid_friend_taboo = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="老周", matched_person_id=UUID_LAOZHOU)],
+        facts=[
+            ExtractedFactItem(
+                person_mention="老周",
+                person_id=UUID_LAOZHOU,
+                fact_type=FactType.TABOO,
+                polarity=Polarity.NEGATIVE,
+                source_speaker=SourceSpeaker.TARGET_PERSON,
+                title="海鲜忌口",
+                content="吃海鲜会起疹子",
+            )
+        ],
+    ).model_dump_json()
+    v_ok = verify_labeled_sample(qa_cand, valid_friend_taboo, deduplicator=dedup)
+    assert v_ok.passed, f"Valid friend reply to user dietary question falsely rejected: {v_ok}"
+
+    # Mixed right bubble (question + user's own allergy) must STILL reject attributing user's allergy to friend
+    mixed_cand = PreArchiveCandidate(
+        candidate_id="g3_qa_mixed_self",
+        origin_id="test:g3_qa_mixed_self",
+        task_family="T2_chat_pragmatics",
+        input_text=(
+            "[RIGHT_BUBBLE/我]: 周五聚餐你有什么忌口吗？我重度香菜过敏一点都不能碰\n"
+            "[LEFT_BUBBLE/老周]: 我啥都能吃没问题"
+        ),
+        known_persons=[KnownPersonRef(person_id=UUID_LAOZHOU, display_name="老周")],
+    )
+    bad_self_allergy = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="老周", matched_person_id=UUID_LAOZHOU)],
+        facts=[
+            ExtractedFactItem(
+                person_mention="老周",
+                person_id=UUID_LAOZHOU,
+                fact_type=FactType.TABOO,
+                polarity=Polarity.NEGATIVE,
+                source_speaker=SourceSpeaker.TARGET_PERSON,
+                title="香菜忌口",
+                content="重度香菜过敏",
+            )
+        ],
+    ).model_dump_json()
+    v_bad = verify_labeled_sample(mixed_cand, bad_self_allergy, deduplicator=dedup)
+    assert not v_bad.passed
+    assert v_bad.failed_gate_index == 3
+
+
+@pytest.mark.asyncio
+async def test_hf_token_strict_domain_boundary_and_wikimedia_youth_corpus_image_blocking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_token = "hf_unit_test_boundary_guard_token"
+    monkeypatch.setenv("HF_TOKEN", fake_token)
+
+    blocker = BenchmarkLeakageBlocker.from_repo_defaults()
+    # Real Wikimedia titles embedded in tests/fixtures/raw_inbox_youth_corpus.json media_credits
+    leaked_wiki_title = "File:2009-12-30_cups_of_bubble_tea_at_a_Chunshuitang_in_Taipei.jpg"
+    leaked_wiki_kashi = "File:Lamb kebabs on grill at Ancient City of Kashi (20230923224509).jpg"
+    assert blocker.is_leaked(leaked_wiki_title)
+    assert blocker.is_leaked(leaked_wiki_kashi)
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (240, 180), color=(90, 140, 210)).save(img_buf, format="JPEG")
+    clean_jpeg = img_buf.getvalue()
+
+    auth_seen_by_url: list[tuple[str, bool]] = []
+    downloaded_wiki_urls: list[str] = []
+
+    def _boundary_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        has_auth = "authorization" in request.headers
+        auth_seen_by_url.append((url, has_auth))
+
+        if "datasets-server.huggingface.co/rows" in url:
+            ds = request.url.params.get("dataset", "")
+            offset = int(request.url.params.get("offset", "0"))
+            if offset > 0:
+                return httpx.Response(200, json={"rows": []})
+            if "cord-v2" in ds:
+                # Dynamic image src pointing to spoofed suffix domain & cleartext http HF domain
+                return httpx.Response(
+                    200,
+                    json={
+                        "rows": [
+                            {
+                                "row": {
+                                    "image": {"src": "https://attacker-huggingface.co/spoof.jpg"}
+                                }
+                            },
+                            {
+                                "row": {
+                                    "image": {
+                                        "src": "http://datasets-server.huggingface.co/cleartext.jpg"
+                                    }
+                                }
+                            },
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"rows": []})
+
+        if "commons.wikimedia.org" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "pages": {
+                            "2001": {
+                                "pageid": 2001,
+                                "title": leaked_wiki_title,
+                                "imageinfo": [
+                                    {
+                                        "thumburl": "https://upload.wikimedia.org/leaked_milktea.jpg",
+                                        "extmetadata": {"LicenseShortName": {"value": "CC BY 2.0"}},
+                                    }
+                                ],
+                            },
+                            "2002": {
+                                "pageid": 2002,
+                                "title": "File:Fresh_chongqing_hotpot_broth_pot.jpg",
+                                "imageinfo": [
+                                    {
+                                        "thumburl": "https://upload.wikimedia.org/clean_hotpot.jpg",
+                                        "extmetadata": {"LicenseShortName": {"value": "CC0"}},
+                                    }
+                                ],
+                            },
+                        }
+                    }
+                },
+            )
+        if "upload.wikimedia.org" in url:
+            downloaded_wiki_urls.append(url)
+            return httpx.Response(200, content=clean_jpeg)
+        if "attacker-huggingface.co" in url or "cleartext.jpg" in url:
+            return httpx.Response(200, content=clean_jpeg)
+        return httpx.Response(200, content=b"[]")
+
+    manifest = await ingest_all_sources(
+        out_dir=tmp_path,
+        transport=httpx.MockTransport(_boundary_handler),
+        max_records_per_source=2,
+        target_lifestyle_images=1,
+        target_cord_images=2,
+    )
+
+    for req_url, had_auth in auth_seen_by_url:
+        parsed = httpx.URL(req_url)
+        is_legit_https_hf = parsed.scheme == "https" and (
+            parsed.host == "huggingface.co" or parsed.host.endswith(".huggingface.co")
+        )
+        if is_legit_https_hf:
+            assert had_auth, f"Expected HF Authorization on {req_url}"
+        else:
+            assert not had_auth, f"Token leaked to non-HTTPS or non-HF URL: {req_url}"
+
+    assert "https://upload.wikimedia.org/leaked_milktea.jpg" not in downloaded_wiki_urls
+    assert "https://upload.wikimedia.org/clean_hotpot.jpg" in downloaded_wiki_urls
+    assert manifest.blocked_benchmark_overlaps >= 1

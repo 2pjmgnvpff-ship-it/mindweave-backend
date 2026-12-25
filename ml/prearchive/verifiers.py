@@ -10,6 +10,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 from uuid import UUID
 
 import cn2an
@@ -69,7 +70,10 @@ _NON_WORD_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _DATE_SPAN_RE = re.compile(
-    r"\b20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\b|\b\d{1,2}月\d{1,2}[日号]?\b"
+    r"(?<!\d)20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}[日号]?(?!\d)"
+    r"|(?<!\d)20\d{2}年\d{1,2}月(?!\d)"
+    r"|(?<!\d)\d{1,2}月\d{1,2}[日号]?(?!\d)"
+    r"|(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)"
 )
 _NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
 _TEMPORAL_CUE_RE = re.compile(
@@ -92,6 +96,13 @@ _CONCRETE_SCHEDULE_CUE_RE = re.compile(
     r"星期[一二三四五六日天])"
 )
 _SELF_TRAIT_MARKER_RE = re.compile(
+    r"(?:过敏|忌口|不吃|不能吃|不能碰|不能喝|不喝|不沾|乳糖不耐|痛风|戒酒|戒烟|戒碳水|吃素|最讨厌|讨厌)"
+)
+_CLAUSE_SPLIT_KEEP_RE = re.compile(r"[^，,。！？!?；;\n]+[，,。！？!?；;\n]?")
+_SECOND_PERSON_PRONOUN_RE = re.compile(r"(?:你|你们|您)")
+_INTERROGATIVE_CUE_RE = re.compile(r"(?:[?？]|吗|呢|啥|什么|哪|有没有|是不是|能不能|吃不吃|喝不喝)")
+_FIRST_PERSON_SELF_TRAIT_RE = re.compile(
+    r"我[^，,。！？!?；;\n]{0,16}?"
     r"(?:过敏|忌口|不吃|不能吃|不能碰|不能喝|不喝|不沾|乳糖不耐|痛风|戒酒|戒烟|戒碳水|吃素|最讨厌|讨厌)"
 )
 _FACT_STOPWORDS = frozenset(
@@ -355,6 +366,9 @@ class BenchmarkLeakageBlocker:
                     for cap in parsed.get("captures", []):
                         if isinstance(cap, dict):
                             _collect_youth_capture_texts(cap, full_texts, clause_texts)
+                    media_credits = parsed.get("media_credits")
+                    if isinstance(media_credits, dict):
+                        _collect_youth_media_credits(media_credits, full_texts, clause_texts)
         return cls.from_texts(
             full_texts,
             clause_texts,
@@ -440,6 +454,87 @@ def _collect_youth_capture_texts(
             full_texts.append(" ".join(joined_parts))
 
 
+def _collect_youth_media_credits(
+    media_credits: dict[str, Any],
+    full_texts: list[str],
+    clause_texts: list[str],
+) -> None:
+    for cred in media_credits.values():
+        if not isinstance(cred, dict):
+            continue
+        raw_title = cred.get("title")
+        if isinstance(raw_title, str) and raw_title.strip():
+            cleaned_title = re.sub(
+                r"\s*\(Video Clip Poster\)\s*$", "", raw_title.strip(), flags=re.IGNORECASE
+            )
+            bare_title = cleaned_title.removeprefix("File:").strip()
+            for variant in (raw_title.strip(), cleaned_title, bare_title, f"File:{bare_title}"):
+                if variant:
+                    full_texts.append(variant)
+                    if len(normalize_for_overlap(variant)) >= 8:
+                        clause_texts.append(variant)
+        src_page = cred.get("source_page")
+        if isinstance(src_page, str) and src_page.strip():
+            unquoted = unquote(src_page.strip())
+            full_texts.append(unquoted)
+            if "/File:" in unquoted:
+                file_slug = unquoted.split("/File:", 1)[1].strip()
+                for variant in (file_slug, f"File:{file_slug}"):
+                    full_texts.append(variant)
+                    if len(normalize_for_overlap(variant)) >= 8:
+                        clause_texts.append(variant)
+
+
+def _extract_semantic_dedup_surface(
+    candidate: PreArchiveCandidate,
+    parsed_payload: Any,
+    raw_output_text: str,
+) -> str:
+    """Extract pure semantic prose (never JSON schema field keys) for Gate 7 deduplication."""
+    cand_surface = candidate.dedup_text()
+    if cand_surface:
+        return cand_surface
+
+    parts: list[str] = []
+    if isinstance(parsed_payload, ScreenshotParseOutput):
+        parts.extend(
+            [
+                parsed_payload.visual_summary.strip(),
+                parsed_payload.ocr_text.strip(),
+                *(b.text.strip() for b in parsed_payload.bubbles if b.text.strip()),
+                (parsed_payload.detected_location or "").strip(),
+            ]
+        )
+    elif isinstance(parsed_payload, ExtractRecordOutput):
+        for f in parsed_payload.facts:
+            fact_prose = " ".join(
+                s for s in (f.person_mention.strip(), f.title.strip(), f.content.strip()) if s
+            )
+            if fact_prose:
+                parts.append(fact_prose)
+        for p in parsed_payload.persons:
+            if p.mention.strip():
+                parts.append(p.mention.strip())
+        if parsed_payload.suggest_new_person and parsed_payload.suggest_new_person.strip():
+            parts.append(parsed_payload.suggest_new_person.strip())
+    elif isinstance(parsed_payload, ConsolidateMemoryOutput):
+        parts.extend([(parsed_payload.slot_key or "").strip(), parsed_payload.reason.strip()])
+    elif isinstance(parsed_payload, SafetyClassifyOutput):
+        parts.extend([str(parsed_payload.category).strip(), parsed_payload.rationale_code.strip()])
+    elif isinstance(parsed_payload, str):
+        parts.append(parsed_payload.strip())
+
+    semantic = "\n".join(p for p in parts if p)
+    if semantic:
+        return semantic
+
+    # Legitimate 0-fact negative photo (e.g. Silver tier): key by image SHA-256 so distinct photos
+    # sharing directory prefixes don't collide while duplicate image paths still trigger Gate 7.
+    if candidate.image_rel_path and candidate.image_rel_path.strip():
+        return hashlib.sha256(candidate.image_rel_path.strip().encode()).hexdigest()
+    return hashlib.sha256((candidate.candidate_id or raw_output_text.strip()).encode()).hexdigest()
+
+
 def verify_labeled_sample(
     candidate: PreArchiveCandidate,
     raw_output_text: str,
@@ -511,7 +606,7 @@ def verify_labeled_sample(
     if deduplicator is None:
         return GateVerdict(passed=True, max_ngram_jaccard=0.0, parsed_payload=parsed_payload)
 
-    dedup_surface = candidate.dedup_text() or raw_output_text.strip()
+    dedup_surface = _extract_semantic_dedup_surface(candidate, parsed_payload, raw_output_text)
     is_unique, max_sim = deduplicator.check_and_register(candidate.task_family, dedup_surface)
     if not is_unique:
         return GateVerdict(
@@ -844,6 +939,24 @@ def _extract_content_tokens(text: str, person_names: set[str]) -> list[str]:
     return tokens
 
 
+def _filter_self_declarative_clauses(self_lines: Sequence[str]) -> list[str]:
+    """Keep declarative user self-statements while stripping second-person questions (`你有什么忌口吗？`)."""
+    kept: list[str] = []
+    for line in self_lines:
+        for m in _CLAUSE_SPLIT_KEEP_RE.finditer(line):
+            clause = m.group(0).strip()
+            if not clause:
+                continue
+            is_second_person_q = (
+                _SECOND_PERSON_PRONOUN_RE.search(clause) is not None
+                and _INTERROGATIVE_CUE_RE.search(clause) is not None
+                and _FIRST_PERSON_SELF_TRAIT_RE.search(clause) is None
+            )
+            if not is_second_person_q:
+                kept.append(clause)
+    return kept
+
+
 def _verify_gate3_right_bubble(
     candidate: PreArchiveCandidate,
     parsed_payload: Any,
@@ -879,10 +992,11 @@ def _verify_gate3_right_bubble(
     if candidate.ocr_ground_truth_text.strip():
         other_lines.append(candidate.ocr_ground_truth_text.strip())
 
-    if not self_lines:
+    self_declarative = _filter_self_declarative_clauses(self_lines)
+    if not self_declarative:
         return []
 
-    self_joined = normalize_for_overlap(" ".join(self_lines))
+    self_joined = normalize_for_overlap(" ".join(self_declarative))
     other_joined = normalize_for_overlap(" ".join(other_lines))
 
     person_names: set[str] = set()
@@ -895,14 +1009,22 @@ def _verify_gate3_right_bubble(
         if fact.fact_type is FactType.PROMISE:
             continue
         fact_text = f"{fact.title} {fact.content}"
+        non_marker_tokens = _extract_content_tokens(
+            _SELF_TRAIT_MARKER_RE.sub(" ", fact_text), person_names
+        )
+        nm_in_self = sum(1 for tok in non_marker_tokens if tok in self_joined)
+        nm_in_other = sum(1 for tok in non_marker_tokens if tok in other_joined)
+        friend_anchored_only = nm_in_other > nm_in_self and nm_in_self == 0
+
         trait_markers = {m.group(0) for m in _SELF_TRAIT_MARKER_RE.finditer(fact_text)}
-        for marker in trait_markers:
-            norm_marker = normalize_for_overlap(marker)
-            if norm_marker in self_joined and norm_marker not in other_joined:
-                reasons.append(
-                    f"Fact[{idx}] misattributes right-bubble self trait marker {marker!r} to friend"
-                )
-                break
+        if not friend_anchored_only:
+            for marker in trait_markers:
+                norm_marker = normalize_for_overlap(marker)
+                if norm_marker in self_joined and norm_marker not in other_joined:
+                    reasons.append(
+                        f"Fact[{idx}] misattributes right-bubble self trait marker {marker!r} to friend"
+                    )
+                    break
         if reasons:
             break
 
