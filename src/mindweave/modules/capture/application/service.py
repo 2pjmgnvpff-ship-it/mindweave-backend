@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 from collections import OrderedDict, defaultdict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -20,8 +21,10 @@ from mindweave.ai.ports import ModelGatewayPort, SafetyServicePort
 from mindweave.ai.schemas.contracts import (
     ExtractedFactItem,
     ExtractRecordInput,
+    ImageKindLiteral,
     KnownPersonRef,
     SafetyDecision,
+    ScreenshotParseOutput,
     TranscribeInput,
 )
 from mindweave.core.dependencies import AppContainer
@@ -155,6 +158,10 @@ _IN_PROGRESS_CAPTURE_STATUSES = frozenset(
 )
 
 
+_DETECTED_YMD_RE = re.compile(r"(?P<y>20\d{2})[-/.年](?P<m>\d{1,2})[-/.月](?P<d>\d{1,2})")
+_SILVER_FORBIDDEN_PHOTO_KINDS: frozenset[str] = frozenset({"lifestyle_photo", "ticket_stub"})
+
+
 def _safe_parse_iso_date(raw: str | None) -> date | None:
     if not raw or not raw.strip():
         return None
@@ -162,6 +169,79 @@ def _safe_parse_iso_date(raw: str | None) -> date | None:
         return date.fromisoformat(raw.strip()[:10])
     except ValueError:
         return None
+
+
+def _parse_detected_date_hint(raw: str | None) -> date | None:
+    iso_parsed = _safe_parse_iso_date(raw)
+    if iso_parsed is not None:
+        return iso_parsed
+    if not raw or not raw.strip():
+        return None
+    m = _DETECTED_YMD_RE.search(raw.strip())
+    if m is None:
+        return None
+    try:
+        return date(int(m.group("y")), int(m.group("m")), int(m.group("d")))
+    except ValueError:
+        return None
+
+
+def _synthesize_non_chat_image_texts(
+    parsed_shot: ScreenshotParseOutput,
+    user_raw_text: str,
+) -> tuple[str, str]:
+    """Build `(human_shot_text, llm_input_text)` for non-chat photos, receipts, and ticket stubs."""
+    vis = strip_control_chars(parsed_shot.visual_summary).strip()
+    ocr = strip_control_chars(parsed_shot.ocr_text).strip()
+    det_date = strip_control_chars(parsed_shot.detected_date or "").strip()
+    det_loc = strip_control_chars(parsed_shot.detected_location or "").strip()
+    fallback_ft = strip_control_chars(parsed_shot.formatted_transcript).strip()
+
+    shot_parts: list[str] = []
+    if vis:
+        shot_parts.append(vis)
+    if ocr and ocr not in vis:
+        shot_parts.append(ocr)
+
+    joined_human = " ".join(shot_parts)
+    meta_human: list[str] = []
+    if det_date and det_date not in joined_human:
+        meta_human.append(det_date)
+    if det_loc and det_loc not in joined_human:
+        meta_human.append(det_loc)
+    if meta_human:
+        shot_parts.append(" · ".join(meta_human))
+
+    if not shot_parts:
+        if fallback_ft:
+            shot_parts.append(fallback_ft)
+        elif parsed_shot.image_kind == "ticket_stub":
+            shot_parts.append("票根随手归档")
+        elif parsed_shot.image_kind == "documentary_receipt":
+            shot_parts.append("凭证回单随手归档")
+        else:
+            shot_parts.append("生活照片随手归档")
+
+    shot_text = "；".join(shot_parts)
+
+    llm_parts: list[str] = []
+    if vis:
+        llm_parts.append(f"[图片画面] {vis}")
+    if ocr and ocr != vis:
+        llm_parts.append(f"[票面文字] {ocr}")
+    meta_llm: list[str] = []
+    if det_date:
+        meta_llm.append(det_date)
+    if det_loc:
+        meta_llm.append(f"地点：{det_loc}")
+    if meta_llm:
+        llm_parts.append(" ".join(meta_llm))
+    if user_raw_text.strip():
+        llm_parts.append(user_raw_text.strip())
+    if not llm_parts:
+        llm_parts.append(f"[图片画面] {shot_text}")
+
+    return shot_text, "\n".join(llm_parts)
 
 
 @dataclass(slots=True)
@@ -668,67 +748,79 @@ class CapturePipelineService:
         safety_svc = self._get_safety()
 
         effective_text = raw_text
+        non_chat_llm_text: str | None = None
         duration_ms: int | None = None
         screenshot_is_group = False
+        parsed_image_kind: ImageKindLiteral = "chat_screenshot"
+        parsed_visual_summary = ""
+        parsed_detected_date: str | None = None
+        parsed_detected_location: str | None = None
+        extract_media_bytes: bytes | None = None
+        extract_media_mime: str | None = None
+        silver_doc_evidence_meta: dict[str, Any] | None = None
         safety_decision = SafetyDecision(category=SafetyCategory.NORMAL)
         resolved_evidence_meta: dict[str, Any] | None = (
             dict(evidence_meta) if evidence_meta is not None else None
         )
 
         try:
-            # 2a. Modality ingestion (ASR or Screenshot Bubble OCR)
-            if source is CaptureSource.VOICE:
-                if not audio_object_key:
-                    raise RuntimeError("Missing audio_object_key on voice capture")
-                audio_bytes, audio_mime = await self.container.storage.get_decrypted(
-                    user_id=scope.user_id,
-                    dek=dek,
-                    object_key=audio_object_key,
-                )
-                probed_duration_ms = probe_audio_duration_ms(audio_bytes, audio_mime)
-                is_user_edited = (
-                    user_edited_transcript
-                    if user_edited_transcript is not None
-                    else bool(raw_text.strip())
-                )
-                fusion_mode = decide_voice_fusion_mode(
-                    client_transcript=raw_text,
-                    user_edited_transcript=is_user_edited,
-                    has_audio_bytes=bool(audio_bytes),
-                )
-                if fusion_mode == "skip_cloud_asr_keep_edited":
-                    # UX-P0-03 & Task 5: Never overwrite hand-edited text with cloud ASR,
-                    # while keeping real container duration_ms probed via TinyTag/ebmlite!
-                    effective_text = strip_control_chars(raw_text.strip())
-                    duration_ms = probed_duration_ms if probed_duration_ms > 0 else None
-                else:
-                    if gateway is None:
-                        raise RuntimeError("AI ModelGatewayPort is not configured")
-                    trans_out = await gateway.transcribe(
-                        scope=scope,
-                        payload=TranscribeInput(
-                            audio_bytes=audio_bytes,
-                            mime_type=audio_mime,
-                            known_person_names=known_names[:1000],
-                        ),
+            safety_task: asyncio.Task[SafetyDecision] | None = None
+            extract_task: asyncio.Task[tuple[Any, str, str]] | None = None
+            try:
+                # 2a. Modality ingestion (ASR or Multimodal Image / Screenshot Parse)
+                if source is CaptureSource.VOICE:
+                    if not audio_object_key:
+                        raise RuntimeError("Missing audio_object_key on voice capture")
+                    audio_bytes, audio_mime = await self.container.storage.get_decrypted(
+                        user_id=scope.user_id,
+                        dek=dek,
+                        object_key=audio_object_key,
                     )
-                    asr_text = strip_control_chars(
-                        trans_out.corrected_transcript.strip()
-                        or trans_out.raw_transcript.strip()
-                        or raw_text.strip()
+                    probed_duration_ms = probe_audio_duration_ms(audio_bytes, audio_mime)
+                    is_user_edited = (
+                        user_edited_transcript
+                        if user_edited_transcript is not None
+                        else bool(raw_text.strip())
                     )
-                    effective_text = correct_contact_homophones(asr_text, known_names)
-                    if probed_duration_ms > 0:
-                        duration_ms = probed_duration_ms
-                    elif trans_out.duration_ms is not None and trans_out.duration_ms > 0:
-                        duration_ms = trans_out.duration_ms
+                    fusion_mode = decide_voice_fusion_mode(
+                        client_transcript=raw_text,
+                        user_edited_transcript=is_user_edited,
+                        has_audio_bytes=bool(audio_bytes),
+                    )
+                    if fusion_mode == "skip_cloud_asr_keep_edited":
+                        # UX-P0-03 & Task 5: Never overwrite hand-edited text with cloud ASR,
+                        # while keeping real container duration_ms probed via TinyTag/ebmlite!
+                        effective_text = strip_control_chars(raw_text.strip())
+                        duration_ms = probed_duration_ms if probed_duration_ms > 0 else None
                     else:
-                        duration_ms = 0
+                        if gateway is None:
+                            raise RuntimeError("AI ModelGatewayPort is not configured")
+                        trans_out = await gateway.transcribe(
+                            scope=scope,
+                            payload=TranscribeInput(
+                                audio_bytes=audio_bytes,
+                                mime_type=audio_mime,
+                                known_person_names=known_names[:1000],
+                            ),
+                        )
+                        asr_text = strip_control_chars(
+                            trans_out.corrected_transcript.strip()
+                            or trans_out.raw_transcript.strip()
+                            or raw_text.strip()
+                        )
+                        effective_text = correct_contact_homophones(asr_text, known_names)
+                        if probed_duration_ms > 0:
+                            duration_ms = probed_duration_ms
+                        elif trans_out.duration_ms is not None and trans_out.duration_ms > 0:
+                            duration_ms = trans_out.duration_ms
+                        else:
+                            duration_ms = 0
 
-            elif source is CaptureSource.IMAGE:
-                try:
+                elif source is CaptureSource.IMAGE:
                     if gateway is None:
                         raise RuntimeError("AI ModelGatewayPort is not configured")
+                    img_bytes: bytes | None = None
+                    img_mime: str | None = None
                     if in_memory_ephemeral_image is not None:
                         img_bytes, img_mime = in_memory_ephemeral_image
                     elif ephemeral_image_key is not None:
@@ -746,117 +838,181 @@ class CapturePipelineService:
                     else:
                         raise RuntimeError("No screenshot image bytes available")
 
-                    if (
-                        resolved_evidence_meta is None
-                        and keep_original_media
-                        and image_object_key is not None
-                        and scoped_profile is not None
-                        and scoped_profile.tier is Tier.SILVER
-                    ):
-                        resolved_evidence_meta = build_documentary_evidence_card_meta(
-                            img_bytes,
-                            ingested_at=capture_created_at,
-                            mime_type=img_mime,
-                        ).to_card_meta_dict()
-
                     parsed_shot = await gateway.parse_screenshot(
                         scope=scope,
                         image_bytes=img_bytes,
                         mime_type=img_mime,
                         target_person_name=scoped_profile.display_name if scoped_profile else None,
                     )
-                    screenshot_is_group = parsed_shot.is_group_chat
-                    formatted = format_screenshot_bubbles(
-                        parsed_shot.bubbles,
-                        default_target_label=(
-                            scoped_profile.display_name if scoped_profile else "对方"
-                        ),
+                    parsed_image_kind = parsed_shot.image_kind
+                    parsed_visual_summary = strip_control_chars(parsed_shot.visual_summary).strip()
+                    parsed_detected_date = (
+                        strip_control_chars(parsed_shot.detected_date).strip() or None
+                        if parsed_shot.detected_date
+                        else None
                     )
-                    shot_text = strip_control_chars(
-                        formatted or parsed_shot.formatted_transcript.strip()
+                    parsed_detected_location = (
+                        strip_control_chars(parsed_shot.detected_location).strip() or None
+                        if parsed_shot.detected_location
+                        else None
                     )
-                    if raw_text.strip() and shot_text:
-                        effective_text = f"{shot_text}\n{raw_text.strip()}"
+
+                    if parsed_image_kind in _SILVER_FORBIDDEN_PHOTO_KINDS:
+                        if scoped_profile is not None and scoped_profile.tier is Tier.SILVER:
+                            resolved_evidence_meta = None
+                    elif keep_original_media and image_object_key is not None:
+                        ev_kind_for_silver = (
+                            "chat_evidence"
+                            if parsed_image_kind == "chat_screenshot"
+                            else "documentary_receipt"
+                        )
+                        silver_doc_evidence_meta = (
+                            resolved_evidence_meta
+                            or build_documentary_evidence_card_meta(
+                                img_bytes,
+                                ingested_at=capture_created_at,
+                                evidence_kind=ev_kind_for_silver,
+                                mime_type=img_mime,
+                            ).to_card_meta_dict()
+                        )
+                        if (
+                            resolved_evidence_meta is None
+                            and scoped_profile is not None
+                            and scoped_profile.tier is Tier.SILVER
+                        ):
+                            resolved_evidence_meta = silver_doc_evidence_meta
+
+                    if parsed_image_kind == "chat_screenshot":
+                        screenshot_is_group = parsed_shot.is_group_chat
+                        formatted = format_screenshot_bubbles(
+                            parsed_shot.bubbles,
+                            default_target_label=(
+                                scoped_profile.display_name if scoped_profile else "对方"
+                            ),
+                        )
+                        shot_text = strip_control_chars(
+                            formatted or parsed_shot.formatted_transcript.strip()
+                        )
+                        if raw_text.strip() and shot_text:
+                            effective_text = f"{shot_text}\n{raw_text.strip()}"
+                        else:
+                            effective_text = shot_text or raw_text.strip()
+                        img_bytes = None
+                        img_mime = None
                     else:
-                        effective_text = shot_text or raw_text.strip()
-                finally:
-                    # PIA Shield 2: IMMEDIATELY destroy ephemeral screenshot bytes after bubble parsing!
-                    in_memory_ephemeral_image = None
-                    if ephemeral_image_key is not None:
-                        await self.container.storage.delete_object(object_key=ephemeral_image_key)
-            elif user_edited_transcript is False and known_names and effective_text.strip():
-                effective_text = correct_contact_homophones(effective_text, known_names)
+                        screenshot_is_group = False
+                        shot_text, non_chat_llm_text = _synthesize_non_chat_image_texts(
+                            parsed_shot,
+                            raw_text,
+                        )
+                        if raw_text.strip() and shot_text:
+                            effective_text = f"{raw_text.strip()}\n{shot_text}"
+                        else:
+                            effective_text = raw_text.strip() or shot_text
+                        extract_media_bytes = img_bytes
+                        extract_media_mime = img_mime
+                        img_bytes = None
+                elif user_edited_transcript is False and known_names and effective_text.strip():
+                    effective_text = correct_contact_homophones(effective_text, known_names)
 
-            # 2b & 2c. Parallel Independent Safety Channel (Invariant I5) + Structured Extraction
-            if gateway is None:
-                raise RuntimeError("AI ModelGatewayPort is not configured")
-            if not effective_text.strip():
-                raise ValueError("Empty transcript after modality ingestion")
+                # 2b & 2c. Parallel Independent Safety Channel (Invariant I5) + Structured Extraction
+                if gateway is None:
+                    raise RuntimeError("AI ModelGatewayPort is not configured")
+                if not effective_text.strip():
+                    raise ValueError("Empty transcript after modality ingestion")
 
-            llm_input_text = effective_text
-            if source is CaptureSource.CHAT and "[LEFT_BUBBLE/" not in effective_text:
-                structured_chat_msgs = extract_chat_card_messages(
-                    effective_text,
-                    default_target_label=(
-                        scoped_profile.display_name
-                        if (route_mode is RouteMode.CURRENT and scoped_profile is not None)
-                        else "对方"
-                    ),
-                )
-                if structured_chat_msgs:
-                    bubble_text = format_chat_messages_as_bubbles(
-                        structured_chat_msgs,
+                llm_input_text = non_chat_llm_text or effective_text
+                if source is CaptureSource.CHAT and "[LEFT_BUBBLE/" not in effective_text:
+                    structured_chat_msgs = extract_chat_card_messages(
+                        effective_text,
                         default_target_label=(
                             scoped_profile.display_name
                             if (route_mode is RouteMode.CURRENT and scoped_profile is not None)
                             else "对方"
                         ),
                     )
-                    if bubble_text:
-                        llm_input_text = bubble_text
+                    if structured_chat_msgs:
+                        bubble_text = format_chat_messages_as_bubbles(
+                            structured_chat_msgs,
+                            default_target_label=(
+                                scoped_profile.display_name
+                                if (route_mode is RouteMode.CURRENT and scoped_profile is not None)
+                                else "对方"
+                            ),
+                        )
+                        if bubble_text:
+                            llm_input_text = bubble_text
 
-            masked_for_llm = mask_hard_pii(llm_input_text).masked_text
-            now_utc = self.container.clock.now()
-            local_today = now_utc.astimezone(ZoneInfo(tz_name)).date()
+                masked_for_llm = mask_hard_pii(llm_input_text).masked_text
+                now_utc = self.container.clock.now()
+                local_today = now_utc.astimezone(ZoneInfo(tz_name)).date()
 
-            extract_in = ExtractRecordInput(
-                text=masked_for_llm,
-                current_date=local_today.isoformat(),
-                route_mode=route_mode.value,
-                scoped_person_id=(scoped_person_id if route_mode is RouteMode.CURRENT else None),
-                scoped_person_tier=(
-                    scoped_profile.tier
-                    if (route_mode is RouteMode.CURRENT and scoped_profile is not None)
-                    else None
-                ),
-                input_source=source.value,
-                known_persons=[
-                    KnownPersonRef(
-                        person_id=p.person_id,
-                        display_name=p.display_name,
-                        aliases=list(p.aliases),
-                        tier=p.tier,
-                        role_tag=p.role_tag,
+                extract_in = ExtractRecordInput(
+                    text=masked_for_llm,
+                    current_date=local_today.isoformat(),
+                    route_mode=route_mode.value,
+                    scoped_person_id=(
+                        scoped_person_id if route_mode is RouteMode.CURRENT else None
+                    ),
+                    scoped_person_tier=(
+                        scoped_profile.tier
+                        if (route_mode is RouteMode.CURRENT and scoped_profile is not None)
+                        else None
+                    ),
+                    input_source=source.value,
+                    known_persons=[
+                        KnownPersonRef(
+                            person_id=p.person_id,
+                            display_name=p.display_name,
+                            aliases=list(p.aliases),
+                            tier=p.tier,
+                            role_tag=p.role_tag,
+                        )
+                        for p in known_profiles
+                    ],
+                )
+
+                async def _eval_safety() -> SafetyDecision:
+                    if safety_svc is None or not effective_text.strip():
+                        return SafetyDecision(category=SafetyCategory.NORMAL)
+                    try:
+                        return await safety_svc.evaluate(scope=scope, text=effective_text)
+                    except Exception:
+                        logger.warning("safety_evaluate_failed", capture_id=str(capture_id))
+                        return SafetyDecision(category=SafetyCategory.NORMAL)
+
+                safety_task = asyncio.create_task(_eval_safety())
+                extract_coro = (
+                    gateway.extract_record(
+                        scope=scope,
+                        payload=extract_in,
+                        media_bytes=extract_media_bytes,
+                        media_mime_type=extract_media_mime,
                     )
-                    for p in known_profiles
-                ],
-            )
-
-            async def _eval_safety() -> SafetyDecision:
-                if safety_svc is None or not effective_text.strip():
-                    return SafetyDecision(category=SafetyCategory.NORMAL)
-                try:
-                    return await safety_svc.evaluate(scope=scope, text=effective_text)
-                except Exception:
-                    logger.warning("safety_evaluate_failed", capture_id=str(capture_id))
-                    return SafetyDecision(category=SafetyCategory.NORMAL)
-
-            safety_task = asyncio.create_task(_eval_safety())
-            extract_task = asyncio.create_task(
-                gateway.extract_record(scope=scope, payload=extract_in)
-            )
-            safety_decision = await safety_task
-            extract_out, prompt_version, model_profile = await extract_task
+                    if extract_media_bytes is not None
+                    else gateway.extract_record(scope=scope, payload=extract_in)
+                )
+                extract_task = asyncio.create_task(extract_coro)
+                safety_decision = await safety_task
+                extract_out, prompt_version, model_profile = await extract_task
+            finally:
+                if safety_task is not None and not safety_task.done():
+                    safety_task.cancel()
+                if extract_task is not None and not extract_task.done():
+                    extract_task.cancel()
+                if (safety_task is not None and not safety_task.done()) or (
+                    extract_task is not None and not extract_task.done()
+                ):
+                    await asyncio.gather(
+                        *[t for t in (safety_task, extract_task) if t is not None],
+                        return_exceptions=True,
+                    )
+                # PIA Shield 2: IMMEDIATELY destroy ephemeral image bytes & temp object key!
+                in_memory_ephemeral_image = None
+                extract_media_bytes = None
+                extract_media_mime = None
+                if ephemeral_image_key is not None:
+                    await self.container.storage.delete_object(object_key=ephemeral_image_key)
 
             return await self._persist_extracted_capture(
                 scope=scope,
@@ -865,13 +1021,19 @@ class CapturePipelineService:
                 route_mode=route_mode,
                 scoped_person_id=scoped_person_id,
                 effective_text=effective_text,
+                user_raw_text=raw_text,
                 duration_ms=duration_ms,
                 screenshot_is_group=screenshot_is_group,
+                image_kind=parsed_image_kind,
+                visual_summary=parsed_visual_summary,
+                detected_date=parsed_detected_date,
+                detected_location=parsed_detected_location,
                 safety_decision=safety_decision,
                 extract_out=extract_out,
                 prompt_version=prompt_version,
                 model_profile=model_profile,
                 evidence_meta=resolved_evidence_meta,
+                silver_doc_evidence_meta=silver_doc_evidence_meta,
                 idem_row_id=idem_row_id,
                 idem_status_code=idem_status_code,
                 response_serializer=response_serializer,
@@ -891,8 +1053,10 @@ class CapturePipelineService:
                 scoped_person_id=scoped_person_id,
                 fallback_text=effective_text or raw_text,
                 duration_ms=duration_ms,
+                image_kind=parsed_image_kind,
                 safety_decision=safety_decision,
                 evidence_meta=resolved_evidence_meta,
+                silver_doc_evidence_meta=silver_doc_evidence_meta,
                 idem_row_id=idem_row_id,
                 idem_status_code=idem_status_code,
                 response_serializer=response_serializer,
@@ -919,10 +1083,24 @@ class CapturePipelineService:
         model_profile: str,
         idem_row_id: UUID | None,
         idem_status_code: int,
+        user_raw_text: str = "",
+        image_kind: ImageKindLiteral = "chat_screenshot",
+        visual_summary: str = "",
+        detected_date: str | None = None,
+        detected_location: str | None = None,
         evidence_meta: dict[str, Any] | None = None,
+        silver_doc_evidence_meta: dict[str, Any] | None = None,
         response_serializer: Callable[[CaptureResponse], dict[str, Any]] | None = None,
     ) -> CaptureResponse:
         gate_cfg = self._gate_config()
+        purged_image_keys: list[str] = []
+        is_non_chat_image = source is CaptureSource.IMAGE and image_kind != "chat_screenshot"
+        is_silver_forbidden_photo_kind = (
+            source is CaptureSource.IMAGE and image_kind in _SILVER_FORBIDDEN_PHOTO_KINDS
+        )
+        is_chat_modality = source is CaptureSource.CHAT or (
+            source is CaptureSource.IMAGE and image_kind == "chat_screenshot"
+        )
 
         async with self.container.db.user_session(scope) as session:
             capture = await session.scalar(
@@ -1142,9 +1320,7 @@ class CapturePipelineService:
                     ambiguous_groups[("", cand_tuple)] = []
 
             parsed_chat_messages = (
-                extract_chat_card_messages(effective_text)
-                if source in (CaptureSource.CHAT, CaptureSource.IMAGE)
-                else []
+                extract_chat_card_messages(effective_text) if is_chat_modality else []
             )
             record_kind = self._determine_record_kind(
                 source,
@@ -1152,6 +1328,13 @@ class CapturePipelineService:
                 has_chat_messages=bool(parsed_chat_messages),
             )
             media_key = capture.audio_object_key or capture.image_object_key
+            silver_purged_image = bool(
+                is_silver_forbidden_photo_kind
+                and scoped_person_id is not None
+                and scoped_person_id in profiles_by_id
+                and profiles_by_id[scoped_person_id].tier is Tier.SILVER
+            )
+            image_key_retained = False
 
             splits: list[CaptureSplitDto] = []
             inbox_item_ids: list[UUID] = []
@@ -1258,7 +1441,7 @@ class CapturePipelineService:
                         effective_text,
                         default_target_label=p_prof.display_name,
                     )
-                    if source in (CaptureSource.CHAT, CaptureSource.IMAGE)
+                    if is_chat_modality
                     else []
                 )
                 if raw_contents:
@@ -1285,23 +1468,38 @@ class CapturePipelineService:
                 rec_id = new_id()
                 person_record_kind = record_kind
                 person_media_key = media_key
-                is_silver_doc_evidence = bool(
-                    p_prof.tier is Tier.SILVER
-                    and (
-                        evidence_meta is not None
-                        or (
-                            source is CaptureSource.IMAGE
-                            and capture.keep_original_media
-                            and capture.image_object_key
+                person_evidence_meta = evidence_meta
+
+                if p_prof.tier is Tier.SILVER:
+                    if is_silver_forbidden_photo_kind:
+                        is_silver_doc_evidence = False
+                        person_evidence_meta = None
+                        person_media_key = capture.audio_object_key
+                        silver_purged_image = True
+                        if person_record_kind is RecordKind.PHOTO:
+                            person_record_kind = RecordKind.NOTE
+                    else:
+                        if person_evidence_meta is None and silver_doc_evidence_meta is not None:
+                            person_evidence_meta = silver_doc_evidence_meta
+                        is_silver_doc_evidence = bool(
+                            person_evidence_meta is not None
+                            or (
+                                source is CaptureSource.IMAGE
+                                and capture.keep_original_media
+                                and capture.image_object_key
+                            )
                         )
-                    )
-                )
-                if p_prof.tier is Tier.SILVER and person_record_kind is RecordKind.PHOTO:
-                    person_record_kind = (
-                        RecordKind.CHAT if parsed_chat_messages else RecordKind.NOTE
-                    )
-                    if not is_silver_doc_evidence:
-                        person_media_key = None
+                        if person_record_kind is RecordKind.PHOTO:
+                            person_record_kind = (
+                                RecordKind.CHAT if parsed_chat_messages else RecordKind.NOTE
+                            )
+                            if not is_silver_doc_evidence:
+                                person_media_key = None
+                else:
+                    is_silver_doc_evidence = False
+
+                if capture.image_object_key and person_media_key == capture.image_object_key:
+                    image_key_retained = True
 
                 person_card_meta: dict[str, Any] = {}
                 if person_record_kind is RecordKind.CHAT:
@@ -1324,13 +1522,28 @@ class CapturePipelineService:
                             "messages": parsed_chat_messages,
                         }
                     else:
+                        if user_raw_text.strip():
+                            back_text_candidate = user_raw_text.strip()
+                        elif is_non_chat_image:
+                            back_text_candidate = (
+                                visual_summary.strip() or slip_body or effective_text.strip()
+                            )
+                        else:
+                            back_text_candidate = effective_text.strip() or slip_body
+                        ticket_captured_at: str | datetime = (
+                            detected_date.strip()
+                            if (
+                                detected_date
+                                and _parse_detected_date_hint(detected_date) is not None
+                            )
+                            else now.astimezone(ZoneInfo(tz_name))
+                        )
                         ticket_meta = build_photo_ticket_metadata(
                             tier=p_prof.tier,
-                            captured_at=now.astimezone(ZoneInfo(tz_name)),
+                            captured_at=ticket_captured_at,
+                            location=(detected_location or "").strip(),
                             media_type="photo",
-                            paired_back_text=strip_forbidden_dev_jargon(
-                                effective_text.strip() or slip_body
-                            ),
+                            paired_back_text=strip_forbidden_dev_jargon(back_text_candidate),
                             source_capture_id=str(capture.id),
                             input_modality="photo_upload",
                         )
@@ -1351,10 +1564,10 @@ class CapturePipelineService:
                 if detected_amount is not None and detected_amount > 0:
                     person_card_meta.setdefault("amountCny", detected_amount)
 
-                if evidence_meta is not None and (
-                    is_silver_doc_evidence or evidence_meta.get("isEvidence")
+                if person_evidence_meta is not None and (
+                    is_silver_doc_evidence or person_evidence_meta.get("isEvidence")
                 ):
-                    person_card_meta.update(evidence_meta)
+                    person_card_meta.update(person_evidence_meta)
 
                 if any(dec.inline_review_hint for _, dec, _, _ in evaluated_facts):
                     person_card_meta.setdefault("horvitzBand", "silent_annotate")
@@ -1643,13 +1856,26 @@ class CapturePipelineService:
                     )
                     holder_person_id = placeholder.id
 
+                holder_prof = profiles_by_id.get(holder_person_id)
+                amb_kind = record_kind
+                amb_media_key = media_key
+                if holder_prof is not None and holder_prof.tier is Tier.SILVER:
+                    if is_silver_forbidden_photo_kind:
+                        amb_kind = RecordKind.NOTE
+                        amb_media_key = capture.audio_object_key
+                        silver_purged_image = True
+                    elif amb_kind is RecordKind.PHOTO:
+                        amb_kind = RecordKind.CHAT if parsed_chat_messages else RecordKind.NOTE
+                if capture.image_object_key and amb_media_key == capture.image_object_key:
+                    image_key_retained = True
+
                 amb_rec_id = new_id()
                 amb_rec_row = RecordRow(
                     id=amb_rec_id,
                     user_id=scope.user_id,
                     person_id=holder_person_id,
                     capture_id=capture.id,
-                    kind=record_kind.value,
+                    kind=amb_kind.value,
                     title_enc=self.container.cipher.encrypt_str(
                         dek,
                         amb_tag,
@@ -1674,8 +1900,8 @@ class CapturePipelineService:
                         column="snippet_enc",
                         row_id=amb_rec_id,
                     ),
-                    media_object_key=media_key,
-                    audio_duration_ms=duration_ms if record_kind is RecordKind.VOICE else None,
+                    media_object_key=amb_media_key,
+                    audio_duration_ms=duration_ms if amb_kind is RecordKind.VOICE else None,
                     happened_on=now.astimezone(ZoneInfo(tz_name)).date(),
                     pinned=True,
                     review_state=RecordReviewState.HELD.value,
@@ -1762,6 +1988,12 @@ class CapturePipelineService:
                     )
                 )
                 inbox_item_ids.append(inbox_id)
+
+            if silver_purged_image and not image_key_retained:
+                if capture.image_object_key:
+                    purged_image_keys.append(capture.image_object_key)
+                    capture.image_object_key = None
+                capture.keep_original_media = False
 
             await session.flush()
 
@@ -1853,7 +2085,11 @@ class CapturePipelineService:
                         status_code=idem_status_code,
                         response_body=body,
                     )
-            return resp
+
+        for obj_key in dict.fromkeys(purged_image_keys):
+            await self.container.storage.delete_object(object_key=obj_key)
+
+        return resp
 
     # =========================================================================
     # Transaction 2b: Zero-Data-Loss Fallback (`saved_as_note`, Invariant I2)
@@ -1872,11 +2108,17 @@ class CapturePipelineService:
         safety_decision: SafetyDecision,
         idem_row_id: UUID | None,
         idem_status_code: int,
+        image_kind: ImageKindLiteral = "chat_screenshot",
         evidence_meta: dict[str, Any] | None = None,
+        silver_doc_evidence_meta: dict[str, Any] | None = None,
         response_serializer: Callable[[CaptureResponse], dict[str, Any]] | None = None,
     ) -> CaptureResponse:
         fallback_text = strip_control_chars(fallback_text or "")
         gate_cfg = self._gate_config()
+        purged_fallback_keys: list[str] = []
+        is_silver_forbidden_photo_kind = (
+            source is CaptureSource.IMAGE and image_kind in _SILVER_FORBIDDEN_PHOTO_KINDS
+        )
         async with self.container.db.user_session(scope) as session:
             capture = await session.scalar(
                 select(CaptureRow)
@@ -1949,17 +2191,29 @@ class CapturePipelineService:
                 candidate_ids = non_silver or [p.person_id for p in known_profiles]
 
             is_silver_target = resolved_tier is Tier.SILVER
-            is_silver_doc_evidence = bool(
-                is_silver_target
-                and (
-                    evidence_meta is not None
-                    or (
-                        source is CaptureSource.IMAGE
-                        and capture.keep_original_media
-                        and capture.image_object_key
+            effective_fallback_evidence = evidence_meta
+            if is_silver_target:
+                if is_silver_forbidden_photo_kind:
+                    effective_fallback_evidence = None
+                    is_silver_doc_evidence = False
+                    if capture.image_object_key:
+                        purged_fallback_keys.append(capture.image_object_key)
+                        capture.image_object_key = None
+                    capture.keep_original_media = False
+                else:
+                    if effective_fallback_evidence is None and silver_doc_evidence_meta is not None:
+                        effective_fallback_evidence = silver_doc_evidence_meta
+                    is_silver_doc_evidence = bool(
+                        effective_fallback_evidence is not None
+                        or (
+                            source is CaptureSource.IMAGE
+                            and capture.keep_original_media
+                            and capture.image_object_key
+                        )
                     )
-                )
-            )
+            else:
+                is_silver_doc_evidence = False
+
             record_kind = (
                 RecordKind.VOICE
                 if source is CaptureSource.VOICE
@@ -1988,13 +2242,13 @@ class CapturePipelineService:
             fallback_card_meta_enc = (
                 self.container.cipher.encrypt_json(
                     dek,
-                    evidence_meta,
+                    effective_fallback_evidence,
                     user_id=scope.user_id,
                     table="records",
                     column="card_meta_enc",
                     row_id=rec_id,
                 )
-                if evidence_meta
+                if effective_fallback_evidence
                 else None
             )
             rec_row = RecordRow(
@@ -2194,7 +2448,11 @@ class CapturePipelineService:
                         status_code=idem_status_code,
                         response_body=body,
                     )
-            return resp
+
+        for obj_key in dict.fromkeys(purged_fallback_keys):
+            await self.container.storage.delete_object(object_key=obj_key)
+
+        return resp
 
     # =========================================================================
     # GET /captures/{id}, SSE /captures/{id}/events, POST /captures/{id}:undo
