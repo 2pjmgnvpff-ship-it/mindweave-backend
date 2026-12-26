@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
@@ -44,6 +44,10 @@ from mindweave.modules.companion.domain.turn_director import (
     ThinkingLevel,
     compile_depth1_turn_director,
     infer_emotional_need,
+)
+from mindweave.modules.memory.domain.living_pages import (
+    SoulPrefs,
+    format_soul_prefs_hint,
 )
 from mindweave.shared.enums import (
     UNASSIGNED_PERSON_SLUG,
@@ -259,6 +263,7 @@ class BuiltCompanionContext:
     emotional_need: str = "subtext_decode"
     system_instruction: str = ""
     has_peer_card: bool = False
+    soul_prefs_hint: str = ""
 
     def to_prompt_variables(self) -> dict[str, Any]:
         """Build Jinja2 prompt variables with 4-bucket flat Markdown, CCv3 Lorebook, and @@depth 1 director."""
@@ -308,6 +313,31 @@ class ContextBuilder:
         self._max_material_chars = max_material_chars
         self._max_active_reminders = max_active_reminders
         self._recent_turn_limit = recent_turn_limit
+
+    def _extract_soul_prefs_hint(
+        self,
+        *,
+        user_id: UUID,
+        dek: bytes,
+        pref_row: UserPreferenceRow | None,
+    ) -> str:
+        if pref_row is None or pref_row.cupid_soul_prefs_enc is None:
+            return ""
+        raw_prefs = self._cipher.decrypt_json(
+            dek,
+            pref_row.cupid_soul_prefs_enc,
+            user_id=user_id,
+            table="user_preferences",
+            column="cupid_soul_prefs_enc",
+            row_id=user_id,
+        )
+        if not isinstance(raw_prefs, Mapping):
+            return ""
+        try:
+            prefs = SoulPrefs.model_validate(dict(raw_prefs))
+        except Exception:
+            return ""
+        return format_soul_prefs_hint(prefs)
 
     def _decrypt_record_meta(
         self,
@@ -434,12 +464,18 @@ class ContextBuilder:
                     str(item) for item in raw_traits if isinstance(item, str) and item.strip()
                 ]
 
-        # Load user preferences (timezone & late-night care flag)
+        # Load user preferences (timezone, late-night care flag, & Cupid SoulPrefs)
         pref_row = await session.scalar(
             select(UserPreferenceRow).where(UserPreferenceRow.user_id == scope.user_id)
         )
         tz_name = pref_row.timezone if pref_row is not None else self._default_timezone
         late_night_care_enabled = pref_row.late_night_care_enabled if pref_row is not None else True
+        raw_soul_hint = self._extract_soul_prefs_hint(
+            user_id=scope.user_id,
+            dek=dek,
+            pref_row=pref_row,
+        )
+        masked_soul_hint = mask_hard_pii(raw_soul_hint).masked_text if raw_soul_hint else ""
 
         # 2. Verify EVERY requested referenced_material_id belongs to (scope.user_id, scope.person_id)
         #    and is neither soft-deleted nor held in venting quarantine (blocks cross-person injection!)
@@ -789,6 +825,7 @@ class ContextBuilder:
             recent_turns=recent_turns,
             user_message=mask_hard_pii(user_message).masked_text,
             safety_override=safety_override,
+            soul_prefs_hint=masked_soul_hint,
         )
 
         peer_bullets = _distill_first_hand_peer_bullets(
@@ -830,6 +867,8 @@ class ContextBuilder:
             evidence_count=len(record_catalog),
         )
         static_sys = build_cupid_static_system_instruction(tier=tier.value, is_global=False)
+        if masked_soul_hint:
+            static_sys = f"{static_sys}\n\n# User Soul Preferences\n{masked_soul_hint}"
 
         return BuiltCompanionContext(
             scope=scope,
@@ -854,6 +893,7 @@ class ContextBuilder:
             emotional_need=emotional_need,
             system_instruction=static_sys,
             has_peer_card=bool(peer_bullets),
+            soul_prefs_hint=raw_soul_hint,
         )
 
     async def build_global(
@@ -875,6 +915,14 @@ class ContextBuilder:
         )
         tz_name = pref_row.timezone if pref_row is not None else self._default_timezone
         late_night_care_enabled = pref_row.late_night_care_enabled if pref_row is not None else True
+        raw_global_soul_hint = self._extract_soul_prefs_hint(
+            user_id=user_scope.user_id,
+            dek=dek,
+            pref_row=pref_row,
+        )
+        masked_global_soul_hint = (
+            mask_hard_pii(raw_global_soul_hint).masked_text if raw_global_soul_hint else ""
+        )
 
         person_rows = list(
             (
@@ -1375,6 +1423,7 @@ class ContextBuilder:
             recent_turns=recent_turns,
             user_message=mask_hard_pii(user_message).masked_text,
             safety_override=safety_override,
+            soul_prefs_hint=masked_global_soul_hint,
         )
 
         masked_global_rems = [mask_hard_pii(r).masked_text for r in active_reminders]
@@ -1410,6 +1459,10 @@ class ContextBuilder:
             tier=Tier.CRYSTAL.value,
             is_global=True,
         )
+        if masked_global_soul_hint:
+            global_static_sys = (
+                f"{global_static_sys}\n\n# User Soul Preferences\n{masked_global_soul_hint}"
+            )
 
         return BuiltCompanionContext(
             scope=global_scope,
@@ -1434,4 +1487,5 @@ class ContextBuilder:
             emotional_need="circle_matchmaking",
             system_instruction=global_static_sys,
             has_peer_card=False,
+            soul_prefs_hint=raw_global_soul_hint,
         )

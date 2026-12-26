@@ -256,7 +256,31 @@ launch_glimmer_endpoint_with_fallback() {
   wait_for_server_ready "http://127.0.0.1:${port}/v1/models" 360
 }
 
-mkdir -p "${MW_WORK_DIR}" "${MW_PERSIST_DIR}/reports" "${RAW_BUNDLE_DIR}" "${B1_CORPUS_DIR}" "${LOG_DIR}"
+mkdir -p "${MW_WORK_DIR}" "${MW_PERSIST_DIR}/reports" "${RAW_BUNDLE_DIR}" "${B1_CORPUS_DIR}" "${LOG_DIR}" "${HF_HOME}"
+
+restore_live_step_checkpoints() {
+  local target_adapter_dir="$1"
+  shift
+  if [[ -f "${target_adapter_dir}/adapter_model.safetensors" ]]; then
+    return 0
+  fi
+  local src_dir step_dir step_base step_num dest_ckpt
+  for src_dir in "$@"; do
+    if [[ -d "${src_dir}" ]]; then
+      for step_dir in "${src_dir}"/step_*; do
+        if [[ -d "${step_dir}" ]]; then
+          step_base="$(basename "${step_dir}")"
+          step_num="${step_base#step_}"
+          if [[ "${step_num}" =~ ^[0-9]+$ ]]; then
+            dest_ckpt="${target_adapter_dir}/checkpoint-${step_num}"
+            mkdir -p "${dest_ckpt}"
+            cp -rf "${step_dir}/." "${dest_ckpt}/"
+          fi
+        fi
+      done
+    fi
+  done
+}
 
 # Preemption recovery: restore persisted checkpoints/corpus from Google Drive if present
 if [[ -d "${GDRIVE_PERSIST_DIR}" ]]; then
@@ -273,6 +297,8 @@ if [[ -d "${MW_PERSIST_DIR}/dpo_adapter" ]] && [[ ! -f "${DPO_ADAPTER_DIR}/adapt
   mkdir -p "${DPO_ADAPTER_DIR}"
   cp -rf "${MW_PERSIST_DIR}/dpo_adapter/." "${DPO_ADAPTER_DIR}/"
 fi
+restore_live_step_checkpoints "${SFT_ADAPTER_DIR}" "${MW_PERSIST_DIR}/live_ckpts/mw-cupid-sft-rslora" "${MW_PERSIST_DIR}/sft_adapter"
+restore_live_step_checkpoints "${DPO_ADAPTER_DIR}" "${MW_PERSIST_DIR}/live_ckpts/mw-cupid-dpo-lora" "${MW_PERSIST_DIR}/dpo_adapter"
 if [[ -f "${MW_PERSIST_DIR}/b4_raw_glimmer_baseline_replies.json" ]] && [[ ! -f "${BASELINE_REPLIES_JSON}" ]]; then
   cp -f "${MW_PERSIST_DIR}/b4_raw_glimmer_baseline_replies.json" "${BASELINE_REPLIES_JSON}"
 fi
@@ -317,17 +343,49 @@ chmod +x "${SYNC_HOOK_SH}"
 # ---------------------------------------------------------------------------
 # Step B0: Hardware & Helper Wheels Check + HF Xet Pre-Pull + Autograd Parity Gate
 # ---------------------------------------------------------------------------
-echo "[Step B0] Checking Colab G4 (96 GB Blackwell) hardware & Apache-2.0 ML wheels..."
+echo "[Step B0] Checking Colab G4 (96 GB Blackwell) hardware, disk (>= 75 GB), vLLM & Apache-2.0 ML wheels..."
 if command -v nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader
 fi
 
-"${MW_PYTHON}" - <<'PY'
+"${MW_PYTHON}" - "${MW_WORK_DIR}" "${VLLM_BIN}" <<'PY'
 import importlib.util
+import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 
-REQUIRED_WHEELS = [
+work_dir = Path(sys.argv[1]).resolve()
+vllm_bin = sys.argv[2]
+free_gb = shutil.disk_usage(work_dir).free / float(1024**3)
+if free_gb < 75.0:
+    raise SystemExit(
+        f"[Step B0] ERROR: Requires >= 75.0 GB free disk space on {work_dir}; detected {free_gb:.2f} GB"
+    )
+vllm_ok = (
+    importlib.util.find_spec("vllm") is not None
+    or shutil.which(vllm_bin) is not None
+    or Path(vllm_bin).is_file()
+)
+if not vllm_ok and os.environ.get("MW_ALLOW_NATIVE_ONLY", "").strip() != "1":
+    raise SystemExit(
+        "[Step B0] ERROR: 'vllm' is required for HER-32B / HER-RM-32B stages (or set MW_ALLOW_NATIVE_ONLY=1)."
+    )
+
+# Pin Colab G4 Blackwell CUDA 12.8 torch & transformers versions so pip never downgrades them!
+constraints_path = Path("/tmp/mw_core_constraints.txt")
+pinned_lines: list[str] = []
+for core_pkg in ("torch", "transformers"):
+    if importlib.util.find_spec(core_pkg) is not None:
+        mod = __import__(core_pkg)
+        ver = getattr(mod, "__version__", "")
+        if ver:
+            pinned_lines.append(f"{core_pkg}=={ver}")
+constraints_path.write_text("\n".join(pinned_lines) + ("\n" if pinned_lines else ""), encoding="utf-8")
+constraint_args = ["-c", str(constraints_path)] if pinned_lines else []
+
+CORE_WHEELS = [
     ("zstandard", "zstandard>=0.23.0"),
     ("rjieba", "rjieba>=0.2.2"),
     ("ahocorasick_rs", "ahocorasick-rs>=1.0.4"),
@@ -335,12 +393,32 @@ REQUIRED_WHEELS = [
     ("peft", "peft>=0.14.0"),
     ("bitsandbytes", "bitsandbytes>=0.45.0"),
     ("datasets", "datasets>=3.1.0"),
-    ("llmcompressor", "llmcompressor>=0.5.0"),
 ]
-missing = [spec for mod, spec in REQUIRED_WHEELS if importlib.util.find_spec(mod) is None]
+missing = [spec for mod, spec in CORE_WHEELS if importlib.util.find_spec(mod) is None]
 if missing:
-    print(f"[Step B0] Installing missing helper packages: {missing}")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", *missing])
+    print(f"[Step B0] Installing missing helper packages (pinned core constraints): {missing}")
+    subprocess.check_call(
+        [sys.executable, "-m", "pip", "install", "--quiet", *constraint_args, *missing]
+    )
+
+if importlib.util.find_spec("llmcompressor") is None:
+    print("[Step B0] Attempting pinned install of llmcompressor>=0.5.0 (preserving torch/transformers)...")
+    rc = subprocess.call(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            *constraint_args,
+            "llmcompressor>=0.5.0",
+        ]
+    )
+    if rc != 0:
+        print(
+            "[Step B0] Notice: llmcompressor conflicts with pinned torch/transformers; "
+            "Step B5 will fall back cleanly to bitsandbytes NF4 4-bit exporter."
+        )
 PY
 
 if [[ "${MW_SKIP_HF_PREFETCH:-0}" != "1" ]]; then
@@ -367,20 +445,25 @@ echo "[Step B0] Running chunked-202K-CE autograd parity, 2-step MuseGlimmer arch
   --base-model "${BASE_MODEL_ID}"
 
 if [[ "${MW_SKIP_HF_PREFETCH:-0}" != "1" ]]; then
-  echo "[Step B0] Pre-fetching open-weight Apache-2.0 base, teacher & reward model weights via HF Xet..."
-  "${MW_PYTHON}" - "${BASE_MODEL_ID}" "${DRAFTER_MODEL_ID}" "${HER_TEACHER_MODEL}" "${HER_RM_MODEL}" <<'PY'
+  echo "[Step B0] Pre-fetching open-weight Apache-2.0 model weights via HF Xet (disk-aware staged pull)..."
+  "${MW_PYTHON}" - "${HF_HOME}" "${BASE_MODEL_ID}" "${DRAFTER_MODEL_ID}" "${HER_TEACHER_MODEL}" "${HER_RM_MODEL}" <<'PY'
 import os
+from pathlib import Path
+import shutil
 import sys
 from huggingface_hub import snapshot_download
 
 tok = os.environ.get("HF_TOKEN", "").strip() or None
-base_id, drafter_id, teacher_id, rm_id = sys.argv[1:5]
-for repo in (base_id, teacher_id, rm_id):
+hf_home, base_id, drafter_id, teacher_id, rm_id = sys.argv[1:6]
+free_gb = shutil.disk_usage(Path(hf_home)).free / float(1024**3)
+repos_to_prefetch = (base_id, teacher_id, rm_id) if free_gb >= 210.0 else (base_id,)
+for repo in repos_to_prefetch:
     snapshot_download(repo_id=repo, token=tok)
-try:
-    snapshot_download(repo_id=drafter_id, token=tok)
-except Exception:
-    pass
+if free_gb >= 210.0:
+    try:
+        snapshot_download(repo_id=drafter_id, token=tok)
+    except Exception:
+        pass
 PY
 fi
 
@@ -418,6 +501,29 @@ else
 
     stop_gpu_server "${HER_TEACHER_MODEL}"
     wait_for_vram_below_mib 3500 90 "${HER_TEACHER_MODEL}"
+
+    # Staged disk eviction: evict cached HER-32B (excluding HER-RM-32B) when free space < 110 GB
+    "${MW_PYTHON}" - "${HF_HOME}" "${MW_WORK_DIR}" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+
+hf_root = Path(sys.argv[1])
+work_root = Path(sys.argv[2])
+min_free_gb = min(
+    shutil.disk_usage(hf_root).free / float(1024**3),
+    shutil.disk_usage(work_root).free / float(1024**3),
+)
+if min_free_gb < 110.0:
+    for search_dir in (hf_root, hf_root / "hub"):
+        if not search_dir.is_dir():
+            continue
+        for cand in search_dir.glob("models--*HER-32B*"):
+            if "HER-RM-32B" in cand.name:
+                continue
+            print(f"[Step B1a] Evicting cached teacher weights {cand} (free={min_free_gb:.1f} GB < 110 GB)...")
+            shutil.rmtree(cand, ignore_errors=True)
+PY
   fi
 
   if [[ ! -f "${B1_CORPUS_DIR}/_b1_dpo_harvested_staged.jsonl" ]] || [[ ! -f "${BASELINE_REPLIES_JSON}" ]]; then
@@ -752,6 +858,20 @@ fi
 "${MW_PYTHON}" "${EXPORT_ARGS[@]}"
 
 cp -f "${W4A16_EXPORT_DIR}/export_manifest.json" "${MW_PERSIST_DIR}/reports/w4a16_export_manifest.json"
+if [[ -d "${MERGED_BF16_DIR}" ]] && "${MW_PYTHON}" - "${W4A16_EXPORT_DIR}/export_manifest.json" "${MW_WORK_DIR}" <<'PY'
+import json
+from pathlib import Path
+import shutil
+import sys
+
+manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+free_gb = shutil.disk_usage(Path(sys.argv[2])).free / float(1024**3)
+sys.exit(0 if (manifest.get("verified") is True and free_gb < 110.0) else 1)
+PY
+then
+  echo "[Step B5] Evicting temporary BF16 merge directory ${MERGED_BF16_DIR} (free space < 110 GB)..."
+  rm -rf "${MERGED_BF16_DIR}"
+fi
 
 # Write Devbox pull manifest & strictly verify 7/7 Gate PASS + Off-Colab Checksums BEFORE unassign!
 "${MW_PYTHON}" - "${MW_PERSIST_DIR}" "${GDRIVE_PERSIST_DIR}" "${LORA_BUNDLE_ZST}" "${HOLDOUT_REPORT_JSON}" "${W4A16_EXPORT_DIR}/export_manifest.json" "${DEVBOX_PULL_MANIFEST}" "${HF_LORA_REPO}" "${HF_W4A16_REPO}" <<'PY'

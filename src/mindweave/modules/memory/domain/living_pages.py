@@ -146,7 +146,7 @@ _HUMOR_LIGHT_CLAUSE_RE = re.compile(
 _QUOTED_DISLIKED_PHRASE_RE = re.compile(
     _CUPID_ADDRESSED_PREFIX
     + r"(?:别(?:再|总)?(?:说|提|用|讲)|不要(?:再|总)?(?:说|提|用|讲)|最烦(?:听|看到)?|讨厌听到)"
-    r"\s*[“\"「『《']([^”\"」』》'\n]{2,40})[”\"」』》']",
+    r"\s*[“\"「『《'‘]([^”\"」』》'’\n]{2,40})[”\"」』》'’]",
     re.IGNORECASE,
 )
 
@@ -845,6 +845,40 @@ def extract_soul_pref_updates_from_feedback(
     if candidate == current:
         return None
     return candidate
+
+
+def format_soul_prefs_hint(prefs: SoulPrefs) -> str:
+    """Format customized `SoulPrefs` into a concise single-paragraph prompt directive (or `""`)."""
+    if prefs == SoulPrefs():
+        return ""
+
+    parts: list[str] = []
+    if prefs.preferred_warmth == "gentle":
+        parts.append("情感温度偏好：更温和细腻（gentle）")
+    elif prefs.preferred_warmth == "crisp":
+        parts.append("情感温度偏好：清爽利落不腻歪（crisp）")
+
+    if prefs.directness_level == "direct":
+        parts.append("沟通直接度偏好：直奔重点少铺垫（direct）")
+    elif prefs.directness_level == "soft":
+        parts.append("沟通直接度偏好：委婉柔和留缓冲（soft）")
+
+    if prefs.humor_style == "dry":
+        parts.append("幽默感偏好：冷幽默克制吐槽（dry）")
+    elif prefs.humor_style == "minimal":
+        parts.append("幽默感偏好：少开玩笑专注正事（minimal）")
+
+    if prefs.disliked_phrases:
+        quoted = "、".join(f"「{p}」" for p in prefs.disliked_phrases)
+        parts.append(f"绝对避免使用以下用户反感表述：{quoted}")
+
+    if prefs.explicit_user_rules:
+        rules_joined = "；".join(prefs.explicit_user_rules)
+        parts.append(f"用户明确沟通约定：{rules_joined}")
+
+    if not parts:
+        return ""
+    return "；".join(parts) + "。"
 
 
 def _format_cites(record_ids: Sequence[str]) -> str:

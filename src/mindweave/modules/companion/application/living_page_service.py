@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mindweave.core.clock import to_user_local
 from mindweave.core.dependencies import AppContainer
 from mindweave.core.dto import strip_forbidden_dev_jargon
 from mindweave.core.errors import ConflictError, NotFoundError, ValidationFailedError
@@ -41,10 +43,16 @@ from mindweave.modules.companion.application.dto import (
     SparkListResponse,
     TraitClaimItemDto,
 )
-from mindweave.modules.companion.domain.proactive_sparks import adapt_interruption_bar
+from mindweave.modules.companion.domain.proactive_sparks import (
+    SparkCandidate,
+    _is_in_quiet_hours,
+    adapt_interruption_bar,
+    select_eligible_sparks,
+)
 from mindweave.modules.memory.domain.living_pages import (
     CirclePage,
     PersonPage,
+    _is_pure_dietary_or_taboo_text,
     discover_candidate_circles,
     format_circle_page_markdown,
     format_person_page_markdown,
@@ -74,6 +82,7 @@ from mindweave.shared.enums import (
     CreatedBy,
     FactStatus,
     FactType,
+    PersonState,
     Polarity,
     RecordReviewState,
     SourceSpeaker,
@@ -790,15 +799,411 @@ class LivingPageService:
     # Proactive Sparks (`GET /companion/sparks`, `POST /companion/sparks/{id}/feedback`)
     # -------------------------------------------------------------------------
 
+    async def _evaluate_and_persist_sparks_in_session(
+        self,
+        session: AsyncSession,
+        *,
+        scope: UserScope,
+        dek: bytes,
+        pref_row: UserPreferenceRow | None,
+        now: datetime,
+    ) -> None:
+        """Idempotently synthesize & DEK-encrypt eligible `ProactiveSparkRow`s (`<= 2/day`, `0` Silver)."""
+        user_bar = float(pref_row.proactive_interruption_bar) if pref_row is not None else 0.55
+        tz_name = (
+            pref_row.timezone
+            if (pref_row is not None and pref_row.timezone)
+            else getattr(self._container.settings, "default_timezone", "Asia/Shanghai")
+        )
+        local_now = to_user_local(now, tz_name)
+        local_today = local_now.date()
+
+        if _is_in_quiet_hours(
+            local_now.hour,
+            local_minute=local_now.minute,
+            quiet_start_hour=22,
+            quiet_start_minute=30,
+            quiet_end_hour=8,
+            quiet_end_minute=30,
+        ):
+            return
+
+        existing_rows = list(
+            (
+                await session.scalars(
+                    select(ProactiveSparkRow).where(ProactiveSparkRow.user_id == scope.user_id)
+                )
+            ).all()
+        )
+        existing_sparks_today = sum(
+            1 for sp in existing_rows if to_user_local(sp.created_at, tz_name).date() == local_today
+        )
+        if existing_sparks_today >= 2:
+            return
+
+        persisted_statuses = frozenset(
+            {"open", "pending", "shown", "engaged", "dismissed", "snoozed"}
+        )
+        active_target_statuses = frozenset({"open", "pending", "shown", "snoozed"})
+        seen_kind_record_keys: set[tuple[str, str]] = set()
+        seen_active_target_keys: set[tuple[str, str | None, str | None]] = set()
+        for sp in existing_rows:
+            if sp.status in persisted_statuses:
+                for srid in sp.source_record_ids or ():
+                    seen_kind_record_keys.add((sp.kind, str(srid)))
+            if sp.status in active_target_statuses:
+                seen_active_target_keys.add(
+                    (
+                        sp.kind,
+                        str(sp.person_id) if sp.person_id is not None else None,
+                        str(sp.circle_id) if sp.circle_id is not None else None,
+                    )
+                )
+
+        all_person_rows = list(
+            (
+                await session.scalars(
+                    select(PersonRow).where(
+                        PersonRow.user_id == scope.user_id,
+                        PersonRow.deleted_at.is_(None),
+                        PersonRow.archived_at.is_(None),
+                        PersonRow.state != PersonState.ARCHIVED.value,
+                        PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
+                    )
+                )
+            ).all()
+        )
+        non_silver_persons: dict[UUID, tuple[str, Tier]] = {}
+        silver_pids: set[UUID] = set()
+        for prow in all_person_rows:
+            ptier = Tier.from_any(prow.tier)
+            if ptier is Tier.SILVER:
+                silver_pids.add(prow.id)
+                continue
+            pname = decrypt_person_display_name(self._container.cipher, dek, prow)
+            non_silver_persons[prow.id] = (pname, ptier)
+
+        if not non_silver_persons:
+            return
+
+        non_silver_pid_list = list(non_silver_persons.keys())
+        rec_rows = list(
+            (
+                await session.scalars(
+                    select(RecordRow)
+                    .where(
+                        RecordRow.user_id == scope.user_id,
+                        RecordRow.person_id.in_(non_silver_pid_list),
+                        RecordRow.deleted_at.is_(None),
+                        RecordRow.review_state != RecordReviewState.HELD.value,
+                    )
+                    .order_by(
+                        RecordRow.happened_on.desc().nulls_last(),
+                        RecordRow.created_at.desc(),
+                        RecordRow.id.desc(),
+                    )
+                )
+            ).all()
+        )
+        if not rec_rows:
+            return
+
+        active_rec_by_id: dict[UUID, RecordRow] = {r.id: r for r in rec_rows}
+        decrypted_rec_meta: dict[UUID, tuple[date, str, str, bool]] = {}
+        latest_date_by_person: dict[UUID, date] = {}
+        records_by_person: dict[UUID, list[RecordRow]] = {}
+
+        for rec in rec_rows:
+            eff_date = (
+                rec.happened_on
+                if rec.happened_on is not None
+                else to_user_local(rec.created_at, tz_name).date()
+            )
+            prev_latest = latest_date_by_person.get(rec.person_id)
+            if prev_latest is None or eff_date > prev_latest:
+                latest_date_by_person[rec.person_id] = eff_date
+            records_by_person.setdefault(rec.person_id, []).append(rec)
+
+            raw_title = self._container.cipher.decrypt_str(
+                dek,
+                rec.title_enc,
+                user_id=rec.user_id,
+                table="records",
+                column="title_enc",
+                row_id=rec.id,
+            ).strip()
+            raw_body = self._container.cipher.decrypt_str(
+                dek,
+                rec.body_enc,
+                user_id=rec.user_id,
+                table="records",
+                column="body_enc",
+                row_id=rec.id,
+            ).strip()
+            is_dietary = _is_pure_dietary_or_taboo_text(f"{raw_title} {raw_body}".strip())
+            decrypted_rec_meta[rec.id] = (eff_date, raw_title, raw_body, is_dietary)
+
+        candidates: list[SparkCandidate] = []
+        used_source_record_strs: set[str] = set()
+
+        # 1. story_followup: 3-14 day old non-Silver life story record without newer follow-ups
+        for pid, p_recs in records_by_person.items():
+            pname, ptier = non_silver_persons[pid]
+            pid_str = str(pid)
+            if ("story_followup", pid_str, None) in seen_active_target_keys:
+                continue
+            person_latest = latest_date_by_person[pid]
+            age_days = (local_today - person_latest).days
+            if not (3 <= age_days <= 14):
+                continue
+            latest_recs = [r for r in p_recs if decrypted_rec_meta[r.id][0] == person_latest]
+            chosen_rec: RecordRow | None = None
+            for cand_rec in latest_recs:
+                _, _, _, is_diet = decrypted_rec_meta[cand_rec.id]
+                if (
+                    not is_diet
+                    and ("story_followup", str(cand_rec.id)) not in seen_kind_record_keys
+                ):
+                    chosen_rec = cand_rec
+                    break
+            if chosen_rec is None:
+                continue
+
+            _, r_title, r_body, is_diet = decrypted_rec_meta[chosen_rec.id]
+            clean_topic = (
+                strip_forbidden_dev_jargon((r_title or r_body[:24]).strip()) or "前阵子聊到的近况"
+            )
+            clean_excerpt = strip_forbidden_dev_jargon((r_body or r_title)[:56].strip())
+            rel_gain = 0.92 if ptier is Tier.CRYSTAL else (0.88 if ptier is Tier.GOLD else 0.80)
+            rec_id_str = str(chosen_rec.id)
+            candidates.append(
+                SparkCandidate(
+                    kind="story_followup",
+                    person_id=pid_str,
+                    circle_id=None,
+                    tier=ptier,
+                    is_pure_dietary_or_taboo_memo=is_diet,
+                    relationship_gain=rel_gain,
+                    story_continuity=0.88,
+                    interruption_cost=0.12,
+                    title=f"顺口问问{pname}：{clean_topic[:24]}",
+                    body=(
+                        f"{age_days}天前记过{pname}「{clean_topic[:28]}」（{clean_excerpt}），"
+                        "刚好可以顺口关心一下后续进展。"
+                    ),
+                    source_record_ids=(rec_id_str,),
+                )
+            )
+            used_source_record_strs.add(rec_id_str)
+
+        # 2. circle_reunion: non-Silver circles whose latest shared episode is >= 30 days old
+        circle_rows = list(
+            (
+                await session.scalars(
+                    select(SocialCircleRow).where(
+                        SocialCircleRow.user_id == scope.user_id,
+                        SocialCircleRow.deleted_at.is_(None),
+                    )
+                )
+            ).all()
+        )
+        for crow in circle_rows:
+            cid_str = str(crow.id)
+            if ("circle_reunion", None, cid_str) in seen_active_target_keys:
+                continue
+            raw_members = list(crow.member_person_ids or ())
+            if any(mpid in silver_pids for mpid in raw_members):
+                continue
+            valid_members = [mpid for mpid in raw_members if mpid in non_silver_persons]
+            if len(valid_members) < 2:
+                continue
+
+            c_name = self._container.cipher.decrypt_str(
+                dek,
+                crow.display_name_enc,
+                user_id=crow.user_id,
+                table="social_circles",
+                column="display_name_enc",
+                row_id=crow.id,
+            ).strip()
+            cpage = decrypt_circle_page(self._container.cipher, dek, crow)
+            latest_ep_date: date | None = None
+            latest_ep_rid: str | None = None
+            if cpage is not None and cpage.shared_episodes:
+                for ep in cpage.shared_episodes:
+                    raw_erid = ep.record_id[4:] if ep.record_id.startswith("rec_") else ep.record_id
+                    try:
+                        ep_uuid = UUID(raw_erid)
+                    except ValueError:
+                        continue
+                    if ep_uuid not in active_rec_by_id:
+                        continue
+                    ep_date = decrypted_rec_meta[ep_uuid][0]
+                    if latest_ep_date is None or ep_date > latest_ep_date:
+                        latest_ep_date = ep_date
+                        latest_ep_rid = str(ep_uuid)
+
+            if (
+                latest_ep_date is not None
+                and latest_ep_rid is not None
+                and (local_today - latest_ep_date).days >= 30
+                and ("circle_reunion", latest_ep_rid) not in seen_kind_record_keys
+                and latest_ep_rid not in used_source_record_strs
+            ):
+                days_since = (local_today - latest_ep_date).days
+                member_labels = "、".join(non_silver_persons[m][0] for m in valid_members[:3])
+                candidates.append(
+                    SparkCandidate(
+                        kind="circle_reunion",
+                        person_id=None,
+                        circle_id=cid_str,
+                        tier=Tier.GOLD,
+                        is_pure_dietary_or_taboo_memo=False,
+                        relationship_gain=0.86,
+                        story_continuity=0.84,
+                        interruption_cost=0.12,
+                        title=f"好久没聚：{c_name or member_labels}",
+                        body=(
+                            f"距离上次和{c_name or member_labels}一起活动已经过去{days_since}天了，"
+                            "看看要不要找个周末顺手约个小局。"
+                        ),
+                        source_record_ids=(latest_ep_rid,),
+                    )
+                )
+                used_source_record_strs.add(latest_ep_rid)
+
+        # 3. warm_milestone: upcoming confirmed milestone facts within 0..7 days
+        fact_rows = list(
+            (
+                await session.scalars(
+                    select(FactRow).where(
+                        FactRow.user_id == scope.user_id,
+                        FactRow.person_id.in_(non_silver_pid_list),
+                        FactRow.record_id.in_(list(active_rec_by_id.keys())),
+                        FactRow.status == FactStatus.CONFIRMED.value,
+                        FactRow.invalid_at.is_(None),
+                        FactRow.superseded_by_id.is_(None),
+                        FactRow.type.in_(
+                            [
+                                FactType.DATE.value,
+                                FactType.PROMISE.value,
+                                FactType.WISH.value,
+                            ]
+                        ),
+                    )
+                )
+            ).all()
+        )
+        for frow in fact_rows:
+            if (
+                frow.trigger_date is None
+                or frow.person_id is None
+                or frow.record_id is None
+                or frow.person_id not in non_silver_persons
+            ):
+                continue
+            rid_str = str(frow.record_id)
+            pid_str = str(frow.person_id)
+            if (
+                rid_str in used_source_record_strs
+                or ("warm_milestone", rid_str) in seen_kind_record_keys
+                or ("warm_milestone", pid_str, None) in seen_active_target_keys
+            ):
+                continue
+            days_until = (frow.trigger_date - local_today).days
+            if not (0 <= days_until <= 7):
+                continue
+            fcontent = self._container.cipher.decrypt_str(
+                dek,
+                frow.content_enc,
+                user_id=frow.user_id,
+                table="facts",
+                column="content_enc",
+                row_id=frow.id,
+            ).strip()
+            if not fcontent or _is_pure_dietary_or_taboo_text(fcontent):
+                continue
+            pname, ptier = non_silver_persons[frow.person_id]
+            clean_fc = strip_forbidden_dev_jargon(fcontent[:40])
+            candidates.append(
+                SparkCandidate(
+                    kind="warm_milestone",
+                    person_id=pid_str,
+                    circle_id=None,
+                    tier=ptier,
+                    is_pure_dietary_or_taboo_memo=False,
+                    relationship_gain=0.90,
+                    story_continuity=0.86,
+                    interruption_cost=0.12,
+                    title=f"近期节点：{pname} · {clean_fc[:20]}",
+                    body=f"快到之前记下的{pname}节点（{frow.trigger_date.isoformat()}：{clean_fc}）啦。",
+                    source_record_ids=(rid_str,),
+                )
+            )
+            used_source_record_strs.add(rid_str)
+
+        if not candidates:
+            return
+
+        selected = select_eligible_sparks(
+            candidates,
+            user_bar=user_bar,
+            local_hour=local_now.hour,
+            local_minute=local_now.minute,
+            quiet_start_hour=22,
+            quiet_start_minute=30,
+            quiet_end_hour=8,
+            quiet_end_minute=30,
+            existing_open_today=existing_sparks_today,
+            daily_cap=2,
+        )
+        if not selected:
+            return
+
+        for cand, utility in selected:
+            spark_id = new_id()
+            payload_enc = self._container.cipher.encrypt_json(
+                dek,
+                {"title": cand.title, "body": cand.body},
+                user_id=scope.user_id,
+                table="proactive_sparks",
+                column="payload_enc",
+                row_id=spark_id,
+            )
+            session.add(
+                ProactiveSparkRow(
+                    id=spark_id,
+                    user_id=scope.user_id,
+                    person_id=UUID(cand.person_id) if cand.person_id is not None else None,
+                    circle_id=UUID(cand.circle_id) if cand.circle_id is not None else None,
+                    kind=cand.kind,
+                    status="open",
+                    utility_score=utility,
+                    source_record_ids=[UUID(srid) for srid in cand.source_record_ids],
+                    payload_enc=payload_enc,
+                    expires_at=now + timedelta(days=7),
+                    created_at=now,
+                )
+            )
+        await session.flush()
+
     async def list_sparks(
         self,
         *,
         scope: UserScope,
         status_filter: Literal["open", "engaged", "dismissed", "snoozed", "all"] = "open",
     ) -> SparkListResponse:
+        now = self._container.clock.now()
         async with self._container.db.user_session(scope) as session:
             dek = await self._container.load_user_dek(session, scope)
             pref_row = await session.get(UserPreferenceRow, scope.user_id)
+            await self._evaluate_and_persist_sparks_in_session(
+                session,
+                scope=scope,
+                dek=dek,
+                pref_row=pref_row,
+                now=now,
+            )
             bar = float(pref_row.proactive_interruption_bar) if pref_row is not None else 0.55
 
             hidden_person_ids = set(

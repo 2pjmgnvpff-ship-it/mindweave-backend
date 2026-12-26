@@ -305,6 +305,81 @@ class OpenAICompatibleAdapter:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
+    def _build_chat_template_kwargs(self, request: AdapterCallRequest) -> dict[str, Any] | None:
+        if self._provider_name != "lora" and request.chat_template_kwargs is None:
+            return None
+        if self._provider_name != "lora":
+            return dict(request.chat_template_kwargs or {})
+
+        explicit: dict[str, Any] = dict(request.chat_template_kwargs or {})
+        effort_map: dict[str, str] = {
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+        }
+        if explicit.get("reasoning_effort"):
+            reasoning_effort = str(explicit["reasoning_effort"]).strip().lower()
+        else:
+            raw_level = (request.thinking_level or "medium").strip().lower()
+            reasoning_effort = effort_map.get(raw_level, "medium")
+
+        ctx = request.structured_context or {}
+        payload_ctx = ctx.get("payload") if isinstance(ctx.get("payload"), dict) else {}
+
+        current_local_date = str(explicit.get("current_local_date") or "").strip()
+        if not current_local_date:
+            for container in (ctx, payload_ctx):
+                if not isinstance(container, dict):
+                    continue
+                cand_date = container.get("current_local_date") or container.get("current_date")
+                if not cand_date and isinstance(container.get("current_timestamp"), str):
+                    cand_date = container["current_timestamp"][:10]
+                if isinstance(cand_date, str) and cand_date.strip():
+                    current_local_date = cand_date.strip()
+                    break
+        if not current_local_date:
+            from datetime import UTC, datetime
+
+            current_local_date = datetime.now(UTC).date().isoformat()
+
+        soul_prefs_hint = str(explicit.get("soul_prefs_hint") or "").strip()
+        if not soul_prefs_hint:
+            for container in (ctx, payload_ctx):
+                if isinstance(container, dict) and isinstance(
+                    container.get("soul_prefs_hint"), str
+                ):
+                    cand_hint = container["soul_prefs_hint"].strip()
+                    if cand_hint:
+                        soul_prefs_hint = cand_hint
+                        break
+
+        if "tools" in explicit and isinstance(explicit["tools"], list | tuple):
+            lora_tools = [dict(t) for t in explicit["tools"] if isinstance(t, dict)]
+        elif request.tools:
+            lora_tools = [dict(t) for t in request.tools]
+        else:
+            lora_tools = []
+
+        if "force_user_channel_prefill" in explicit:
+            force_prefill = bool(explicit["force_user_channel_prefill"])
+        else:
+            force_prefill = bool(
+                request.json_schema is not None and not request.raw_atem_passthrough
+            )
+
+        merged = dict(explicit)
+        merged.update(
+            {
+                "tools": lora_tools,
+                "reasoning_effort": reasoning_effort,
+                "current_local_date": current_local_date,
+                "soul_prefs_hint": soul_prefs_hint,
+                "force_user_channel_prefill": force_prefill,
+            }
+        )
+        return merged
+
     async def complete(self, request: AdapterCallRequest) -> AdapterCallResponse:
         model = request.model or self._default_model or ""
         if not model:
@@ -325,6 +400,9 @@ class OpenAICompatibleAdapter:
                 else dict(t)
                 for t in request.tools
             ]
+        tpl_kwargs = self._build_chat_template_kwargs(request)
+        if tpl_kwargs is not None:
+            body["chat_template_kwargs"] = tpl_kwargs
         resp_fmt = _build_response_format(request)
         if resp_fmt is not None:
             body["response_format"] = resp_fmt
@@ -353,6 +431,27 @@ class OpenAICompatibleAdapter:
             raw_content = str(message.get("content") or "")
             reasoning_content = str(message.get("reasoning_content") or "")
             stripped_content, inline_think = _strip_leading_think_block(raw_content)
+            if not request.raw_atem_passthrough and (
+                "<|channel|>" in stripped_content
+                or "<|end|>" in stripped_content
+                or "<|im_end|>" in stripped_content
+                or "<atem:function_calls>" in stripped_content
+            ):
+                from mindweave.modules.companion.domain.atem_protocol import AtemStreamingParser
+
+                atem_input = (
+                    stripped_content
+                    if "<|channel|>" in stripped_content
+                    else f"<|channel|>user\n{stripped_content}"
+                )
+                atem_parser = AtemStreamingParser()
+                atem_parser.feed(atem_input)
+                atem_parsed = atem_parser.finalize()
+                stripped_content = atem_parsed.user_text.strip()
+                if atem_parsed.self_thought.strip():
+                    inline_think = "\n".join(
+                        p for p in (inline_think, atem_parsed.self_thought.strip()) if p
+                    )
             clean_content = raw_content if request.raw_atem_passthrough else stripped_content
 
             raw_tcs = message.get("tool_calls")
@@ -419,6 +518,9 @@ class OpenAICompatibleAdapter:
                 else dict(t)
                 for t in request.tools
             ]
+        tpl_kwargs = self._build_chat_template_kwargs(request)
+        if tpl_kwargs is not None:
+            body["chat_template_kwargs"] = tpl_kwargs
         resp_fmt = _build_response_format(request)
         if resp_fmt is not None:
             body["response_format"] = resp_fmt

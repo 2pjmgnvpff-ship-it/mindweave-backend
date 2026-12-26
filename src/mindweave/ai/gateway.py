@@ -5,6 +5,7 @@ routing, retries, circuit breaker, fallback, JSON repair, and zero-PII metering.
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -376,6 +377,7 @@ def _mask_companion_payload_with_vault(
         payload.role_tag,
         payload.rolling_summary or "",
         payload.user_message,
+        payload.soul_prefs_hint,
     ]
     traits_start = len(raw_fields)
     raw_fields.extend(payload.traits)
@@ -399,6 +401,7 @@ def _mask_companion_payload_with_vault(
         masked_role_tag = "全局友圈速览"
     masked_rolling = masked_fields[2] if payload.rolling_summary else None
     masked_user_msg = masked_fields[3]
+    masked_soul_prefs_hint = masked_fields[4]
 
     masked_traits = masked_fields[traits_start:facts_start]
     masked_facts = [
@@ -434,6 +437,7 @@ def _mask_companion_payload_with_vault(
                 "recent_turns": masked_turns,
                 "user_message": masked_user_msg,
                 "is_global_scope": is_global,
+                "soul_prefs_hint": masked_soul_prefs_hint,
             }
         ),
         vault,
@@ -901,6 +905,8 @@ class ModelGateway(ModelGatewayPort):
                 last_error_code = "circuit_open"
                 continue
 
+            enriched_ctx = dict(structured_context)
+            enriched_ctx.setdefault("current_local_date", self._clock.now().date().isoformat())
             req = AdapterCallRequest(
                 task=task,
                 model=model_name,
@@ -910,7 +916,7 @@ class ModelGateway(ModelGatewayPort):
                 response_schema=schema_cls,
                 media_bytes=media_bytes,
                 media_mime_type=media_mime_type,
-                structured_context=structured_context,
+                structured_context=enriched_ctx,
                 system_instruction=system_instruction,
                 thinking_level=thinking_level,
                 fallback_models=self._fallback_models_for(task, provider_name),
@@ -1240,6 +1246,10 @@ class ModelGateway(ModelGatewayPort):
             tier=tier_str,
             is_global=is_global,
         )
+        if masked_payload.soul_prefs_hint.strip():
+            static_sys = (
+                f"{static_sys}\n\n# User Soul Preferences\n{masked_payload.soul_prefs_hint.strip()}"
+            )
         return _PreparedCompanionExecution(
             task_name=task_name,
             is_global=is_global,
@@ -1258,7 +1268,19 @@ class ModelGateway(ModelGatewayPort):
         payload: CompanionChatInput,
         session: AsyncSession | None = None,
         is_global_scope: bool = False,
+        provider_override: str | None = None,
     ) -> tuple[CompanionChatOutput, str, str]:
+        if provider_override is not None or "lora" in self._provider_chain():
+            turn_res = await self.run_companion_agent_turn(
+                scope=scope,
+                payload=payload,
+                sandbox=None,
+                is_global_scope=is_global_scope,
+                session=session,
+                provider_override=provider_override,
+            )
+            return turn_res.output, turn_res.prompt_version, turn_res.model_profile
+
         prep = await self._prepare_companion_execution(
             payload,
             is_global_scope=is_global_scope,
@@ -1268,7 +1290,11 @@ class ModelGateway(ModelGatewayPort):
             task=prep.task_name,
             rendered_prompt=prep.rendered_prompt,
             schema_cls=CompanionChatOutput,
-            structured_context={"payload": prep.masked_payload.model_dump(mode="json")},
+            structured_context={
+                "current_local_date": self._clock.now().date().isoformat(),
+                "soul_prefs_hint": prep.masked_payload.soul_prefs_hint,
+                "payload": prep.masked_payload.model_dump(mode="json"),
+            },
             system_instruction=prep.system_instruction,
             thinking_level=prep.thinking_level,
             session=session,
@@ -1325,7 +1351,11 @@ class ModelGateway(ModelGatewayPort):
                     temperature=spec.temperature,
                     timeout_seconds=timeout_sec,
                     response_schema=CompanionChatOutput,
-                    structured_context={"payload": masked_payload.model_dump(mode="json")},
+                    structured_context={
+                        "current_local_date": self._clock.now().date().isoformat(),
+                        "soul_prefs_hint": masked_payload.soul_prefs_hint,
+                        "payload": masked_payload.model_dump(mode="json"),
+                    },
                     system_instruction=prep.system_instruction,
                     thinking_level=prep.thinking_level,
                     fallback_models=self._fallback_models_for(task_name, provider_name),
@@ -1533,6 +1563,7 @@ class ModelGateway(ModelGatewayPort):
         initial_allowed_record_ids: AbstractSet[UUID] | None = None,
         is_global_scope: bool = False,
         session: AsyncSession | None = None,
+        provider_override: str | None = None,
     ) -> CompanionAgentTurnResult:
         """Execute bounded `<= 3`-round `ATEM` companion loop (non-streaming JSON path)."""
         prep = await self._prepare_companion_execution(
@@ -1553,7 +1584,13 @@ class ModelGateway(ModelGatewayPort):
         tool_decls = CUPID_ATEM_TOOL_DECLARATIONS if sandbox is not None else ()
         last_error_code = "all_providers_failed"
 
-        for provider_name in self._provider_chain():
+        if provider_override is not None:
+            self._assert_provider_allowed(provider_override)
+            provider_chain = [provider_override]
+        else:
+            provider_chain = self._provider_chain()
+
+        for provider_name in provider_chain:
             adapter_key = self._adapter_key_for_task(task_name, provider_name)
             adapter = self._adapters.get(adapter_key)
             if adapter is None:
@@ -1592,6 +1629,7 @@ class ModelGateway(ModelGatewayPort):
             final_user_text = ""
             final_resp_model = model_name
             provider_failed = False
+            use_raw_atem = (sandbox is not None) or (provider_name == "lora")
 
             for round_idx in range(max_tool_rounds + 1):
                 is_final_forced_round = round_idx == max_tool_rounds and round_idx > 0
@@ -1610,18 +1648,22 @@ class ModelGateway(ModelGatewayPort):
                     temperature=spec.temperature,
                     timeout_seconds=timeout_sec,
                     response_schema=CompanionChatOutput,
-                    structured_context={"payload": masked_payload.model_dump(mode="json")},
+                    structured_context={
+                        "current_local_date": self._clock.now().date().isoformat(),
+                        "soul_prefs_hint": masked_payload.soul_prefs_hint,
+                        "payload": masked_payload.model_dump(mode="json"),
+                    },
                     system_instruction=prep.system_instruction,
                     thinking_level=prep.thinking_level,
                     fallback_models=self._fallback_models_for(task_name, provider_name),
                     json_schema=(
                         None
-                        if sandbox is not None
+                        if use_raw_atem
                         else self._json_schema_for(provider_name, CompanionChatOutput)
                     ),
                     messages=tuple(conversation_messages),
                     tools=() if is_final_forced_round else tool_decls,
-                    raw_atem_passthrough=(sandbox is not None),
+                    raw_atem_passthrough=use_raw_atem,
                 )
 
                 try:
@@ -1682,7 +1724,26 @@ class ModelGateway(ModelGatewayPort):
                             raw_results_xml,
                             turn_vault,
                         )
-                        conversation_messages.append({"role": "assistant", "content": resp.text})
+                        assistant_turn_content = resp.text
+                        if not assistant_turn_content.strip() and parsed_round.tool_calls:
+                            assistant_turn_content = (
+                                "<atem:function_calls>"
+                                + json.dumps(
+                                    [
+                                        {
+                                            "id": tc.call_id,
+                                            "name": tc.name,
+                                            "arguments": dict(tc.arguments),
+                                        }
+                                        for tc in parsed_round.tool_calls
+                                    ],
+                                    ensure_ascii=False,
+                                )
+                                + "</atem:function_calls>"
+                            )
+                        conversation_messages.append(
+                            {"role": "assistant", "content": assistant_turn_content}
+                        )
                         conversation_messages.append(
                             {"role": "tool", "content": masked_results_xml}
                         )
@@ -1741,7 +1802,11 @@ class ModelGateway(ModelGatewayPort):
                     temperature=0.0,
                     timeout_seconds=timeout_sec,
                     response_schema=CompanionChatOutput,
-                    structured_context={"payload": masked_payload.model_dump(mode="json")},
+                    structured_context={
+                        "current_local_date": self._clock.now().date().isoformat(),
+                        "soul_prefs_hint": masked_payload.soul_prefs_hint,
+                        "payload": masked_payload.model_dump(mode="json"),
+                    },
                     fallback_models=self._fallback_models_for(task_name, provider_name),
                     json_schema=self._json_schema_for(provider_name, CompanionChatOutput),
                 )
@@ -1801,6 +1866,7 @@ class ModelGateway(ModelGatewayPort):
         initial_allowed_record_ids: AbstractSet[UUID] | None = None,
         is_global_scope: bool = False,
         session: AsyncSession | None = None,
+        provider_override: str | None = None,
     ) -> CompanionAgentStreamIterator:
         """Stream bounded `<= 3`-round `ATEM` events (`commentary`, `action_card`, `user_delta`)."""
         holder: list[CompanionAgentStreamIterator] = []
@@ -1823,8 +1889,14 @@ class ModelGateway(ModelGatewayPort):
             max_tool_rounds = sandbox.max_rounds if sandbox is not None else 0
             tool_decls = CUPID_ATEM_TOOL_DECLARATIONS if sandbox is not None else ()
 
+            if provider_override is not None:
+                self._assert_provider_allowed(provider_override)
+                provider_chain = [provider_override]
+            else:
+                provider_chain = self._provider_chain()
+
             last_err: Exception | None = None
-            for provider_name in self._provider_chain():
+            for provider_name in provider_chain:
                 self._assert_provider_allowed(provider_name)
                 adapter_key = self._adapter_key_for_task(task_name, provider_name)
                 adapter = self._adapters.get(adapter_key)
@@ -1854,6 +1926,7 @@ class ModelGateway(ModelGatewayPort):
                 emitted_any_sse = False
                 commentary_step_seq = 0
                 t0 = time.perf_counter()
+                use_raw_atem = (sandbox is not None) or (provider_name == "lora")
 
                 try:
                     self._assert_provider_configured(
@@ -1877,18 +1950,22 @@ class ModelGateway(ModelGatewayPort):
                             temperature=spec.temperature,
                             timeout_seconds=timeout_sec,
                             response_schema=CompanionChatOutput,
-                            structured_context={"payload": masked_payload.model_dump(mode="json")},
+                            structured_context={
+                                "current_local_date": self._clock.now().date().isoformat(),
+                                "soul_prefs_hint": masked_payload.soul_prefs_hint,
+                                "payload": masked_payload.model_dump(mode="json"),
+                            },
                             system_instruction=prep.system_instruction,
                             thinking_level=prep.thinking_level,
                             fallback_models=self._fallback_models_for(task_name, provider_name),
                             json_schema=(
                                 None
-                                if sandbox is not None
+                                if use_raw_atem
                                 else self._json_schema_for(provider_name, CompanionChatOutput)
                             ),
                             messages=tuple(conversation_messages),
                             tools=() if is_final_forced_round else tool_decls,
-                            raw_atem_passthrough=(sandbox is not None),
+                            raw_atem_passthrough=use_raw_atem,
                         )
 
                         atem_parser = AtemStreamingParser()

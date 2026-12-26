@@ -695,6 +695,22 @@ def verify_cupid_atem_trajectory(sample: Mapping[str, Any]) -> TrajectoryVerific
             elif tname == "people.get_page" and res.get("found") is True:
                 gaps = res.get("epistemic_gaps")
                 md = str(res.get("markdown") or "")
+                page_pid = str(res.get("person_id") or "").strip()
+                raw_sil_owners = sample.get("silver_record_owners")
+                sil_owners = (
+                    {
+                        _canonical_record_key(str(k)): str(v).strip()
+                        for k, v in raw_sil_owners.items()
+                    }
+                    if isinstance(raw_sil_owners, Mapping)
+                    else {}
+                )
+                for m_rec in _INLINE_REC_TAG_RE.finditer(md):
+                    norm_rid = _canonical_record_key(m_rec.group(1))
+                    sil_owner = sil_owners.get(norm_rid)
+                    if sil_owner and page_pid and sil_owner != page_pid:
+                        continue
+                    tool_discovered_ids.add(norm_rid)
                 has_only_unnamed_gap = isinstance(gaps, list) and any(
                     "unnamed_over_guessed" in str(g) for g in gaps
                 )
@@ -702,6 +718,22 @@ def verify_cupid_atem_trajectory(sample: Mapping[str, Any]) -> TrajectoryVerific
                     all_lookups_unrecorded = False
             elif tname == "circles.get_page" and res.get("found") is True:
                 all_lookups_unrecorded = False
+                raw_sil_ids = sample.get("silver_record_ids")
+                sil_ids = (
+                    {_canonical_record_key(str(x)) for x in raw_sil_ids}
+                    if isinstance(raw_sil_ids, list | tuple | set | frozenset)
+                    else set()
+                )
+                circles_payload = res.get("circles")
+                if isinstance(circles_payload, list):
+                    for c_item in circles_payload:
+                        if not isinstance(c_item, Mapping):
+                            continue
+                        c_md = str(c_item.get("markdown") or "")
+                        for m_rec in _INLINE_REC_TAG_RE.finditer(c_md):
+                            norm_rid = _canonical_record_key(m_rec.group(1))
+                            if norm_rid not in sil_ids:
+                                tool_discovered_ids.add(norm_rid)
 
     if "allowed_record_ids" in sample and sample["allowed_record_ids"] is not None:
         allowed_ids = {_canonical_record_key(rid) for rid in sample["allowed_record_ids"]}

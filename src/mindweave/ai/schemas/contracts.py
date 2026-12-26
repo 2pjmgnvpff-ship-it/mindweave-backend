@@ -189,6 +189,7 @@ class CompanionChatInput(BaseModel):
     user_message: str
     safety_override: SafetyCategory = SafetyCategory.NORMAL
     is_global_scope: bool = False
+    soul_prefs_hint: str = ""
 
 
 class CompanionChatOutput(BaseModel):

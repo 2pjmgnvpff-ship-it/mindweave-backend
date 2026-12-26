@@ -679,3 +679,305 @@ async def test_social_circles_and_proactive_sparks_enforce_rls_and_export_cleanl
             )
             == 1
         )
+
+
+@pytest.mark.asyncio
+async def test_export_scrubs_rec_prefixed_ids_peer_card_claims_and_circle_group_dynamics(
+    db_container: AppContainer,
+) -> None:
+    now = datetime(2026, 12, 26, 10, 0, 0, tzinfo=UTC)
+    uid = new_id()
+    scope = UserScope(uid)
+    wrapped, kek = db_container.cipher.generate_wrapped_dek(uid)
+    dek = db_container.cipher.load_dek(user_id=uid, wrapped_dek=wrapped, kek_id=kek)
+
+    async with db_container.db.system_session() as sys_sess:
+        sys_sess.add(UserRow(id=uid, status="active", created_at=now, updated_at=now))
+
+    pid_aze = new_id()
+    pid_man = new_id()
+    rec_keep_1 = new_id()
+    rec_keep_2 = new_id()
+    rec_deleted = new_id()
+    rec_held = new_id()
+    cid_band = new_id()
+
+    person_aze_page = {
+        "person_id": str(pid_aze),
+        "relationship_arc": "乐队贝斯手老搭子",
+        "shared_milestones": [
+            {
+                "record_id": f"rec_{rec_keep_1}",
+                "happened_on": "2026-12-01",
+                "summary": "保留里程碑1",
+            },
+            {
+                "record_id": f"rec_{rec_deleted}",
+                "happened_on": "2026-12-05",
+                "summary": "DeletedPrefixedMilestoneMustBeScrubbed",
+            },
+        ],
+        "peer_card": {
+            "surface_persona": "慢热重义气",
+            "behavioral_contrasts": [
+                {
+                    "claim": "KeepClaimWithTwoSurvivingAfterScrub",
+                    "evidence_record_ids": [
+                        f"rec_{rec_keep_1}",
+                        f"rec_{rec_keep_2}",
+                        f"rec_{rec_deleted}",
+                    ],
+                    "confidence": 0.91,
+                }
+            ],
+            "unspoken_needs": [
+                {
+                    "claim": "DropClaimLeftWithOnlyOneRecord",
+                    "evidence_record_ids": [f"rec_{rec_keep_1}", f"rec_{rec_deleted}"],
+                    "confidence": 0.85,
+                }
+            ],
+            "landmines": [
+                {
+                    "claim": "DropHeldLandmineClaim",
+                    "evidence_record_ids": [f"rec_{rec_keep_2}", f"rec_{rec_held}"],
+                    "confidence": 0.88,
+                }
+            ],
+            "source_cursor_seq": 4,
+            "generated_at": now.isoformat(),
+        },
+        "source_cursor_seq": 4,
+    }
+
+    # Second person whose peer_card has NO surviving >=2-evidence claims -> peer_card MUST become None!
+    person_man_page = {
+        "person_id": str(pid_man),
+        "relationship_arc": "乐队主唱",
+        "shared_milestones": [
+            {
+                "record_id": f"rec_{rec_held}",
+                "happened_on": "2026-12-06",
+                "summary": "HeldPrefixedMilestoneMustBeScrubbed",
+            }
+        ],
+        "peer_card": {
+            "surface_persona": "DerivedFromDeletedPersonaMustDropToNone",
+            "behavioral_contrasts": [
+                {
+                    "claim": "OnlyOneSurvivingMustDropWholeCard",
+                    "evidence_record_ids": [f"rec_{rec_keep_1}", f"rec_{rec_deleted}"],
+                    "confidence": 0.84,
+                }
+            ],
+            "unspoken_needs": [],
+            "landmines": [],
+            "source_cursor_seq": 2,
+            "generated_at": now.isoformat(),
+        },
+        "source_cursor_seq": 2,
+    }
+
+    circle_band_page = {
+        "circle_id": str(cid_band),
+        "slug": "band-crew",
+        "display_name": "周四乐队",
+        "member_person_ids": [str(pid_aze), str(pid_man)],
+        "circle_vibe": "固定排练局",
+        "group_dynamics": [
+            {
+                "claim": "SurvivingCircleDynamic",
+                "evidence_record_ids": [
+                    f"rec_{rec_keep_1}",
+                    f"rec_{rec_keep_2}",
+                    f"rec_{rec_deleted}",
+                ],
+                "confidence": 0.9,
+            },
+            {
+                "claim": "DroppedUnderEvidencedCircleDynamic",
+                "evidence_record_ids": [f"rec_{rec_keep_1}", f"rec_{rec_held}"],
+                "confidence": 0.82,
+            },
+        ],
+        "shared_episodes": [
+            {
+                "record_id": f"rec_{rec_keep_1}",
+                "happened_on": "2026-12-01",
+                "summary": "保留圈子活动",
+            },
+            {
+                "record_id": f"rec_{rec_deleted}",
+                "happened_on": "2026-12-05",
+                "summary": "DeletedPrefixedCircleEpisodeMustBeScrubbed",
+            },
+            {
+                "record_id": f"rec_{rec_held}",
+                "happened_on": "2026-12-06",
+                "summary": "HeldPrefixedCircleEpisodeMustBeScrubbed",
+            },
+        ],
+        "user_locked_fields": [],
+        "source_cursor_seq": 4,
+    }
+
+    async with db_container.db.user_session(scope) as sess:
+        sess.add(UserKeyRow(user_id=uid, wrapped_dek=wrapped, kek_id=kek, created_at=now))
+        sess.add_all(
+            [
+                PersonRow(
+                    id=pid_aze,
+                    user_id=uid,
+                    slug="aze",
+                    tier="gold",
+                    rank="a",
+                    display_name_enc=db_container.cipher.encrypt_str(
+                        dek,
+                        "阿泽",
+                        user_id=uid,
+                        table="persons",
+                        column="display_name_enc",
+                        row_id=pid_aze,
+                    ),
+                    monogram="泽",
+                    person_page_enc=db_container.cipher.encrypt_json(
+                        dek,
+                        person_aze_page,
+                        user_id=uid,
+                        table="persons",
+                        column="person_page_enc",
+                        row_id=pid_aze,
+                    ),
+                    created_at=now,
+                    updated_at=now,
+                ),
+                PersonRow(
+                    id=pid_man,
+                    user_id=uid,
+                    slug="manman",
+                    tier="gold",
+                    rank="b",
+                    display_name_enc=db_container.cipher.encrypt_str(
+                        dek,
+                        "漫漫",
+                        user_id=uid,
+                        table="persons",
+                        column="display_name_enc",
+                        row_id=pid_man,
+                    ),
+                    monogram="漫",
+                    person_page_enc=db_container.cipher.encrypt_json(
+                        dek,
+                        person_man_page,
+                        user_id=uid,
+                        table="persons",
+                        column="person_page_enc",
+                        row_id=pid_man,
+                    ),
+                    created_at=now,
+                    updated_at=now,
+                ),
+            ]
+        )
+        await sess.flush()
+
+        for rid, owner_pid, is_del, rev_state, label in (
+            (rec_keep_1, pid_aze, False, "active", "保留1"),
+            (rec_keep_2, pid_aze, False, "active", "保留2"),
+            (rec_deleted, pid_aze, True, "active", "已软删"),
+            (rec_held, pid_man, False, "held", "隔离区held"),
+        ):
+            sess.add(
+                RecordRow(
+                    id=rid,
+                    user_id=uid,
+                    person_id=owner_pid,
+                    kind="note",
+                    title_enc=db_container.cipher.encrypt_str(
+                        dek, label, user_id=uid, table="records", column="title_enc", row_id=rid
+                    ),
+                    body_enc=db_container.cipher.encrypt_str(
+                        dek, label, user_id=uid, table="records", column="body_enc", row_id=rid
+                    ),
+                    review_state=rev_state,
+                    deleted_at=now if is_del else None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        await sess.flush()
+
+        sess.add(
+            SocialCircleRow(
+                id=cid_band,
+                user_id=uid,
+                slug="band-crew",
+                display_name_enc=db_container.cipher.encrypt_str(
+                    dek,
+                    "周四乐队",
+                    user_id=uid,
+                    table="social_circles",
+                    column="display_name_enc",
+                    row_id=cid_band,
+                ),
+                member_person_ids=[pid_aze, pid_man],
+                circle_page_enc=db_container.cipher.encrypt_json(
+                    dek,
+                    circle_band_page,
+                    user_id=uid,
+                    table="social_circles",
+                    column="circle_page_enc",
+                    row_id=cid_band,
+                ),
+                source_cursor_seq=4,
+                version=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    repo = DataRightsRepository()
+    async with (
+        db_container.db.user_session(scope) as u_sess,
+        db_container.db.system_session() as s_sess,
+    ):
+        sections, _, _ = await repo.collect_exportable_user_data(
+            u_sess,
+            s_sess,
+            scope=scope,
+            cipher=db_container.cipher,
+            dek=dek,
+        )
+
+    import json as _json
+
+    export_blob = _json.dumps(sections, ensure_ascii=False)
+    assert str(rec_deleted) not in export_blob
+    assert str(rec_held) not in export_blob
+    assert "DeletedPrefixedMilestoneMustBeScrubbed" not in export_blob
+    assert "HeldPrefixedMilestoneMustBeScrubbed" not in export_blob
+    assert "DropClaimLeftWithOnlyOneRecord" not in export_blob
+    assert "DropHeldLandmineClaim" not in export_blob
+    assert "DerivedFromDeletedPersonaMustDropToNone" not in export_blob
+    assert "DroppedUnderEvidencedCircleDynamic" not in export_blob
+
+    by_pid = {p["id"]: p for p in sections["persons"]}
+    aze_exported_card = by_pid[str(pid_aze)]["personPage"]["peer_card"]
+    assert aze_exported_card is not None
+    assert len(aze_exported_card["behavioral_contrasts"]) == 1
+    assert aze_exported_card["behavioral_contrasts"][0]["evidence_record_ids"] == [
+        f"rec_{rec_keep_1}",
+        f"rec_{rec_keep_2}",
+    ]
+    assert aze_exported_card["unspoken_needs"] == []
+    assert aze_exported_card["landmines"] == []
+    assert by_pid[str(pid_man)]["personPage"]["peer_card"] is None
+
+    exported_cpage = sections["socialCircles"][0]["circlePage"]
+    assert len(exported_cpage["shared_episodes"]) == 1
+    assert exported_cpage["shared_episodes"][0]["record_id"] == f"rec_{rec_keep_1}"
+    assert len(exported_cpage["group_dynamics"]) == 1
+    assert exported_cpage["group_dynamics"][0]["evidence_record_ids"] == [
+        f"rec_{rec_keep_1}",
+        f"rec_{rec_keep_2}",
+    ]

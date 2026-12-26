@@ -477,6 +477,7 @@ def render_cupid_glimmer_prompt(
     tools: Sequence[Mapping[str, Any]] | None = CUPID_ATEM_TOOL_DECLARATIONS,
     add_generation_prompt: bool = True,
     soul_prefs_hint: str | None = None,
+    force_user_channel_prefill: bool = False,
 ) -> str:
     """Render `ml/lora/templates/cupid_glimmer.jinja` with static KV-cache prefix & reasoning map."""
     effort_norm = (reasoning_effort or "").strip().lower()
@@ -485,10 +486,11 @@ def render_cupid_glimmer_prompt(
             f"Unsupported reasoning_effort {reasoning_effort!r}; expected one of "
             f"{sorted(REASONING_EFFORT_BUDGET_MAP)}"
         )
+    clean_soul_hint = (soul_prefs_hint or "").strip() or None
     template = _load_compiled_cupid_glimmer_template()
     if (
         tools is CUPID_ATEM_TOOL_DECLARATIONS
-        and soul_prefs_hint is None
+        and clean_soul_hint is None
         and messages
         and messages[0].get("role") not in ("system", "developer")
         and all(_is_fast_path_compatible_message(m) for m in messages)
@@ -520,6 +522,8 @@ def render_cupid_glimmer_prompt(
                 parts.append(f"<|im_start|>assistant\n{raw_c.strip()}<|im_end|>\n")
         if add_generation_prompt:
             parts.append("<|im_start|>assistant\n")
+            if force_user_channel_prefill:
+                parts.append("<|channel|>user\n")
         return "".join(parts)
 
     return str(
@@ -529,7 +533,8 @@ def render_cupid_glimmer_prompt(
             reasoning_effort=effort_norm,
             tools=list(tools) if tools is not None else [],
             add_generation_prompt=add_generation_prompt,
-            soul_prefs_hint=soul_prefs_hint,
+            soul_prefs_hint=clean_soul_hint,
+            force_user_channel_prefill=force_user_channel_prefill,
             bos_token="",
             raise_exception=_raise_template_error,
         )

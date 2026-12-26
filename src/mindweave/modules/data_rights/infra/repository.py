@@ -124,6 +124,49 @@ def _filter_proposed_cards(
     return filtered
 
 
+def _strip_rec_prefix(val: Any) -> str:
+    cleaned = str(val or "").strip().strip("[]")
+    if cleaned.lower().startswith("rec_"):
+        cleaned = cleaned[4:].strip()
+    return cleaned.lower()
+
+
+def _scrub_trait_claims_json(
+    raw_claims: Any,
+    *,
+    normalized_deleted_record_ids: set[str],
+) -> list[Any]:
+    if not isinstance(raw_claims, list):
+        return []
+    kept_claims: list[Any] = []
+    for item in raw_claims:
+        if not isinstance(item, dict):
+            continue
+        ev_key = (
+            "evidence_record_ids"
+            if "evidence_record_ids" in item
+            else ("evidenceRecordIds" if "evidenceRecordIds" in item else None)
+        )
+        raw_evs = item.get(ev_key) if ev_key is not None else None
+        if not isinstance(raw_evs, list):
+            continue
+        surviving_evs: list[Any] = []
+        distinct_surviving_keys: set[str] = set()
+        for ev in raw_evs:
+            norm_ev = _strip_rec_prefix(ev)
+            if not norm_ev or norm_ev in normalized_deleted_record_ids:
+                continue
+            surviving_evs.append(ev)
+            distinct_surviving_keys.add(norm_ev)
+        if len(distinct_surviving_keys) < 2:
+            continue
+        updated_item = dict(item)
+        assert ev_key is not None
+        updated_item[ev_key] = surviving_evs
+        kept_claims.append(updated_item)
+    return kept_claims
+
+
 def _scrub_circle_page_json(
     circle_page: Any,
     *,
@@ -134,6 +177,9 @@ def _scrub_circle_page_json(
         not hidden_person_id_strs and not deleted_or_held_record_id_strs
     ):
         return circle_page
+    norm_deleted_rids = {
+        _strip_rec_prefix(rid) for rid in deleted_or_held_record_id_strs if _strip_rec_prefix(rid)
+    }
     cleaned: dict[str, Any] = dict(circle_page)
     for member_key in ("member_person_ids", "memberPersonIds"):
         raw_members = cleaned.get(member_key)
@@ -143,16 +189,22 @@ def _scrub_circle_page_json(
             ]
     for ep_key in ("shared_episodes", "sharedEpisodes"):
         raw_eps = cleaned.get(ep_key)
-        if isinstance(raw_eps, list) and deleted_or_held_record_id_strs:
+        if isinstance(raw_eps, list) and norm_deleted_rids:
             cleaned[ep_key] = [
                 ep
                 for ep in raw_eps
                 if not (
                     isinstance(ep, dict)
-                    and str(ep.get("record_id") or ep.get("recordId") or "")
-                    in deleted_or_held_record_id_strs
+                    and _strip_rec_prefix(ep.get("record_id") or ep.get("recordId") or "")
+                    in norm_deleted_rids
                 )
             ]
+    for dyn_key in ("group_dynamics", "groupDynamics"):
+        if isinstance(cleaned.get(dyn_key), list) and norm_deleted_rids:
+            cleaned[dyn_key] = _scrub_trait_claims_json(
+                cleaned[dyn_key],
+                normalized_deleted_record_ids=norm_deleted_rids,
+            )
     return cleaned
 
 
@@ -164,7 +216,10 @@ def _scrub_person_page_json(
     if not isinstance(person_page, dict):
         return person_page
     cleaned: dict[str, Any] = {k: v for k, v in person_page.items() if not str(k).startswith("_")}
-    if not deleted_or_held_record_id_strs:
+    norm_deleted_rids = {
+        _strip_rec_prefix(rid) for rid in deleted_or_held_record_id_strs if _strip_rec_prefix(rid)
+    }
+    if not norm_deleted_rids:
         return cleaned
     for ms_key in ("shared_milestones", "sharedMilestones"):
         raw_ms = cleaned.get(ms_key)
@@ -174,10 +229,44 @@ def _scrub_person_page_json(
                 for ms in raw_ms
                 if not (
                     isinstance(ms, dict)
-                    and str(ms.get("record_id") or ms.get("recordId") or "")
-                    in deleted_or_held_record_id_strs
+                    and _strip_rec_prefix(ms.get("record_id") or ms.get("recordId") or "")
+                    in norm_deleted_rids
                 )
             ]
+    for pc_key in ("peer_card", "peerCard"):
+        raw_pc = cleaned.get(pc_key)
+        if not isinstance(raw_pc, dict):
+            continue
+        pc_cleaned = dict(raw_pc)
+        surviving_claim_count = 0
+        surviving_evidence_keys: set[str] = set()
+        for claim_key in (
+            "behavioral_contrasts",
+            "behavioralContrasts",
+            "unspoken_needs",
+            "unspokenNeeds",
+            "landmines",
+        ):
+            if isinstance(pc_cleaned.get(claim_key), list):
+                scrubbed_list = _scrub_trait_claims_json(
+                    pc_cleaned[claim_key],
+                    normalized_deleted_record_ids=norm_deleted_rids,
+                )
+                pc_cleaned[claim_key] = scrubbed_list
+                surviving_claim_count += len(scrubbed_list)
+                for cl in scrubbed_list:
+                    for ev in cl.get("evidence_record_ids") or cl.get("evidenceRecordIds") or ():
+                        norm_ev = _strip_rec_prefix(ev)
+                        if norm_ev:
+                            surviving_evidence_keys.add(norm_ev)
+        if surviving_claim_count == 0 or len(surviving_evidence_keys) < 2:
+            cleaned[pc_key] = None
+        else:
+            if "source_record_count" in pc_cleaned:
+                pc_cleaned["source_record_count"] = len(surviving_evidence_keys)
+            if "sourceRecordCount" in pc_cleaned:
+                pc_cleaned["sourceRecordCount"] = len(surviving_evidence_keys)
+            cleaned[pc_key] = pc_cleaned
     return cleaned
 
 

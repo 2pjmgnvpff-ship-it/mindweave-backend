@@ -33,8 +33,9 @@
         {{- '\n' ~ ({'name': fn['name'], 'description': fn.get('description', ''), 'parameters': fn.get('parameters', {})} | tojson) -}}
     {%- endfor -%}
 {%- endif -%}
-{%- if soul_prefs_hint is defined and soul_prefs_hint -%}
-    {{- '\n\n# User Soul Preferences\n' ~ (soul_prefs_hint | trim) -}}
+{%- set extra_joined = ns.extra_sys | join('\n\n') -%}
+{%- if soul_prefs_hint is defined and soul_prefs_hint and (soul_prefs_hint | string | trim) and ('# User Soul Preferences' not in extra_joined) -%}
+    {{- '\n\n# User Soul Preferences\n' ~ (soul_prefs_hint | string | trim) -}}
 {%- endif -%}
 {%- for extra in ns.extra_sys -%}
     {{- '\n\n' ~ extra -}}
@@ -101,4 +102,7 @@
 {%- endfor -%}
 {%- if add_generation_prompt is not defined or add_generation_prompt -%}
     {{- '<|im_start|>assistant\n' -}}
+    {%- if force_user_channel_prefill is defined and force_user_channel_prefill -%}
+        {{- '<|channel|>user\n' -}}
+    {%- endif -%}
 {%- endif -%}

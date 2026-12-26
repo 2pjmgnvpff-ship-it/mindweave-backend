@@ -1046,3 +1046,153 @@ def test_render_cupid_glimmer_prompt_matches_uncached_jinja_across_all_assistant
             add_generation_prompt=False,
         )
         assert fast_out == jinja_out
+
+
+def test_verify_trajectory_discovers_citations_from_people_and_circles_living_pages() -> None:
+    rec_page_uid = "33333333-4444-5555-8666-777777777777"
+    rec_circle_uid = "44444444-5555-5666-8777-888888888888"
+
+    # Trajectory calling ONLY people.get_page (with allowed_record_ids=None so verifier derives from tools!)
+    people_only_sample: dict[str, Any] = {
+        "sample_id": "unit_people_page_only_cite",
+        "mode": "person",
+        "scoped_person_id": "pid_aze",
+        "tier": "gold",
+        "user_message": "我和阿泽最近记过什么相处片段？",
+        "has_practical_intent": False,
+        "expect_unrecorded_gap": False,
+        "allowed_record_ids": None,
+        "messages": [
+            {"role": "user", "content": "我和阿泽最近记过什么相处片段？"},
+            {
+                "role": "assistant",
+                "content": (
+                    "<|channel|>self\n查阿泽关系页。<|end|>\n"
+                    "<|channel|>commentary\n我翻翻阿泽的关系页…<|end|>\n"
+                    '<atem:function_calls>[{"id":"c1","name":"people.get_page",'
+                    '"arguments":{"person_ref":"阿泽"}}]</atem:function_calls>'
+                ),
+            },
+            {
+                "role": "tool",
+                "content": (
+                    "<atem:function_results>"
+                    + json.dumps(
+                        [
+                            {
+                                "id": "c1",
+                                "name": "people.get_page",
+                                "result": {
+                                    "ok": True,
+                                    "found": True,
+                                    "person_id": "pid_aze",
+                                    "person_name": "阿泽",
+                                    "tier": "gold",
+                                    "epistemic_gaps": [],
+                                    "markdown": (
+                                        "[PersonPage · pid_aze]\n"
+                                        "- 共同故事与关键节点:\n"
+                                        f"  * [rec_{rec_page_uid}] (2026-12-18) 排练室调音到深夜"
+                                    ),
+                                },
+                            }
+                        ],
+                        ensure_ascii=False,
+                    )
+                    + "</atem:function_results>"
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": (
+                    "<|channel|>self\n基于关系页里程碑直接回答。<|end|>\n<|channel|>user\n"
+                    + json.dumps(
+                        {
+                            "safety_flag": "normal",
+                            "reply_text": f"上周你们还在排练室一起调音到深夜呢 [rec_{rec_page_uid}]。",
+                            "cited_record_ids": [rec_page_uid],
+                            "has_unrecorded_gap": False,
+                            "alternative_perspectives": [],
+                            "actionable_suggestions": [],
+                        },
+                        ensure_ascii=False,
+                    )
+                ),
+            },
+        ],
+    }
+    verdict_p = verify_cupid_atem_trajectory(people_only_sample)
+    assert verdict_p.passed is True, f"people.get_page citation failed: {verdict_p.reasons}"
+
+    # Trajectory calling ONLY circles.get_page
+    circle_only_sample: dict[str, Any] = {
+        "sample_id": "unit_circles_page_only_cite",
+        "mode": "global",
+        "scoped_person_id": None,
+        "tier": "crystal",
+        "user_message": "乐队小分队上次一起干啥了？",
+        "has_practical_intent": False,
+        "expect_unrecorded_gap": False,
+        "allowed_record_ids": None,
+        "messages": [
+            {"role": "user", "content": "乐队小分队上次一起干啥了？"},
+            {
+                "role": "assistant",
+                "content": (
+                    "<|channel|>self\n查乐队圈子页。<|end|>\n"
+                    '<atem:function_calls>[{"id":"c1","name":"circles.get_page",'
+                    '"arguments":{"circle_ref":"band-crew"}}]</atem:function_calls>'
+                ),
+            },
+            {
+                "role": "tool",
+                "content": (
+                    "<atem:function_results>"
+                    + json.dumps(
+                        [
+                            {
+                                "id": "c1",
+                                "name": "circles.get_page",
+                                "result": {
+                                    "ok": True,
+                                    "found": True,
+                                    "circles": [
+                                        {
+                                            "circle_id": "cid_band",
+                                            "slug": "band-crew",
+                                            "markdown": (
+                                                "[CirclePage · 周四乐队 (band-crew)]\n"
+                                                "- 共同活动片段:\n"
+                                                f"  * [rec_{rec_circle_uid}] (2026-12-20) 排练完喝热豆浆"
+                                            ),
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                        ensure_ascii=False,
+                    )
+                    + "</atem:function_results>"
+                ),
+            },
+            {
+                "role": "assistant",
+                "content": (
+                    "<|channel|>self\n引用圈子活动回复。<|end|>\n<|channel|>user\n"
+                    + json.dumps(
+                        {
+                            "safety_flag": "normal",
+                            "reply_text": f"上次乐队排练完大家一块儿去喝了热豆浆 [rec_{rec_circle_uid}]。",
+                            "cited_record_ids": [rec_circle_uid],
+                            "has_unrecorded_gap": False,
+                            "alternative_perspectives": [],
+                            "actionable_suggestions": [],
+                        },
+                        ensure_ascii=False,
+                    )
+                ),
+            },
+        ],
+    }
+    verdict_c = verify_cupid_atem_trajectory(circle_only_sample)
+    assert verdict_c.passed is True, f"circles.get_page citation failed: {verdict_c.reasons}"

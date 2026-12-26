@@ -2700,3 +2700,362 @@ async def test_forget_oov_chinese_medication_scrubs_uncited_chats_sparks_and_pin
         page_after = await client.get(f"/v1/persons/{aze_id}/living-page", headers=auth_headers)
         assert page_after.status_code == 200
         assert page_after.json()["userPinnedOverrides"] == ["没关系平时排练晚十分钟不用催"]
+
+
+@pytest.mark.asyncio
+async def test_living_page_only_tool_turn_persists_valid_chat_citations_and_synthesizes_oai_tool_history(
+    db_container: AppContainer,
+) -> None:
+    from mindweave.ai.adapters.base import AdapterCallResponse
+
+    fake_adapter, _gateway = _install_fake_gateway(db_container)
+    app = create_app(container=db_container)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        user_id, auth_headers = await _register_authenticated_user(
+            client,
+            email="muse-final-fix-living-cite@example.com",
+        )
+        p_aze = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "阿泽", "roleTag": "乐队室友", "tier": "gold"},
+        )
+        p_man = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "漫漫", "roleTag": "乐队主唱", "tier": "gold"},
+        )
+        p_sil = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "赵凯", "roleTag": "违约室友", "tier": "silver"},
+        )
+        assert p_aze.status_code == 201 and p_man.status_code == 201 and p_sil.status_code == 201
+        aze_id = p_aze.json()["id"]
+        man_id = p_man.json()["id"]
+        sil_id = p_sil.json()["id"]
+
+        # Seed an old life-story milestone on 阿泽 plus 14 pinned newer utility notes so `target_milestone_id`
+        # is NOT in initial top-12 ContextBuilder materials, yet IS on 阿泽's PersonPage & CirclePage!
+        ms_resp = await client.post(
+            f"/v1/persons/{aze_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "十月地下室通宵排练",
+                "body": "阿泽和漫漫在地下排练室通宵合奏新曲，凌晨出去吃热馄饨。",
+                "happenedOn": "2026-10-15",
+                "pinned": False,
+            },
+        )
+        assert ms_resp.status_code == 201
+        target_milestone_id = ms_resp.json()["id"]
+
+        for idx in range(1, 15):
+            filler = await client.post(
+                f"/v1/persons/{aze_id}/materials",
+                headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+                json={
+                    "kind": "note",
+                    "title": f"忌口备忘{idx}",
+                    "body": f"不吃香菜备忘{idx}",
+                    "happenedOn": f"2026-12-{idx:02d}",
+                    "pinned": True,
+                },
+            )
+            assert filler.status_code == 201
+
+        sil_mat = await client.post(
+            f"/v1/persons/{sil_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "八月周转欠款回单",
+                "body": "赵凯八月中旬借走1800元逾期未还。",
+                "happenedOn": "2026-08-15",
+            },
+        )
+        assert sil_mat.status_code == 201
+        silver_rec_id = sil_mat.json()["id"]
+
+        c_resp = await client.post(
+            "/v1/circles",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "displayName": "地下室乐队",
+                "slug": "basement-band",
+                "memberPersonIds": [aze_id, man_id],
+            },
+        )
+        assert c_resp.status_code == 201
+
+        # 1. Non-streaming 1v1 turn where Round 1 returns native OpenAI `tool_calls` with `text=""`
+        #    calling ONLY `people.get_page` (covers BOTH Critical #2 AND Important #4!).
+        round2_messages_seen: list[tuple[dict[str, Any], ...]] = []
+        orig_complete = fake_adapter.complete
+
+        async def _native_oai_people_page_only(req: AdapterCallRequest) -> AdapterCallResponse:
+            if req.task not in ("ask_relationship", "ask_global_circle"):
+                return await orig_complete(req)
+            has_tool_res = any(m.get("role") == "tool" for m in req.messages)
+            if not has_tool_res:
+                return AdapterCallResponse(
+                    text="",
+                    model="fake-cupid",
+                    input_tokens=64,
+                    output_tokens=16,
+                    tool_calls=(
+                        {
+                            "id": "oai_call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "people.get_page",
+                                "arguments": json.dumps(
+                                    {"person_ref": "阿泽"},
+                                    ensure_ascii=False,
+                                ),
+                            },
+                        },
+                    ),
+                )
+            round2_messages_seen.append(req.messages)
+            out = {
+                "safety_flag": "normal",
+                "reply_text": f"十月你们还在地下排练室通宵合奏新曲、凌晨去吃热馄饨呢 [rec_{target_milestone_id}]。",
+                "whisper_note": None,
+                "cited_record_ids": [target_milestone_id],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": [],
+            }
+            return AdapterCallResponse(
+                text=f"<|channel|>user\n{json.dumps(out, ensure_ascii=False)}<|end|>",
+                model="fake-cupid",
+                input_tokens=128,
+                output_tokens=48,
+            )
+
+        fake_adapter.complete = _native_oai_people_page_only  # type: ignore[method-assign]
+        try:
+            turn_resp = await client.post(
+                f"/v1/persons/{aze_id}/chat/messages?stream=false",
+                headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+                json={"message": "翻翻阿泽的关系页，我们十月有什么共同经历？"},
+            )
+        finally:
+            fake_adapter.complete = orig_complete  # type: ignore[method-assign]
+
+        assert turn_resp.status_code == 200
+        turn_json = turn_resp.json()
+        assert target_milestone_id in turn_json["citedMaterialIds"]
+        assert any(
+            c["materialId"] == target_milestone_id
+            for c in turn_json["assistantMessage"]["citations"]
+        )
+        # Important #4: Round-2 message history MUST contain synthesized <atem:function_calls>
+        assert len(round2_messages_seen) == 1
+        asst_hist = [m for m in round2_messages_seen[0] if m.get("role") == "assistant"]
+        assert len(asst_hist) == 1
+        assert "<atem:function_calls>" in str(asst_hist[0]["content"])
+        assert "people.get_page" in str(asst_hist[0]["content"])
+
+        # Verify persisted ChatCitationRow in PostgreSQL
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            cit_rows = list(
+                (
+                    await sess.scalars(
+                        select(ChatCitationRow).where(
+                            ChatCitationRow.user_id == user_id,
+                            ChatCitationRow.message_id == UUID(turn_json["messageId"]),
+                        )
+                    )
+                ).all()
+            )
+        assert [str(c.record_id) for c in cit_rows] == [target_milestone_id]
+
+        # 2. Global chat turn calling ONLY `circles.get_page` + `people.get_page` on SILVER contact
+        def _global_pages_only(req: AdapterCallRequest) -> str:
+            has_res = any(
+                "<atem:function_results>" in str(m.get("content") or "") for m in req.messages
+            )
+            if not has_res:
+                calls = [
+                    {
+                        "id": "c1",
+                        "name": "circles.get_page",
+                        "arguments": {"circle_ref": "basement-band"},
+                    },
+                    {"id": "c2", "name": "people.get_page", "arguments": {"person_ref": "赵凯"}},
+                ]
+                return f"<atem:function_calls>{json.dumps(calls, ensure_ascii=False)}</atem:function_calls>"
+            out = {
+                "safety_flag": "normal",
+                "reply_text": (
+                    f"【阿泽】乐队十月通宵合奏过新曲 [rec_{target_milestone_id}]；"
+                    f"另外【赵凯】名下还有八月 1800 元借款未结清 [rec_{silver_rec_id}]。"
+                ),
+                "cited_record_ids": [target_milestone_id, silver_rec_id],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": [],
+            }
+            return f"<|channel|>user\n{json.dumps(out, ensure_ascii=False)}<|end|>"
+
+        fake_adapter.atem_turn_handler = _global_pages_only
+        try:
+            g_resp = await client.post(
+                "/v1/companion/global/chat?stream=false",
+                headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+                json={"message": "帮我看看乐队圈子页和赵凯那边的账目近况"},
+            )
+        finally:
+            fake_adapter.atem_turn_handler = None
+
+        assert g_resp.status_code == 200
+        g_body = g_resp.json()
+        assert set(g_body["citedMaterialIds"]) == {target_milestone_id, silver_rec_id}
+
+
+@pytest.mark.asyncio
+async def test_soul_prefs_feedback_updates_and_injects_soul_prefs_hint_into_model_request(
+    db_container: AppContainer,
+) -> None:
+    fake_adapter, _gateway = _install_fake_gateway(db_container)
+    app = create_app(container=db_container)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        _user_id, auth_headers = await _register_authenticated_user(
+            client,
+            email="muse-final-fix-soul-prefs@example.com",
+        )
+        p_resp = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "阿泽", "roleTag": "室友", "tier": "gold"},
+        )
+        assert p_resp.status_code == 201
+        aze_id = p_resp.json()["id"]
+
+        captured_reqs: list[AdapterCallRequest] = []
+
+        def _spy_atem(req: AdapterCallRequest) -> str:
+            captured_reqs.append(req)
+            reply = {
+                "safety_flag": "normal",
+                "reply_text": "收到，往后跟你聊阿泽的事咱们直接说重点，绝不整虚头巴脑的套话。",
+                "cited_record_ids": [],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": [],
+            }
+            return f"<|channel|>user\n{json.dumps(reply, ensure_ascii=False)}<|end|>"
+
+        fake_adapter.atem_turn_handler = _spy_atem
+        try:
+            resp = await client.post(
+                f"/v1/persons/{aze_id}/chat/messages?stream=false",
+                headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+                json={"message": "以后说话直接一点，别总说'抱抱你'"},
+            )
+        finally:
+            fake_adapter.atem_turn_handler = None
+
+        assert resp.status_code == 200
+        assert len(captured_reqs) == 1
+        req = captured_reqs[0]
+        assert req.system_instruction is not None
+        assert "direct" in req.system_instruction
+        assert "抱抱你" in req.system_instruction
+        payload_dict = (req.structured_context or {}).get("payload") or {}
+        assert "direct" in str(payload_dict.get("soul_prefs_hint") or "")
+        assert "抱抱你" in str(payload_dict.get("soul_prefs_hint") or "")
+
+
+@pytest.mark.asyncio
+async def test_get_sparks_synthesizes_and_encrypts_story_followup_spark_and_blocks_silver(
+    db_container: AppContainer,
+) -> None:
+    clock = ManualClock(datetime(2026, 12, 26, 6, 0, 0, tzinfo=UTC))  # 14:00 Asia/Shanghai
+    db_container.clock = clock
+    _install_fake_gateway(db_container)
+    app = create_app(container=db_container)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        user_id, auth_headers = await _register_authenticated_user(
+            client,
+            email="muse-final-fix-sparks-producer@example.com",
+        )
+        p_gold = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "阿泽", "roleTag": "大学死党", "tier": "gold"},
+        )
+        p_silver = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "林总监", "roleTag": "前主管", "tier": "silver"},
+        )
+        assert p_gold.status_code == 201 and p_silver.status_code == 201
+        gold_id = p_gold.json()["id"]
+        silver_id = p_silver.json()["id"]
+
+        # 5-day-old non-Silver life story record (2026-12-21 vs today 2026-12-26) — NO manual ProactiveSparkRow seeding!
+        gold_mat = await client.post(
+            f"/v1/persons/{gold_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "独立游戏工作室终面",
+                "body": "阿泽下午去面独立游戏工作室音频岗，聊完说下周出结果。",
+                "happenedOn": "2026-12-21",
+            },
+        )
+        # 5-day-old Tier.SILVER record — MUST NEVER produce a ProactiveSpark!
+        silver_mat = await client.post(
+            f"/v1/persons/{silver_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "周会排期争议记录",
+                "body": "林总监在周会上临时塞需求被我邮件挡回。",
+                "happenedOn": "2026-12-21",
+            },
+        )
+        assert gold_mat.status_code == 201 and silver_mat.status_code == 201
+        gold_rec_id = gold_mat.json()["id"]
+
+        sparks_1 = await client.get("/v1/companion/sparks", headers=auth_headers)
+        assert sparks_1.status_code == 200
+        items_1 = sparks_1.json()["items"]
+        assert len(items_1) == 1
+        spark_dto = items_1[0]
+        assert spark_dto["kind"] == "story_followup"
+        assert spark_dto["personId"] == gold_id
+        assert spark_dto["sourceRecordIds"] == [gold_rec_id]
+        assert "阿泽" in spark_dto["title"] or "阿泽" in spark_dto["body"]
+        assert all(it.get("personId") != silver_id for it in items_1)
+
+        # Calling GET /v1/companion/sparks a second time MUST be 100% idempotent (no duplicate DB rows!)
+        sparks_2 = await client.get("/v1/companion/sparks", headers=auth_headers)
+        assert sparks_2.status_code == 200
+        items_2 = sparks_2.json()["items"]
+        assert [it["id"] for it in items_2] == [spark_dto["id"]]
+
+        # Verify persisted row uses field-level DEK encryption with AAD `user_id|proactive_sparks|payload_enc|spark_id`
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            dek = await db_container.load_user_dek(sess, UserScope(user_id))
+            persisted_row = await sess.get(ProactiveSparkRow, UUID(spark_dto["id"]))
+            assert persisted_row is not None
+            dec = db_container.cipher.decrypt_json(
+                dek,
+                persisted_row.payload_enc,
+                user_id=user_id,
+                table="proactive_sparks",
+                column="payload_enc",
+                row_id=persisted_row.id,
+            )
+            assert isinstance(dec, dict) and dec.get("title") == spark_dto["title"]

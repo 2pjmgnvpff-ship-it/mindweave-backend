@@ -62,16 +62,20 @@ def _is_in_quiet_hours(
     *,
     quiet_start_hour: int,
     quiet_end_hour: int,
+    local_minute: int = 0,
+    quiet_start_minute: int = 0,
+    quiet_end_minute: int = 0,
 ) -> bool:
     if not 0 <= local_hour <= 23:
         raise ValueError(f"local_hour must be in 0..23 (got {local_hour}).")
-    start = quiet_start_hour % 24
-    end = quiet_end_hour % 24
-    if start == end:
+    cur_mins = local_hour * 60 + max(0, min(59, int(local_minute)))
+    start_mins = (quiet_start_hour % 24) * 60 + max(0, min(59, int(quiet_start_minute)))
+    end_mins = (quiet_end_hour % 24) * 60 + max(0, min(59, int(quiet_end_minute)))
+    if start_mins == end_mins:
         return False
-    if start < end:
-        return start <= local_hour < end
-    return local_hour >= start or local_hour < end
+    if start_mins < end_mins:
+        return start_mins <= cur_mins < end_mins
+    return cur_mins >= start_mins or cur_mins < end_mins
 
 
 def select_eligible_sparks(
@@ -79,16 +83,22 @@ def select_eligible_sparks(
     *,
     user_bar: float = 0.55,
     local_hour: int,
+    local_minute: int = 0,
     quiet_start_hour: int = 23,
+    quiet_start_minute: int = 0,
     quiet_end_hour: int = 8,
+    quiet_end_minute: int = 0,
     existing_open_today: int = 0,
     daily_cap: int = 2,
 ) -> list[tuple[SparkCandidate, float]]:
     """Select high-utility sparks outside quiet hours within the user's daily cap."""
     if _is_in_quiet_hours(
         local_hour,
+        local_minute=local_minute,
         quiet_start_hour=quiet_start_hour,
+        quiet_start_minute=quiet_start_minute,
         quiet_end_hour=quiet_end_hour,
+        quiet_end_minute=quiet_end_minute,
     ):
         return []
 

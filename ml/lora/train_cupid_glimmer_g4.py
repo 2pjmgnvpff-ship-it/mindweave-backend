@@ -31,7 +31,9 @@ import importlib
 import importlib.util
 import json
 import math
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -58,6 +60,7 @@ from ml.lora.verify_cupid_muse_corpus import (
 )
 
 from mindweave.ai.schemas.contracts import CompanionChatOutput
+from mindweave.modules.companion.domain.agent_tools import CUPID_ATEM_TOOL_DECLARATIONS
 from mindweave.modules.companion.domain.atem_protocol import (
     AtemStreamingParser,
     format_atem_function_results,
@@ -1039,11 +1042,21 @@ def run_step_b0_architecture_smoke_gate(
     mini_model: Any = None
     last_err: Exception | None = None
     for cls_cand in candidate_classes:
-        try:
-            mini_model = cls_cand.from_config(mini_cfg, trust_remote_code=True)
+        for attn_impl in ("sdpa", "eager", None):
+            try:
+                if attn_impl is not None:
+                    mini_model = cls_cand.from_config(
+                        mini_cfg,
+                        trust_remote_code=True,
+                        attn_implementation=attn_impl,
+                    )
+                else:
+                    mini_model = cls_cand.from_config(mini_cfg, trust_remote_code=True)
+                break
+            except Exception as exc:
+                last_err = exc
+        if mini_model is not None:
             break
-        except Exception as exc:
-            last_err = exc
     if mini_model is None:
         raise RuntimeError(
             f"Step B0 failed to instantiate miniaturized {base_model_id} from AutoConfig: {last_err}"
@@ -1112,9 +1125,8 @@ def run_step_b0_architecture_smoke_gate(
         dtype=torch.long,
         device=device,
     )
-    in_ids = torch.randint(
-        0, max(16, min(vocab_size, 1024)), (1, seq_len), dtype=torch.long, device=device
-    )
+    safe_vocab_cap = max(16, min(vocab_size, 1024))
+    in_ids = torch.randint(0, safe_vocab_cap, (1, seq_len), dtype=torch.long, device=device)
     lbls = in_ids.clone()
     lbls[0, 0] = -100
     lbls[0, 7] = -100
@@ -1151,8 +1163,51 @@ def run_step_b0_architecture_smoke_gate(
             raise RuntimeError("Step B0 smoke failed: 0 LoRA parameters received gradients")
         optimizer.step()
 
+    # 2-segment packed block-causal isolation gate (cu_seqlens=[[0, 8, 16]]): 0.0 cross-segment leakage!
+    iso_cu = [[0, 8, 16]]
+    iso_attn_4d = build_packed_block_causal_mask_torch(
+        iso_cu,
+        16,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    iso_pos_ids = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]],
+        dtype=torch.long,
+        device=device,
+    )
+    iso_ids_a = in_ids.clone()
+    iso_ids_b = in_ids.clone()
+    iso_ids_b[0, :8] = (iso_ids_a[0, :8] + 7) % safe_vocab_cap
+    peft_model.eval()
+    with torch.no_grad():
+        iso_h_a = backbone_fn(iso_ids_a, iso_attn_4d, iso_pos_ids, iso_cu)
+        iso_h_b = backbone_fn(iso_ids_b, iso_attn_4d, iso_pos_ids, iso_cu)
+        iso_max_diff = float(
+            (iso_h_a[:, 8:16, :].float() - iso_h_b[:, 8:16, :].float()).abs().max().item()
+        )
+    if iso_max_diff >= 1e-6:
+        raise RuntimeError(
+            f"Step B0 packed-SFT mask isolation failed: segment-0 token mutation leaked into "
+            f"segment-1 hidden states (max_abs_diff={iso_max_diff} >= 1e-6)"
+        )
+
     arch_name = type(mini_model).__name__
-    del optimizer, peft_model, mini_model, in_ids, lbls, pos_ids, attn_4d
+    del (
+        optimizer,
+        peft_model,
+        mini_model,
+        in_ids,
+        lbls,
+        pos_ids,
+        attn_4d,
+        iso_attn_4d,
+        iso_pos_ids,
+        iso_ids_a,
+        iso_ids_b,
+        iso_h_a,
+        iso_h_b,
+    )
     gc.collect()
     if device.startswith("cuda"):
         torch.cuda.empty_cache()
@@ -1164,6 +1219,7 @@ def run_step_b0_architecture_smoke_gate(
         "quantization_audit": quant_audit,
         "trainable_lora_tensors_with_grad": grad_param_count,
         "two_step_losses": step_losses,
+        "packed_segment_isolation_max_abs_diff": iso_max_diff,
     }
 
 
@@ -1174,9 +1230,10 @@ def run_step_b0_preflight(
     out_manifest_path: Path,
     base_model_id: str = DEFAULT_BASE_MODEL_ID,
     min_vram_gb: float = 80.0,
+    min_free_disk_gb: float = 75.0,
     require_gpu: bool = True,
 ) -> dict[str, Any]:
-    """Execute Step B0 preflight gate (`chunked CE` parity + bundle SHA-256 + 2-step architecture smoke)."""
+    """Execute Step B0 preflight gate (`chunked CE` parity + bundle SHA-256 + disk/vllm + 2-step arch smoke)."""
     bundle_manifest = extract_and_verify_phase_a_bundle(archive_path, bundle_dir)
     parity = run_step_b0_autograd_parity_selftest()
 
@@ -1186,6 +1243,26 @@ def run_step_b0_preflight(
         "peft": importlib.util.find_spec("peft") is not None,
         "vllm": importlib.util.find_spec("vllm") is not None,
     }
+
+    disk_probe_dir = out_manifest_path.resolve().parent
+    while not disk_probe_dir.exists() and disk_probe_dir.parent != disk_probe_dir:
+        disk_probe_dir = disk_probe_dir.parent
+    free_disk_gb = round(shutil.disk_usage(disk_probe_dir).free / float(1024**3), 2)
+    vllm_ready = bool(quant_backends["vllm"] or shutil.which("vllm") is not None)
+    allow_native_only = os.environ.get("MW_ALLOW_NATIVE_ONLY", "").strip() == "1"
+
+    if require_gpu:
+        if free_disk_gb < min_free_disk_gb:
+            raise RuntimeError(
+                f"Step B0 requires >= {min_free_disk_gb:.1f} GB free disk space on {disk_probe_dir}; "
+                f"detected {free_disk_gb:.2f} GB"
+            )
+        if not vllm_ready and not allow_native_only:
+            raise RuntimeError(
+                "Step B0 requires 'vllm' (importable or executable on PATH) for HER-32B / HER-RM-32B "
+                "stages, or MW_ALLOW_NATIVE_ONLY=1 explicitly set"
+            )
+
     gpu_info: dict[str, Any] = {"cuda_available": False, "device_name": "cpu", "total_vram_gb": 0.0}
     arch_smoke: dict[str, Any] | None = None
     if importlib.util.find_spec("torch") is not None:
@@ -1220,6 +1297,8 @@ def run_step_b0_preflight(
         "autograd_parity": parity,
         "architecture_two_step_smoke": arch_smoke,
         "gpu_info": gpu_info,
+        "free_disk_gb": free_disk_gb,
+        "vllm_ready": vllm_ready,
         "available_backends": quant_backends,
         "selected_4bit_exporter": (
             "llmcompressor" if quant_backends["llmcompressor"] else "bitsandbytes"
@@ -1363,10 +1442,29 @@ async def _harvest_raw_glimmer_self_play_rejected(
         scoped_tier=Tier.from_any(str(chosen_sample.get("tier") or "gold")),
         raw_user_message=str(chosen_sample["user_message"]),
     )
+    soul_hint = str(
+        chosen_sample.get("soul_prefs_hint") or world_dict.get("soul_prefs_hint") or ""
+    ).strip()
     msgs: list[dict[str, str]] = [{"role": "user", "content": str(chosen_sample["user_message"])}]
     url = f"{raw_glimmer_base_url.rstrip('/')}/chat/completions"
 
     for _round_idx in range(3):
+        is_forced_final = _round_idx == 2
+        if is_forced_final:
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": "已达最大工具检索轮次，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。",
+                }
+            )
+        round_tpl_kwargs: dict[str, Any] = {
+            "current_local_date": str(chosen_sample["current_local_date"]),
+            "reasoning_effort": str(chosen_sample["reasoning_effort"]),
+            "tools": [] if is_forced_final else list(CUPID_ATEM_TOOL_DECLARATIONS),
+        }
+        if soul_hint:
+            round_tpl_kwargs["soul_prefs_hint"] = soul_hint
+
         resp = await client.post(
             url,
             json={
@@ -1374,10 +1472,7 @@ async def _harvest_raw_glimmer_self_play_rejected(
                 "messages": msgs,
                 "temperature": 0.4,
                 "max_tokens": 768,
-                "chat_template_kwargs": {
-                    "current_local_date": str(chosen_sample["current_local_date"]),
-                    "reasoning_effort": str(chosen_sample["reasoning_effort"]),
-                },
+                "chat_template_kwargs": round_tpl_kwargs,
             },
         )
         if resp.status_code >= 400:
@@ -1403,6 +1498,7 @@ async def _harvest_raw_glimmer_self_play_rejected(
         messages=msgs,
         current_local_date=str(chosen_sample["current_local_date"]),
         reasoning_effort=str(chosen_sample["reasoning_effort"]),
+        soul_prefs_hint=soul_hint or None,
         add_generation_prompt=False,
     )
     return candidate_rej
@@ -1891,25 +1987,82 @@ def _resolve_backbone_and_lm_head(peft_or_base_model: Any) -> tuple[Any, Any]:
                 position_ids=position_ids,
                 use_cache=False,
             )
+            return out[0] if isinstance(out, tuple) else out.last_hidden_state
         except (ValueError, TypeError, AssertionError):
             if getattr(attention_mask, "ndim", 2) != 4 or cu_seqlens_batch is None:
                 raise
-            # Graceful fallback ONLY if a custom FlashAttention-2 varlen forward rejects 4D masks
-            torch = _lazy_gpu_import("torch")
-            seq_len = int(input_ids.shape[1])
-            attn_2d_rows: list[list[int]] = []
-            for bounds in cu_seqlens_batch:
-                active_end = max(0, min(seq_len, int(bounds[-1]))) if bounds else seq_len
-                attn_2d_rows.append([1] * active_end + [0] * (seq_len - active_end))
-            attn_2d = torch.tensor(attn_2d_rows, dtype=torch.long, device=input_ids.device)
-            out = backbone(
-                input_ids=input_ids,
-                attention_mask=attn_2d,
-                position_ids=position_ids,
-                use_cache=False,
+
+        # Zero-leakage packed segment fallback: run each trajectory segment independently
+        # with attention_mask=None so cross-trajectory tokens can NEVER attend to one another!
+        torch = _lazy_gpu_import("torch")
+        batch_size = int(input_ids.shape[0])
+        seq_len = int(input_ids.shape[1])
+        batch_rows: list[Any] = []
+
+        for b_idx in range(batch_size):
+            bounds = (
+                list(cu_seqlens_batch[b_idx]) if b_idx < len(cu_seqlens_batch) else [0, seq_len]
+            )
+            row_pieces: list[Any] = []
+            cursor = 0
+            sample_h: Any = None
+            for seg_idx in range(max(0, len(bounds) - 1)):
+                seg_start = max(cursor, min(seq_len, int(bounds[seg_idx])))
+                seg_end = max(seg_start, min(seq_len, int(bounds[seg_idx + 1])))
+                if seg_end <= seg_start:
+                    continue
+                seg_ids = input_ids[b_idx : b_idx + 1, seg_start:seg_end]
+                seg_pos = (
+                    position_ids[b_idx : b_idx + 1, seg_start:seg_end]
+                    if position_ids is not None
+                    else None
+                )
+                seg_out = backbone(
+                    input_ids=seg_ids,
+                    attention_mask=None,
+                    position_ids=seg_pos,
+                    use_cache=False,
+                )
+                seg_h = seg_out[0] if isinstance(seg_out, tuple) else seg_out.last_hidden_state
+                sample_h = seg_h
+                if seg_start > cursor:
+                    row_pieces.append(
+                        torch.zeros(
+                            (1, seg_start - cursor, int(seg_h.shape[-1])),
+                            dtype=seg_h.dtype,
+                            device=seg_h.device,
+                        )
+                    )
+                row_pieces.append(seg_h)
+                cursor = seg_end
+
+            if sample_h is None:
+                fallback_out = backbone(
+                    input_ids=input_ids[b_idx : b_idx + 1, :1],
+                    attention_mask=None,
+                    position_ids=(
+                        position_ids[b_idx : b_idx + 1, :1] if position_ids is not None else None
+                    ),
+                    use_cache=False,
+                )
+                sample_h = (
+                    fallback_out[0]
+                    if isinstance(fallback_out, tuple)
+                    else fallback_out.last_hidden_state
+                )
+            if cursor < seq_len:
+                row_pieces.append(
+                    torch.zeros(
+                        (1, seq_len - cursor, int(sample_h.shape[-1])),
+                        dtype=sample_h.dtype,
+                        device=sample_h.device,
+                    )
+                )
+            batch_rows.append(
+                row_pieces[0] if len(row_pieces) == 1 else torch.cat(row_pieces, dim=1)
             )
 
-        return out[0] if isinstance(out, tuple) else out.last_hidden_state
+        return batch_rows[0] if len(batch_rows) == 1 else torch.cat(batch_rows, dim=0)
 
     return _run_backbone, lm_head
 
@@ -1936,12 +2089,22 @@ def _load_glimmer_bf16_with_rslora(
     ):
         model_cls = vlm_cls
 
-    base_model = model_cls.from_pretrained(
-        base_model_id,
-        torch_dtype=torch.bfloat16,
-        device_map={"": 0},
-        trust_remote_code=True,
-    )
+    try:
+        base_model = model_cls.from_pretrained(
+            base_model_id,
+            torch_dtype=torch.bfloat16,
+            device_map={"": 0},
+            trust_remote_code=True,
+            attn_implementation="sdpa",
+        )
+    except (ValueError, TypeError, ImportError):
+        base_model = model_cls.from_pretrained(
+            base_model_id,
+            torch_dtype=torch.bfloat16,
+            device_map={"": 0},
+            trust_remote_code=True,
+            attn_implementation="eager",
+        )
     # 100% freeze 1.8B ViT-G/14 vision tower & multimodal projector
     for pname, param in base_model.named_parameters():
         if is_frozen_vision_param_name(pname):

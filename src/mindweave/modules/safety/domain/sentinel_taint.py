@@ -289,6 +289,11 @@ class SentinelTaintTracker:
         return bool(self._tainted_silver_person_ids) or self._has_anonymous_silver_taint
 
     @property
+    def read_untrusted_quote(self) -> bool:
+        """True once any untrusted third-party transcript quote was read during this turn."""
+        return self._read_untrusted_quote
+
+    @property
     def has_transcript_injection_taint(self) -> bool:
         """True when an untrusted quote read during this turn matched prompt-injection cues."""
         return self._detected_transcript_injection

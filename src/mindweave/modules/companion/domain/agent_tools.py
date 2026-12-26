@@ -702,6 +702,33 @@ class AgentMemorySandbox:
             person_id=resolved_pid,
         )
 
+        candidate_rids: list[str] = [ms.record_id for ms in page.shared_milestones]
+        if page.peer_card is not None:
+            for claim in (
+                *page.peer_card.behavioral_contrasts,
+                *page.peer_card.unspoken_needs,
+                *page.peer_card.landmines,
+            ):
+                candidate_rids.extend(claim.evidence_record_ids)
+        for raw_rid in candidate_rids:
+            entry = self._lookup_record(str(raw_rid))
+            if entry is None:
+                continue
+            if (
+                self.mode == "person"
+                and self.scoped_person_id is not None
+                and entry.person_id != self.scoped_person_id
+            ):
+                continue
+            is_silver_entry = (
+                entry.tier is Tier.SILVER
+                or entry.record_id in self._silver_record_ids
+                or self._person_tiers.get(entry.person_id) is Tier.SILVER
+            )
+            if is_silver_entry and entry.person_id != resolved_pid:
+                continue
+            self._discovered_record_ids.add(entry.record_id)
+
         markdown = format_person_page_markdown(
             page,
             include_practical_notes=include_practical,
@@ -777,6 +804,29 @@ class AgentMemorySandbox:
             if not decision.allowed:
                 last_block_reason = decision.reason_code
                 continue
+
+            circle_rids: list[str] = [ep.record_id for ep in cpage.shared_episodes]
+            for dyn in cpage.group_dynamics:
+                circle_rids.extend(dyn.evidence_record_ids)
+            for raw_rid in circle_rids:
+                entry = self._lookup_record(str(raw_rid))
+                if entry is None:
+                    continue
+                if (
+                    self.mode == "person"
+                    and self.scoped_person_id is not None
+                    and entry.person_id != self.scoped_person_id
+                ):
+                    continue
+                is_silver_entry = (
+                    entry.tier is Tier.SILVER
+                    or entry.record_id in self._silver_record_ids
+                    or self._person_tiers.get(entry.person_id) is Tier.SILVER
+                )
+                if is_silver_entry:
+                    continue
+                self._discovered_record_ids.add(entry.record_id)
+
             allowed_circles.append(
                 {
                     "circle_id": cpage.circle_id,

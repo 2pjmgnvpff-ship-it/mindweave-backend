@@ -553,7 +553,17 @@ class CompanionService:
                 ):
                     reused_user_row = latest_msg
 
-            # 2. Build person-isolated OR global cross-friend context
+            # 2. Update SoulPrefs BEFORE building context so explicit style feedback applies on this turn
+            await self._maybe_update_soul_prefs_in_session(
+                session,
+                user_scope=resolved_user_scope,
+                dek=dek,
+                user_message=cleaned_msg,
+                tz_name=getattr(self._container.settings, "default_timezone", "Asia/Shanghai"),
+                now=now,
+            )
+
+            # 3. Build person-isolated OR global cross-friend context
             if is_global:
                 context = await self._ctx_builder.build_global(
                     session,
@@ -727,14 +737,6 @@ class CompanionService:
                 )
                 context = replace(context, chat_input=updated_input)
 
-            await self._maybe_update_soul_prefs_in_session(
-                session,
-                user_scope=resolved_user_scope,
-                dek=dek,
-                user_message=cleaned_msg,
-                tz_name=context.timezone,
-                now=now,
-            )
             sandbox, sandbox_catalog = await self._build_turn_agent_sandbox(
                 session,
                 resolved_user_scope=resolved_user_scope,
@@ -1128,7 +1130,7 @@ class CompanionService:
                         )
                     )
 
-                if rec.id not in sandbox_catalog and (not is_global or ptier is not Tier.SILVER):
+                if rec.id not in sandbox_catalog:
                     base_title = clean_title or ("记录" if is_global else "历史素材")
                     cat_title = (
                         base_title

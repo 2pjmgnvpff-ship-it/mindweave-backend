@@ -1117,3 +1117,177 @@ def test_memory_search_unlocks_practical_notes_when_raw_user_message_has_practic
     assert payload["found"] is True
     assert payload["hits"][0]["record_id"] == "rec-chen-taboo"
     assert payload["practical_notes"] == {"pid-chen": ["严重贝类过敏，不能吃生蚝"]}
+
+
+def test_people_and_circles_get_page_register_discovered_record_ids_respecting_silver_rules() -> (
+    None
+):
+    from mindweave.modules.memory.domain.peer_representation import (
+        PeerRepresentationCard,
+        TraitClaim,
+    )
+
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    rec_g1 = "11111111-2222-5333-8444-555555555551"
+    rec_g2 = "11111111-2222-5333-8444-555555555552"
+    rec_g3 = "11111111-2222-5333-8444-555555555553"
+    rec_tombstoned = "11111111-2222-5333-8444-999999999999"
+    rec_silver = "22222222-3333-5444-8555-666666666666"
+
+    records = {
+        rec_g1: SandboxRecordEntry(
+            record_id=rec_g1,
+            person_id="pid-aze",
+            person_name="阿泽",
+            tier=Tier.GOLD,
+            kind="note",
+            title="排练室调音",
+            body="阿泽提前半小时到排练室调贝斯音箱。",
+            snippet="提前半小时调贝斯音箱",
+            happened_on="2026-12-10",
+            source_speaker="user_self",
+        ),
+        rec_g2: SandboxRecordEntry(
+            record_id=rec_g2,
+            person_id="pid-aze",
+            person_name="阿泽",
+            tier=Tier.GOLD,
+            kind="note",
+            title="雨夜送伞",
+            body="阿泽嘴上嫌麻烦还是打车送伞过来。",
+            snippet="嘴上嫌麻烦还是送伞",
+            happened_on="2026-12-12",
+            source_speaker="user_self",
+        ),
+        rec_g3: SandboxRecordEntry(
+            record_id=rec_g3,
+            person_id="pid-manman",
+            person_name="漫漫",
+            tier=Tier.GOLD,
+            kind="note",
+            title="乐队夜宵",
+            body="漫漫和阿泽排练完一起吃砂锅粥。",
+            snippet="排练完吃砂锅粥",
+            happened_on="2026-12-15",
+            source_speaker="user_self",
+        ),
+        rec_silver: SandboxRecordEntry(
+            record_id=rec_silver,
+            person_id="pid-lin",
+            person_name="林总监",
+            tier=Tier.SILVER,
+            kind="note",
+            title="周会推责",
+            body="林总监在周会上推卸延期责任。",
+            snippet="周会推卸延期责任",
+            happened_on="2026-12-18",
+            source_speaker="user_self",
+        ),
+    }
+
+    aze_peer_card = PeerRepresentationCard(
+        person_id="pid-aze",
+        surface_persona="嘴硬心软的乐队贝斯手",
+        behavioral_contrasts=(
+            TraitClaim(
+                claim="嘴上嫌折腾，实际每次最早到场帮忙",
+                evidence_record_ids=(f"rec_{rec_g1}", f"rec_{rec_g2}"),
+                confidence=0.9,
+            ),
+        ),
+        source_cursor_seq=3,
+        generated_at=now,
+    )
+    person_pages = {
+        "pid-aze": PersonPage(
+            person_id="pid-aze",
+            relationship_arc="大学寝室死党兼乐队搭子。",
+            shared_milestones=(
+                SharedMilestone(record_id=rec_g1, happened_on="2026-12-10", summary="提前调音"),
+                SharedMilestone(
+                    record_id=rec_tombstoned,
+                    happened_on="2026-11-01",
+                    summary="已删除旧记录不应进入discovered",
+                ),
+            ),
+            peer_card=aze_peer_card,
+            updated_at=now,
+        ),
+        "pid-lin": PersonPage(
+            person_id="pid-lin",
+            relationship_arc="高压主管，留痕沟通。",
+            shared_milestones=(
+                SharedMilestone(record_id=rec_silver, happened_on="2026-12-18", summary="周会推责"),
+            ),
+            updated_at=now,
+        ),
+    }
+    circle_pages = {
+        "cid-band": CirclePage(
+            circle_id="cid-band",
+            slug="band-crew",
+            display_name="周四乐队",
+            member_person_ids=("pid-aze", "pid-manman"),
+            circle_vibe="周四晚固定合奏的小分队。",
+            group_dynamics=(
+                TraitClaim(
+                    claim="排练后固定聚餐复盘编曲",
+                    evidence_record_ids=(f"rec_{rec_g1}", f"rec_{rec_g3}"),
+                    confidence=0.88,
+                ),
+            ),
+            shared_episodes=(
+                SharedMilestone(record_id=rec_g3, happened_on="2026-12-15", summary="乐队夜宵"),
+                SharedMilestone(
+                    record_id=rec_silver,
+                    happened_on="2026-12-18",
+                    summary="绝不应通过圈子发现的银盾记录",
+                ),
+            ),
+            updated_at=now,
+        )
+    }
+
+    # 1. Turn calling ONLY people.get_page discovers active milestone & peer_card IDs (excluding tombstoned)
+    sb_person = AgentMemorySandbox(
+        mode="global",
+        scoped_person_id=None,
+        records=records,
+        slices=(),
+        person_pages=person_pages,
+        circle_pages=circle_pages,
+        person_aliases={"阿泽": ("pid-aze", "阿泽"), "林总监": ("pid-lin", "林总监")},
+        sentinel=SentinelTaintTracker(
+            mode="global",
+            scoped_person_id=None,
+            scoped_tier=Tier.GOLD,
+            raw_user_message="阿泽平时是个什么样的人？",
+        ),
+    )
+    res_p = sb_person.execute_round([AtemToolCall("p1", "people.get_page", {"person_ref": "阿泽"})])
+    assert res_p[0][1]["found"] is True
+    assert sb_person.discovered_record_ids == frozenset({rec_g1, rec_g2})
+    assert rec_tombstoned not in sb_person.discovered_record_ids
+
+    # 2. Turn calling ONLY circles.get_page discovers non-Silver shared_episodes + group_dynamics IDs
+    sb_circle = AgentMemorySandbox(
+        mode="global",
+        scoped_person_id=None,
+        records=records,
+        slices=(),
+        person_pages=person_pages,
+        circle_pages=circle_pages,
+        person_aliases={"阿泽": ("pid-aze", "阿泽")},
+        sentinel=SentinelTaintTracker(
+            mode="global",
+            scoped_person_id=None,
+            scoped_tier=Tier.GOLD,
+            raw_user_message="乐队最近有什么活动？",
+        ),
+    )
+    res_c = sb_circle.execute_round(
+        [AtemToolCall("c1", "circles.get_page", {"circle_ref": "band-crew"})]
+    )
+    assert res_c[0][1]["found"] is True
+    assert sb_circle.discovered_record_ids == frozenset({rec_g1, rec_g3})
+    assert rec_silver not in sb_circle.discovered_record_ids

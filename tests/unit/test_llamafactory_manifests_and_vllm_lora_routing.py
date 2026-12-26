@@ -418,7 +418,8 @@ async def test_gateway_lora_sends_vllm_xgrammar_json_schema_and_strips_qwen3_thi
     assert "内部推理草稿" not in chat_out.reply_text
     assert "戒酒" in chat_out.reply_text
     assert captured_requests[-1]["model"] == "mw-cupid-dpo-lora"
-    assert captured_requests[-1]["response_format"]["type"] == "json_schema"
+    assert "response_format" not in captured_requests[-1]
+    assert captured_requests[-1]["chat_template_kwargs"]["tools"] == []
 
     # 3. Organ-2 stream_companion_reply -> strips split <think>...</think> across SSE chunks!
     stream_iter = gw.stream_companion_reply(scope=scope, payload=chat_payload)
