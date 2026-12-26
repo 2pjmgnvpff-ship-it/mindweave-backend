@@ -170,6 +170,33 @@ sync_persist_to_gdrive() {
   fi
 }
 
+copy_clean_adapter_without_checkpoints() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  "${MW_PYTHON}" - "${src_dir}" "${dst_dir}" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+dst.mkdir(parents=True, exist_ok=True)
+for stale in dst.glob("checkpoint-*"):
+    if stale.is_dir():
+        shutil.rmtree(stale)
+for item in src.iterdir():
+    if item.name.startswith("checkpoint-"):
+        continue
+    target = dst / item.name
+    if item.is_dir():
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(item, target)
+    else:
+        shutil.copy2(item, target)
+PY
+}
+
 launch_glimmer_endpoint_with_fallback() {
   local port="$1"
   local served_name="$2"
@@ -182,6 +209,7 @@ launch_glimmer_endpoint_with_fallback() {
     --port "${port}"
     --dtype bfloat16
     --served-model-name "${served_name}"
+    --chat-template "${REPO_ROOT}/ml/lora/templates/cupid_glimmer.jinja"
     --max-model-len 8192
     --gpu-memory-utilization 0.86
     --trust-remote-code
@@ -315,14 +343,31 @@ if missing:
     subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", *missing])
 PY
 
-echo "[Step B0] Running chunked-202K-CE PyTorch autograd parity & Phase A bundle SHA-256 preflight..."
+if [[ "${MW_SKIP_HF_PREFETCH:-0}" != "1" ]]; then
+  echo "[Step B0] Pre-fetching ${BASE_MODEL_ID} config, tokenizer & remote modeling code for 2-step architecture smoke..."
+  "${MW_PYTHON}" - "${BASE_MODEL_ID}" <<'PY'
+import os
+import sys
+from huggingface_hub import snapshot_download
+
+tok = os.environ.get("HF_TOKEN", "").strip() or None
+snapshot_download(
+    repo_id=sys.argv[1],
+    token=tok,
+    allow_patterns=["*.json", "*.py", "*.jinja", "tokenizer*", "*.tiktoken", "*.model", "vocab*", "merges*"],
+)
+PY
+fi
+
+echo "[Step B0] Running chunked-202K-CE autograd parity, 2-step MuseGlimmer arch smoke & Phase A bundle SHA-256 preflight..."
 "${MW_PYTHON}" -m ml.lora.train_cupid_glimmer_g4 preflight \
   --archive-path "${RAW_BUNDLE_ARCHIVE}" \
   --bundle-dir "${RAW_BUNDLE_DIR}" \
-  --out-manifest "${B0_MANIFEST_JSON}"
+  --out-manifest "${B0_MANIFEST_JSON}" \
+  --base-model "${BASE_MODEL_ID}"
 
 if [[ "${MW_SKIP_HF_PREFETCH:-0}" != "1" ]]; then
-  echo "[Step B0] Pre-fetching open-weight Apache-2.0 base, teacher & reward models via HF Xet..."
+  echo "[Step B0] Pre-fetching open-weight Apache-2.0 base, teacher & reward model weights via HF Xet..."
   "${MW_PYTHON}" - "${BASE_MODEL_ID}" "${DRAFTER_MODEL_ID}" "${HER_TEACHER_MODEL}" "${HER_RM_MODEL}" <<'PY'
 import os
 import sys
@@ -491,12 +536,11 @@ if [[ "${TRAIN_MODE}" == "full_two_stage" ]]; then
       --save-steps 50 \
       --sync-hook-cmd "${SYNC_HOOK_SH}"
   fi
-  mkdir -p "${MW_PERSIST_DIR}/sft_adapter"
-  cp -rf "${SFT_ADAPTER_DIR}/." "${MW_PERSIST_DIR}/sft_adapter/"
+  copy_clean_adapter_without_checkpoints "${SFT_ADAPTER_DIR}" "${MW_PERSIST_DIR}/sft_adapter"
   sync_persist_to_gdrive
   if [[ -n "${HF_TOKEN:-}" ]]; then
     echo "[Backup #2] Uploading Stage-1 packed SFT BF16 rsLoRA to Private HF ${HF_LORA_REPO}..."
-    "${MW_PYTHON}" - "${SFT_ADAPTER_DIR}" "${HF_LORA_REPO}" <<'PY'
+    "${MW_PYTHON}" - "${MW_PERSIST_DIR}/sft_adapter" "${HF_LORA_REPO}" <<'PY'
 import os
 import sys
 from huggingface_hub import HfApi
@@ -509,6 +553,7 @@ api.upload_folder(
     repo_type="model",
     folder_path=adapter_dir,
     path_in_repo="sft_adapter",
+    ignore_patterns=["checkpoint-*", "checkpoint-*/**"],
     commit_message="Upload Stage-1 Cupid Muse-Glimmer-1.5-30B packed SFT BF16 rsLoRA adapter",
 )
 PY
@@ -548,13 +593,12 @@ else
   "${MW_PYTHON}" "${DPO_ARGS[@]}"
 fi
 
-mkdir -p "${MW_PERSIST_DIR}/dpo_adapter"
-cp -rf "${DPO_ADAPTER_DIR}/." "${MW_PERSIST_DIR}/dpo_adapter/"
+copy_clean_adapter_without_checkpoints "${DPO_ADAPTER_DIR}" "${MW_PERSIST_DIR}/dpo_adapter"
 sync_persist_to_gdrive
 
 if [[ -n "${HF_TOKEN:-}" ]]; then
   echo "[Backup #3] Uploading Stage-2 lossless BF16 LoRA to Private HF ${HF_LORA_REPO}..."
-  "${MW_PYTHON}" - "${DPO_ADAPTER_DIR}" "${HF_LORA_REPO}" <<'PY'
+  "${MW_PYTHON}" - "${MW_PERSIST_DIR}/dpo_adapter" "${HF_LORA_REPO}" <<'PY'
 import os
 import sys
 from huggingface_hub import HfApi
@@ -567,6 +611,7 @@ api.upload_folder(
     repo_type="model",
     folder_path=adapter_dir,
     path_in_repo="adapter",
+    ignore_patterns=["checkpoint-*", "checkpoint-*/**"],
     commit_message="Upload Stage-2 Cupid Muse-Glimmer-1.5-30B BF16 rsLoRA adapter",
 )
 PY
@@ -632,6 +677,14 @@ import zstandard as zstd
 
 persist_dir = Path(sys.argv[1])
 out_zst = Path(sys.argv[2])
+
+
+def _skip_step_ckpts(ti: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    if any(part.startswith("checkpoint-") for part in Path(ti.name).parts):
+        return None
+    return ti
+
+
 cctx = zstd.ZstdCompressor(level=6)
 with out_zst.open("wb") as fh, cctx.stream_writer(fh) as zw, tarfile.open(fileobj=zw, mode="w|") as tf:
     for rel in (
@@ -641,7 +694,7 @@ with out_zst.open("wb") as fh, cctx.stream_writer(fh) as zw, tarfile.open(fileob
     ):
         target = persist_dir / rel
         if target.exists():
-            tf.add(str(target), arcname=rel)
+            tf.add(str(target), arcname=rel, filter=_skip_step_ckpts)
 print(f"[Backup #4a] Packaged {out_zst} ({out_zst.stat().st_size} bytes)")
 PY
 

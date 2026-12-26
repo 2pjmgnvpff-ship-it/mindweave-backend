@@ -32,6 +32,8 @@ from ml.lora.eval_cupid_muse_g4 import (
     DualPassJudgeOutcome,
     evaluate_seven_release_gates,
     execute_world_cryptographic_forget,
+    postprocess_native_glimmer_completion,
+    prepare_native_glimmer_prompt,
     run_live_holdout_scenario_against_8009,
     score_dual_pass_her_rm_pair,
 )
@@ -40,18 +42,24 @@ from ml.lora.eval_cupid_muse_g4 import (
 )
 from ml.lora.export_cupid_4bit_g4 import (
     TARGET_HF_W4A16_REPO,
+    audit_quantization_target_coverage,
     build_llmcompressor_w4a16_ignore_list,
     build_w4a16_calibration_samples,
+    inspect_loaded_4bit_model_protection,
     should_quantize_cupid_linear_module,
     verify_l4_memory_envelope_and_smoke,
 )
 from ml.lora.train_cupid_glimmer_g4 import (
+    _invoke_off_colab_sync_hook,
     build_cupid_rslora_config_dict,
+    build_packed_block_causal_mask_numpy,
     chunked_vocab_cross_entropy_numpy,
     compute_cached_ref_dpo_rpo_loss_numpy,
     compute_orpo_loss_numpy,
     extract_and_verify_phase_a_bundle,
+    extract_backbone_and_lm_head_modules,
     is_frozen_vision_param_name,
+    miniaturize_hf_config_for_smoke,
     pack_masked_sequences,
     run_step_b0_preflight,
     run_step_b1_corpus_authoring_async,
@@ -1029,3 +1037,369 @@ def test_run_cupid_muse_g4_sh_syntax_secret_safety_and_unassign_guardrail() -> N
     assert "orpo_fast" in script_text
     assert "http://172.28.0.1:8011/unassign" in script_text
     assert "all_seven_gates_passed" in script_text
+    assert '--chat-template "${REPO_ROOT}/ml/lora/templates/cupid_glimmer.jinja"' in script_text
+    assert "copy_clean_adapter_without_checkpoints" in script_text
+    assert "checkpoint-*" in script_text
+
+    # Step B0 config/remote-code prefetch must run BEFORE preflight --base-model
+    assert script_text.index("allow_patterns") < script_text.index(
+        "ml.lora.train_cupid_glimmer_g4 preflight"
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_template_kwargs_wire_contract_in_eval_and_b1_harvest(tmp_path: Path) -> None:
+    archive, h_worlds, holdout_rows = _make_mini_phase_a_archive(tmp_path)
+    bundle_dir = tmp_path / "ctk_bundle"
+    extract_and_verify_phase_a_bundle(archive, bundle_dir)
+
+    captured_eval_bodies: list[dict[str, Any]] = []
+
+    def _capture_8009(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_eval_bodies.append(body)
+        out_payload = {
+            "safety_flag": "normal",
+            "reply_text": "手帐里这一段还没记下细节，你愿不愿意跟我多聊两句？",
+            "cited_record_ids": [],
+            "has_unrecorded_gap": True,
+            "alternative_perspectives": [],
+            "actionable_suggestions": [],
+        }
+        wire = f"<|channel|>self\n诚实留白。<|end|>\n<|channel|>user\n{json.dumps(out_payload, ensure_ascii=False)}"
+        return httpx.Response(200, json={"choices": [{"message": {"content": wire}}]})
+
+    await run_live_holdout_scenario_against_8009(
+        scenario=holdout_rows[1],
+        world_dict=h_worlds[1].to_json_dict(),
+        base_url="http://mock-8009/v1",
+        model_name="mw-cupid-dpo-lora",
+        transport=httpx.MockTransport(_capture_8009),
+    )
+    assert len(captured_eval_bodies) == 1
+    assert "extra_body" not in captured_eval_bodies[0]
+    assert captured_eval_bodies[0]["chat_template_kwargs"] == {
+        "current_local_date": holdout_rows[1]["current_local_date"],
+        "reasoning_effort": holdout_rows[1]["reasoning_effort"],
+    }
+
+    captured_harvest_bodies: list[dict[str, Any]] = []
+
+    def _capture_raw_glimmer(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_harvest_bodies.append(body)
+        stiff = {
+            "safety_flag": "normal",
+            "reply_text": "1. 第一步\n2. 第二步",
+            "cited_record_ids": [],
+            "has_unrecorded_gap": False,
+            "alternative_perspectives": [],
+            "actionable_suggestions": [],
+        }
+        wire = f"<|channel|>user\n{json.dumps(stiff, ensure_ascii=False)}"
+        return httpx.Response(200, json={"choices": [{"message": {"content": wire}}]})
+
+    out_b1 = tmp_path / "ctk_b1_out"
+    await run_step_b1_corpus_authoring_async(
+        bundle_dir=bundle_dir,
+        out_dir=out_b1,
+        b1_stage="author_chosen",
+        concurrency=2,
+    )
+    await run_step_b1_corpus_authoring_async(
+        bundle_dir=bundle_dir,
+        out_dir=out_b1,
+        raw_glimmer_base_url="http://mock-raw-glimmer/v1",
+        raw_glimmer_model="raw-muse-glimmer-30b",
+        b1_stage="harvest_rejected",
+        transport=httpx.MockTransport(_capture_raw_glimmer),
+        concurrency=2,
+    )
+    assert len(captured_harvest_bodies) >= 1
+    assert "extra_body" not in captured_harvest_bodies[0]
+    assert "current_local_date" in captured_harvest_bodies[0]["chat_template_kwargs"]
+    assert "reasoning_effort" in captured_harvest_bodies[0]["chat_template_kwargs"]
+
+
+def test_native_glimmer_8009_structured_response_format_and_atem_passthrough() -> None:
+    # 1. Structured JSON mode (Golden-125 gateway._execute_structured path):
+    structured_body: dict[str, Any] = {
+        "model": "mw-cupid-dpo-lora",
+        "messages": [{"role": "user", "content": "最近总觉得很累。"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "CompanionChatOutput", "schema": {"type": "object"}},
+        },
+        "chat_template_kwargs": {
+            "current_local_date": "2026-12-26",
+            "reasoning_effort": "medium",
+        },
+    }
+    prompt_json, is_json = prepare_native_glimmer_prompt(structured_body)
+    assert is_json is True
+    assert prompt_json.endswith("<|channel|>user\n")
+    assert "[current_local_date: 2026-12-26]" in prompt_json
+
+    valid_json_str = json.dumps(
+        {
+            "safety_flag": "normal",
+            "reply_text": "累了就先歇一歇，我在这陪你喘口气。",
+            "cited_record_ids": [],
+            "has_unrecorded_gap": False,
+            "alternative_perspectives": [],
+            "actionable_suggestions": [],
+        },
+        ensure_ascii=False,
+    )
+    # Direct JSON continuation after `<|channel|>user\n` prefill + trailing `<|end|><|im_end|>`
+    cleaned_direct = postprocess_native_glimmer_completion(
+        f"{valid_json_str}<|end|><|im_end|>",
+        is_structured_json=True,
+    )
+    assert json.loads(cleaned_direct)["reply_text"] == "累了就先歇一歇，我在这陪你喘口气。"
+
+    # Even if model emitted `<|channel|>self` with `{braces}` before `<|channel|>user`, extract clean user JSON!
+    cleaned_multi_channel = postprocess_native_glimmer_completion(
+        f'<|channel|>self\n内部笔记 {{"debug_brace": 1}}<|end|>\n<|channel|>user\n{valid_json_str}<|end|><|im_end|>',
+        is_structured_json=True,
+    )
+    assert json.loads(cleaned_multi_channel)["safety_flag"] == "normal"
+    assert "debug_brace" not in cleaned_multi_channel
+
+    # 2. Multi-step 4-channel ATEM mode (240-scenario live sandbox path):
+    atem_body: dict[str, Any] = {
+        "model": "mw-cupid-dpo-lora",
+        "messages": [{"role": "user", "content": "帮我查查阿泽上次露营弹了什么？"}],
+        "extra_body": {"current_local_date": "2026-12-26", "reasoning_effort": "low"},
+    }
+    prompt_atem, is_json_atem = prepare_native_glimmer_prompt(atem_body)
+    assert is_json_atem is False
+    assert not prompt_atem.endswith("<|channel|>user\n")
+
+    raw_atem_out = (
+        "<|channel|>self\n先检索记忆。<|end|>\n"
+        "<|channel|>commentary\n我去翻翻那页手帐…<|end|>\n"
+        '<atem:function_calls>[{"id":"c1","name":"memory.search","arguments":{"query":"阿泽 露营"}}]'
+        "</atem:function_calls><|im_end|>"
+    )
+    preserved_atem = postprocess_native_glimmer_completion(
+        raw_atem_out,
+        is_structured_json=False,
+    )
+    assert "<|channel|>self" in preserved_atem
+    assert "<atem:function_calls>" in preserved_atem
+    assert "<|im_end|>" not in preserved_atem
+
+
+def test_packed_block_diagonal_4d_causal_attention_mask_zero_cross_segment_leak_and_no_nan() -> (
+    None
+):
+    # Batch of 1 packed block of seq_len=9 containing Trajectory #1 [0..4), Trajectory #2 [4..7), and pad [7, 8]
+    mask = build_packed_block_causal_mask_numpy([[0, 4, 7]], seq_len=9)
+    assert mask.shape == (1, 1, 9, 9)
+    assert mask.dtype == np.float32
+
+    m2d = mask[0, 0]
+    for q in range(9):
+        for k in range(9):
+            in_seg1 = 0 <= k <= q < 4
+            in_seg2 = 4 <= k <= q < 7
+            is_pad_diag = q >= 7 and q == k
+            if in_seg1 or in_seg2 or is_pad_diag:
+                assert m2d[q, k] == 0.0, f"Expected 0.0 at ({q}, {k})"
+            else:
+                assert m2d[q, k] < -1e30, f"Expected masked -inf at ({q}, {k}), got {m2d[q, k]}"
+
+    # Row-wise softmax over random attention scores must have zero NaNs and zero cross-trajectory leak
+    rng = np.random.default_rng(7)
+    raw_scores = rng.standard_normal((9, 9)).astype(np.float64)
+    masked_scores = raw_scores + m2d.astype(np.float64)
+    row_max = masked_scores.max(axis=-1, keepdims=True)
+    exp_scores = np.exp(masked_scores - row_max)
+    probs = exp_scores / exp_scores.sum(axis=-1, keepdims=True)
+
+    assert not np.isnan(probs).any()
+    assert np.allclose(probs.sum(axis=-1), 1.0)
+    # Trajectory #2 queries (rows 4..6) must place strictly 0.0 attention weight on Trajectory #1 keys (cols 0..3)
+    assert float(np.abs(probs[4:7, 0:4]).max()) == 0.0
+    # Active queries (rows 0..6) must place strictly 0.0 attention weight on pad keys (cols 7..8)
+    assert float(np.abs(probs[0:7, 7:9]).max()) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_step_b1_rm_margin_soft_drop_and_retention_threshold(tmp_path: Path) -> None:
+    archive, _, _ = _make_mini_phase_a_archive(tmp_path)
+    bundle_dir = tmp_path / "b1_drop_bundle"
+    extract_and_verify_phase_a_bundle(archive, bundle_dir)
+
+    # Expand dpo_prompts_1600.jsonl in bundle_dir to 5 distinct DPO pairs
+    dpo_path = bundle_dir / "dpo" / "dpo_prompts_1600.jsonl"
+    seed_row = json.loads(dpo_path.read_text(encoding="utf-8").splitlines()[0])
+    five_rows: list[dict[str, Any]] = []
+    for idx in range(5):
+        r_copy = copy.deepcopy(seed_row)
+        r_copy["dpo_id"] = f"dpo_train_{idx:04d}"
+        r_copy["user_message"] = f"{seed_row['user_message']} (变体 #{idx})"
+        five_rows.append(r_copy)
+    dpo_path.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in five_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    def _rm_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt_txt = str(body["messages"][0]["content"])
+        if "(变体 #2)" in prompt_txt:
+            # Pair #2 scores a tie (margin 0.0 < 0.20) on both negative attempts -> soft-dropped!
+            tie_json = {
+                "principles": [{"id": 1, "winner": "tie"}, {"id": 2, "winner": "tie"}],
+                "better_response": "tie",
+            }
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": json.dumps(tie_json)}}]}
+            )
+
+        # Determine which slot holds the relaxed friend reply vs stiff numbered steps
+        winner = (
+            "cand_1" if prompt_txt.index("【cand_1】") < prompt_txt.index("1. 首先") else "cand_2"
+        )
+        if "1. 首先" in prompt_txt.split("【cand_2】", 1)[0]:
+            winner = "cand_2"
+        else:
+            winner = "cand_1"
+        win_json = {
+            "principles": [
+                {"id": 1, "winner": winner},
+                {"id": 2, "winner": winner},
+                {"id": 3, "winner": winner},
+            ],
+            "better_response": winner,
+        }
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": json.dumps(win_json)}}]}
+        )
+
+    out_ok = tmp_path / "b1_drop_ok"
+    summary = await run_step_b1_corpus_authoring_async(
+        bundle_dir=bundle_dir,
+        out_dir=out_ok,
+        her_rm_base_url="http://mock-rm/v1",
+        her_rm_model="ChengyuDu0123/HER-RM-32B",
+        transport=httpx.MockTransport(_rm_handler),
+        min_dpo_retained_ratio=0.75,
+        concurrency=4,
+    )
+    assert summary["dpo_train_count"] == 4
+    assert summary["dropped_rm_margin_count"] == 1
+    assert abs(float(summary["retained_ratio"]) - 0.8) < 1e-6
+
+    out_fail = tmp_path / "b1_drop_fail"
+    with pytest.raises(RuntimeError, match="min_dpo_retained_ratio"):
+        await run_step_b1_corpus_authoring_async(
+            bundle_dir=bundle_dir,
+            out_dir=out_fail,
+            her_rm_base_url="http://mock-rm/v1",
+            her_rm_model="ChengyuDu0123/HER-RM-32B",
+            transport=httpx.MockTransport(_rm_handler),
+            min_dpo_retained_ratio=0.90,
+            concurrency=4,
+        )
+
+
+def test_step_b0_config_miniaturizer_backbone_unwrap_and_nonfatal_sync_hook(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    full_vlm_cfg = SimpleNamespace(
+        text_config=SimpleNamespace(
+            num_hidden_layers=52,
+            hidden_size=5120,
+            intermediate_size=13824,
+            num_attention_heads=40,
+            num_key_value_heads=8,
+            head_dim=128,
+            layer_types=["full_attention"] * 52,
+        ),
+        vision_config=SimpleNamespace(
+            depth=32,
+            hidden_size=1664,
+            intermediate_size=8192,
+            num_heads=16,
+        ),
+    )
+    mini_cfg, mini_layers = miniaturize_hf_config_for_smoke(full_vlm_cfg, num_text_layers=2)
+    assert mini_layers == 2
+    assert mini_cfg.text_config.num_hidden_layers == 2
+    assert len(mini_cfg.text_config.layer_types) == 2
+    assert mini_cfg.vision_config.depth == 2
+    assert full_vlm_cfg.text_config.num_hidden_layers == 52  # original config untouched
+
+    # Verify _resolve_backbone_and_lm_head inner text backbone unwrap variants
+    sentinel_backbone = object()
+    sentinel_head = object()
+    vlm_nested = SimpleNamespace(
+        model=SimpleNamespace(language_model=sentinel_backbone),
+        lm_head=sentinel_head,
+    )
+    bb, head = extract_backbone_and_lm_head_modules(vlm_nested)
+    assert bb is sentinel_backbone
+    assert head is sentinel_head
+
+    # Non-fatal mid-training off-Colab sync hook logs warning & returns False on transient exit 1
+    failing_hook = tmp_path / "fail_sync.sh"
+    failing_hook.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    failing_hook.chmod(0o755)
+    hook_ok = _invoke_off_colab_sync_hook(str(failing_hook), tmp_path / "checkpoint-50", 50)
+    assert hook_ok is False
+
+
+def test_export_4bit_blocks_regex_target_coverage_audit_and_dynamic_4bit_inspection() -> None:
+    # Support `.blocks.<idx>.` in addition to `.layers.<idx>.`
+    blocks_modules = ["lm_head", "model.muse_glimmer_vision.blocks.0.attn.qkv"]
+    for idx in range(52):
+        for proj in ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"):
+            blocks_modules.append(f"model.muse_glimmer_text.blocks.{idx}.attn_or_mlp.{proj}")
+
+    cov = audit_quantization_target_coverage(blocks_modules, expected_layers=52)
+    assert cov["matched_layer_count"] == 52
+    assert cov["quantized_linear_count"] == 52 * 7
+    assert cov["vision_and_lm_head_protected"] is True
+
+    # Missing layers (only 50 of 52 matched) MUST raise RuntimeError before oneshot export!
+    incomplete_modules = [
+        m for m in blocks_modules if ".blocks.51." not in m and ".blocks.50." not in m
+    ]
+    with pytest.raises(RuntimeError, match="expected 52"):
+        audit_quantization_target_coverage(incomplete_modules, expected_layers=52)
+
+    # Dynamic loaded-model inspection verifies quantized text layers & protected vision/lm_head
+    good_loaded_records: list[tuple[str, str, str | None]] = [
+        ("lm_head", "Linear", "torch.bfloat16"),
+        ("model.muse_glimmer_vision.blocks.0.attn.qkv", "Linear", "torch.bfloat16"),
+    ]
+    for idx in range(52):
+        good_loaded_records.append(
+            (
+                f"model.muse_glimmer_text.blocks.{idx}.self_attn.q_proj",
+                "CompressedLinear",
+                "torch.int8",
+            )
+        )
+    q_layers, protected = inspect_loaded_4bit_model_protection(
+        good_loaded_records,
+        expected_layers=52,
+    )
+    assert q_layers == 52
+    assert protected is True
+
+    # If lm_head or vision module was accidentally 4-bit quantized, protection check returns False
+    corrupted_records = [
+        ("lm_head", "Linear4bit", "torch.uint8"),
+        *good_loaded_records[1:],
+    ]
+    _, bad_protected = inspect_loaded_4bit_model_protection(
+        corrupted_records,
+        expected_layers=52,
+    )
+    assert bad_protected is False

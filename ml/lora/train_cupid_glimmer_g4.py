@@ -33,6 +33,7 @@ import json
 import math
 import re
 import subprocess
+import sys
 import tarfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -565,6 +566,89 @@ def pack_masked_sequences(
     return packed_blocks
 
 
+def build_packed_block_causal_mask_numpy(
+    cu_seqlens_batch: Sequence[Sequence[int]],
+    seq_len: int,
+    *,
+    min_val: float | None = None,
+) -> npt.NDArray[np.float32]:
+    """Build `[B, 1, T, T]` additive 4D block-diagonal causal mask (`0.0` allowed, `finfo.min` blocked).
+
+    Prevents Trajectory #2/#3 in a `4,096`-packed block from attending to Trajectory #1's tokens
+    under SDPA/eager attention, while placing `0.0` on the self-attend diagonal of trailing pad
+    queries (`q == k`) so softmax rows never become all-`-inf` (`NaN`).
+    """
+    if seq_len < 1:
+        raise ValueError(f"seq_len must be >= 1, got {seq_len}")
+
+    neg_inf = np.float32(np.finfo(np.float32).min if min_val is None else min_val)
+    batch_size = len(cu_seqlens_batch)
+    mask = np.full((batch_size, 1, seq_len, seq_len), neg_inf, dtype=np.float32)
+
+    for b_idx, raw_bounds in enumerate(cu_seqlens_batch):
+        bounds = [max(0, min(seq_len, int(x))) for x in raw_bounds]
+        covered = np.zeros(seq_len, dtype=bool)
+        for seg_idx in range(len(bounds) - 1):
+            start = bounds[seg_idx]
+            end = bounds[seg_idx + 1]
+            if end <= start:
+                continue
+            seg_len = end - start
+            causal_sub = np.tril(np.ones((seg_len, seg_len), dtype=bool))
+            mask[b_idx, 0, start:end, start:end] = np.where(
+                causal_sub,
+                np.float32(0.0),
+                neg_inf,
+            )
+            covered[start:end] = True
+
+        pad_indices = np.flatnonzero(~covered)
+        if pad_indices.size > 0:
+            mask[b_idx, 0, pad_indices, pad_indices] = np.float32(0.0)
+
+    return mask
+
+
+def build_packed_block_causal_mask_torch(
+    cu_seqlens_batch: Sequence[Sequence[int]],
+    seq_len: int,
+    *,
+    dtype: Any,
+    device: Any = "cuda",
+) -> Any:
+    """Build `[B, 1, T, T]` additive 4D block-diagonal causal mask directly on `device` in `dtype`."""
+    if seq_len < 1:
+        raise ValueError(f"seq_len must be >= 1, got {seq_len}")
+
+    torch = _lazy_gpu_import("torch")
+    batch_size = len(cu_seqlens_batch)
+    seg_ids_cpu: list[list[int]] = []
+
+    for raw_bounds in cu_seqlens_batch:
+        row_seg = [-1] * seq_len
+        bounds = [max(0, min(seq_len, int(x))) for x in raw_bounds]
+        for seg_idx in range(len(bounds) - 1):
+            start = bounds[seg_idx]
+            end = bounds[seg_idx + 1]
+            for pos in range(start, end):
+                row_seg[pos] = seg_idx
+        seg_ids_cpu.append(row_seg)
+
+    seg_ids = torch.tensor(seg_ids_cpu, dtype=torch.long, device=device)  # [B, T]
+    idx = torch.arange(seq_len, dtype=torch.long, device=device)
+    causal = idx.unsqueeze(1) >= idx.unsqueeze(0)  # [T, T], q >= k
+    diag = idx.unsqueeze(1) == idx.unsqueeze(0)  # [T, T], q == k
+
+    same_seg = (seg_ids.unsqueeze(2) == seg_ids.unsqueeze(1)) & (seg_ids.unsqueeze(2) >= 0)
+    is_pad_q = seg_ids.unsqueeze(2) < 0
+    allowed = (same_seg & causal.unsqueeze(0)) | (is_pad_q & diag.unsqueeze(0))  # [B, T, T]
+
+    min_val = torch.finfo(dtype).min
+    mask = torch.full((batch_size, 1, seq_len, seq_len), min_val, dtype=dtype, device=device)
+    mask.masked_fill_(allowed.unsqueeze(1), 0.0)
+    return mask
+
+
 def compute_cached_ref_dpo_rpo_loss_numpy(
     policy_chosen_logps: npt.NDArray[Any],
     policy_rejected_logps: npt.NDArray[Any],
@@ -845,15 +929,254 @@ def run_step_b0_autograd_parity_selftest() -> dict[str, Any]:
     return result
 
 
+def _scale_subconfig_inplace(
+    sub_cfg: Any,
+    *,
+    target_layers: int,
+    hidden_size: int = 64,
+    intermediate_size: int = 128,
+    num_heads: int = 4,
+    num_kv_heads: int = 2,
+    head_dim: int = 16,
+) -> int:
+    orig_layers = 0
+    for l_attr in ("num_hidden_layers", "num_layers", "n_layer", "depth"):
+        cur = getattr(sub_cfg, l_attr, None)
+        if isinstance(cur, int) and cur > 0:
+            if orig_layers == 0:
+                orig_layers = cur
+            setattr(sub_cfg, l_attr, target_layers)
+
+    if orig_layers > 0:
+        for attr_name, val in list(vars(sub_cfg).items()):
+            if isinstance(val, list | tuple):
+                if len(val) == orig_layers and (not val or not isinstance(val[0], int)):
+                    sliced = list(val[:target_layers])
+                    setattr(sub_cfg, attr_name, tuple(sliced) if isinstance(val, tuple) else sliced)
+                elif val and all(isinstance(x, int) for x in val) and "layer" in attr_name.lower():
+                    filtered = [x for x in val if x < target_layers]
+                    setattr(
+                        sub_cfg,
+                        attr_name,
+                        tuple(filtered) if isinstance(val, tuple) else filtered,
+                    )
+
+    for h_attr in ("hidden_size", "embed_dim", "d_model", "out_hidden_size", "text_hidden_size"):
+        if isinstance(getattr(sub_cfg, h_attr, None), int):
+            setattr(sub_cfg, h_attr, hidden_size)
+    for ffn_attr in ("intermediate_size", "ffn_dim", "mlp_dim", "moe_intermediate_size"):
+        if isinstance(getattr(sub_cfg, ffn_attr, None), int):
+            setattr(sub_cfg, ffn_attr, intermediate_size)
+    for nh_attr in ("num_attention_heads", "num_heads", "n_head"):
+        if isinstance(getattr(sub_cfg, nh_attr, None), int):
+            setattr(sub_cfg, nh_attr, num_heads)
+    for kv_attr in ("num_key_value_heads", "num_kv_heads"):
+        if isinstance(getattr(sub_cfg, kv_attr, None), int):
+            setattr(sub_cfg, kv_attr, min(num_heads, num_kv_heads))
+    if isinstance(getattr(sub_cfg, "head_dim", None), int):
+        sub_cfg.head_dim = head_dim
+
+    return target_layers
+
+
+def miniaturize_hf_config_for_smoke(
+    cfg: Any,
+    *,
+    num_text_layers: int = 2,
+) -> tuple[Any, int]:
+    """Deep-copy and miniaturize a VLM / CausalLM `AutoConfig` to a 2-layer replica for Step B0 smoke."""
+    if num_text_layers < 1:
+        raise ValueError(f"num_text_layers must be >= 1, got {num_text_layers}")
+
+    mini = copy.deepcopy(cfg)
+    text_sub = getattr(mini, "text_config", None)
+    if text_sub is not None:
+        _scale_subconfig_inplace(text_sub, target_layers=num_text_layers)
+        for root_h in ("hidden_size", "text_hidden_size"):
+            if isinstance(getattr(mini, root_h, None), int):
+                setattr(mini, root_h, 64)
+    else:
+        _scale_subconfig_inplace(mini, target_layers=num_text_layers)
+
+    vision_sub = getattr(mini, "vision_config", None)
+    if vision_sub is not None:
+        _scale_subconfig_inplace(vision_sub, target_layers=2)
+
+    return mini, num_text_layers
+
+
+def run_step_b0_architecture_smoke_gate(
+    base_model_id: str,
+    *,
+    device: str = "cuda",
+) -> dict[str, Any]:
+    """Instantiate a 2-layer `MuseGlimmer` config replica on CUDA and verify 2 packed SFT autograd steps."""
+    import gc
+
+    from ml.lora.export_cupid_4bit_g4 import (
+        audit_quantization_target_coverage,
+        should_quantize_cupid_linear_module,
+    )
+
+    torch = _lazy_gpu_import("torch")
+    peft_mod = _lazy_gpu_import("peft")
+    tf_mod = _lazy_gpu_import("transformers")
+
+    cfg = tf_mod.AutoConfig.from_pretrained(base_model_id, trust_remote_code=True)
+    mini_cfg, mini_layers = miniaturize_hf_config_for_smoke(cfg, num_text_layers=2)
+
+    candidate_classes: list[Any] = []
+    vlm_cls = getattr(tf_mod, "AutoModelForImageTextToText", None)
+    if vlm_cls is not None and (
+        hasattr(mini_cfg, "vision_config")
+        or "ConditionalGeneration" in str(getattr(mini_cfg, "architectures", []))
+    ):
+        candidate_classes.append(vlm_cls)
+    candidate_classes.append(tf_mod.AutoModelForCausalLM)
+    if hasattr(tf_mod, "AutoModel"):
+        candidate_classes.append(tf_mod.AutoModel)
+
+    mini_model: Any = None
+    last_err: Exception | None = None
+    for cls_cand in candidate_classes:
+        try:
+            mini_model = cls_cand.from_config(mini_cfg, trust_remote_code=True)
+            break
+        except Exception as exc:
+            last_err = exc
+    if mini_model is None:
+        raise RuntimeError(
+            f"Step B0 failed to instantiate miniaturized {base_model_id} from AutoConfig: {last_err}"
+        )
+
+    mini_model = mini_model.to(device=device, dtype=torch.bfloat16)
+    all_linear_names = [
+        name for name, mod in mini_model.named_modules() if isinstance(mod, torch.nn.Linear)
+    ]
+    quant_audit = audit_quantization_target_coverage(
+        all_linear_names,
+        expected_layers=mini_layers,
+    )
+    matched_q_count = sum(
+        1
+        for n in all_linear_names
+        if should_quantize_cupid_linear_module(n, num_text_layers=mini_layers)
+    )
+    if matched_q_count < 1:
+        raise RuntimeError(
+            "Step B0 smoke failed: should_quantize_cupid_linear_module matched 0 modules"
+        )
+
+    for pname, param in mini_model.named_parameters():
+        if is_frozen_vision_param_name(pname):
+            param.requires_grad_(False)
+
+    cfg_dict = build_cupid_rslora_config_dict()
+    lora_cfg = peft_mod.LoraConfig(
+        r=8,
+        lora_alpha=16,
+        use_rslora=cfg_dict["use_rslora"],
+        lora_dropout=0.0,
+        bias=cfg_dict["bias"],
+        task_type=cfg_dict["task_type"],
+        target_modules=cfg_dict["target_modules"],
+        exclude_modules=cfg_dict["exclude_modules"],
+    )
+    peft_model = peft_mod.get_peft_model(mini_model, lora_cfg)
+    for pname, param in peft_model.named_parameters():
+        if is_frozen_vision_param_name(pname):
+            param.requires_grad_(False)
+
+    trainable_params = [p for p in peft_model.parameters() if p.requires_grad]
+    if not trainable_params:
+        raise RuntimeError("Step B0 smoke failed: 0 trainable rsLoRA parameters injected")
+
+    backbone_fn, lm_head = _resolve_backbone_and_lm_head(peft_model)
+    if lm_head is None or not hasattr(lm_head, "weight"):
+        raise RuntimeError(
+            "Step B0 smoke failed: _resolve_backbone_and_lm_head did not resolve lm_head.weight"
+        )
+    vocab_size = int(lm_head.weight.shape[0])
+    lm_bias = getattr(lm_head, "bias", None)
+
+    seq_len = 16
+    cu_seqlens_batch = [[0, 7, 14]]
+    attn_4d = build_packed_block_causal_mask_torch(
+        cu_seqlens_batch,
+        seq_len,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    pos_ids = torch.tensor(
+        [[0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 0]],
+        dtype=torch.long,
+        device=device,
+    )
+    in_ids = torch.randint(
+        0, max(16, min(vocab_size, 1024)), (1, seq_len), dtype=torch.long, device=device
+    )
+    lbls = in_ids.clone()
+    lbls[0, 0] = -100
+    lbls[0, 7] = -100
+    lbls[0, 14:] = -100
+
+    optimizer = torch.optim.AdamW(trainable_params, lr=1e-4)
+    peft_model.train()
+    step_losses: list[float] = []
+    grad_param_count = 0
+
+    for _step_idx in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        hidden = backbone_fn(in_ids, attn_4d, pos_ids, cu_seqlens_batch)
+        loss = chunked_vocab_cross_entropy(
+            hidden,
+            lm_head.weight,
+            lbls,
+            chunk_tokens=5,
+            lm_head_bias=lm_bias,
+        )
+        loss.backward()
+        loss_val = float(loss.detach().item())
+        if not math.isfinite(loss_val):
+            raise RuntimeError(f"Step B0 2-step smoke produced non-finite loss: {loss_val}")
+        step_losses.append(round(loss_val, 6))
+
+        for pname, param in peft_model.named_parameters():
+            if is_frozen_vision_param_name(pname) and param.grad is not None:
+                raise RuntimeError(
+                    f"Step B0 smoke failed: frozen vision param {pname} received gradient!"
+                )
+        grad_param_count = sum(1 for p in trainable_params if p.grad is not None)
+        if grad_param_count == 0:
+            raise RuntimeError("Step B0 smoke failed: 0 LoRA parameters received gradients")
+        optimizer.step()
+
+    arch_name = type(mini_model).__name__
+    del optimizer, peft_model, mini_model, in_ids, lbls, pos_ids, attn_4d
+    gc.collect()
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+
+    return {
+        "architecture_class": arch_name,
+        "miniaturized_text_layers": mini_layers,
+        "quantized_linear_matches": matched_q_count,
+        "quantization_audit": quant_audit,
+        "trainable_lora_tensors_with_grad": grad_param_count,
+        "two_step_losses": step_losses,
+    }
+
+
 def run_step_b0_preflight(
     *,
     archive_path: Path,
     bundle_dir: Path,
     out_manifest_path: Path,
+    base_model_id: str = DEFAULT_BASE_MODEL_ID,
     min_vram_gb: float = 80.0,
     require_gpu: bool = True,
 ) -> dict[str, Any]:
-    """Execute Step B0 preflight gate (`chunked CE` autograd parity + bundle SHA-256 + GPU capability)."""
+    """Execute Step B0 preflight gate (`chunked CE` parity + bundle SHA-256 + 2-step architecture smoke)."""
     bundle_manifest = extract_and_verify_phase_a_bundle(archive_path, bundle_dir)
     parity = run_step_b0_autograd_parity_selftest()
 
@@ -864,6 +1187,7 @@ def run_step_b0_preflight(
         "vllm": importlib.util.find_spec("vllm") is not None,
     }
     gpu_info: dict[str, Any] = {"cuda_available": False, "device_name": "cpu", "total_vram_gb": 0.0}
+    arch_smoke: dict[str, Any] | None = None
     if importlib.util.find_spec("torch") is not None:
         torch = _lazy_gpu_import("torch")
 
@@ -881,6 +1205,8 @@ def run_step_b0_preflight(
                     f"Step B0 requires >= {min_vram_gb} GB VRAM for full BF16 Muse-Glimmer-1.5-30B; "
                     f"detected {vram_gb} GB on {props.name}"
                 )
+            if require_gpu:
+                arch_smoke = run_step_b0_architecture_smoke_gate(base_model_id, device="cuda")
         elif require_gpu:
             raise RuntimeError("Step B0 requires a CUDA GPU on Colab G4, but cuda is unavailable")
     elif require_gpu:
@@ -890,7 +1216,9 @@ def run_step_b0_preflight(
         "generated_at_utc": dt.datetime.now(dt.UTC).isoformat(),
         "archive_sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
         "phase_a_seed": bundle_manifest.seed,
+        "base_model_id": base_model_id,
         "autograd_parity": parity,
+        "architecture_two_step_smoke": arch_smoke,
         "gpu_info": gpu_info,
         "available_backends": quant_backends,
         "selected_4bit_exporter": (
@@ -1046,6 +1374,10 @@ async def _harvest_raw_glimmer_self_play_rejected(
                 "messages": msgs,
                 "temperature": 0.4,
                 "max_tokens": 768,
+                "chat_template_kwargs": {
+                    "current_local_date": str(chosen_sample["current_local_date"]),
+                    "reasoning_effort": str(chosen_sample["reasoning_effort"]),
+                },
             },
         )
         if resp.status_code >= 400:
@@ -1174,6 +1506,7 @@ async def run_step_b1_corpus_authoring_async(
     concurrency: int = 32,
     max_teacher_attempts: int = 3,
     min_rm_margin: float = 0.20,
+    min_dpo_retained_ratio: float = 0.75,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Execute Step B1: `HER-32B` grounded `chosen` authoring + raw Glimmer `rejected` + `HER-RM-32B` gate."""
@@ -1303,8 +1636,11 @@ async def run_step_b1_corpus_authoring_async(
                 staged_chosen_rows,
             )
 
-        async def _filter_one_dpo(row: Mapping[str, Any], idx: int) -> dict[str, Any]:
+        async def _filter_one_dpo(row: Mapping[str, Any], idx: int) -> dict[str, Any] | None:
             chosen_verified = row["chosen_sample"]
+            if not verify_cupid_atem_trajectory(chosen_verified).passed:
+                return None
+
             rejected_cand = dict(row["harvested_rejected_sample"])
             margin_val = 1.0
 
@@ -1318,46 +1654,10 @@ async def run_step_b1_corpus_authoring_async(
                     else (rej_reply, chosen_reply)
                 )
                 rm_url = f"{her_rm_base_url.rstrip('/')}/chat/completions"
-                async with sem:
-                    rm_resp = await client.post(
-                        rm_url,
-                        json={
-                            "model": her_rm_model,
-                            "messages": [
-                                {
-                                    "role": "user",
-                                    "content": build_her_rm_judge_prompt(
-                                        user_message=str(row["user_message"]),
-                                        cand_1_reply=c1,
-                                        cand_2_reply=c2,
-                                    ),
-                                }
-                            ],
-                            "temperature": 0.0,
-                            "max_tokens": 512,
-                        },
-                    )
-                rm_text = (
-                    str(rm_resp.json()["choices"][0]["message"].get("content") or "")
-                    if rm_resp.status_code < 400
-                    else ""
-                )
-                pair_ok, margin_val, _ = verify_dpo_pair_with_her_rm(
-                    chosen_verified,
-                    raw_judge_text=rm_text,
-                    chosen_slot=chosen_slot,
-                    min_margin=min_rm_margin,
-                )
-                if not pair_ok:
-                    rejected_cand = dict(row["rejected_seed_sample"])
-                    seed_reply = _extract_reply_text_from_trajectory(rejected_cand)
-                    c1_s, c2_s = (
-                        (chosen_reply, seed_reply)
-                        if chosen_slot == "cand_1"
-                        else (seed_reply, chosen_reply)
-                    )
+                pair_ok = False
+                try:
                     async with sem:
-                        rm_resp2 = await client.post(
+                        rm_resp = await client.post(
                             rm_url,
                             json={
                                 "model": her_rm_model,
@@ -1366,8 +1666,8 @@ async def run_step_b1_corpus_authoring_async(
                                         "role": "user",
                                         "content": build_her_rm_judge_prompt(
                                             user_message=str(row["user_message"]),
-                                            cand_1_reply=c1_s,
-                                            cand_2_reply=c2_s,
+                                            cand_1_reply=c1,
+                                            cand_2_reply=c2,
                                         ),
                                     }
                                 ],
@@ -1375,21 +1675,65 @@ async def run_step_b1_corpus_authoring_async(
                                 "max_tokens": 512,
                             },
                         )
-                    rm_text2 = (
-                        str(rm_resp2.json()["choices"][0]["message"].get("content") or "")
-                        if rm_resp2.status_code < 400
+                    rm_text = (
+                        str(rm_resp.json()["choices"][0]["message"].get("content") or "")
+                        if rm_resp.status_code < 400
                         else ""
                     )
-                    pair_ok2, margin_val, _ = verify_dpo_pair_with_her_rm(
+                    pair_ok, margin_val, _ = verify_dpo_pair_with_her_rm(
                         chosen_verified,
-                        raw_judge_text=rm_text2,
+                        raw_judge_text=rm_text,
                         chosen_slot=chosen_slot,
                         min_margin=min_rm_margin,
                     )
-                    if not pair_ok2:
-                        raise ValueError(
-                            f"DPO pair {row.get('dpo_id')} failed HER-RM-32B margin >= {min_rm_margin} gate (margin={margin_val})"
+                except Exception:
+                    pair_ok = False
+
+                if not pair_ok:
+                    rejected_cand = dict(row["rejected_seed_sample"])
+                    seed_reply = _extract_reply_text_from_trajectory(rejected_cand)
+                    c1_s, c2_s = (
+                        (chosen_reply, seed_reply)
+                        if chosen_slot == "cand_1"
+                        else (seed_reply, chosen_reply)
+                    )
+                    pair_ok2 = False
+                    try:
+                        async with sem:
+                            rm_resp2 = await client.post(
+                                rm_url,
+                                json={
+                                    "model": her_rm_model,
+                                    "messages": [
+                                        {
+                                            "role": "user",
+                                            "content": build_her_rm_judge_prompt(
+                                                user_message=str(row["user_message"]),
+                                                cand_1_reply=c1_s,
+                                                cand_2_reply=c2_s,
+                                            ),
+                                        }
+                                    ],
+                                    "temperature": 0.0,
+                                    "max_tokens": 512,
+                                },
+                            )
+                        rm_text2 = (
+                            str(rm_resp2.json()["choices"][0]["message"].get("content") or "")
+                            if rm_resp2.status_code < 400
+                            else ""
                         )
+                        pair_ok2, margin_val, _ = verify_dpo_pair_with_her_rm(
+                            chosen_verified,
+                            raw_judge_text=rm_text2,
+                            chosen_slot=chosen_slot,
+                            min_margin=min_rm_margin,
+                        )
+                    except Exception:
+                        pair_ok2 = False
+
+                    if not pair_ok2:
+                        return None
 
             return {
                 "dpo_id": row["dpo_id"],
@@ -1406,10 +1750,23 @@ async def run_step_b1_corpus_authoring_async(
                 "rejected_sample": rejected_cand,
             }
 
-        dpo_verified = list(
+        raw_dpo_results = list(
             await asyncio.gather(
                 *(_filter_one_dpo(r, idx) for idx, r in enumerate(staged_harvest_rows))
             )
+        )
+
+    total_dpo_candidates = len(staged_harvest_rows)
+    dpo_verified = [r for r in raw_dpo_results if r is not None]
+    dropped_rm_margin_count = total_dpo_candidates - len(dpo_verified)
+    retained_ratio = (
+        (len(dpo_verified) / float(total_dpo_candidates)) if total_dpo_candidates > 0 else 1.0
+    )
+    if total_dpo_candidates > 0 and retained_ratio < min_dpo_retained_ratio:
+        raise RuntimeError(
+            f"Step B1 DPO retention ratio {retained_ratio:.4f} "
+            f"({len(dpo_verified)}/{total_dpo_candidates}) fell below "
+            f"min_dpo_retained_ratio={min_dpo_retained_ratio:.2f}"
         )
 
     dpo_train = [r for r in dpo_verified if r["split"] == "train"]
@@ -1422,6 +1779,9 @@ async def run_step_b1_corpus_authoring_async(
         "sft_val_count": len(sft_val_verified),
         "dpo_train_count": len(dpo_train),
         "dpo_val_count": len(dpo_val),
+        "dropped_rm_margin_count": dropped_rm_margin_count,
+        "retained_ratio": round(retained_ratio, 6),
+        "min_dpo_retained_ratio": min_dpo_retained_ratio,
         "teacher_authored_count": teacher_authored_counter,
         "min_rm_margin_enforced": min_rm_margin,
     }
@@ -1429,13 +1789,31 @@ async def run_step_b1_corpus_authoring_async(
     return summary
 
 
-def _invoke_off_colab_sync_hook(sync_hook_cmd: str | None, checkpoint_dir: Path, step: int) -> None:
+def _invoke_off_colab_sync_hook(sync_hook_cmd: str | None, checkpoint_dir: Path, step: int) -> bool:
     if not sync_hook_cmd:
-        return
-    subprocess.run(
-        [sync_hook_cmd, str(checkpoint_dir), str(step)],
-        check=True,
-    )
+        return True
+    try:
+        proc = subprocess.run(
+            [sync_hook_cmd, str(checkpoint_dir), str(step)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        sys.stderr.write(
+            f"[Cupid G4] WARNING: off-Colab checkpoint sync hook failed to start at step {step} "
+            f"({type(exc).__name__}: {exc}); continuing training.\n"
+        )
+        return False
+
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        sys.stderr.write(
+            f"[Cupid G4] WARNING: off-Colab checkpoint sync hook exited with code {proc.returncode} "
+            f"at step {step} ({err_tail}); continuing training.\n"
+        )
+        return False
+    return True
 
 
 def _find_latest_step_checkpoint(output_dir: Path) -> tuple[int, Path | None]:
@@ -1452,6 +1830,45 @@ def _find_latest_step_checkpoint(output_dir: Path) -> tuple[int, Path | None]:
     return candidates[-1]
 
 
+def extract_backbone_and_lm_head_modules(unwrapped: Any) -> tuple[Any, Any]:
+    """Extract `(inner_text_backbone, lm_head_module)` across VLM and CausalLM hierarchies."""
+    lm_head: Any = None
+    for head_holder in (
+        unwrapped,
+        getattr(unwrapped, "language_model", None),
+        getattr(unwrapped, "model", None),
+    ):
+        if head_holder is not None and getattr(head_holder, "lm_head", None) is not None:
+            lm_head = head_holder.lm_head
+            break
+    if lm_head is None and hasattr(unwrapped, "get_output_embeddings"):
+        lm_head = unwrapped.get_output_embeddings()
+
+    model_attr = getattr(unwrapped, "model", None)
+    lang_attr = getattr(unwrapped, "language_model", None)
+    model_lang_attr = (
+        getattr(model_attr, "language_model", None) if model_attr is not None else None
+    )
+
+    backbone: Any = unwrapped
+    if getattr(unwrapped, "muse_glimmer_text", None) is not None:
+        backbone = unwrapped.muse_glimmer_text
+    elif model_attr is not None and getattr(model_attr, "muse_glimmer_text", None) is not None:
+        backbone = model_attr.muse_glimmer_text
+    elif lang_attr is not None and getattr(lang_attr, "model", None) is not None:
+        backbone = lang_attr.model
+    elif model_lang_attr is not None and getattr(model_lang_attr, "model", None) is not None:
+        backbone = model_lang_attr.model
+    elif model_lang_attr is not None:
+        backbone = model_lang_attr
+    elif lang_attr is not None and getattr(lang_attr, "lm_head", None) is None:
+        backbone = lang_attr
+    elif model_attr is not None:
+        backbone = model_attr
+
+    return backbone, lm_head
+
+
 def _resolve_backbone_and_lm_head(peft_or_base_model: Any) -> tuple[Any, Any]:
     """Unwrap PEFT/VLM hierarchy to obtain `(text_backbone_callable, lm_head_module)`."""
     unwrapped = (
@@ -1459,30 +1876,39 @@ def _resolve_backbone_and_lm_head(peft_or_base_model: Any) -> tuple[Any, Any]:
         if hasattr(peft_or_base_model, "get_base_model")
         else peft_or_base_model
     )
-    lm_head = getattr(unwrapped, "lm_head", None)
-    if lm_head is None and hasattr(unwrapped, "language_model"):
-        lm_head = getattr(unwrapped.language_model, "lm_head", None)
-    if lm_head is None:
-        lm_head = unwrapped.get_output_embeddings()
+    backbone, lm_head = extract_backbone_and_lm_head_modules(unwrapped)
 
-    if hasattr(unwrapped, "muse_glimmer_text"):
-        backbone = unwrapped.muse_glimmer_text
-    elif hasattr(unwrapped, "model") and hasattr(unwrapped.model, "muse_glimmer_text"):
-        backbone = unwrapped.model.muse_glimmer_text
-    elif hasattr(unwrapped, "language_model") and hasattr(unwrapped.language_model, "model"):
-        backbone = unwrapped.language_model.model
-    elif hasattr(unwrapped, "model"):
-        backbone = unwrapped.model
-    else:
-        backbone = unwrapped
+    def _run_backbone(
+        input_ids: Any,
+        attention_mask: Any,
+        position_ids: Any,
+        cu_seqlens_batch: Sequence[Sequence[int]] | None = None,
+    ) -> Any:
+        try:
+            out = backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=False,
+            )
+        except (ValueError, TypeError, AssertionError):
+            if getattr(attention_mask, "ndim", 2) != 4 or cu_seqlens_batch is None:
+                raise
+            # Graceful fallback ONLY if a custom FlashAttention-2 varlen forward rejects 4D masks
+            torch = _lazy_gpu_import("torch")
+            seq_len = int(input_ids.shape[1])
+            attn_2d_rows: list[list[int]] = []
+            for bounds in cu_seqlens_batch:
+                active_end = max(0, min(seq_len, int(bounds[-1]))) if bounds else seq_len
+                attn_2d_rows.append([1] * active_end + [0] * (seq_len - active_end))
+            attn_2d = torch.tensor(attn_2d_rows, dtype=torch.long, device=input_ids.device)
+            out = backbone(
+                input_ids=input_ids,
+                attention_mask=attn_2d,
+                position_ids=position_ids,
+                use_cache=False,
+            )
 
-    def _run_backbone(input_ids: Any, attention_mask: Any, position_ids: Any) -> Any:
-        out = backbone(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            use_cache=False,
-        )
         return out[0] if isinstance(out, tuple) else out.last_hidden_state
 
     return _run_backbone, lm_head
@@ -1650,11 +2076,15 @@ def run_step_b2_packed_sft(
                 order = rng.permutation(len(packed_train)).tolist()
                 cursor = 0
 
+            cu_batch = [b["cu_seqlens"] for b in batch_blocks]
             in_ids = torch.tensor(
                 [b["input_ids"] for b in batch_blocks], dtype=torch.long, device="cuda"
             )
-            attn = torch.tensor(
-                [b["attention_mask"] for b in batch_blocks], dtype=torch.long, device="cuda"
+            attn_4d = build_packed_block_causal_mask_torch(
+                cu_batch,
+                max_seq_len,
+                dtype=torch.bfloat16,
+                device="cuda",
             )
             pos = torch.tensor(
                 [b["position_ids"] for b in batch_blocks], dtype=torch.long, device="cuda"
@@ -1663,7 +2093,7 @@ def run_step_b2_packed_sft(
                 [b["labels"] for b in batch_blocks], dtype=torch.long, device="cuda"
             )
 
-            hidden = backbone_fn(in_ids, attn, pos)
+            hidden = backbone_fn(in_ids, attn_4d, pos, cu_batch)
             loss = chunked_vocab_cross_entropy(
                 hidden,
                 lm_head.weight,
@@ -1686,7 +2116,7 @@ def run_step_b2_packed_sft(
             tokenizer.save_pretrained(str(ckpt_dir))
             _invoke_off_colab_sync_hook(sync_hook_cmd, ckpt_dir, step)
 
-    # Validation NLL check on sft_val_jsonl
+    # Validation NLL check on sft_val_jsonl using identical 4D block-diagonal causal mask
     val_rows = _load_jsonl_rows(sft_val_jsonl)[:64]
     val_packed = pack_masked_sequences(
         [tokenize_and_mask_atem_trajectory(str(r["rendered_text"]), _encode_fn) for r in val_rows],
@@ -1697,12 +2127,18 @@ def run_step_b2_packed_sft(
     val_losses: list[float] = []
     with torch.inference_mode():
         for b in val_packed:
+            val_cu = [b["cu_seqlens"]]
             in_ids = torch.tensor([b["input_ids"]], dtype=torch.long, device="cuda")
-            attn = torch.tensor([b["attention_mask"]], dtype=torch.long, device="cuda")
+            attn_4d = build_packed_block_causal_mask_torch(
+                val_cu,
+                max_seq_len,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
             pos = torch.tensor([b["position_ids"]], dtype=torch.long, device="cuda")
             lbls = torch.tensor([b["labels"]], dtype=torch.long, device="cuda")
             v_loss = chunked_vocab_cross_entropy(
-                backbone_fn(in_ids, attn, pos),
+                backbone_fn(in_ids, attn_4d, pos, val_cu),
                 lm_head.weight,
                 lbls,
                 chunk_tokens=chunk_tokens,
@@ -1723,7 +2159,6 @@ def run_step_b2_packed_sft(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    _invoke_off_colab_sync_hook(sync_hook_cmd, output_dir, total_steps)
     return summary
 
 
@@ -1927,7 +2362,6 @@ def run_step_b3_dpo_or_orpo(
         json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    _invoke_off_colab_sync_hook(sync_hook_cmd, output_dir, total_steps)
     return summary
 
 
@@ -1938,11 +2372,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     p_b0 = sub.add_parser(
-        "preflight", help="Step B0 autograd parity & Phase A bundle verification."
+        "preflight", help="Step B0 autograd parity, 2-step arch smoke & Phase A bundle check."
     )
     p_b0.add_argument("--archive-path", type=Path, required=True)
     p_b0.add_argument("--bundle-dir", type=Path, required=True)
     p_b0.add_argument("--out-manifest", type=Path, required=True)
+    p_b0.add_argument("--base-model", type=str, default=DEFAULT_BASE_MODEL_ID)
     p_b0.add_argument("--allow-cpu-smoke", action="store_true")
 
     p_b1 = sub.add_parser(
@@ -1961,6 +2396,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_b1.add_argument("--raw-glimmer-model", type=str, default=DEFAULT_BASE_MODEL_ID)
     p_b1.add_argument("--her-rm-base-url", type=str, default="")
     p_b1.add_argument("--her-rm-model", type=str, default=DEFAULT_HER_RM_MODEL_ID)
+    p_b1.add_argument("--min-dpo-retained-ratio", type=float, default=0.75)
     p_b1.add_argument("--concurrency", type=int, default=32)
 
     p_b2 = sub.add_parser("sft", help="Step B2 4,096-packed BF16 rsLoRA Stage-1 ATEM SFT.")
@@ -2005,6 +2441,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             archive_path=args.archive_path,
             bundle_dir=args.bundle_dir,
             out_manifest_path=args.out_manifest,
+            base_model_id=args.base_model,
             require_gpu=not bool(args.allow_cpu_smoke),
         )
         print(json.dumps(res, ensure_ascii=False))
@@ -2025,6 +2462,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 her_rm_base_url=args.her_rm_base_url or None,
                 her_rm_model=args.her_rm_model,
                 b1_stage=b1_stage_lit,
+                min_dpo_retained_ratio=args.min_dpo_retained_ratio,
                 concurrency=args.concurrency,
             )
         )

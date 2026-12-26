@@ -512,7 +512,7 @@ async def _drive_multi_step_atem_turn_against_8009(
                 "messages": messages,
                 "temperature": 0.0,
                 "max_tokens": 1024,
-                "extra_body": {
+                "chat_template_kwargs": {
                     "current_local_date": current_local_date,
                     "reasoning_effort": reasoning_effort,
                 },
@@ -1273,6 +1273,54 @@ async def run_dual_pass_her_rm_gate3_async(
         return list(await asyncio.gather(*(_judge_pair(o) for o in candidate_outcomes)))
 
 
+def prepare_native_glimmer_prompt(body: Mapping[str, Any]) -> tuple[str, bool]:
+    """Render `cupid_glimmer.jinja` for `serve-native`, prefilling `<|channel|>user\\n` on JSON mode."""
+    msgs = body.get("messages") or []
+    raw_kwargs = body.get("chat_template_kwargs") or body.get("extra_body") or {}
+    tpl_kwargs = raw_kwargs if isinstance(raw_kwargs, Mapping) else {}
+    cur_date = tpl_kwargs.get("current_local_date")
+    effort = str(tpl_kwargs.get("reasoning_effort") or "low")
+    rendered = render_cupid_glimmer_prompt(
+        messages=msgs,
+        current_local_date=str(cur_date) if cur_date is not None else None,
+        reasoning_effort=effort
+        if effort in ("none", "minimal", "low", "medium", "high")
+        else "low",
+        add_generation_prompt=True,
+    )
+    resp_fmt = body.get("response_format")
+    is_structured_json = isinstance(resp_fmt, Mapping) and str(resp_fmt.get("type") or "") in (
+        "json_schema",
+        "json_object",
+    )
+    if is_structured_json:
+        rendered = f"{rendered}<|channel|>user\n"
+    return rendered, is_structured_json
+
+
+def postprocess_native_glimmer_completion(
+    decoded_text: str,
+    *,
+    is_structured_json: bool,
+) -> str:
+    """Strip stop tokens and extract clean `parsed.user_text` when `response_format` requests JSON."""
+    text = decoded_text
+    for stop_tok in ("<|im_end|>", "<|endoftext|>"):
+        if stop_tok in text:
+            text = text.split(stop_tok, 1)[0]
+
+    if not is_structured_json:
+        return text.strip()
+
+    wire_for_parser = text if "<|channel|>" in text else f"<|channel|>user\n{text}"
+    parser = AtemStreamingParser()
+    parser.feed(wire_for_parser)
+    parsed = parser.finalize()
+    if parsed.user_text.strip():
+        return parsed.user_text.strip()
+    return text.replace("<|end|>", "").strip()
+
+
 def serve_native_glimmer_8009(
     *,
     base_model_id: str,
@@ -1324,18 +1372,7 @@ def serve_native_glimmer_8009(
 
     @app.post("/v1/chat/completions")
     def _chat_completions(body: dict[str, Any]) -> dict[str, Any]:
-        msgs = body.get("messages") or []
-        extra = body.get("extra_body") or {}
-        cur_date = extra.get("current_local_date")
-        effort = str(extra.get("reasoning_effort") or "low")
-        rendered = render_cupid_glimmer_prompt(
-            messages=msgs,
-            current_local_date=cur_date,
-            reasoning_effort=effort
-            if effort in ("none", "minimal", "low", "medium", "high")
-            else "low",
-            add_generation_prompt=True,
-        )
+        rendered, is_structured_json = prepare_native_glimmer_prompt(body)
         inputs = tokenizer(rendered, return_tensors="pt").to("cuda")
         max_new = int(body.get("max_tokens") or 1024)
         temp = float(body.get("temperature") or 0.0)
@@ -1348,10 +1385,11 @@ def serve_native_glimmer_8009(
                 pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
             )
         new_tokens = gen_ids[0][inputs["input_ids"].shape[1] :]
-        text = tokenizer.decode(new_tokens, skip_special_tokens=False)
-        for stop_tok in ("<|im_end|>", "<|endoftext|>"):
-            if stop_tok in text:
-                text = text.split(stop_tok, 1)[0]
+        decoded = tokenizer.decode(new_tokens, skip_special_tokens=False)
+        content_out = postprocess_native_glimmer_completion(
+            decoded,
+            is_structured_json=is_structured_json,
+        )
         return {
             "id": "chatcmpl-cupid-native",
             "object": "chat.completion",
@@ -1359,7 +1397,7 @@ def serve_native_glimmer_8009(
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": text.strip()},
+                    "message": {"role": "assistant", "content": content_out},
                     "finish_reason": "stop",
                 }
             ],

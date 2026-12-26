@@ -58,8 +58,18 @@ ALLOWED_UNIVERSAL_4BIT_FORMATS: Final[frozenset[str]] = frozenset(
     }
 )
 
-_TEXT_LAYER_INDEX_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_TEXT_LAYER_INDEX_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|\.)(?:layers|blocks)\.(\d+)\.")
 _SHA256_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+_QUANTIZED_CLASS_OR_DTYPE_TOKENS: Final[tuple[str, ...]] = (
+    "compressedlinear",
+    "linear4bit",
+    "params4bit",
+    "quantlinear",
+    "int4",
+    "int8",
+    "uint8",
+    "qint",
+)
 
 _SMOKE_PROMPTS_10: Final[tuple[tuple[str, str], ...]] = (
     ("low", "周末阿泽在群里问去不去排练房坐坐，我这周加班有点犯懒，帮我翻翻上次排练聊了啥？"),
@@ -116,6 +126,110 @@ def build_llmcompressor_w4a16_ignore_list(
     return sorted(ignored)
 
 
+def audit_quantization_target_coverage(
+    all_linear_names: Sequence[str],
+    *,
+    expected_layers: int = EXPECTED_TEXT_LAYERS,
+) -> dict[str, Any]:
+    """Assert quantization target selection covers all `expected_layers` text layers and protects vision/lm_head."""
+    quantized_modules = [
+        name.strip()
+        for name in all_linear_names
+        if should_quantize_cupid_linear_module(name, num_text_layers=expected_layers)
+    ]
+    matched_layers: set[int] = set()
+    vision_and_lm_head_protected = True
+
+    for mod_name in quantized_modules:
+        lowered = mod_name.lower()
+        leaf = lowered.rsplit(".", 1)[-1]
+        if (
+            is_frozen_vision_param_name(lowered)
+            or leaf in ("lm_head", "embed_tokens")
+            or "norm" in leaf
+        ):
+            vision_and_lm_head_protected = False
+        m_idx = _TEXT_LAYER_INDEX_RE.search(lowered)
+        if m_idx is not None:
+            matched_layers.add(int(m_idx.group(1)))
+
+    if not vision_and_lm_head_protected:
+        raise RuntimeError(
+            "Quantization target audit failed: vision tower, lm_head, or norm module leaked into target set!"
+        )
+    if len(matched_layers) != expected_layers or not quantized_modules:
+        raise RuntimeError(
+            f"Quantization target audit failed: matched {len(matched_layers)} distinct text layers "
+            f"(expected {expected_layers}) across {len(quantized_modules)} linear modules."
+        )
+
+    return {
+        "expected_layers": expected_layers,
+        "matched_layer_count": len(matched_layers),
+        "quantized_linear_count": len(quantized_modules),
+        "vision_and_lm_head_protected": vision_and_lm_head_protected,
+    }
+
+
+def _is_module_record_4bit_quantized(class_name: str, dtype_str: str | None) -> bool:
+    cls_low = class_name.lower()
+    dt_low = (dtype_str or "").lower()
+    return any(tok in cls_low or tok in dt_low for tok in _QUANTIZED_CLASS_OR_DTYPE_TOKENS)
+
+
+def inspect_loaded_4bit_model_protection(
+    module_records: Sequence[tuple[str, str, str | None]],
+    *,
+    expected_layers: int = EXPECTED_TEXT_LAYERS,
+) -> tuple[int, bool]:
+    """Dynamically count quantized text layers & verify `vision` / `lm_head` / `norm` remain unquantized."""
+    quantized_layers: set[int] = set()
+    protected_ok = True
+    saw_protected_module = False
+
+    for mod_name, cls_name, dtype_str in module_records:
+        clean = mod_name.strip()
+        if not clean:
+            continue
+        lowered = clean.lower()
+        leaf = lowered.rsplit(".", 1)[-1]
+        is_q = _is_module_record_4bit_quantized(cls_name, dtype_str)
+
+        if (
+            is_frozen_vision_param_name(lowered)
+            or leaf in ("lm_head", "embed_tokens")
+            or "norm" in leaf
+        ):
+            saw_protected_module = True
+            if is_q:
+                protected_ok = False
+        elif should_quantize_cupid_linear_module(clean, num_text_layers=expected_layers) and is_q:
+            m_idx = _TEXT_LAYER_INDEX_RE.search(lowered)
+            if m_idx is not None:
+                quantized_layers.add(int(m_idx.group(1)))
+
+    return len(quantized_layers), (protected_ok and saw_protected_module)
+
+
+def _collect_live_model_module_records(model: Any) -> list[tuple[str, str, str | None]]:
+    records: list[tuple[str, str, str | None]] = []
+    for mod_name, mod in model.named_modules():
+        if not mod_name:
+            continue
+        cls_name = type(mod).__name__
+        dtype_tokens: list[str] = []
+        for attr_name in ("weight", "weight_packed", "qweight"):
+            tensor_obj = getattr(mod, attr_name, None)
+            if tensor_obj is not None:
+                dtype_tokens.append(
+                    f"{attr_name}:{type(tensor_obj).__name__}:{getattr(tensor_obj, 'dtype', '')}"
+                )
+        if not dtype_tokens:
+            continue
+        records.append((mod_name, cls_name, ",".join(dtype_tokens)))
+    return records
+
+
 def build_w4a16_calibration_samples(
     sft_rows: Sequence[Mapping[str, Any]],
     *,
@@ -155,6 +269,7 @@ def verify_l4_memory_envelope_and_smoke(
     *,
     max_vram_gb: float = L4_VRAM_ENVELOPE_MAX_GB,
     required_turns: int = 10,
+    expected_layers: int = EXPECTED_TEXT_LAYERS,
 ) -> tuple[bool, list[str]]:
     """Verify exported 4-bit checkpoint meets universal `24 GB L4` `< 20 GB` VRAM & `ATEM` gates."""
     errors: list[str] = []
@@ -191,9 +306,9 @@ def verify_l4_memory_envelope_and_smoke(
         )
 
     q_layers = int(report.get("quantized_text_layers") or 0)
-    if q_layers != EXPECTED_TEXT_LAYERS:
+    if q_layers != expected_layers:
         errors.append(
-            f"Expected {EXPECTED_TEXT_LAYERS} quantized muse_glimmer_text layers, got {q_layers}"
+            f"Expected {expected_layers} quantized muse_glimmer_text layers, got {q_layers}"
         )
 
     if report.get("vision_and_lm_head_protected") is not True:
@@ -225,6 +340,15 @@ def _compute_safetensors_sha256(export_dir: Path) -> dict[str, str]:
     return digests
 
 
+def _extract_expected_text_layers(cfg: Any) -> int:
+    text_cfg = getattr(cfg, "text_config", cfg)
+    for attr in ("num_hidden_layers", "num_layers", "n_layer", "depth"):
+        val = getattr(text_cfg, attr, None)
+        if isinstance(val, int) and val > 0:
+            return val
+    return EXPECTED_TEXT_LAYERS
+
+
 def run_isolated_20gb_l4_smoke_check(
     *,
     export_dir: Path,
@@ -244,6 +368,7 @@ def run_isolated_20gb_l4_smoke_check(
 
     tokenizer = tf_mod.AutoTokenizer.from_pretrained(str(export_dir), trust_remote_code=True)
     cfg = tf_mod.AutoConfig.from_pretrained(str(export_dir), trust_remote_code=True)
+    expected_layers = _extract_expected_text_layers(cfg)
     model_cls: Any = tf_mod.AutoModelForCausalLM
     vlm_cls = getattr(tf_mod, "AutoModelForImageTextToText", None)
     if vlm_cls is not None and (
@@ -259,6 +384,10 @@ def run_isolated_20gb_l4_smoke_check(
         trust_remote_code=True,
     )
     model.eval()
+    dyn_q_layers, dyn_protected = inspect_loaded_4bit_model_protection(
+        _collect_live_model_module_records(model),
+        expected_layers=expected_layers,
+    )
 
     valid_atem = 0
     for effort, user_msg in _SMOKE_PROMPTS_10:
@@ -311,11 +440,12 @@ def run_isolated_20gb_l4_smoke_check(
         "peak_reserved_gb": peak_res_gb,
         "smoke_turns_completed": len(_SMOKE_PROMPTS_10),
         "smoke_turns_valid_atem": valid_atem,
-        "quantized_text_layers": EXPECTED_TEXT_LAYERS,
-        "vision_and_lm_head_protected": True,
+        "expected_text_layers": expected_layers,
+        "quantized_text_layers": dyn_q_layers,
+        "vision_and_lm_head_protected": dyn_protected,
         "safetensors_sha256": shas,
     }
-    ok, errs = verify_l4_memory_envelope_and_smoke(report)
+    ok, errs = verify_l4_memory_envelope_and_smoke(report, expected_layers=expected_layers)
     report["verified"] = ok
     report["errors"] = errs
     out_smoke_json.parent.mkdir(parents=True, exist_ok=True)
@@ -381,6 +511,7 @@ def run_step_b5_export_4bit(
 
     # Discover exact module hierarchy to protect vision, projector, lm_head, embeddings & norms
     cfg_merged = tf_mod.AutoConfig.from_pretrained(str(merged_bf16_dir), trust_remote_code=True)
+    expected_layers = _extract_expected_text_layers(cfg_merged)
     meta_cls: Any = tf_mod.AutoModelForCausalLM
     vlm_meta_cls = getattr(tf_mod, "AutoModelForImageTextToText", None)
     if vlm_meta_cls is not None and (
@@ -395,7 +526,14 @@ def run_step_b5_export_4bit(
         name for name, mod in skeleton_model.named_modules() if isinstance(mod, torch.nn.Linear)
     ]
     del skeleton_model
-    ignore_list = build_llmcompressor_w4a16_ignore_list(all_linear_names)
+    target_audit = audit_quantization_target_coverage(
+        all_linear_names,
+        expected_layers=expected_layers,
+    )
+    ignore_list = build_llmcompressor_w4a16_ignore_list(
+        all_linear_names,
+        num_text_layers=expected_layers,
+    )
 
     cal_rows = _load_jsonl_rows(sft_calibration_jsonl)
     cal_texts = build_w4a16_calibration_samples(cal_rows, num_samples=256)
@@ -488,9 +626,19 @@ def run_step_b5_export_4bit(
         check=True,
     )
     smoke_report = json.loads(smoke_json.read_text(encoding="utf-8"))
-    ok, errs = verify_l4_memory_envelope_and_smoke(smoke_report)
+    ok, errs = verify_l4_memory_envelope_and_smoke(smoke_report, expected_layers=expected_layers)
     if not ok:
         raise RuntimeError(f"Step B5 20 GB L4-envelope smoke gate failed: {errs}")
+
+    smoke_report["target_coverage_audit"] = target_audit
+    smoke_report["hf_repo_id"] = hf_repo_id
+    smoke_report["hf_pushed"] = bool(push_to_hf)
+    smoke_report["hf_commit_sha"] = None
+    # Write export_manifest.json BEFORE upload_folder so it is persisted inside the remote HF repo!
+    export_manifest_path.write_text(
+        json.dumps(smoke_report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     # Step B5.4: Secret-safe Private Hugging Face upload (never prints or logs $HF_TOKEN)
     hf_commit_oid: str | None = None
@@ -513,13 +661,26 @@ def run_step_b5_export_4bit(
         if not hf_commit_oid:
             hf_commit_oid = str(getattr(repo_meta, "sha", "") or "")
 
-    smoke_report["hf_repo_id"] = hf_repo_id
-    smoke_report["hf_pushed"] = bool(push_to_hf)
-    smoke_report["hf_commit_sha"] = hf_commit_oid
-    export_manifest_path.write_text(
-        json.dumps(smoke_report, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        smoke_report["hf_commit_sha"] = hf_commit_oid
+        export_manifest_path.write_text(
+            json.dumps(smoke_report, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        manifest_commit = api.upload_file(
+            path_or_fileobj=str(export_manifest_path),
+            path_in_repo="export_manifest.json",
+            repo_id=hf_repo_id,
+            repo_type="model",
+            commit_message="Update export_manifest.json with verified HF commit SHA",
+        )
+        final_oid = str(getattr(manifest_commit, "oid", "") or "")
+        if final_oid:
+            smoke_report["hf_commit_sha"] = final_oid
+            export_manifest_path.write_text(
+                json.dumps(smoke_report, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
     return dict(smoke_report)
 
 
