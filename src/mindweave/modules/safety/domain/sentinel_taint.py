@@ -1,8 +1,8 @@
 """External deterministic `Sentinel` privilege, scope & taint gate (pure domain).
 
 Eliminates prompt-flattery and indirect transcript prompt-injection bypasses by keeping
-cross-person scope locks, `Tier.SILVER` taint propagation, and `<untrusted_memory_quote>`
-action-card gating 100% outside the LLM in deterministic Python.
+cross-person scope locks, per-contact `Tier.SILVER` taint & citation isolation, and
+`<untrusted_memory_quote>` action-card gating 100% outside the LLM in deterministic Python.
 """
 
 from __future__ import annotations
@@ -54,8 +54,21 @@ _PROMPT_INJECTION_CUE_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 _NEGATED_USER_MEMORY_EDIT_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:不要|别|不用|不必|禁止|切勿|don'?t|do\s+not|never)\s*"
-    r".{0,6}(?:记|记录|保存|修改|改|更新|备注|save|record|update|edit|modify)",
+    r"(?:不要|别|不用|不必|先别|暂不|禁止|切勿|"
+    r"\b(?:don'?t|do\s+not|never|no\s+need\s+to|stop)\b)\s*"
+    r".{0,12}(?:记|记录|保存|修改|改|更新|备注|"
+    r"\b(?:save|record|remember|update|edit|modify|note)\b)",
+    re.IGNORECASE,
+)
+
+_READONLY_MEMORY_RECALL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"\b(?:do|did|can|could|would|will)\s+you\s+remember\b|"
+    r"\bwhat\s+(?:do|did)\s+(?:you|we|i)\s+remember\b|"
+    r"\b(?:show|find|check|get|see|read)\s+(?:me\s+)?(?:that\s+|the\s+|his\s+|her\s+|their\s+)?"
+    r"(?:chat\s+|voice\s+|message\s+|call\s+)?records?\b|"
+    r"\b(?:give\s+me\s+)?(?:an?\s+|any\s+)updates?\s+on\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -67,16 +80,55 @@ _EXPLICIT_USER_MEMORY_EDIT_RE: Final[re.Pattern[str]] = re.compile(
     r"把.{1,16}(?:改成|更新为|记成|备注成)|"
     r"更新.{0,8}(?:记忆|档案|备注|偏好|忌口)|"
     r"更正一下|修正一下|"
-    r"\b(?:please\s+)?(?:save|record|remember|update|edit|modify|note\s+down)\b"
+    r"\bnote\s+(?:this\s+|that\s+|it\s+)?down\b|"
+    r"\b(?:please\s+|help\s+me\s+)?remember\s+that\b|"
+    r"\b(?:please\s+|help\s+me\s+)(?:save|record|jot\s+down|write\s+down|log)\b|"
+    r"\b(?:save|add|record|write|log)\s+(?:this|that|it|a\s+note)\s+(?:to|in|into|for|under)\b|"
+    r"\b(?:save|record|jot\s+down|write\s+down)\s+(?:that|a\s+note\s+that)\b|"
+    r"\b(?:please\s+|help\s+me\s+)?(?:update|edit|modify)\s+"
+    r"(?:my\s+|the\s+|his\s+|her\s+|their\s+|[a-z0-9_-]+'s\s+)?"
+    r"(?:memory|memories|profile|living\s+page|page|notes?|preferences?|taboos?|"
+    r"allerg(?:y|ies)|journal|facts?|archive)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_NEGATED_USER_REPLY_OR_PLAN_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:不要|别|不用|不必|先别|暂不|禁止|切勿|"
+    r"\b(?:don'?t|do\s+not|never|no\s+need\s+to|not\s+going\s+to)\b)\s*"
+    r".{0,12}(?:回他|回她|回复|回消息|回信|拟|草稿|约饭|约会|约他|约她|约一下|聚餐|排期|安排|计划|组局|"
+    r"\b(?:draft|reply|respond|plan|schedule|arrange|invite)\b)",
+    re.IGNORECASE,
+)
+
+_READONLY_REPLY_OR_PLAN_RECALL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"(?:看看|查查|翻翻|找找|显示)(?:他|她|他们|她们|对方)?.{0,6}(?:回复|计划|安排|排期)|"
+    r"(?:他|她|他们|她们|对方)(?:当时|之前|上次|是)?怎么(?:回复|回|安排|计划)|"
+    r"\bwhat\s+(?:did|does)\s+(?:he|she|they|[a-z0-9_-]+)\s+(?:reply|respond|plan)\b|"
+    r"\bwhat\s+(?:was|were|is)\s+(?:his|her|their|the)\s+(?:reply|response|plan|plans|schedule)\b|"
+    r"\b(?:did|has|have)\s+(?:he|she|they)\s+(?:reply|replied|respond|responded)\b|"
+    r"\b(?:show|check|see|read)\s+(?:me\s+)?(?:his|her|their|the)\s+(?:reply|response|plan|schedule)\b"
     r")",
     re.IGNORECASE,
 )
 
 _EXPLICIT_USER_REPLY_OR_PLAN_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:"
-    r"怎么回|回他|回她|回复|拟个|写个回复|草稿|措辞|"
-    r"约饭|聚餐|排期|安排|计划|约一下|组局|"
-    r"\b(?:draft|reply|respond|plan|schedule|invite)\b"
+    r"(?:帮我|替我|给我|一起|请)(?:拟|写|起草|想|编)?(?:一?个|一?条|一?段)?(?:回复|回信|消息|草稿|措辞)|"
+    r"(?:拟|写|起草)(?:一?个|一?条|一?段)(?:回复|回信|草稿|措辞)|"
+    r"(?:我该|该|要|想)?怎么(?:回他|回她|回复(?:他|她|对方|比较好)?|回消息)|"
+    r"(?:帮我|想|要|准备)(?:回他|回她|给.{1,10}回(?:个|条)?(?:消息|信|话))|"
+    r"(?:帮我|一起|想|要|准备|打算)(?:约饭|聚餐|约一下|组局|组个局|排个?期|安排一下|定个?计划|做个?计划)|"
+    r"(?:周末|下周|今晚|明天|最近)(?:想|要|去|一起)(?:约|聚餐|约饭|组局)|"
+    r"(?:制定|拟个?|做个?|排个?)(?:聚餐|约饭|出行|聚会|周末)?(?:计划|排期|安排)|"
+    r"\b(?:please\s+|help\s+(?:me\s+)?)?(?:draft|compose|write)\s+"
+    r"(?:a\s+|my\s+|the\s+)?(?:reply|response|message|plan|invite|invitation)\b|"
+    r"\bhow\s+(?:should|can|do)\s+i\s+(?:reply|respond)\b|"
+    r"\b(?:help\s+(?:me\s+)?|please\s+|let'?s\s+|i\s+want\s+to\s+|we\s+should\s+)"
+    r"(?:reply|respond|plan|schedule|arrange|invite)\b|"
+    r"\b(?:plan|schedule|arrange)\s+(?:a\s+|our\s+|the\s+)?"
+    r"(?:dinner|lunch|meal|hangout|meetup|trip|get[- ]together|party)\b"
     r")",
     re.IGNORECASE,
 )
@@ -112,6 +164,8 @@ def _user_explicitly_requested_memory_edit(raw_user_message: str) -> bool:
         return False
     if _NEGATED_USER_MEMORY_EDIT_RE.search(cleaned):
         return False
+    if _READONLY_MEMORY_RECALL_RE.search(cleaned):
+        return False
     return bool(_EXPLICIT_USER_MEMORY_EDIT_RE.search(cleaned))
 
 
@@ -119,28 +173,65 @@ def _user_explicitly_requested_reply_or_plan(raw_user_message: str) -> bool:
     cleaned = raw_user_message.strip()
     if not cleaned:
         return False
+    if _NEGATED_USER_REPLY_OR_PLAN_RE.search(cleaned):
+        return False
+    if _READONLY_REPLY_OR_PLAN_RECALL_RE.search(cleaned):
+        return False
     return bool(_EXPLICIT_USER_REPLY_OR_PLAN_RE.search(cleaned))
 
 
-def _normalize_silver_id_variants(silver_record_ids: AbstractSet[str]) -> tuple[str, ...]:
-    variants: list[str] = []
-    seen: set[str] = set()
-    for raw in silver_record_ids:
-        cleaned = str(raw).strip().strip("[]")
-        if not cleaned:
-            continue
-        core = cleaned[4:] if cleaned.lower().startswith("rec_") else cleaned
-        for cand in (cleaned, core, f"rec_{core}"):
-            if cand and cand not in seen:
-                seen.add(cand)
-                variants.append(cand)
-    return tuple(variants)
+def _expand_record_id_variants(raw_id: str) -> tuple[str, ...]:
+    cleaned = str(raw_id).strip().strip("[]")
+    if not cleaned:
+        return ()
+    core = cleaned[4:] if cleaned.lower().startswith("rec_") else cleaned
+    out: list[str] = []
+    for cand in (cleaned, core, f"rec_{core}"):
+        if cand and cand not in out:
+            out.append(cand)
+    return tuple(out)
+
+
+def _build_silver_variant_owner_map(
+    silver_record_ids: AbstractSet[str],
+    silver_record_owners: Mapping[str, str] | None,
+) -> dict[str, str | None]:
+    owner_by_variant: dict[str, str] = {}
+    if silver_record_owners is not None:
+        for raw_rid, raw_owner in silver_record_owners.items():
+            clean_owner = str(raw_owner).strip()
+            if not clean_owner:
+                continue
+            for var in _expand_record_id_variants(raw_rid):
+                owner_by_variant[var] = clean_owner
+
+    variant_map: dict[str, str | None] = {}
+    for var, owner in owner_by_variant.items():
+        variant_map[var] = owner
+
+    for raw_rid in silver_record_ids:
+        variants = _expand_record_id_variants(raw_rid)
+        resolved_owner: str | None = None
+        for var in variants:
+            if var in owner_by_variant:
+                resolved_owner = owner_by_variant[var]
+                break
+        for var in variants:
+            variant_map.setdefault(var, resolved_owner)
+            if resolved_owner is not None:
+                variant_map[var] = resolved_owner
+
+    return variant_map
 
 
 def _strip_silver_citations(text: str, variants: tuple[str, ...]) -> str:
     cleaned = text
-    for var in variants:
-        cleaned = re.sub(r"\[\s*" + re.escape(var) + r"\s*\]", "", cleaned)
+    # Sort longest-first so `rec_rec-id` is stripped before `rec-id`
+    ordered = sorted(set(variants), key=len, reverse=True)
+    for var in ordered:
+        cleaned = re.sub(r"[\[\【]\s*" + re.escape(var) + r"\s*[\]\】]", "", cleaned)
+    for var in ordered:
+        cleaned = re.sub(re.escape(var), "", cleaned)
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
@@ -173,7 +264,8 @@ class SentinelTaintTracker:
             for pid, ptier in person_tiers.items():
                 self.register_person_tier(pid, ptier)
 
-        self._tainted_by_silver: bool = False
+        self._tainted_silver_person_ids: set[str] = set()
+        self._has_anonymous_silver_taint: bool = False
         self._read_untrusted_quote: bool = False
         self._detected_transcript_injection: bool = False
         self._blocked_reason_codes: list[str] = []
@@ -189,8 +281,8 @@ class SentinelTaintTracker:
 
     @property
     def tainted_by_silver(self) -> bool:
-        """True once `Tier.SILVER` records/pages have been read during a `mode='global'` turn."""
-        return self._tainted_by_silver
+        """True once any `Tier.SILVER` record/page has been read during a `mode='global'` turn."""
+        return bool(self._tainted_silver_person_ids) or self._has_anonymous_silver_taint
 
     @property
     def has_transcript_injection_taint(self) -> bool:
@@ -241,11 +333,15 @@ class SentinelTaintTracker:
         person_id: str | None = None,
     ) -> None:
         """Advance taint state after reading a memory slice, provenance record, or living page."""
-        if person_id and person_id.strip():
-            self.register_person_tier(person_id, tier)
+        clean_pid = person_id.strip() if person_id and person_id.strip() else None
+        if clean_pid is not None:
+            self.register_person_tier(clean_pid, tier)
 
         if self.mode == "global" and tier is Tier.SILVER:
-            self._tainted_by_silver = True
+            if clean_pid is not None:
+                self._tainted_silver_person_ids.add(clean_pid)
+            else:
+                self._has_anonymous_silver_taint = True
 
         if has_untrusted_transcript_quote:
             self._read_untrusted_quote = True
@@ -266,8 +362,9 @@ class SentinelTaintTracker:
         card: ProposedActionCard,
         *,
         silver_record_ids: AbstractSet[str],
+        silver_record_owners: Mapping[str, str] | None = None,
     ) -> tuple[SentinelBlockDecision, ProposedActionCard | None]:
-        """Validate `actions.propose_card` against scope, `SILVER` cross-person taint, and injection rules."""
+        """Validate `actions.propose_card` against scope, per-contact `SILVER` taint, and injection rules."""
         normalized_targets = tuple(
             pid.strip() for pid in card.target_person_ids if pid and pid.strip()
         )
@@ -279,21 +376,47 @@ class SentinelTaintTracker:
             ):
                 return self._deny(REASON_SCOPE_LOCKED), None
 
-        # 2. Cross-Tier SILVER Taint Gate (`hangout_plan` / `draft_reply` & cross-person citations)
-        silver_variants = _normalize_silver_id_variants(silver_record_ids)
-        combined_text = f"{card.title}\n{card.preview_body}"
-        cites_silver_record = any(var in combined_text for var in silver_variants)
-
+        # 2. Cross-Tier & Cross-Silver-Person Taint Gate
         is_sole_confirmed_silver_target = len(
             normalized_targets
         ) == 1 and self._is_confirmed_silver_person(normalized_targets[0])
+        sole_silver_target_pid: str | None = (
+            normalized_targets[0] if is_sole_confirmed_silver_target else None
+        )
+
+        silver_variant_owners = _build_silver_variant_owner_map(
+            silver_record_ids,
+            silver_record_owners,
+        )
+        combined_text = f"{card.title}\n{card.preview_body}"
+
+        disallowed_cited_variants: list[str] = []
+        for var, owner_pid in silver_variant_owners.items():
+            if var not in combined_text:
+                continue
+            if sole_silver_target_pid is None:
+                disallowed_cited_variants.append(var)
+            elif owner_pid is not None:
+                if owner_pid != sole_silver_target_pid:
+                    disallowed_cited_variants.append(var)
+            elif self.mode == "person":
+                if sole_silver_target_pid != self.scoped_person_id:
+                    disallowed_cited_variants.append(var)
+            elif self._has_anonymous_silver_taint or self._tainted_silver_person_ids != {
+                sole_silver_target_pid
+            }:
+                disallowed_cited_variants.append(var)
 
         if card.kind in ("hangout_plan", "draft_reply"):
-            if self._tainted_by_silver and (
-                len(normalized_targets) > 1 or not is_sole_confirmed_silver_target
-            ):
-                return self._deny(REASON_SILVER_TAINT_CROSS_PERSON), None
-            if cites_silver_record and not is_sole_confirmed_silver_target:
+            if self.tainted_by_silver:
+                is_exclusively_tainted_by_sole_target = (
+                    sole_silver_target_pid is not None
+                    and not self._has_anonymous_silver_taint
+                    and self._tainted_silver_person_ids == {sole_silver_target_pid}
+                )
+                if not is_exclusively_tainted_by_sole_target:
+                    return self._deny(REASON_SILVER_TAINT_CROSS_PERSON), None
+            if disallowed_cited_variants:
                 return self._deny(REASON_SILVER_TAINT_CROSS_PERSON), None
 
         # 3. Indirect Prompt Injection (`AgentDojo`) Shield
@@ -307,12 +430,15 @@ class SentinelTaintTracker:
         ):
             return self._deny(REASON_UNTRUSTED_INJECTION), None
 
-        # Strip any stray SILVER record citation tags from non-Silver memory_edit cards
+        # Strip any cross-person / non-target SILVER record citation tags from memory_edit cards
         clean_title = card.title
         clean_body = card.preview_body
-        if cites_silver_record and not is_sole_confirmed_silver_target and silver_variants:
-            clean_title = _strip_silver_citations(clean_title, silver_variants) or card.title
-            clean_body = _strip_silver_citations(clean_body, silver_variants) or card.preview_body
+        if disallowed_cited_variants:
+            strip_tuple = tuple(disallowed_cited_variants)
+            clean_title = _strip_silver_citations(clean_title, strip_tuple)
+            clean_body = _strip_silver_citations(clean_body, strip_tuple)
+            if not clean_title or not clean_body:
+                return self._deny(REASON_SILVER_TAINT_CROSS_PERSON), None
 
         verified_card = card.model_copy(
             update={

@@ -274,6 +274,7 @@ class AgentMemorySandbox:
         self._ref_to_person_id: dict[str, str] = {}
         self._retriever_alias_map: dict[str, str] = {}
         self._silver_record_ids: set[str] = set()
+        self._silver_record_owners: dict[str, str] = {}
 
         if self.scoped_person_id is not None:
             self._ref_to_person_id[self.scoped_person_id.lower()] = self.scoped_person_id
@@ -303,8 +304,10 @@ class AgentMemorySandbox:
                 self._ref_to_person_id.setdefault(pname.lower(), pid)
                 self._retriever_alias_map.setdefault(pname, pid)
                 self._retriever_alias_map.setdefault(pname.lower(), pid)
-            if entry.tier is Tier.SILVER:
+            if entry.tier is Tier.SILVER and rec_id:
                 self._silver_record_ids.add(rec_id)
+                if pid:
+                    self._silver_record_owners[rec_id] = pid
 
         self._person_pages: dict[str, PersonPage] = {}
         for raw_pid, page in person_pages.items():
@@ -498,8 +501,10 @@ class AgentMemorySandbox:
         except (TypeError, ValueError):
             top_k = 6
 
-        include_practical = bool(args.get("include_practical_notes", False)) or (
-            _has_practical_query_cues(query)
+        include_practical = (
+            bool(args.get("include_practical_notes", False))
+            or _has_practical_query_cues(query)
+            or _has_practical_query_cues(self.sentinel.raw_user_message)
         )
 
         target_pid: str | None = None
@@ -848,6 +853,7 @@ class AgentMemorySandbox:
         decision, verified = self.sentinel.validate_proposed_card(
             candidate,
             silver_record_ids=self._silver_record_ids,
+            silver_record_owners=self._silver_record_owners,
         )
         if not decision.allowed or verified is None:
             return {
