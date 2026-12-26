@@ -18,6 +18,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -2116,3 +2117,395 @@ async def test_zero_fact_patched_practical_notes_survive_get_and_rejected_second
         assert not any("榛子酱" in n for n in after_reject_page.json()["practicalNotes"])
         assert any("手冲肯尼亚" in n for n in after_reject_page.json()["practicalNotes"])
         assert after_reject_page.json()["userPinnedOverrides"] == ["别催他交修图原片"]
+
+
+@pytest.mark.asyncio
+async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_without_substring_bleed(
+    db_container: AppContainer,
+) -> None:
+    _fake_adapter, gateway = _install_fake_gateway(db_container)
+    app = create_app(container=db_container)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        user_id, auth_headers = await _register_authenticated_user(
+            client,
+            email="muse-fix3-short-topic@example.com",
+        )
+        p_shen = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "沈姐", "roleTag": "制片前辈", "tier": "gold"},
+        )
+        p_zhou = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "老周", "roleTag": "录音师", "tier": "gold"},
+        )
+        assert p_shen.status_code == 201 and p_zhou.status_code == 201
+        shen_id = p_shen.json()["id"]
+        zhou_id = p_zhou.json()["id"]
+
+        # <= 3 records on 沈姐: 1 safe ("standard" + "15月20日" + "2026-05-201"), 1 "NDA", 1 date ("2026-05-20")
+        safe_mat = await client.post(
+            f"/v1/persons/{shen_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "录音棚standard器材单",
+                "body": "按standard标准盘点了编号15月20日与批次2026-05-201的话筒。",
+                "happenedOn": "2026-06-01",
+            },
+        )
+        nda_mat = await client.post(
+            f"/v1/persons/{shen_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "离职协议备忘",
+                "body": "沈姐刚签了NDA保密条款，半年内不聊新片筹备。",
+                "happenedOn": "2026-04-10",
+            },
+        )
+        date_mat = await client.post(
+            f"/v1/persons/{shen_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "海边礁石晚餐",
+                "body": "陪沈姐在海边餐厅庆祝重要日子。",
+                "happenedOn": "2026-05-20",
+            },
+        )
+        date_fact = await client.post(
+            f"/v1/persons/{shen_id}/facts",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "type": "date",
+                "polarity": "positive",
+                "content": "工作室成立纪念日",
+                "triggerDate": "2026-05-20",
+            },
+        )
+        assert (
+            safe_mat.status_code == 201
+            and nda_mat.status_code == 201
+            and date_mat.status_code == 201
+            and date_fact.status_code == 201
+        )
+        safe_mat_id = safe_mat.json()["id"]
+
+        # Patch 沈姐 living page AND patch 老周 (0-record contact) with custom epistemicGaps mentioning NDA
+        p_shen_patch = await client.patch(
+            f"/v1/persons/{shen_id}/living-page",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "userPinnedOverrides": [
+                    "外人面前绝不提NDA条款",
+                    "5月20日记得寄手写贺卡",
+                    "平时按standard流程确认通告单",
+                ],
+                "epistemicGaps": ["还不清楚她那份NDA具体哪个月解除"],
+            },
+        )
+        p_zhou_patch = await client.patch(
+            f"/v1/persons/{zhou_id}/living-page",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "epistemicGaps": ["还不清楚老周有没有签同款NDA协议"],
+                "userPinnedOverrides": ["借调设备提前一天说"],
+            },
+        )
+        assert p_shen_patch.status_code == 200 and p_zhou_patch.status_code == 200
+
+        nda_spark_id = new_id()
+        date_spark_id = new_id()
+        safe_spark_id = new_id()
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            dek = await db_container.load_user_dek(sess, UserScope(user_id))
+            now = db_container.clock.now()
+            for sid, title_txt, body_txt in (
+                (nda_spark_id, "NDA期满关怀", "留意沈姐NDA保密期结束后的新动向"),
+                (date_spark_id, "5月20日纪念问候", "提前准备沈姐5月20日工作室纪念礼物"),
+                (safe_spark_id, "standard器材归还", "按standard清单核对2026-05-201批次话筒"),
+            ):
+                sess.add(
+                    ProactiveSparkRow(
+                        id=sid,
+                        user_id=user_id,
+                        person_id=UUID(shen_id),
+                        circle_id=None,
+                        kind="care_reminder",
+                        status="open",
+                        utility_score=0.82,
+                        source_record_ids=[],
+                        payload_enc=db_container.cipher.encrypt_json(
+                            dek,
+                            {"title": title_txt, "body": body_txt},
+                            user_id=user_id,
+                            table="proactive_sparks",
+                            column="payload_enc",
+                            row_id=sid,
+                        ),
+                        created_at=now,
+                    )
+                )
+
+        c_nda = await client.post(
+            f"/v1/persons/{shen_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "沈姐签了NDA之后聚会要注意避开哪些话题？"},
+        )
+        c_date = await client.post(
+            f"/v1/persons/{shen_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "5月20日那天给沈姐送什么纪念日花束好？"},
+        )
+        c_safe = await client.post(
+            f"/v1/persons/{shen_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "录音棚standard流程和批次2026-05-201核对完了吗？"},
+        )
+        assert c_nda.status_code == 200 and c_date.status_code == 200 and c_safe.status_code == 200
+        nda_user_msg_id = UUID(c_nda.json()["userMessage"]["id"])
+        date_user_msg_id = UUID(c_date.json()["userMessage"]["id"])
+        safe_user_msg_id = UUID(c_safe.json()["userMessage"]["id"])
+
+        await summarize_chat_thread(
+            db_container,
+            scope=UserScope(user_id).person(UUID(shen_id)),
+            model_gateway=gateway,
+        )
+
+        # 1. Unscoped POST /v1/companion/forget with 3-char ASCII topicQuery="NDA"
+        forget_nda = await client.post(
+            "/v1/companion/forget",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"topicQuery": "NDA", "deleteChatMessages": False, "dryRun": False},
+        )
+        assert forget_nda.status_code == 200
+        nda_receipt = forget_nda.json()
+        assert nda_receipt["scrubbedRecordCount"] == 1
+        assert nda_receipt["excludedChatMessageCount"] >= 2
+        assert nda_receipt["resetThreadSummaryCount"] >= 1
+        assert nda_receipt["purgedSparkCount"] == 1
+        assert nda_receipt["rebuiltPersonPageCount"] >= 2
+
+        shen_after_nda = await client.get(
+            f"/v1/persons/{shen_id}/living-page", headers=auth_headers
+        )
+        zhou_after_nda = await client.get(
+            f"/v1/persons/{zhou_id}/living-page", headers=auth_headers
+        )
+        assert "NDA" not in json.dumps(shen_after_nda.json(), ensure_ascii=False)
+        assert "NDA" not in json.dumps(zhou_after_nda.json(), ensure_ascii=False)
+        assert "平时按standard流程确认通告单" in shen_after_nda.json()["userPinnedOverrides"]
+        assert zhou_after_nda.json()["userPinnedOverrides"] == ["借调设备提前一天说"]
+
+        # 2. Scoped POST /v1/companion/forget with date topicQuery="5月20日"
+        forget_date = await client.post(
+            "/v1/companion/forget",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "personId": shen_id,
+                "topicQuery": "5月20日",
+                "deleteChatMessages": False,
+                "dryRun": False,
+            },
+        )
+        assert forget_date.status_code == 200
+        date_receipt = forget_date.json()
+        assert date_receipt["scrubbedRecordCount"] >= 1
+        assert date_receipt["scrubbedFactCount"] >= 1
+        assert date_receipt["purgedSparkCount"] == 1
+
+        shen_after_date = await client.get(
+            f"/v1/persons/{shen_id}/living-page", headers=auth_headers
+        )
+        shen_blob = json.dumps(shen_after_date.json(), ensure_ascii=False)
+        assert not re.search(r"(?<!\d)5月20日", shen_blob)
+        assert not re.search(r"(?<!\d)2026-05-20(?!\d)", shen_blob)
+        assert "15月20日" in shen_blob
+        assert "2026-05-201" in shen_blob
+        assert "海边礁石晚餐" not in shen_blob
+        assert "工作室成立纪念日" not in shen_blob
+        assert shen_after_date.json()["userPinnedOverrides"] == ["平时按standard流程确认通告单"]
+        assert any(
+            ms["recordId"] == safe_mat_id for ms in shen_after_date.json()["sharedMilestones"]
+        )
+
+        # 3. Also verify ISO date topicQuery="2026-05-20" directly on 老周 without matching "2026-05-201"
+        iso_mat = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "老周调音台验收",
+                "body": "在2026-05-20完成了秘密样片混音。",
+                "happenedOn": "2026-05-20",
+            },
+        )
+        iso_safe_mat = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "老周线材编号单",
+                "body": "线材序列号2026-05-201归档入库。",
+                "happenedOn": "2026-06-02",
+            },
+        )
+        assert iso_mat.status_code == 201 and iso_safe_mat.status_code == 201
+        forget_iso = await client.post(
+            "/v1/companion/forget",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "personId": zhou_id,
+                "topicQuery": "2026-05-20",
+                "deleteChatMessages": False,
+                "dryRun": False,
+            },
+        )
+        assert forget_iso.status_code == 200
+        assert forget_iso.json()["scrubbedRecordCount"] == 1
+        zhou_after_iso = await client.get(
+            f"/v1/persons/{zhou_id}/living-page", headers=auth_headers
+        )
+        zhou_iso_blob = json.dumps(zhou_after_iso.json(), ensure_ascii=False)
+        assert "秘密样片混音" not in zhou_iso_blob
+        assert "2026-05-201" in zhou_iso_blob
+
+        # Safe spark and safe "standard" / "2026-05-201" chat turn MUST remain untouched!
+        sparks_left = await client.get("/v1/companion/sparks", headers=auth_headers)
+        left_ids = {s["id"] for s in sparks_left.json()["items"]}
+        assert str(safe_spark_id) in left_ids
+        assert str(nda_spark_id) not in left_ids
+        assert str(date_spark_id) not in left_ids
+
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            nda_m = await sess.get(ChatMessageRow, nda_user_msg_id)
+            date_m = await sess.get(ChatMessageRow, date_user_msg_id)
+            safe_m = await sess.get(ChatMessageRow, safe_user_msg_id)
+            assert nda_m is not None and nda_m.excluded_from_context is True
+            assert date_m is not None and date_m.excluded_from_context is True
+            assert safe_m is not None and safe_m.excluded_from_context is False
+
+
+@pytest.mark.asyncio
+async def test_forget_oov_chinese_medication_scrubs_uncited_chats_sparks_and_pins_while_preserving_meiguanxi(
+    db_container: AppContainer,
+) -> None:
+    _fake_adapter, _gateway = _install_fake_gateway(db_container)
+    app = create_app(container=db_container)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        user_id, auth_headers = await _register_authenticated_user(
+            client,
+            email="muse-fix3-oov-hmm@example.com",
+        )
+        p_aze = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "阿泽", "roleTag": "乐队室友", "tier": "gold"},
+        )
+        assert p_aze.status_code == 201
+        aze_id = p_aze.json()["id"]
+
+        keep_mat = await client.post(
+            f"/v1/persons/{aze_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "周四排练室试音",
+                "body": "阿泽在排练室调好了合成器音色。",
+                "happenedOn": "2026-12-10",
+            },
+        )
+        oov_mat = await client.post(
+            f"/v1/persons/{aze_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "冬季体检随记",
+                "body": "没关系现在按医嘱每周注射司美格鲁肽，不是什么大问题。",
+                "happenedOn": "2026-12-18",
+            },
+        )
+        assert keep_mat.status_code == 201 and oov_mat.status_code == 201
+        oov_mat_id = oov_mat.json()["id"]
+
+        # Un-cited chat turn mentioning the OOV medication "司美格鲁肽" + unrelated "没关系" chat turn
+        uncited_oov_chat = await client.post(
+            f"/v1/persons/{aze_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "阿泽最近打司美格鲁肽期间聚餐是不是别点甜饮？"},
+        )
+        safe_meiguanxi_chat = await client.post(
+            f"/v1/persons/{aze_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "没关系，现在没有空来排练室也不是大事"},
+        )
+        assert uncited_oov_chat.status_code == 200 and safe_meiguanxi_chat.status_code == 200
+        oov_msg_id = UUID(uncited_oov_chat.json()["userMessage"]["id"])
+        safe_msg_id = UUID(safe_meiguanxi_chat.json()["userMessage"]["id"])
+
+        oov_spark_id = new_id()
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            dek = await db_container.load_user_dek(sess, UserScope(user_id))
+            now = db_container.clock.now()
+            sess.add(
+                ProactiveSparkRow(
+                    id=oov_spark_id,
+                    user_id=user_id,
+                    person_id=UUID(aze_id),
+                    circle_id=None,
+                    kind="care_reminder",
+                    status="open",
+                    utility_score=0.80,
+                    source_record_ids=[],
+                    payload_enc=db_container.cipher.encrypt_json(
+                        dek,
+                        {
+                            "title": "无糖茶饮提醒",
+                            "body": "阿泽使用司美格鲁肽期间约下午茶记得选无糖乌龙",
+                        },
+                        user_id=user_id,
+                        table="proactive_sparks",
+                        column="payload_enc",
+                        row_id=oov_spark_id,
+                    ),
+                    created_at=now,
+                )
+            )
+
+        patch_pins = await client.patch(
+            f"/v1/persons/{aze_id}/living-page",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "userPinnedOverrides": [
+                    "阿泽用司美格鲁肽这件事别在乐队群提",
+                    "没关系平时排练晚十分钟不用催",
+                ]
+            },
+        )
+        assert patch_pins.status_code == 200
+
+        del_oov = await client.delete(
+            f"/v1/materials/{oov_mat_id}",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+        )
+        assert del_oov.status_code == 204
+
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            oov_m = await sess.get(ChatMessageRow, oov_msg_id)
+            safe_m = await sess.get(ChatMessageRow, safe_msg_id)
+            assert oov_m is not None and oov_m.excluded_from_context is True
+            assert safe_m is not None and safe_m.excluded_from_context is False
+
+        sparks_after = await client.get("/v1/companion/sparks", headers=auth_headers)
+        assert all(s["id"] != str(oov_spark_id) for s in sparks_after.json()["items"])
+
+        page_after = await client.get(f"/v1/persons/{aze_id}/living-page", headers=auth_headers)
+        assert page_after.status_code == 200
+        assert page_after.json()["userPinnedOverrides"] == ["没关系平时排练晚十分钟不用催"]

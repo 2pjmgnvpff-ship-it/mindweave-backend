@@ -14,7 +14,7 @@ import re
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from sqlalchemy import and_, delete, exists, func, or_, select
@@ -386,6 +386,34 @@ def _is_nontrivial_scrub_phrase(raw: str) -> bool:
     return True
 
 
+def _explicit_phrase_matches_in_text(phrase: str, low_text: str) -> bool:
+    """Match an explicit user-supplied `topicQuery` phrase with ASCII word and digit boundaries."""
+    clean = phrase.strip().lower()
+    if len(clean) < 2 or not low_text:
+        return False
+    prefix = ""
+    suffix = ""
+    first_ch = clean[0]
+    last_ch = clean[-1]
+    if first_ch.isascii() and (first_ch.isalnum() or first_ch == "_"):
+        prefix = r"(?<![a-z0-9_])" if (first_ch.isalpha() or first_ch == "_") else r"(?<!\d)"
+    if last_ch.isascii() and (last_ch.isalnum() or last_ch == "_"):
+        suffix = r"(?![a-z0-9_])" if (last_ch.isalpha() or last_ch == "_") else r"(?!\d)"
+    if prefix or suffix:
+        return bool(re.search(f"{prefix}{re.escape(clean)}{suffix}", low_text))
+    return clean in low_text
+
+
+def _format_date_searchable_aliases(d: date | None) -> str:
+    """Render ISO and localized date strings so explicit date topics match `happened_on`/`trigger_date`."""
+    if d is None:
+        return ""
+    return (
+        f"{d.isoformat()} {d.year}年{d.month}月{d.day}日 {d.year}年{d.month}月{d.day}号 "
+        f"{d.month}月{d.day}日 {d.month}月{d.day}号 {d.month:02d}月{d.day:02d}日"
+    )
+
+
 def _term_matches_in_text(term: str, low_text: str) -> bool:
     clean = term.strip().lower()
     if not clean or not low_text:
@@ -413,20 +441,25 @@ def _is_high_specificity_exclusive_term(term: str) -> bool:
 class ForgetScrubMatcher:
     """Precision provenance matcher preventing single-token or JSON-key collateral scrubbing."""
 
+    explicit_phrases: tuple[str, ...] = ()
     whole_phrases: tuple[str, ...] = ()
     exclusive_terms: tuple[str, ...] = ()
 
     @property
     def is_empty(self) -> bool:
-        return not self.whole_phrases and not self.exclusive_terms
+        return not self.explicit_phrases and not self.whole_phrases and not self.exclusive_terms
 
     @classmethod
     def from_phrases(
         cls,
         phrases: Sequence[str] = (),
         *,
+        explicit_phrases: Sequence[str] = (),
         exclusive_terms: Sequence[str] = (),
     ) -> ForgetScrubMatcher:
+        norm_explicit = tuple(
+            dict.fromkeys(ep.strip().lower() for ep in explicit_phrases if len(ep.strip()) >= 2)
+        )
         norm_phrases = tuple(
             dict.fromkeys(p.strip().lower() for p in phrases if _is_nontrivial_scrub_phrase(p))
         )
@@ -435,12 +468,18 @@ class ForgetScrubMatcher:
                 t.strip().lower() for t in exclusive_terms if _is_nontrivial_scrub_phrase(t)
             )
         )
-        return cls(whole_phrases=norm_phrases, exclusive_terms=norm_terms)
+        return cls(
+            explicit_phrases=norm_explicit,
+            whole_phrases=norm_phrases,
+            exclusive_terms=norm_terms,
+        )
 
     def matches_text(self, text: str) -> bool:
         low_text = text.strip().lower()
         if not low_text or self.is_empty:
             return False
+        if any(_explicit_phrase_matches_in_text(ep, low_text) for ep in self.explicit_phrases):
+            return True
         if any(_term_matches_in_text(phrase, low_text) for phrase in self.whole_phrases):
             return True
         matched_excl = [tok for tok in self.exclusive_terms if _term_matches_in_text(tok, low_text)]
@@ -883,30 +922,50 @@ async def synthesize_current_person_page_in_session(
     has_scrub = effective_matcher is not None and not effective_matcher.is_empty
     scrubbed_existing = loaded_existing
     pins_scrubbed = False
+    gaps_scrubbed = False
     if scrubbed_existing is not None and has_scrub and effective_matcher is not None:
         filtered_pins = tuple(
             pin
             for pin in scrubbed_existing.user_pinned_overrides
             if not effective_matcher.matches_text(pin)
         )
+        filtered_gaps = tuple(
+            gap
+            for gap in scrubbed_existing.epistemic_gaps
+            if not effective_matcher.matches_text(gap)
+        )
+        page_updates: dict[str, object] = {}
         if filtered_pins != scrubbed_existing.user_pinned_overrides:
             pins_scrubbed = True
-            scrubbed_existing = scrubbed_existing.model_copy(
-                update={"user_pinned_overrides": filtered_pins}
-            )
+            page_updates["user_pinned_overrides"] = filtered_pins
+        if filtered_gaps != scrubbed_existing.epistemic_gaps:
+            gaps_scrubbed = True
+            page_updates["epistemic_gaps"] = filtered_gaps
+        if page_updates:
+            scrubbed_existing = scrubbed_existing.model_copy(update=page_updates)
 
-    facts_stale = is_person_facts_stale(
+    base_facts_stale = is_person_facts_stale(
         existing_page=loaded_existing,
         saved_fact_rev_sig=saved_fact_rev_sig,
         latest_any_fact_ts=latest_any_fact_ts,
         current_fact_rev_sig=current_fact_rev_sig,
         force_resynthesize_facts=force_resynthesize_facts,
-        has_scrub=has_scrub,
+        has_scrub=False,
     )
-    effective_practical_notes: Sequence[str] = (
+    raw_notes_source: Sequence[str] = (
         loaded_existing.practical_notes
-        if (loaded_existing is not None and not facts_stale)
+        if (loaded_existing is not None and not base_facts_stale)
         else practical_notes
+    )
+    if has_scrub and effective_matcher is not None:
+        effective_practical_notes: Sequence[str] = [
+            note for note in raw_notes_source if not effective_matcher.matches_text(note)
+        ]
+    else:
+        effective_practical_notes = raw_notes_source
+    facts_stale = base_facts_stale or (
+        loaded_existing is not None
+        and tuple(effective_practical_notes) != loaded_existing.practical_notes
     )
 
     peer_card = await _prune_or_load_peer_card_for_person(
@@ -939,7 +998,13 @@ async def synthesize_current_person_page_in_session(
     )
 
     is_stale = False
-    if loaded_existing is None or pins_scrubbed or has_scrub or force_resynthesize_facts:
+    if (
+        loaded_existing is None
+        or pins_scrubbed
+        or gaps_scrubbed
+        or has_scrub
+        or force_resynthesize_facts
+    ):
         is_stale = True
     elif (
         candidate.shared_milestones != loaded_existing.shared_milestones
@@ -1314,7 +1379,7 @@ def _matches_topic_query(
         return False
     lowered_text = text.lower()
     lowered_topic = clean_topic.lower()
-    if _term_matches_in_text(lowered_topic, lowered_text):
+    if _explicit_phrase_matches_in_text(lowered_topic, lowered_text):
         return True
     if not topic_tokens:
         return False
@@ -1388,6 +1453,8 @@ def _person_page_references_forgotten(
     if scrub_matcher.matches_text(page.relationship_arc):
         return True
     if any(scrub_matcher.matches_text(pin) for pin in page.user_pinned_overrides):
+        return True
+    if any(scrub_matcher.matches_text(gap) for gap in page.epistemic_gaps):
         return True
     return any(scrub_matcher.matches_text(note) for note in page.practical_notes)
 
@@ -1529,14 +1596,17 @@ async def scrub_forgotten_provenance_in_session(
             cand_rec_stmt = cand_rec_stmt.where(RecordRow.person_id == scoped_person_id)
         cand_recs = list((await session.scalars(cand_rec_stmt)).all())
 
-        # Score candidate corpus with EphemeralHybridRetriever BM25+ as well as exact phrase match
+        # Score candidate corpus with EphemeralHybridRetriever BM25+ as well as exact phrase/date match
         rec_slices: list[DecryptedMemorySlice] = []
         rec_by_str_id: dict[str, tuple[RecordRow, str, str]] = {}
         for rec in cand_recs:
             title, body, _snip = decrypt_record_fields(cipher, dek, rec)
             combined = f"{title} {body}".strip()
+            rec_searchable = (
+                f"{combined} {_format_date_searchable_aliases(rec.happened_on)}".strip()
+            )
             rec_by_str_id[str(rec.id)] = (rec, title, body)
-            if _term_matches_in_text(clean_topic.lower(), combined.lower()):
+            if _explicit_phrase_matches_in_text(clean_topic.lower(), rec_searchable.lower()):
                 matched_record_rows[rec.id] = rec
             else:
                 rec_slices.append(
@@ -1544,7 +1614,7 @@ async def scrub_forgotten_provenance_in_session(
                         record_id=str(rec.id),
                         person_id=str(rec.person_id),
                         person_name=person_names.get(rec.person_id, ""),
-                        text=combined,
+                        text=rec_searchable,
                     )
                 )
 
@@ -1575,10 +1645,13 @@ async def scrub_forgotten_provenance_in_session(
             cand_fact_stmt = cand_fact_stmt.where(FactRow.person_id == scoped_person_id)
         for frow in (await session.scalars(cand_fact_stmt)).all():
             f_content = decrypt_fact_content(cipher, dek, frow)
+            fact_searchable = (
+                f"{f_content} {_format_date_searchable_aliases(frow.trigger_date)}".strip()
+            )
             if _matches_topic_query(
                 clean_topic=clean_topic,
                 topic_tokens=topic_tokens,
-                text=f_content,
+                text=fact_searchable,
                 retriever=retriever,
             ):
                 matched_fact_rows[frow.id] = frow
@@ -1622,7 +1695,6 @@ async def scrub_forgotten_provenance_in_session(
             _register_snippet(f_txt)
 
     if clean_topic:
-        forgotten_titles.append(clean_topic)
         forgotten_texts.append(clean_topic)
 
     matched_record_id_set = set(matched_record_rows.keys())
@@ -1706,12 +1778,12 @@ async def scrub_forgotten_provenance_in_session(
         for dt in distinctive_terms
         if dt not in _GENERIC_SCRUB_STOP_TERMS and dt not in surviving_terms
     )
+    explicit_topic_phrases = (clean_topic,) if len(clean_topic) >= 2 else ()
     # Keep `scrub_phrase_list` STRICTLY for multi-character whole phrases (never single tokens!)
     scrub_phrase_list = list(
         dict.fromkeys(
             p.strip()
             for p in (
-                clean_topic,
                 *forgotten_titles,
                 *forgotten_fact_texts,
             )
@@ -1720,6 +1792,7 @@ async def scrub_forgotten_provenance_in_session(
     )
     scrub_matcher = ForgetScrubMatcher.from_phrases(
         scrub_phrase_list,
+        explicit_phrases=explicit_topic_phrases,
         exclusive_terms=exclusive_secret_terms,
     )
 
