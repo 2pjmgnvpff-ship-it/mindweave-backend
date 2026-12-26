@@ -2123,6 +2123,8 @@ async def test_zero_fact_patched_practical_notes_survive_get_and_rejected_second
 async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_without_substring_bleed(
     db_container: AppContainer,
 ) -> None:
+    from mindweave.core.orm import RecordRow
+
     _fake_adapter, gateway = _install_fake_gateway(db_container)
     app = create_app(container=db_container)
 
@@ -2146,17 +2148,59 @@ async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_wit
         shen_id = p_shen.json()["id"]
         zhou_id = p_zhou.json()["id"]
 
-        # <= 3 records on 沈姐: 1 safe ("standard" + "15月20日" + "2026-05-201"), 1 "NDA", 1 date ("2026-05-20")
+        # Seed >= 7 unrelated dated/undated records on 沈姐 alongside "NDA" and "2026-05-20" targets
         safe_mat = await client.post(
             f"/v1/persons/{shen_id}/materials",
             headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
             json={
                 "kind": "note",
                 "title": "录音棚standard器材单",
-                "body": "按standard标准盘点了编号15月20日与批次2026-05-201的话筒。",
-                "happenedOn": "2026-06-01",
+                "body": "按standard标准盘点了编号15月20日与订单 2026-05-201的话筒。",
             },
         )
+        unrelated_shen_payloads: list[dict[str, Any]] = [
+            {
+                "kind": "note",
+                "title": "深秋粗剪看片会",
+                "body": "去放映室看深秋粗剪样片回放。",
+                "happenedOn": "2025-11-03",
+            },
+            {
+                "kind": "note",
+                "title": "日常读书摘录",
+                "body": "整理电影声音设计随笔笔记。",
+            },
+            {
+                "kind": "note",
+                "title": "茶水间闲聊备忘",
+                "body": "同事推荐了转角新开的手冲咖啡馆。",
+            },
+            {
+                "kind": "note",
+                "title": "摄影棚灯具整理",
+                "body": "收纳柔光箱与反光板配件。",
+            },
+            {
+                "kind": "note",
+                "title": "剧本围读摘记",
+                "body": "记录第三场人物台词节奏调整。",
+            },
+            {
+                "kind": "note",
+                "title": "混音室借用登记",
+                "body": "借用监听耳机与备用防喷罩。",
+            },
+        ]
+        unrelated_shen_ids: list[str] = []
+        for upayload in unrelated_shen_payloads:
+            uresp = await client.post(
+                f"/v1/persons/{shen_id}/materials",
+                headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+                json=upayload,
+            )
+            assert uresp.status_code == 201
+            unrelated_shen_ids.append(uresp.json()["id"])
+
         nda_mat = await client.post(
             f"/v1/persons/{shen_id}/materials",
             headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
@@ -2194,6 +2238,14 @@ async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_wit
             and date_fact.status_code == 201
         )
         safe_mat_id = safe_mat.json()["id"]
+        unrelated_shen_ids.append(safe_mat_id)
+
+        # Mark the 5 undated capture-style notes on 沈姐 as genuinely undated (`happened_on = None`)
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            for undated_rid in unrelated_shen_ids[1:6]:
+                r_undated = await sess.get(RecordRow, UUID(undated_rid))
+                assert r_undated is not None
+                r_undated.happened_on = None
 
         # Patch 沈姐 living page AND patch 老周 (0-record contact) with custom epistemicGaps mentioning NDA
         p_shen_patch = await client.patch(
@@ -2302,7 +2354,7 @@ async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_wit
         assert "平时按standard流程确认通告单" in shen_after_nda.json()["userPinnedOverrides"]
         assert zhou_after_nda.json()["userPinnedOverrides"] == ["借调设备提前一天说"]
 
-        # 2. Scoped POST /v1/companion/forget with date topicQuery="5月20日"
+        # 2. Scoped POST /v1/companion/forget with date topicQuery="5月20日" across >= 7 unrelated records
         forget_date = await client.post(
             "/v1/companion/forget",
             headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
@@ -2315,8 +2367,8 @@ async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_wit
         )
         assert forget_date.status_code == 200
         date_receipt = forget_date.json()
-        assert date_receipt["scrubbedRecordCount"] >= 1
-        assert date_receipt["scrubbedFactCount"] >= 1
+        assert date_receipt["scrubbedRecordCount"] == 1
+        assert date_receipt["scrubbedFactCount"] == 1
         assert date_receipt["purgedSparkCount"] == 1
 
         shen_after_date = await client.get(
@@ -2330,11 +2382,8 @@ async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_wit
         assert "海边礁石晚餐" not in shen_blob
         assert "工作室成立纪念日" not in shen_blob
         assert shen_after_date.json()["userPinnedOverrides"] == ["平时按standard流程确认通告单"]
-        assert any(
-            ms["recordId"] == safe_mat_id for ms in shen_after_date.json()["sharedMilestones"]
-        )
 
-        # 3. Also verify ISO date topicQuery="2026-05-20" directly on 老周 without matching "2026-05-201"
+        # 3. Verify ISO date topicQuery="2026-05-20" AND mixed "2026-05-20 晚餐" on 老周 with >= 7 unrelated records
         iso_mat = await client.post(
             f"/v1/persons/{zhou_id}/materials",
             headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
@@ -2345,17 +2394,63 @@ async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_wit
                 "happenedOn": "2026-05-20",
             },
         )
-        iso_safe_mat = await client.post(
-            f"/v1/persons/{zhou_id}/materials",
-            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
-            json={
+        unrelated_zhou_payloads: list[dict[str, Any]] = [
+            {
                 "kind": "note",
-                "title": "老周线材编号单",
-                "body": "线材序列号2026-05-201归档入库。",
-                "happenedOn": "2026-06-02",
+                "title": "老周线材订单单",
+                "body": "订单 2026-05-201 线材序列号归档入库。",
+                "happenedOn": "2025-12-01",
             },
-        )
-        assert iso_mat.status_code == 201 and iso_safe_mat.status_code == 201
+            {
+                "kind": "note",
+                "title": "2026-05-12 家庭晚餐",
+                "body": "老周周末在家准备2026-05-12 家庭晚餐。",
+                "happenedOn": "2026-05-12",
+            },
+            {
+                "kind": "note",
+                "title": "深秋外景同期声",
+                "body": "在山谷采集风声环境音素材。",
+                "happenedOn": "2025-11-03",
+            },
+            {
+                "kind": "note",
+                "title": "模拟磁带保养贴士",
+                "body": "记录盘式磁带防潮存放湿度。",
+                "happenedOn": "2025-10-11",
+            },
+            {
+                "kind": "note",
+                "title": "拟音道具清单",
+                "body": "准备碎石子与旧皮鞋拟音盒。",
+            },
+            {
+                "kind": "note",
+                "title": "混音台推子清洁",
+                "body": "定期吹扫推子轨道灰尘。",
+            },
+            {
+                "kind": "note",
+                "title": "防风毛衣备件箱",
+                "body": "整理外景枪麦防风毛衣。",
+            },
+        ]
+        unrelated_zhou_ids: list[str] = []
+        for zpayload in unrelated_zhou_payloads:
+            zresp = await client.post(
+                f"/v1/persons/{zhou_id}/materials",
+                headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+                json=zpayload,
+            )
+            assert zresp.status_code == 201
+            unrelated_zhou_ids.append(zresp.json()["id"])
+        assert iso_mat.status_code == 201
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            for undated_zrid in unrelated_zhou_ids[4:]:
+                rz = await sess.get(RecordRow, UUID(undated_zrid))
+                assert rz is not None
+                rz.happened_on = None
+
         forget_iso = await client.post(
             "/v1/companion/forget",
             headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
@@ -2374,8 +2469,94 @@ async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_wit
         zhou_iso_blob = json.dumps(zhou_after_iso.json(), ensure_ascii=False)
         assert "秘密样片混音" not in zhou_iso_blob
         assert "2026-05-201" in zhou_iso_blob
+        assert "家庭晚餐" in zhou_iso_blob
 
-        # Safe spark and safe "standard" / "2026-05-201" chat turn MUST remain untouched!
+        # 4. Mixed date+word topicQuery="2026-05-20 晚餐" MUST scrub ONLY the 2026-05-20 dinner and NEVER "2026-05-12 家庭晚餐"
+        zhou_may20_dinner = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "露台庆功晚餐",
+                "body": "陪老周在江边露台吃庆功晚餐。",
+                "happenedOn": "2026-05-20",
+            },
+        )
+        zhou_may20_morning = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "上午混音棚校准",
+                "body": "核对监听音箱频响曲线。",
+                "happenedOn": "2026-05-20",
+            },
+        )
+        assert zhou_may20_dinner.status_code == 201 and zhou_may20_morning.status_code == 201
+        zhou_may20_dinner_id = zhou_may20_dinner.json()["id"]
+        unrelated_zhou_ids.append(zhou_may20_morning.json()["id"])
+
+        c_may12_dinner = await client.post(
+            f"/v1/persons/{zhou_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "2026-05-12 家庭晚餐老周做了哪几道拿手菜？"},
+        )
+        assert c_may12_dinner.status_code == 200
+        may12_dinner_msg_id = UUID(c_may12_dinner.json()["userMessage"]["id"])
+
+        forget_mixed = await client.post(
+            "/v1/companion/forget",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "personId": zhou_id,
+                "topicQuery": "2026-05-20 晚餐",
+                "deleteChatMessages": False,
+                "dryRun": False,
+            },
+        )
+        assert forget_mixed.status_code == 200
+        assert forget_mixed.json()["scrubbedRecordCount"] == 1
+
+        # 5. Multi-token BM25 fallback query with explicit date span ("2026-05-20 江边 庆祝 晚餐")
+        # MUST match ONLY the 2026-05-20 record and NEVER a 2026-05-12 record/chat sharing those exact BM25 words!
+        zhou_may12_overlap = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "五月江边家庭晚餐",
+                "body": "老周和家人在江边餐厅庆祝吃家庭晚餐。",
+                "happenedOn": "2026-05-12",
+            },
+        )
+        zhou_may20_bm25_target = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "杀青夜宵记录",
+                "body": "陪老周去江边排档庆祝杀青吃海鲜晚餐。",
+                "happenedOn": "2026-05-20",
+            },
+        )
+        assert zhou_may12_overlap.status_code == 201 and zhou_may20_bm25_target.status_code == 201
+        unrelated_zhou_ids.append(zhou_may12_overlap.json()["id"])
+        zhou_may20_bm25_id = zhou_may20_bm25_target.json()["id"]
+
+        forget_bm25_dated = await client.post(
+            "/v1/companion/forget",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "personId": zhou_id,
+                "topicQuery": "2026-05-20 江边 庆祝 晚餐",
+                "deleteChatMessages": False,
+                "dryRun": False,
+            },
+        )
+        assert forget_bm25_dated.status_code == 200
+        assert forget_bm25_dated.json()["scrubbedRecordCount"] == 1
+
+        # Safe spark and safe "standard" / "2026-05-201" / "2026-05-12 家庭晚餐" records & chat turns MUST remain untouched!
         sparks_left = await client.get("/v1/companion/sparks", headers=auth_headers)
         left_ids = {s["id"] for s in sparks_left.json()["items"]}
         assert str(safe_spark_id) in left_ids
@@ -2383,12 +2564,22 @@ async def test_forget_explicit_short_ascii_and_date_topics_scrub_all_targets_wit
         assert str(date_spark_id) not in left_ids
 
         async with db_container.db.user_session(UserScope(user_id)) as sess:
+            for surviving_rid in (*unrelated_shen_ids, *unrelated_zhou_ids):
+                r_obj = await sess.get(RecordRow, UUID(surviving_rid))
+                assert r_obj is not None and r_obj.deleted_at is None
+            tombstoned_dinner = await sess.get(RecordRow, UUID(zhou_may20_dinner_id))
+            tombstoned_bm25 = await sess.get(RecordRow, UUID(zhou_may20_bm25_id))
+            assert tombstoned_dinner is not None and tombstoned_dinner.deleted_at is not None
+            assert tombstoned_bm25 is not None and tombstoned_bm25.deleted_at is not None
+
             nda_m = await sess.get(ChatMessageRow, nda_user_msg_id)
             date_m = await sess.get(ChatMessageRow, date_user_msg_id)
             safe_m = await sess.get(ChatMessageRow, safe_user_msg_id)
+            may12_m = await sess.get(ChatMessageRow, may12_dinner_msg_id)
             assert nda_m is not None and nda_m.excluded_from_context is True
             assert date_m is not None and date_m.excluded_from_context is True
             assert safe_m is not None and safe_m.excluded_from_context is False
+            assert may12_m is not None and may12_m.excluded_from_context is False
 
 
 @pytest.mark.asyncio

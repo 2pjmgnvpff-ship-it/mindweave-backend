@@ -386,8 +386,90 @@ def _is_nontrivial_scrub_phrase(raw: str) -> bool:
     return True
 
 
-def _explicit_phrase_matches_in_text(phrase: str, low_text: str) -> bool:
-    """Match an explicit user-supplied `topicQuery` phrase with ASCII word and digit boundaries."""
+@dataclass(frozen=True, slots=True)
+class _ExplicitDateSpan:
+    """Parsed calendar date span extracted from an explicit user `topicQuery`."""
+
+    year: int | None
+    month: int
+    day: int | None
+
+
+_EXPLICIT_DATE_SPAN_RE = re.compile(
+    r"(?<!\d)(?:"
+    r"(?P<iso_y>\d{4})[-/.](?P<iso_m>0?[1-9]|1[0-2])[-/.](?P<iso_d>0?[1-9]|[12]\d|3[01])(?!\d)"
+    r"|(?P<cjk_y>\d{4})\s*年\s*(?P<cjk_m>0?[1-9]|1[0-2])\s*月\s*(?P<cjk_d>0?[1-9]|[12]\d|3[01])\s*[日号]"
+    r"|(?P<md_m>0?[1-9]|1[0-2])\s*月\s*(?P<md_d>0?[1-9]|[12]\d|3[01])\s*[日号]"
+    r"|(?P<ym_cjk_y>\d{4})\s*年\s*(?P<ym_cjk_m>0?[1-9]|1[0-2])\s*月(?!\s*\d+\s*[日号])"
+    r"|(?P<ym_iso_y>\d{4})-(?P<ym_iso_m>0?[1-9]|1[0-2])(?![-/.]?\d)"
+    r")"
+)
+
+
+def _extract_explicit_date_spans(raw: str) -> tuple[_ExplicitDateSpan, ...]:
+    clean = raw.strip()
+    if not clean:
+        return ()
+    spans: list[_ExplicitDateSpan] = []
+    for m in _EXPLICIT_DATE_SPAN_RE.finditer(clean):
+        gd = m.groupdict()
+        year: int | None = None
+        month: int
+        day: int | None = None
+        if gd["iso_m"] is not None and gd["iso_y"] is not None and gd["iso_d"] is not None:
+            year, month, day = int(gd["iso_y"]), int(gd["iso_m"]), int(gd["iso_d"])
+        elif gd["cjk_m"] is not None and gd["cjk_y"] is not None and gd["cjk_d"] is not None:
+            year, month, day = int(gd["cjk_y"]), int(gd["cjk_m"]), int(gd["cjk_d"])
+        elif gd["md_m"] is not None and gd["md_d"] is not None:
+            month, day = int(gd["md_m"]), int(gd["md_d"])
+        elif gd["ym_cjk_m"] is not None and gd["ym_cjk_y"] is not None:
+            year, month = int(gd["ym_cjk_y"]), int(gd["ym_cjk_m"])
+        elif gd["ym_iso_m"] is not None and gd["ym_iso_y"] is not None:
+            year, month = int(gd["ym_iso_y"]), int(gd["ym_iso_m"])
+        else:
+            continue
+        try:
+            date(year if year is not None else 2000, month, day if day is not None else 1)
+        except ValueError:
+            continue
+        span = _ExplicitDateSpan(year=year, month=month, day=day)
+        if span not in spans:
+            spans.append(span)
+    return tuple(spans)
+
+
+def _date_span_matches_searchable_text(span: _ExplicitDateSpan, low_searchable: str) -> bool:
+    if not low_searchable:
+        return False
+    m = span.month
+    if span.year is not None and span.day is not None:
+        y = span.year
+        d = span.day
+        pat = rf"(?<!\d)(?:{y}[-/.]0?{m}[-/.]0?{d}(?!\d)|{y}\s*年\s*0?{m}\s*月\s*0?{d}\s*[日号])"
+        return bool(re.search(pat, low_searchable))
+    if span.year is None and span.day is not None:
+        d = span.day
+        pat = rf"(?<!\d)(?:\d{{4}}[-/.]0?{m}[-/.]0?{d}(?!\d)|0?{m}\s*月\s*0?{d}\s*[日号])"
+        return bool(re.search(pat, low_searchable))
+    if span.year is not None and span.day is None:
+        y = span.year
+        pat = (
+            rf"(?<!\d)(?:{y}[-/.]0?{m}"
+            rf"(?:[-/.](?:0?[1-9]|[12]\d|3[01])(?!\d)|(?![-/.]?\d))"
+            rf"|{y}\s*年\s*0?{m}\s*月)"
+        )
+        return bool(re.search(pat, low_searchable))
+    return False
+
+
+def _all_date_spans_match(
+    spans: Sequence[_ExplicitDateSpan],
+    low_searchable: str,
+) -> bool:
+    return all(_date_span_matches_searchable_text(sp, low_searchable) for sp in spans)
+
+
+def _raw_explicit_phrase_matches_in_text(phrase: str, low_text: str) -> bool:
     clean = phrase.strip().lower()
     if len(clean) < 2 or not low_text:
         return False
@@ -402,6 +484,38 @@ def _explicit_phrase_matches_in_text(phrase: str, low_text: str) -> bool:
     if prefix or suffix:
         return bool(re.search(f"{prefix}{re.escape(clean)}{suffix}", low_text))
     return clean in low_text
+
+
+def _explicit_phrase_matches_in_text(
+    phrase: str,
+    low_text: str,
+    *,
+    low_content: str | None = None,
+) -> bool:
+    """Match an explicit user-supplied `topicQuery` phrase with ASCII word, digit & date-span guards."""
+    clean = phrase.strip().lower()
+    if len(clean) < 2 or not low_text:
+        return False
+    if _raw_explicit_phrase_matches_in_text(clean, low_text):
+        return True
+    spans = _extract_explicit_date_spans(clean)
+    if not spans or not _all_date_spans_match(spans, low_text):
+        return False
+    if len(spans) == 1 and _EXPLICIT_DATE_SPAN_RE.fullmatch(clean):
+        return True
+    rem = _EXPLICIT_DATE_SPAN_RE.sub(" ", clean).strip()
+    if rem.startswith("的"):
+        rem = rem.removeprefix("的").strip()
+    if (
+        len(rem) >= 2
+        and not any(ch.isspace() for ch in rem)
+        and not _PURE_NUMERIC_OR_DATE_RE.fullmatch(rem)
+        and rem not in _GENERIC_SCRUB_STOP_TERMS
+        and rem not in _ENGLISH_STOP_WORDS
+    ):
+        target_content = low_content if low_content is not None else low_text
+        return _raw_explicit_phrase_matches_in_text(rem, target_content)
+    return False
 
 
 def _format_date_searchable_aliases(d: date | None) -> str:
@@ -1374,14 +1488,29 @@ def _matches_topic_query(
     topic_tokens: Sequence[str],
     text: str,
     retriever: EphemeralHybridRetriever,
+    searchable_text: str | None = None,
+    topic_date_spans: Sequence[_ExplicitDateSpan] | None = None,
 ) -> bool:
-    if not clean_topic or not text.strip():
+    eff_searchable = searchable_text if searchable_text is not None else text
+    if not clean_topic or not eff_searchable.strip():
         return False
     lowered_text = text.lower()
+    lowered_searchable = eff_searchable.lower()
     lowered_topic = clean_topic.lower()
-    if _explicit_phrase_matches_in_text(lowered_topic, lowered_text):
+    if _explicit_phrase_matches_in_text(
+        lowered_topic,
+        lowered_searchable,
+        low_content=lowered_text,
+    ):
         return True
-    if not topic_tokens:
+    if not text.strip() or not topic_tokens:
+        return False
+    spans = (
+        topic_date_spans
+        if topic_date_spans is not None
+        else _extract_explicit_date_spans(clean_topic)
+    )
+    if spans and not _all_date_spans_match(spans, lowered_searchable):
         return False
     uniq_tokens = [tok for tok in dict.fromkeys(topic_tokens) if _is_nontrivial_scrub_phrase(tok)]
     if not uniq_tokens:
@@ -1508,6 +1637,8 @@ async def scrub_forgotten_provenance_in_session(
     uid = scope.user_id
     clean_topic = (topic_query or "").strip()
     topic_tokens = tokenize_for_ephemeral_search(clean_topic) if clean_topic else []
+    uniq_q_toks = [t for t in dict.fromkeys(topic_tokens) if _is_nontrivial_scrub_phrase(t)]
+    topic_date_spans = _extract_explicit_date_spans(clean_topic) if clean_topic else ()
     retriever = EphemeralHybridRetriever()
 
     # Load user's persons & aliases to map display names & active rows
@@ -1598,43 +1729,49 @@ async def scrub_forgotten_provenance_in_session(
 
         # Score candidate corpus with EphemeralHybridRetriever BM25+ as well as exact phrase/date match
         rec_slices: list[DecryptedMemorySlice] = []
-        rec_by_str_id: dict[str, tuple[RecordRow, str, str]] = {}
+        rec_by_str_id: dict[str, tuple[RecordRow, str, str, str]] = {}
+        low_clean_topic = clean_topic.lower()
         for rec in cand_recs:
             title, body, _snip = decrypt_record_fields(cipher, dek, rec)
             combined = f"{title} {body}".strip()
+            low_combined = combined.lower()
             rec_searchable = (
                 f"{combined} {_format_date_searchable_aliases(rec.happened_on)}".strip()
             )
-            rec_by_str_id[str(rec.id)] = (rec, title, body)
-            if _explicit_phrase_matches_in_text(clean_topic.lower(), rec_searchable.lower()):
+            low_rec_searchable = rec_searchable.lower()
+            rec_by_str_id[str(rec.id)] = (rec, title, body, low_rec_searchable)
+            if _explicit_phrase_matches_in_text(
+                low_clean_topic,
+                low_rec_searchable,
+                low_content=low_combined,
+            ):
                 matched_record_rows[rec.id] = rec
-            else:
+            elif combined:
                 rec_slices.append(
                     DecryptedMemorySlice(
                         record_id=str(rec.id),
                         person_id=str(rec.person_id),
                         person_name=person_names.get(rec.person_id, ""),
-                        text=rec_searchable,
+                        text=combined,
                     )
                 )
 
-        if rec_slices and topic_tokens:
-            ranked_hits = retriever.rank_across_circle(clean_topic, rec_slices, top_k=12)
-            uniq_q_toks = [t for t in dict.fromkeys(topic_tokens) if _is_nontrivial_scrub_phrase(t)]
+        if rec_slices and uniq_q_toks:
+            bm25_query = " ".join(uniq_q_toks)
+            ranked_hits = retriever.rank_across_circle(bm25_query, rec_slices, top_k=12)
             req_overlap = len(uniq_q_toks) if len(uniq_q_toks) <= 2 else (len(uniq_q_toks) + 1) // 2
             for hit in ranked_hits:
                 if hit.bm25_rollup_score < _TOPIC_BM25_PRECISION_THRESHOLD:
                     continue
-                low_doc = hit.slice.text.lower()
-                if (
-                    uniq_q_toks
-                    and sum(1 for t in uniq_q_toks if _term_matches_in_text(t, low_doc))
-                    < req_overlap
-                ):
-                    continue
                 rec_tuple = rec_by_str_id.get(str(hit.slice.record_id))
-                if rec_tuple is not None:
-                    matched_record_rows[rec_tuple[0].id] = rec_tuple[0]
+                if rec_tuple is None:
+                    continue
+                if topic_date_spans and not _all_date_spans_match(topic_date_spans, rec_tuple[3]):
+                    continue
+                low_doc = hit.slice.text.lower()
+                if sum(1 for t in uniq_q_toks if _term_matches_in_text(t, low_doc)) < req_overlap:
+                    continue
+                matched_record_rows[rec_tuple[0].id] = rec_tuple[0]
 
         cand_fact_stmt = select(FactRow).where(
             FactRow.user_id == uid,
@@ -1651,7 +1788,9 @@ async def scrub_forgotten_provenance_in_session(
             if _matches_topic_query(
                 clean_topic=clean_topic,
                 topic_tokens=topic_tokens,
-                text=fact_searchable,
+                text=f_content,
+                searchable_text=fact_searchable,
+                topic_date_spans=topic_date_spans,
                 retriever=retriever,
             ):
                 matched_fact_rows[frow.id] = frow
@@ -1881,6 +2020,7 @@ async def scrub_forgotten_provenance_in_session(
             clean_topic=clean_topic,
             topic_tokens=topic_tokens,
             text=combined_msg_and_cards,
+            topic_date_spans=topic_date_spans,
             retriever=retriever,
         ):
             is_hit = True
@@ -1946,6 +2086,7 @@ async def scrub_forgotten_provenance_in_session(
                     clean_topic=clean_topic,
                     topic_tokens=topic_tokens,
                     text=dec_sum,
+                    topic_date_spans=topic_date_spans,
                     retriever=retriever,
                 )
             ):
@@ -2023,6 +2164,7 @@ async def scrub_forgotten_provenance_in_session(
                         clean_topic=clean_topic,
                         topic_tokens=topic_tokens,
                         text=sp_text,
+                        topic_date_spans=topic_date_spans,
                         retriever=retriever,
                     )
                 )
