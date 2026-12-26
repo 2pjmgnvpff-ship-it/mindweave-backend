@@ -161,9 +161,11 @@ def _scrub_person_page_json(
     *,
     deleted_or_held_record_id_strs: set[str],
 ) -> Any:
-    if not isinstance(person_page, dict) or not deleted_or_held_record_id_strs:
+    if not isinstance(person_page, dict):
         return person_page
-    cleaned: dict[str, Any] = dict(person_page)
+    cleaned: dict[str, Any] = {k: v for k, v in person_page.items() if not str(k).startswith("_")}
+    if not deleted_or_held_record_id_strs:
+        return cleaned
     for ms_key in ("shared_milestones", "sharedMilestones"):
         raw_ms = cleaned.get(ms_key)
         if isinstance(raw_ms, list):
@@ -581,13 +583,12 @@ class DataRightsRepository:
 
         deleted_person_id_strs: set[str] = {str(pid) for pid in deleted_person_ids}
         deleted_or_held_record_id_strs: set[str] = {str(rid) for rid in deleted_or_held_record_ids}
-        if deleted_or_held_record_id_strs:
-            for person_entry in persons:
-                if person_entry.get("personPage") is not None:
-                    person_entry["personPage"] = _scrub_person_page_json(
-                        person_entry["personPage"],
-                        deleted_or_held_record_id_strs=deleted_or_held_record_id_strs,
-                    )
+        for person_entry in persons:
+            if person_entry.get("personPage") is not None:
+                person_entry["personPage"] = _scrub_person_page_json(
+                    person_entry["personPage"],
+                    deleted_or_held_record_id_strs=deleted_or_held_record_id_strs,
+                )
 
         # 8. inbox_items (partitioned before captures so excluded inboxItemIds are scrubbed from splitsSummary)
         inbox_rows = (

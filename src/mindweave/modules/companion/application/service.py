@@ -14,7 +14,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 import anyio
-from sqlalchemy import and_, delete, exists, or_, select, tuple_
+from sqlalchemy import and_, delete, exists, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -108,7 +108,8 @@ from mindweave.modules.memory.domain.peer_representation import (
 )
 from mindweave.modules.memory.infra.forget_provenance import (
     decrypt_circle_page,
-    decrypt_person_page,
+    decrypt_person_page_with_fact_rev,
+    is_person_facts_stale,
     load_circle_corpus_snapshot_in_session,
     synthesize_current_circle_page_in_ram,
 )
@@ -877,6 +878,7 @@ class CompanionService:
         practical_notes_by_pid: dict[UUID, list[str]] = {}
         latest_rec_ts_by_pid: dict[UUID, datetime] = {}
         latest_fact_ts_by_pid: dict[UUID, datetime] = {}
+        fact_rev_sig_by_pid: dict[UUID, int] = {}
 
         if target_pids:
             alias_rows = (
@@ -964,14 +966,31 @@ class CompanionService:
                 ).all()
             )
 
+            any_fact_ts_rows = (
+                await session.execute(
+                    select(
+                        FactRow.person_id,
+                        func.max(func.coalesce(FactRow.updated_at, FactRow.created_at)),
+                        func.count(FactRow.id),
+                        func.coalesce(func.sum(FactRow.version), 0),
+                    )
+                    .where(
+                        FactRow.user_id == resolved_user_scope.user_id,
+                        FactRow.person_id.in_(target_pids),
+                    )
+                    .group_by(FactRow.person_id)
+                )
+            ).all()
+            for f_pid, max_f_ts, f_cnt, f_ver_sum in any_fact_ts_rows:
+                if f_pid is not None:
+                    if max_f_ts is not None:
+                        latest_fact_ts_by_pid[f_pid] = max_f_ts
+                    fact_rev_sig_by_pid[f_pid] = int(f_cnt or 0) * 1_000_000 + int(f_ver_sum or 0)
+
             linked_facts_by_rec: dict[UUID, list[tuple[FactRow, str]]] = {}
             for frow in fact_rows:
                 if frow.person_id is None:
                     continue
-                f_ts = frow.updated_at or frow.created_at
-                prev_f_ts = latest_fact_ts_by_pid.get(frow.person_id)
-                if f_ts is not None and (prev_f_ts is None or f_ts > prev_f_ts):
-                    latest_fact_ts_by_pid[frow.person_id] = f_ts
                 f_content = decrypt_fact_content(self._container.cipher, dek, frow).strip()
                 if not f_content:
                     continue
@@ -1129,7 +1148,9 @@ class CompanionService:
         person_pages_map: dict[str, PersonPage] = {}
         for prow in person_rows:
             pid_str = str(prow.id)
-            existing_page = decrypt_person_page(self._container.cipher, dek, prow)
+            existing_page, saved_fact_rev_sig = decrypt_person_page_with_fact_rev(
+                self._container.cipher, dek, prow
+            )
             eps = episodes_by_pid.get(prow.id, [])
             surviving_rec_ids = {str(ep.record_id) for ep in eps}
             pruned_peer_card = None
@@ -1141,13 +1162,27 @@ class CompanionService:
                     )
                 except Exception:
                     pruned_peer_card = None
+            latest_f_ts = latest_fact_ts_by_pid.get(prow.id)
+            latest_r_ts = latest_rec_ts_by_pid.get(prow.id)
+            current_fact_rev_sig = fact_rev_sig_by_pid.get(prow.id, 0)
+            facts_stale = is_person_facts_stale(
+                existing_page=existing_page,
+                saved_fact_rev_sig=saved_fact_rev_sig,
+                latest_any_fact_ts=latest_f_ts,
+                current_fact_rev_sig=current_fact_rev_sig,
+            )
+            effective_notes: Sequence[str] = (
+                existing_page.practical_notes
+                if (existing_page is not None and not facts_stale)
+                else practical_notes_by_pid.get(prow.id, [])
+            )
             candidate_page = synthesize_deterministic_person_page(
                 person_id=pid_str,
                 person_name=person_names.get(prow.id, "好友"),
                 role_tag=person_roles.get(prow.id, ""),
                 tier=person_tiers.get(pid_str, context.tier),
                 episodes=eps,
-                practical_notes=practical_notes_by_pid.get(prow.id, []),
+                practical_notes=effective_notes,
                 peer_card=pruned_peer_card,
                 existing_page=existing_page,
                 latest_cursor_seq=(
@@ -1157,16 +1192,11 @@ class CompanionService:
                 ),
                 now=now,
             )
-            latest_f_ts = latest_fact_ts_by_pid.get(prow.id)
-            latest_r_ts = latest_rec_ts_by_pid.get(prow.id)
             if (
                 existing_page is None
                 or candidate_page.shared_milestones != existing_page.shared_milestones
                 or candidate_page.peer_card != existing_page.peer_card
-                or (
-                    candidate_page.practical_notes != existing_page.practical_notes
-                    and (latest_f_ts is None or latest_f_ts >= existing_page.updated_at)
-                )
+                or (facts_stale and candidate_page.practical_notes != existing_page.practical_notes)
                 or (latest_r_ts is not None and latest_r_ts > existing_page.updated_at)
             ):
                 person_pages_map[pid_str] = candidate_page

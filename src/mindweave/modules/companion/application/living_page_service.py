@@ -59,6 +59,7 @@ from mindweave.modules.memory.infra.forget_provenance import (
     encrypt_circle_page,
     encrypt_person_page,
     load_circle_corpus_snapshot_in_session,
+    query_person_fact_revision_in_session,
     rebuild_circle_living_page_in_session,
     rebuild_person_living_page_in_session,
     synthesize_current_circle_page_in_ram,
@@ -304,12 +305,18 @@ class LivingPageService:
             except (PeerCardValidationError, ValidationError) as exc:
                 raise ValidationFailedError(str(exc)) from exc
 
+            _latest_f_ts, current_fact_rev_sig = await query_person_fact_revision_in_session(
+                session,
+                scope=scope,
+                person_id=person_row.id,
+            )
             person_row.person_page_enc = encrypt_person_page(
                 self._container.cipher,
                 dek,
                 user_id=scope.user_id,
                 person_id=person_row.id,
                 page=updated_page,
+                fact_rev_sig=current_fact_rev_sig,
             )
             person_row.version += 1
             person_row.updated_at = now
@@ -1114,6 +1121,7 @@ class LivingPageService:
                         person_row=target_person,
                         now=now,
                         bump_cursor=True,
+                        force_resynthesize_facts=True,
                     )
 
             applied_dto = card_dto.model_copy(

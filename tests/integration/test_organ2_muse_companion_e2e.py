@@ -1756,3 +1756,363 @@ async def test_living_pages_and_agent_sandbox_stay_fresh_after_deletes_memory_ed
         assert len(observed_tool_results) == 1
         assert "跨年江边看烟花" in observed_tool_results[0]
         assert "三月十八日" in observed_tool_results[0]
+
+
+@pytest.mark.asyncio
+async def test_forget_single_token_and_json_key_safety_preserves_unrelated_chats_and_locked_pages(
+    db_container: AppContainer,
+) -> None:
+    fake_adapter, _gateway = _install_fake_gateway(db_container)
+    app = create_app(container=db_container)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        user_id, auth_headers = await _register_authenticated_user(
+            client,
+            email="muse-fix2-token-safety@example.com",
+        )
+        p_aze = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "阿泽", "roleTag": "乐队室友", "tier": "gold"},
+        )
+        p_man = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "漫漫", "roleTag": "乐队主唱", "tier": "gold"},
+        )
+        assert p_aze.status_code == 201 and p_man.status_code == 201
+        aze_id = p_aze.json()["id"]
+        man_id = p_man.json()["id"]
+
+        keep_mat = await client.post(
+            f"/v1/persons/{aze_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "周四排练室试音",
+                "body": "阿泽和漫漫在排练室调好了新合成器音色。",
+                "happenedOn": "2026-12-10",
+            },
+        )
+        assert keep_mat.status_code == 201
+
+        create_circle = await client.post(
+            "/v1/circles",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "displayName": "周末音乐排练圈",
+                "slug": "weekend-rehearsal",
+                "memberPersonIds": [aze_id, man_id],
+            },
+        )
+        assert create_circle.status_code == 201
+        circle_id = create_circle.json()["circleId"]
+
+        patch_circle = await client.patch(
+            f"/v1/circles/{circle_id}",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "displayName": "周末音乐排练圈",
+                "circleVibe": "没关系大家有空就来排练in现场",
+            },
+        )
+        assert patch_circle.status_code == 200
+        assert set(patch_circle.json()["userLockedFields"]) >= {"display_name", "circle_vibe"}
+
+        patch_person = await client.patch(
+            f"/v1/persons/{aze_id}/living-page",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "userPinnedOverrides": [
+                    "平时排练别迟到",
+                    "没关系没有2026年in现场安排也别催",
+                    "记住代号夜莺冰岛秘密",
+                ]
+            },
+        )
+        assert patch_person.status_code == 200
+
+        safe_spark_id = new_id()
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            dek = await db_container.load_user_dek(sess, UserScope(user_id))
+            now = db_container.clock.now()
+            sess.add(
+                ProactiveSparkRow(
+                    id=safe_spark_id,
+                    user_id=user_id,
+                    person_id=UUID(aze_id),
+                    circle_id=None,
+                    kind="care_reminder",
+                    status="open",
+                    utility_score=0.77,
+                    source_record_ids=[],
+                    payload_enc=db_container.cipher.encrypt_json(
+                        dek,
+                        {
+                            "title": "2026周末排练问候",
+                            "body": "没关系现在问问阿泽这周不是没有空来in现场",
+                        },
+                        user_id=user_id,
+                        table="proactive_sparks",
+                        column="payload_enc",
+                        row_id=safe_spark_id,
+                    ),
+                    created_at=now,
+                )
+            )
+
+        def _unrelated_chat_with_card(req: AdapterCallRequest) -> str:
+            has_res = any(
+                "<atem:function_results>" in str(m.get("content") or "") for m in req.messages
+            )
+            if not has_res:
+                calls = [
+                    {
+                        "id": "safe_c1",
+                        "name": "actions.propose_card",
+                        "arguments": {
+                            "kind": "draft_reply",
+                            "title": "约下周排练",
+                            "preview_body": "没关系，这周没有空的话我们2026跨年前再约排练",
+                            "target_person_ids": [aze_id],
+                        },
+                    }
+                ]
+                return f"<atem:function_calls>{json.dumps(calls, ensure_ascii=False)}</atem:function_calls>"
+            reply = {
+                "safety_flag": "normal",
+                "reply_text": "2026年现在觉得没关系，不是不想去in现场，只是这周确实没有空。",
+                "whisper_note": None,
+                "cited_record_ids": [],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": [],
+            }
+            return f"<|channel|>user\n{json.dumps(reply, ensure_ascii=False)}<|end|>"
+
+        fake_adapter.atem_turn_handler = _unrelated_chat_with_card
+        unrelated_chat = await client.post(
+            f"/v1/persons/{aze_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "2026年现在觉得没关系，阿泽不是不想去in现场，只是没有空"},
+        )
+        fake_adapter.atem_turn_handler = None
+        assert unrelated_chat.status_code == 200
+        unrelated_user_msg_id = UUID(unrelated_chat.json()["userMessage"]["id"])
+        unrelated_asst_msg_id = UUID(unrelated_chat.json()["assistantMessage"]["id"])
+        unrelated_card_id = unrelated_chat.json()["proposedCards"][0]["cardId"]
+
+        secret_mat = await client.post(
+            f"/v1/persons/{aze_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "夜莺冰岛密档",
+                "body": (
+                    "2026年12月20日现在觉得没关系，不是没有准备 in on at id，"
+                    "阿泽私下筹备代号夜莺去冰岛。"
+                ),
+                "happenedOn": "2026-12-20",
+            },
+        )
+        assert secret_mat.status_code == 201
+        secret_mat_id = secret_mat.json()["id"]
+
+        del_secret = await client.delete(
+            f"/v1/materials/{secret_mat_id}",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+        )
+        assert del_secret.status_code == 204
+
+        # 1. Unrelated chat messages MUST NOT be collaterally excluded, and pending card stays usable!
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            u_row = await sess.get(ChatMessageRow, unrelated_user_msg_id)
+            a_row = await sess.get(ChatMessageRow, unrelated_asst_msg_id)
+            assert u_row is not None and u_row.excluded_from_context is False
+            assert a_row is not None and a_row.excluded_from_context is False
+
+        apply_safe_card = await client.post(
+            f"/v1/companion/action-cards/{unrelated_card_id}:apply",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+        )
+        assert apply_safe_card.status_code == 200
+
+        # 2. Unrelated spark sharing "2026"/"没关系"/"没有"/"in" MUST survive!
+        sparks_resp = await client.get("/v1/companion/sparks", headers=auth_headers)
+        assert sparks_resp.status_code == 200
+        assert any(s["id"] == str(safe_spark_id) for s in sparks_resp.json()["items"])
+
+        # 3. Locked CirclePage displayName & circleVibe MUST survive untouched!
+        circle_after = await client.get(f"/v1/circles/{circle_id}", headers=auth_headers)
+        assert circle_after.status_code == 200
+        assert circle_after.json()["displayName"] == "周末音乐排练圈"
+        assert circle_after.json()["circleVibe"] == "没关系大家有空就来排练in现场"
+        assert set(circle_after.json()["userLockedFields"]) >= {"display_name", "circle_vibe"}
+
+        # 4. PersonPage userPinnedOverrides keeps safe pins while scrubbing the real secret pin!
+        person_after = await client.get(f"/v1/persons/{aze_id}/living-page", headers=auth_headers)
+        assert person_after.status_code == 200
+        assert person_after.json()["userPinnedOverrides"] == [
+            "平时排练别迟到",
+            "没关系没有2026年in现场安排也别催",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_zero_fact_patched_practical_notes_survive_get_and_rejected_second_fact_refreshes_living_page(
+    db_container: AppContainer,
+) -> None:
+    fake_adapter, _gateway = _install_fake_gateway(db_container)
+    app = create_app(container=db_container)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        _user_id, auth_headers = await _register_authenticated_user(
+            client,
+            email="muse-fix2-notes-freshness@example.com",
+        )
+        p_lin = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "小林", "roleTag": "摄影搭档", "tier": "gold"},
+        )
+        assert p_lin.status_code == 201
+        lin_id = p_lin.json()["id"]
+
+        # Part A: 0-fact contact PATCHes custom practicalNotes + relationshipArc + epistemicGaps + userPinnedOverrides
+        patched = await client.patch(
+            f"/v1/persons/{lin_id}/living-page",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "practicalNotes": ["见面喜欢坐靠窗安静位置"],
+                "relationshipArc": "大学摄影社认识的老搭档",
+                "epistemicGaps": ["还不清楚他新暗房搬去哪条街"],
+                "userPinnedOverrides": ["别催他交修图原片"],
+            },
+        )
+        assert patched.status_code == 200
+
+        # Subsequent GET /living-page MUST NOT overwrite patched 0-fact fields!
+        got_zero_fact = await client.get(
+            f"/v1/persons/{lin_id}/living-page",
+            headers=auth_headers,
+        )
+        assert got_zero_fact.status_code == 200
+        assert got_zero_fact.json()["practicalNotes"] == ["见面喜欢坐靠窗安静位置"]
+        assert got_zero_fact.json()["relationshipArc"] == "大学摄影社认识的老搭档"
+        assert got_zero_fact.json()["epistemicGaps"] == ["还不清楚他新暗房搬去哪条街"]
+        assert got_zero_fact.json()["userPinnedOverrides"] == ["别催他交修图原片"]
+
+        # Chat turn invoking `people.get_page` on 0-fact contact MUST also see patched fields intact!
+        observed_zero_fact_tools: list[str] = []
+
+        def _inspect_lin_page(req: AdapterCallRequest) -> str:
+            tool_msgs = [
+                str(m.get("content") or "")
+                for m in req.messages
+                if "<atem:function_results>" in str(m.get("content") or "")
+            ]
+            if not tool_msgs:
+                calls = [
+                    {
+                        "id": "gp_lin",
+                        "name": "people.get_page",
+                        "arguments": {
+                            "person_ref": "小林",
+                            "include_practical_notes": True,
+                        },
+                    }
+                ]
+                return f"<atem:function_calls>{json.dumps(calls, ensure_ascii=False)}</atem:function_calls>"
+            observed_zero_fact_tools.extend(tool_msgs)
+            reply = {
+                "safety_flag": "normal",
+                "reply_text": "看到小林的摄影搭档档案啦。",
+                "whisper_note": None,
+                "cited_record_ids": [],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": [],
+            }
+            return f"<|channel|>user\n{json.dumps(reply, ensure_ascii=False)}<|end|>"
+
+        fake_adapter.atem_turn_handler = _inspect_lin_page
+        chat_zero_fact = await client.post(
+            f"/v1/persons/{lin_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "约小林喝咖啡要注意啥位置偏好？"},
+        )
+        fake_adapter.atem_turn_handler = None
+        assert chat_zero_fact.status_code == 200
+        assert len(observed_zero_fact_tools) == 1
+        assert "见面喜欢坐靠窗安静位置" in observed_zero_fact_tools[0]
+        assert "大学摄影社认识的老搭档" in observed_zero_fact_tools[0]
+        assert "别催他交修图原片" in observed_zero_fact_tools[0]
+
+        # Part B: Add 2 confirmed facts (F1, F2), reflect both on living-page, then reject F2 via PATCH /v1/facts/{id}
+        f1 = await client.post(
+            f"/v1/persons/{lin_id}/facts",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "type": "preference",
+                "polarity": "positive",
+                "content": "喜欢喝手冲肯尼亚水洗豆",
+            },
+        )
+        f2 = await client.post(
+            f"/v1/persons/{lin_id}/facts",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "type": "taboo",
+                "polarity": "negative",
+                "content": "对榛子酱严重过敏",
+            },
+        )
+        assert f1.status_code == 201 and f2.status_code == 201
+        f2_id = f2.json()["id"]
+        f2_etag = f2.headers["ETag"]
+
+        with_both_facts = await client.get(
+            f"/v1/persons/{lin_id}/living-page",
+            headers=auth_headers,
+        )
+        assert with_both_facts.status_code == 200
+        assert any("手冲肯尼亚" in n for n in with_both_facts.json()["practicalNotes"])
+        assert any("榛子酱" in n for n in with_both_facts.json()["practicalNotes"])
+
+        reject_f2 = await client.patch(
+            f"/v1/facts/{f2_id}",
+            headers={
+                **auth_headers,
+                "Idempotency-Key": f"idem-{uuid4()}",
+                "If-Match": f2_etag,
+            },
+            json={"status": "rejected"},
+        )
+        assert reject_f2.status_code == 200
+
+        # Check chat sandbox `people.get_page` BEFORE calling GET /living-page so in-RAM refresh is tested directly
+        observed_zero_fact_tools.clear()
+        fake_adapter.atem_turn_handler = _inspect_lin_page
+        chat_after_reject = await client.post(
+            f"/v1/persons/{lin_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "现在小林还有什么饮食忌口和饮品喜好？"},
+        )
+        fake_adapter.atem_turn_handler = None
+        assert chat_after_reject.status_code == 200
+        assert len(observed_zero_fact_tools) == 1
+        assert "榛子酱" not in observed_zero_fact_tools[0]
+        assert "手冲肯尼亚" in observed_zero_fact_tools[0]
+        assert "别催他交修图原片" in observed_zero_fact_tools[0]
+
+        # And GET /v1/persons/{id}/living-page also immediately drops rejected F2 while keeping F1 & pinned overrides!
+        after_reject_page = await client.get(
+            f"/v1/persons/{lin_id}/living-page",
+            headers=auth_headers,
+        )
+        assert after_reject_page.status_code == 200
+        assert not any("榛子酱" in n for n in after_reject_page.json()["practicalNotes"])
+        assert any("手冲肯尼亚" in n for n in after_reject_page.json()["practicalNotes"])
+        assert after_reject_page.json()["userPinnedOverrides"] == ["别催他交修图原片"]

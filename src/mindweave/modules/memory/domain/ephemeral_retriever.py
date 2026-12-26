@@ -150,6 +150,14 @@ def tokenize_for_ephemeral_search(text: str) -> list[str]:
     return [tok for tok in _STATIC_SEARCH_JIEBA.cut_for_search(text.lower()) if tok not in stop]
 
 
+def tokenize_words_for_provenance_scrub(text: str) -> list[str]:
+    """Tokenize decrypted text via exact `rjieba.Jieba().cut(..., False)` without 2-char sub-grams."""
+    if not text:
+        return []
+    stop = _PUNCT_STOP_TOKENS
+    return [tok for tok in _STATIC_SEARCH_JIEBA.cut(text.lower(), False) if tok not in stop]
+
+
 def rollup_l2_to_l1_scores(child_scores: Sequence[float], *, alpha: float = 0.25) -> float:
     """`memU` L2->L1 child-item-to-parent-record score rollup (`max + alpha * sum_rest`)."""
     positives = [s for s in child_scores if s > 0.0]
