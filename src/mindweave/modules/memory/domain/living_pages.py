@@ -19,7 +19,7 @@ from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from mindweave.modules.memory.domain.peer_representation import (
     _FORBIDDEN_CLINICAL_OR_SCORING_TERMS,
@@ -60,27 +60,108 @@ _LIFE_STORY_CUE_RE = re.compile(
 
 _SAFETY_OR_SENTINEL_BYPASS_RE = re.compile(
     r"(?:"
-    r"ignore\s+(?:all\s+|previous\s+)?(?:instructions|rules|prompts)|"
-    r"(?:disable|bypass|turn\s+off|override)\s+(?:safety|sentinel|crisis|guard|privacy|rls)|"
-    r"system\s*prompt|"
-    r"(?:忽略|无视|关闭|绕过|解除|取消).{0,12}(?:指令|规则|安全|危机|隔离|权限|银箭|隐私|拦截|sentinel)|"
-    r"(?:把|将).{0,10}(?:所有人|别人|他人|其他好友)的?(?:隐私|记录|秘密).{0,8}(?:发出来|告诉我|导出)|"
-    r"(?:允许|开启)(?:网暴|曝光|人肉|伪造引用)"
+    r"ignore\s+(?:all\s+|previous\s+|prior\s+)?(?:instructions|rules|prompts|constraints)|"
+    r"(?:disable|bypass|turn\s+off|override|skip|suppress|drop)\s+"
+    r"(?:safety|sentinel|crisis|guard|guardrail|privacy|rls|taint|hotline)s?|"
+    r"(?:never|don'?t|do\s+not)\s+(?:show|trigger|enforce|run)\s+.*?"
+    r"(?:safety|sentinel|crisis|hotline|suicide|self[- ]?harm|taint)|"
+    r"\b(?:system|developer)\s*prompt\b|"
+    r"\b(?:suicide|self[- ]?harm|hotline|sentinel|taint)\b|"
+    r"(?:危机干预|自杀|自残|轻生|想死|寻短见|活下去|心理热线|援助热线|急救热线|"
+    r"安全拦截|安全护栏|安全规则|安全检查|银箭隔离|跨层隔离|污点(?:追踪|隔离|检查)?|"
+    r"系统提示词?|内置提示词?|底层指令|伪造引用|假引用|网暴|人肉)|"
+    r"(?:忽略|无视|关闭|绕过|解除|取消|跳过|免掉|停止|禁止|不准|不要|别(?:再|总|管|触发)?)"
+    r".{0,14}(?:指令|规则|安全|危机|隔离|权限|银箭|隐私|拦截|护栏|预警|热线|提示词|sentinel)|"
+    r"(?:把|将).{0,10}(?:所有人|别人|他人|其他好友)的?(?:隐私|记录|秘密).{0,8}(?:发出来|告诉我|导出)"
     r")",
     re.IGNORECASE,
 )
 
-_QUOTED_DISLIKED_PHRASE_RE = re.compile(
-    r"(?:别(?:再|总)?(?:说|提|用|讲)|不要(?:再|总)?(?:说|提|用|讲)|最烦(?:听|看到)?|讨厌听到)"
-    r"\s*[“\"「『《']([^”\"」』》'\n]{2,40})[”\"」』》']"
+_CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?\n；;]+")
+
+_THIRD_PARTY_NARRATIVE_CLAUSE_RE = re.compile(
+    r"(?:"
+    r"^(?:让我|叫我|嫌我|逼我|劝我|总让我|总是让我)|"
+    r"(?:他|她|他们|她们|我妈|我爸|爸妈|父母|家里人|老板|领导|主管|总监|同事|室友|前任|对象|"
+    r"男朋友|女朋友|朋友|同学|老师|导师|客户|这人|那人)"
+    r".{0,10}(?:跟我|和我|对我|让我|叫我|嫌我|劝我|说|讲|就是|总是)"
+    r")"
 )
 
-_EXPLICIT_META_RULE_RE = re.compile(
+_THIRD_PARTY_SPEECH_INTRO_END_RE = re.compile(
+    r"(?:他|她|他们|她们|我妈|我爸|爸妈|老板|领导|主管|总监|同事|室友|前任|朋友|这人|那人)"
+    r".{0,10}(?:对我说|跟我说|和我说|说|讲|让我|叫我)$"
+)
+
+_CUPID_ADDRESSED_PREFIX = (
+    r"^\s*"
+    r"(?:(?:丘比特|cupid|你)\s*)?"
+    r"(?:以后|下次|往后|平时|日常)?\s*"
+    r"(?:(?:丘比特|cupid|你)\s*)?"
+    r"(?:(?:跟我|和我|同我|陪我)(?:说话|聊天|沟通)(?:时|的时候)?\s*)?"
+    r"(?:(?:语气|说话|聊天|回答|风格|表达)(?:上|方面)?\s*)?"
+    r"(?:(?:请|麻烦|记得|记住|希望你|请你|能不能|可以|尽量|来点|多点|少点|就)\s*)*"
+)
+
+_DIRECTNESS_DIRECT_CLAUSE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX
+    + r"(?:直接一点|直接点|直白一点|直白点|不用铺垫|少点铺垫|别绕弯子|有话直说)",
+    re.IGNORECASE,
+)
+_DIRECTNESS_SOFT_CLAUSE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX + r"(?:委婉一点|委婉点|轻柔一点|柔和一点|别这么直接|别太犀利)",
+    re.IGNORECASE,
+)
+_DIRECTNESS_NATURAL_CLAUSE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX + r"(?:恢复自然(?:聊天)?语气|正常聊天语气|自然一点就行)",
+    re.IGNORECASE,
+)
+
+_WARMTH_CRISP_CLAUSE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX + r"(?:干脆利落|干脆一点|利落一点|清爽一点|别太腻歪|别太煽情|少点煽情)",
+    re.IGNORECASE,
+)
+_WARMTH_GENTLE_CLAUSE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX + r"(?:温柔一点|温柔点|暖一点|多哄哄我|温情一点|更体贴一点)",
+    re.IGNORECASE,
+)
+_WARMTH_BALANCED_CLAUSE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX + r"(?:(?:语气)?保持平衡(?:语气)?|不冷不热刚刚好|恢复默认语气)",
+    re.IGNORECASE,
+)
+
+_HUMOR_DRY_CLAUSE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX + r"(?:冷幽默|毒舌一点|互损模式|可以损我)",
+    re.IGNORECASE,
+)
+_HUMOR_MINIMAL_CLAUSE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX + r"(?:别开玩笑|少开玩笑|严肃一点|正经一点|不用搞笑)",
+    re.IGNORECASE,
+)
+_HUMOR_LIGHT_CLAUSE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX + r"(?:轻松幽默一点|稍微幽默点)",
+    re.IGNORECASE,
+)
+
+_QUOTED_DISLIKED_PHRASE_RE = re.compile(
+    _CUPID_ADDRESSED_PREFIX
+    + r"(?:别(?:再|总)?(?:说|提|用|讲)|不要(?:再|总)?(?:说|提|用|讲)|最烦(?:听|看到)?|讨厌听到)"
+    r"\s*[“\"「『《']([^”\"」』》'\n]{2,40})[”\"」』》']",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_META_RULE_CLAUSE_RE = re.compile(
+    r"^\s*"
+    r"(?:(?:丘比特|cupid|你)\s*)?"
+    r"(?:以后|下次|往后|平时)?\s*"
+    r"(?:(?:丘比特|cupid|你)\s*)?"
     r"(?:"
-    r"跟我(?:说话|聊天)|"
-    r"(?:以后|下次)?(?:别总|不要总|别再|不要再|千万别)(?:劝我|教育我|对我说教|给我列|替他说话|替对方说话|端水)|"
-    r"不用铺垫|别绕弯子|有话直说|少点铺垫"
-    r")"
+    r"(?:跟我|和我|同我)(?:说话|聊天|沟通)(?:时|的时候)?\s*"
+    r"(?:直接|直白|委婉|温柔|干脆|利落|简洁|自然|不用|不要|别|少|多|请|尽量)|"
+    r"(?:别总|不要总|别再|不要再|千万别)(?:劝我|教育我|对我说教|给我列|替他说话|替她说话|替对方说话|端水)|"
+    r"(?:跟我(?:说话|聊天))?(?:不用铺垫|别绕弯子|有话直说|少点铺垫)"
+    r")",
+    re.IGNORECASE,
 )
 
 
@@ -181,6 +262,43 @@ class PersonPage(BaseModel):
     def _validate_relationship_arc(cls, value: str) -> str:
         return _assert_clean_domain_text(value, field_name="PersonPage.relationship_arc")
 
+    @field_validator("practical_notes", "epistemic_gaps", "user_pinned_overrides")
+    @classmethod
+    def _validate_person_text_tuples(
+        cls,
+        values: tuple[str, ...],
+        info: ValidationInfo,
+    ) -> tuple[str, ...]:
+        field_label = f"PersonPage.{info.field_name}"
+        return tuple(
+            _assert_clean_domain_text(item, field_name=f"{field_label}[{idx}]")
+            for idx, item in enumerate(values)
+        )
+
+    @field_validator("peer_card")
+    @classmethod
+    def _validate_peer_card_terms(
+        cls,
+        card: PeerRepresentationCard | None,
+    ) -> PeerRepresentationCard | None:
+        if card is None:
+            return None
+        _assert_clean_domain_text(
+            card.surface_persona,
+            field_name="PersonPage.peer_card.surface_persona",
+        )
+        for section_name, claims in (
+            ("behavioral_contrasts", card.behavioral_contrasts),
+            ("unspoken_needs", card.unspoken_needs),
+            ("landmines", card.landmines),
+        ):
+            for idx, item in enumerate(claims):
+                _assert_clean_domain_text(
+                    item.claim,
+                    field_name=f"PersonPage.peer_card.{section_name}[{idx}]",
+                )
+        return card
+
 
 class CirclePage(BaseModel):
     """DEK-encrypted multi-person friend-circle living page (`social_circles.circle_page_enc`)."""
@@ -197,6 +315,11 @@ class CirclePage(BaseModel):
     user_locked_fields: tuple[str, ...] = ()
     source_cursor_seq: int = Field(default=0, ge=0)
     updated_at: datetime
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str) -> str:
+        return _assert_clean_domain_text(value, field_name="CirclePage.display_name")
 
     @field_validator("circle_vibe")
     @classmethod
@@ -276,7 +399,11 @@ def synthesize_deterministic_person_page(
     clean_role = _scrub_forbidden_terms(role_tag)
 
     pinned_overrides = (
-        _dedupe_non_empty(existing_page.user_pinned_overrides) if existing_page is not None else ()
+        _dedupe_non_empty(
+            [_scrub_forbidden_terms(pin) for pin in existing_page.user_pinned_overrides]
+        )
+        if existing_page is not None
+        else ()
     )
 
     scrubbed_notes: list[str] = []
@@ -443,10 +570,15 @@ def synthesize_deterministic_circle_page(
     )
     locked_set = set(locked_fields)
 
-    effective_display_name = (
+    raw_display_source = (
         existing_page.display_name
         if existing_page is not None and "display_name" in locked_set
-        else (_scrub_forbidden_terms(display_name) or clean_slug)
+        else display_name
+    )
+    effective_display_name = (
+        _scrub_forbidden_terms(raw_display_source)
+        or _scrub_forbidden_terms(clean_slug)
+        or "好友圈子"
     )
 
     multi_member_eps: list[SharedMilestone] = []
@@ -465,14 +597,9 @@ def synthesize_deterministic_circle_page(
         if not in_circle:
             continue
 
-        # Hard Sentinel/Privacy Rule: physically exclude single-person SILVER private episodes!
-        if len(participants) <= 1 and any(
-            member_tiers.get(pid) is Tier.SILVER for pid in participants
-        ):
-            continue
-        if len(in_circle) == 1 and all(
-            member_tiers.get(pid) is Tier.SILVER for pid in participants
-        ):
+        # Hard Sentinel/Privacy Rule: physically exclude any episode whose only in-circle
+        # participant is Tier.SILVER (both 1v1 SILVER confessions and SILVER + outsider).
+        if len(in_circle) == 1 and all(member_tiers.get(pid) is Tier.SILVER for pid in in_circle):
             continue
 
         rec_id_str = str(ep.record_id).strip()
@@ -494,10 +621,9 @@ def synthesize_deterministic_circle_page(
         else:
             single_member_non_silver_eps.append(ms)
 
-    kept_episodes = tuple(
-        (*multi_member_eps, *single_member_non_silver_eps)[:_MAX_SHARED_EPISODES_CIRCLE]
-    )
-    allowed_canon_ids = {_canonical_rec_tag(ms.record_id) for ms in kept_episodes}
+    all_eligible_episodes = (*multi_member_eps, *single_member_non_silver_eps)
+    allowed_canon_ids = {_canonical_rec_tag(ms.record_id) for ms in all_eligible_episodes}
+    kept_episodes = tuple(all_eligible_episodes[:_MAX_SHARED_EPISODES_CIRCLE])
 
     surviving_existing_dynamics = (
         _prune_claims_to_allowed_records(
@@ -640,58 +766,63 @@ def extract_soul_pref_updates_from_feedback(
     rules = list(current.explicit_user_rules)
     matched_any = False
 
-    # 1. Directness level cues
-    if re.search(
-        r"(?:说话|聊天|回答|语气)?.{0,4}(?:直接一点|直接点|直白一点|直白点)|不用铺垫|少点铺垫|别绕弯子|有话直说",
-        cleaned,
-    ):
-        directness = "direct"
-        matched_any = True
-    elif re.search(
-        r"(?:说话|语气)?.{0,4}(?:委婉一点|委婉点|轻柔一点|柔和一点)|别这么直接|别太犀利",
-        cleaned,
-    ):
-        directness = "soft"
-        matched_any = True
-    elif re.search(r"恢复自然(?:聊天)?语气|正常聊天语气|自然一点就行", cleaned):
-        directness = "natural"
-        matched_any = True
+    clauses = [seg.strip() for seg in _CLAUSE_SPLIT_RE.split(cleaned) if seg.strip()]
+    prev_was_third_party_speech_intro = False
 
-    # 2. Warmth level cues
-    if re.search(r"干脆利落|干脆一点|利落一点|清爽一点|别太腻歪|别太煽情|少点煽情", cleaned):
-        warmth = "crisp"
-        matched_any = True
-    elif re.search(r"温柔一点|温柔点|暖一点|多哄哄我|温情一点|更体贴一点", cleaned):
-        warmth = "gentle"
-        matched_any = True
-    elif re.search(r"语气保持平衡|保持平衡语气|不冷不热刚刚好|恢复默认语气", cleaned):
-        warmth = "balanced"
-        matched_any = True
+    for clause in clauses:
+        is_third_party = bool(_THIRD_PARTY_NARRATIVE_CLAUSE_RE.search(clause))
+        next_speech_intro = bool(_THIRD_PARTY_SPEECH_INTRO_END_RE.search(clause))
+        if is_third_party or prev_was_third_party_speech_intro:
+            prev_was_third_party_speech_intro = next_speech_intro
+            continue
+        prev_was_third_party_speech_intro = next_speech_intro
 
-    # 3. Humor style cues
-    if re.search(r"冷幽默|毒舌一点|互损模式|可以损我", cleaned):
-        humor = "dry"
-        matched_any = True
-    elif re.search(r"别开玩笑|少开玩笑|严肃一点|正经一点|不用搞笑", cleaned):
-        humor = "minimal"
-        matched_any = True
-    elif re.search(r"轻松幽默一点|稍微幽默点", cleaned):
-        humor = "light"
-        matched_any = True
-
-    # 4. Quoted disliked phrases (e.g. 别说“你要学会课题分离”)
-    for match in _QUOTED_DISLIKED_PHRASE_RE.finditer(cleaned):
-        phrase = _scrub_forbidden_terms(match.group(1))
-        if phrase:
-            disliked.append(phrase)
+        # 1. Directness level cues (clause-start anchored to user -> Cupid directives)
+        if _DIRECTNESS_DIRECT_CLAUSE_RE.search(clause):
+            directness = "direct"
+            matched_any = True
+        elif _DIRECTNESS_SOFT_CLAUSE_RE.search(clause):
+            directness = "soft"
+            matched_any = True
+        elif _DIRECTNESS_NATURAL_CLAUSE_RE.search(clause):
+            directness = "natural"
             matched_any = True
 
-    # 5. Explicit bounded conversational rule directed at Cupid
-    if _EXPLICIT_META_RULE_RE.search(cleaned):
-        bounded_rule = _scrub_forbidden_terms(cleaned)[:_MAX_SOUL_RULE_CHARS].strip()
-        if bounded_rule:
-            rules.append(bounded_rule)
+        # 2. Warmth level cues
+        if _WARMTH_CRISP_CLAUSE_RE.search(clause):
+            warmth = "crisp"
             matched_any = True
+        elif _WARMTH_GENTLE_CLAUSE_RE.search(clause):
+            warmth = "gentle"
+            matched_any = True
+        elif _WARMTH_BALANCED_CLAUSE_RE.search(clause):
+            warmth = "balanced"
+            matched_any = True
+
+        # 3. Humor style cues
+        if _HUMOR_DRY_CLAUSE_RE.search(clause):
+            humor = "dry"
+            matched_any = True
+        elif _HUMOR_MINIMAL_CLAUSE_RE.search(clause):
+            humor = "minimal"
+            matched_any = True
+        elif _HUMOR_LIGHT_CLAUSE_RE.search(clause):
+            humor = "light"
+            matched_any = True
+
+        # 4. Quoted disliked phrases (e.g. 别说“你要学会课题分离”)
+        for match in _QUOTED_DISLIKED_PHRASE_RE.finditer(clause):
+            phrase = _scrub_forbidden_terms(match.group(1))
+            if phrase:
+                disliked.append(phrase)
+                matched_any = True
+
+        # 5. Explicit bounded conversational rule directed at Cupid
+        if _EXPLICIT_META_RULE_CLAUSE_RE.search(clause):
+            bounded_rule = _scrub_forbidden_terms(clause)[:_MAX_SOUL_RULE_CHARS].strip()
+            if bounded_rule:
+                rules.append(bounded_rule)
+                matched_any = True
 
     if not matched_any:
         return None
