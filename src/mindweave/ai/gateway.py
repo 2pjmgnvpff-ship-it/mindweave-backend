@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import UUID
 
 import yaml
@@ -72,8 +73,17 @@ from mindweave.ai.validators.stream_guard import StreamingSentenceGuard
 from mindweave.ai.validators.stream_reply import StreamingReplyExtractor
 from mindweave.core.clock import Clock, SystemClock
 from mindweave.core.config import Settings
+from mindweave.core.dto import strip_forbidden_dev_jargon
 from mindweave.core.errors import UpstreamAIError
 from mindweave.core.logging import get_logger
+from mindweave.modules.companion.domain.agent_tools import (
+    CUPID_ATEM_TOOL_DECLARATIONS,
+    AgentMemorySandbox,
+)
+from mindweave.modules.companion.domain.atem_protocol import (
+    AtemStreamingParser,
+    format_atem_function_results,
+)
 from mindweave.modules.companion.domain.cupid_lorebook import (
     build_cupid_static_system_instruction,
     select_situational_exemplars,
@@ -81,6 +91,7 @@ from mindweave.modules.companion.domain.cupid_lorebook import (
 from mindweave.modules.companion.domain.turn_director import (
     compile_depth1_turn_director,
 )
+from mindweave.modules.safety.domain.sentinel_taint import ProposedActionCard
 from mindweave.shared.enums import FactType, Tier
 from mindweave.shared.pii import (
     PiiVaultMap,
@@ -129,6 +140,44 @@ class CompanionStreamIterator(AsyncIterator[str]):
         return self
 
     async def __anext__(self) -> str:
+        return await self._inner.__anext__()
+
+
+@dataclass(frozen=True, slots=True)
+class CompanionAgentStreamEvent:
+    """Normalized streaming event yielded by `ModelGateway.stream_companion_agent_turn`."""
+
+    kind: Literal["commentary", "action_card", "discovered_records", "user_delta"]
+    text: str = ""
+    step: int = 0
+    tool_names: tuple[str, ...] = ()
+    card: ProposedActionCard | None = None
+    discovered_record_ids: frozenset[UUID] = frozenset()
+
+
+@dataclass(slots=True)
+class CompanionAgentTurnResult:
+    """Completed multi-step `ATEM` agent turn result."""
+
+    output: CompanionChatOutput
+    prompt_version: str
+    model_profile: str
+    allowed_record_ids: frozenset[UUID]
+    commentary_steps: list[str] = field(default_factory=list)
+    proposed_cards: list[ProposedActionCard] = field(default_factory=list)
+
+
+class CompanionAgentStreamIterator(AsyncIterator[CompanionAgentStreamEvent]):
+    """AsyncIterator for multi-step `ATEM` events carrying `turn_result` upon completion."""
+
+    def __init__(self, inner: AsyncIterator[CompanionAgentStreamEvent]) -> None:
+        self._inner = inner
+        self.turn_result: CompanionAgentTurnResult | None = None
+
+    def __aiter__(self) -> CompanionAgentStreamIterator:
+        return self
+
+    async def __anext__(self) -> CompanionAgentStreamEvent:
         return await self._inner.__anext__()
 
 
@@ -1377,6 +1426,684 @@ class ModelGateway(ModelGatewayPort):
             ) from last_err
 
         wrapper = CompanionStreamIterator(_gen())
+        holder.append(wrapper)
+        return wrapper
+
+    @staticmethod
+    def _parse_discovered_record_uuids(raw_ids: AbstractSet[str]) -> set[UUID]:
+        parsed: set[UUID] = set()
+        for raw in raw_ids:
+            cleaned = str(raw).strip().strip("[]")
+            if cleaned.lower().startswith("rec_"):
+                cleaned = cleaned[4:].strip()
+            try:
+                parsed.add(UUID(cleaned))
+            except ValueError:
+                continue
+        return parsed
+
+    @staticmethod
+    def _mask_text_merging_vault(text: str, vault: PiiVaultMap) -> str:
+        if not text:
+            return text
+        masked, sub_vault = mask_pii_with_vault(text)
+        if not sub_vault:
+            return masked
+        if not vault:
+            vault.update(sub_vault)
+            return masked
+
+        reverse_existing = {val: tok for tok, val in vault.items()}
+        next_idx = len(vault) + 50
+        remapped = masked
+        for sub_tok, raw_val in sub_vault.items():
+            existing_tok = reverse_existing.get(raw_val)
+            if existing_tok is not None:
+                if existing_tok != sub_tok:
+                    remapped = remapped.replace(sub_tok, existing_tok)
+                continue
+            if sub_tok not in vault:
+                vault[sub_tok] = raw_val
+                reverse_existing[raw_val] = sub_tok
+            else:
+                kind_prefix = sub_tok.strip("[]").split("_", 1)[0]
+                fresh_tok = f"[{kind_prefix}_{next_idx}]"
+                next_idx += 1
+                vault[fresh_tok] = raw_val
+                reverse_existing[raw_val] = fresh_tok
+                remapped = remapped.replace(sub_tok, fresh_tok)
+        return remapped
+
+    @staticmethod
+    def _clean_and_rehydrate_commentary(
+        raw_commentary: str,
+        vault: Mapping[str, str],
+    ) -> str:
+        cleaned = " ".join(raw_commentary.split()).strip()
+        if not cleaned:
+            return ""
+        if vault:
+            cleaned = rehydrate_pii_tokens(cleaned, vault)
+        cleaned = strip_forbidden_dev_jargon(cleaned)
+        return cleaned[:160].strip()
+
+    @staticmethod
+    def _rehydrate_proposed_card(
+        card: ProposedActionCard,
+        vault: Mapping[str, str],
+    ) -> ProposedActionCard:
+        title = rehydrate_pii_tokens(card.title, vault) if vault else card.title
+        body = rehydrate_pii_tokens(card.preview_body, vault) if vault else card.preview_body
+        clean_title = strip_forbidden_dev_jargon(title).strip() or card.title
+        clean_body = strip_forbidden_dev_jargon(body).strip() or card.preview_body
+        return card.model_copy(
+            update={
+                "title": clean_title,
+                "preview_body": clean_body,
+            }
+        )
+
+    def _parse_user_channel_companion_output(
+        self,
+        raw_user_text: str,
+        *,
+        default_safety: Any,
+    ) -> CompanionChatOutput:
+        cleaned = raw_user_text.strip()
+        try:
+            return parse_and_validate_json(cleaned, CompanionChatOutput)
+        except StructuredOutputValidationError:
+            extractor = StreamingReplyExtractor()
+            extractor.feed(cleaned)
+            extractor.finalize()
+            parsed = extractor.parse_structured_output(
+                default_safety=default_safety,
+                fallback_reply=cleaned,
+            )
+            if parsed is not None:
+                return parsed
+            raise
+
+    async def run_companion_agent_turn(
+        self,
+        *,
+        scope: UserScope,
+        payload: CompanionChatInput,
+        sandbox: AgentMemorySandbox | None = None,
+        initial_allowed_record_ids: AbstractSet[UUID] | None = None,
+        is_global_scope: bool = False,
+        session: AsyncSession | None = None,
+    ) -> CompanionAgentTurnResult:
+        """Execute bounded `<= 3`-round `ATEM` companion loop (non-streaming JSON path)."""
+        prep = await self._prepare_companion_execution(
+            payload,
+            is_global_scope=is_global_scope,
+        )
+        task_name = prep.task_name
+        masked_payload = prep.masked_payload
+        rendered = prep.rendered_prompt
+        spec = self._routing.tasks[task_name]
+        timeout_sec = self._resolve_timeout(task_name)
+        base_allowed_ids = set(
+            initial_allowed_record_ids
+            if initial_allowed_record_ids is not None
+            else self._allowed_record_ids(masked_payload)
+        )
+        max_tool_rounds = sandbox.max_rounds if sandbox is not None else 0
+        tool_decls = CUPID_ATEM_TOOL_DECLARATIONS if sandbox is not None else ()
+        last_error_code = "all_providers_failed"
+
+        for provider_name in self._provider_chain():
+            adapter_key = self._adapter_key_for_task(task_name, provider_name)
+            adapter = self._adapters.get(adapter_key)
+            if adapter is None:
+                continue
+            breaker = self._breakers[adapter_key]
+            model_name = self._resolve_model(task_name, provider_name)
+
+            if not breaker.allow_request():
+                await self._meter.record(
+                    scope=scope,
+                    task=task_name,
+                    provider=provider_name,
+                    model=model_name,
+                    prompt_id=rendered.prompt_id,
+                    prompt_version=rendered.version,
+                    prompt_hash=rendered.sha256,
+                    input_tokens=0,
+                    output_tokens=0,
+                    latency_ms=0,
+                    outcome="circuit_open",
+                    session=session,
+                )
+                last_error_code = "circuit_open"
+                continue
+
+            allowed_ids = set(base_allowed_ids)
+            turn_vault: PiiVaultMap = dict(prep.pii_vault)
+            commentary_steps: list[str] = []
+            proposed_cards: list[ProposedActionCard] = []
+            conversation_messages: list[dict[str, Any]] = [
+                {"role": "user", "content": rendered.rendered_text}
+            ]
+            total_in_tok = 0
+            total_out_tok = 0
+            t0 = time.perf_counter()
+            final_user_text = ""
+            final_resp_model = model_name
+            provider_failed = False
+
+            for round_idx in range(max_tool_rounds + 1):
+                is_final_forced_round = round_idx == max_tool_rounds and round_idx > 0
+                if is_final_forced_round:
+                    conversation_messages.append(
+                        {
+                            "role": "user",
+                            "content": "已达最大工具检索轮次，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。",
+                        }
+                    )
+
+                req = AdapterCallRequest(
+                    task=task_name,
+                    model=model_name,
+                    prompt=rendered.rendered_text,
+                    temperature=spec.temperature,
+                    timeout_seconds=timeout_sec,
+                    response_schema=CompanionChatOutput,
+                    structured_context={"payload": masked_payload.model_dump(mode="json")},
+                    system_instruction=prep.system_instruction,
+                    thinking_level=prep.thinking_level,
+                    fallback_models=self._fallback_models_for(task_name, provider_name),
+                    json_schema=(
+                        None
+                        if sandbox is not None
+                        else self._json_schema_for(provider_name, CompanionChatOutput)
+                    ),
+                    messages=tuple(conversation_messages),
+                    tools=() if is_final_forced_round else tool_decls,
+                    raw_atem_passthrough=(sandbox is not None),
+                )
+
+                try:
+                    resp = await self._call_adapter_with_retries(adapter, breaker, req)
+                except (AdapterError, TimeoutError) as exc:
+                    lat_ms = int((time.perf_counter() - t0) * 1000)
+                    outcome = "timeout" if isinstance(exc, TimeoutError) else "upstream_error"
+                    await self._meter.record(
+                        scope=scope,
+                        task=task_name,
+                        provider=provider_name,
+                        model=model_name,
+                        prompt_id=rendered.prompt_id,
+                        prompt_version=rendered.version,
+                        prompt_hash=rendered.sha256,
+                        input_tokens=max(
+                            total_in_tok, estimate_token_count(rendered.rendered_text)
+                        ),
+                        output_tokens=total_out_tok,
+                        latency_ms=lat_ms,
+                        outcome=outcome,
+                        session=session,
+                    )
+                    last_error_code = outcome
+                    provider_failed = True
+                    break
+
+                total_in_tok += resp.input_tokens
+                total_out_tok += resp.output_tokens
+                final_resp_model = resp.model
+
+                parser = AtemStreamingParser()
+                if resp.tool_calls:
+                    parser.ingest_openai_tool_calls(resp.tool_calls)
+                parser.feed(resp.text)
+                parsed_round = parser.finalize()
+
+                if parsed_round.commentary_text.strip():
+                    clean_comm = self._clean_and_rehydrate_commentary(
+                        parsed_round.commentary_text,
+                        turn_vault,
+                    )
+                    if clean_comm:
+                        commentary_steps.append(clean_comm)
+
+                if parsed_round.tool_calls and sandbox is not None and not is_final_forced_round:
+                    prev_card_count = len(sandbox.proposed_cards)
+                    tool_results = sandbox.execute_round(parsed_round.tool_calls)
+                    discovered = self._parse_discovered_record_uuids(sandbox.discovered_record_ids)
+                    allowed_ids.update(discovered)
+
+                    for raw_card in sandbox.proposed_cards[prev_card_count:]:
+                        proposed_cards.append(self._rehydrate_proposed_card(raw_card, turn_vault))
+
+                    if not parsed_round.user_text.strip():
+                        raw_results_xml = format_atem_function_results(tool_results)
+                        masked_results_xml = self._mask_text_merging_vault(
+                            raw_results_xml,
+                            turn_vault,
+                        )
+                        conversation_messages.append({"role": "assistant", "content": resp.text})
+                        conversation_messages.append(
+                            {"role": "tool", "content": masked_results_xml}
+                        )
+                        continue
+
+                final_user_text = parsed_round.user_text.strip() or resp.text.strip()
+                break
+
+            if provider_failed:
+                continue
+
+            lat_ms = int((time.perf_counter() - t0) * 1000)
+            try:
+                raw_out = self._parse_user_channel_companion_output(
+                    final_user_text,
+                    default_safety=masked_payload.safety_override,
+                )
+                await self._meter.record(
+                    scope=scope,
+                    task=task_name,
+                    provider=provider_name,
+                    model=final_resp_model,
+                    prompt_id=rendered.prompt_id,
+                    prompt_version=rendered.version,
+                    prompt_hash=rendered.sha256,
+                    input_tokens=total_in_tok,
+                    output_tokens=total_out_tok,
+                    latency_ms=lat_ms,
+                    outcome="ok",
+                    session=session,
+                )
+            except StructuredOutputValidationError as val_err:
+                await self._meter.record(
+                    scope=scope,
+                    task=task_name,
+                    provider=provider_name,
+                    model=final_resp_model,
+                    prompt_id=rendered.prompt_id,
+                    prompt_version=rendered.version,
+                    prompt_hash=rendered.sha256,
+                    input_tokens=total_in_tok,
+                    output_tokens=total_out_tok,
+                    latency_ms=lat_ms,
+                    outcome="validation_failed",
+                    session=session,
+                )
+                repair_prompt_str = build_json_repair_prompt(
+                    broken_output=final_user_text,
+                    schema_cls=CompanionChatOutput,
+                    validation_error=val_err,
+                )
+                repair_req = AdapterCallRequest(
+                    task=task_name,
+                    model=model_name,
+                    prompt=repair_prompt_str,
+                    temperature=0.0,
+                    timeout_seconds=timeout_sec,
+                    response_schema=CompanionChatOutput,
+                    structured_context={"payload": masked_payload.model_dump(mode="json")},
+                    fallback_models=self._fallback_models_for(task_name, provider_name),
+                    json_schema=self._json_schema_for(provider_name, CompanionChatOutput),
+                )
+                t_rep = time.perf_counter()
+                try:
+                    rep_resp = await self._call_adapter_with_retries(adapter, breaker, repair_req)
+                    rep_lat = int((time.perf_counter() - t_rep) * 1000)
+                    raw_out = parse_and_validate_json(rep_resp.text, CompanionChatOutput)
+                    final_resp_model = rep_resp.model
+                    await self._meter.record(
+                        scope=scope,
+                        task=task_name,
+                        provider=provider_name,
+                        model=rep_resp.model,
+                        prompt_id=rendered.prompt_id,
+                        prompt_version=rendered.version,
+                        prompt_hash=rendered.sha256,
+                        input_tokens=rep_resp.input_tokens,
+                        output_tokens=rep_resp.output_tokens,
+                        latency_ms=rep_lat,
+                        outcome="repaired_ok",
+                        session=session,
+                    )
+                except UpstreamAIError:
+                    raise
+                except Exception:
+                    last_error_code = "repair_failed"
+                    continue
+
+            final_out = _finalize_companion_output(
+                raw_out,
+                allowed_ids=allowed_ids,
+                tier=masked_payload.tier,
+                is_global=prep.is_global,
+                vault=turn_vault,
+            )
+            return CompanionAgentTurnResult(
+                output=final_out,
+                prompt_version=rendered.version_tag,
+                model_profile=f"{provider_name}:{final_resp_model}",
+                allowed_record_ids=frozenset(allowed_ids),
+                commentary_steps=commentary_steps,
+                proposed_cards=proposed_cards,
+            )
+
+        raise UpstreamAIError(
+            f"AI task '{task_name}' failed across configured providers ({last_error_code})",
+            extensions={"reason": last_error_code, "task": task_name},
+        )
+
+    def stream_companion_agent_turn(
+        self,
+        *,
+        scope: UserScope,
+        payload: CompanionChatInput,
+        sandbox: AgentMemorySandbox | None = None,
+        initial_allowed_record_ids: AbstractSet[UUID] | None = None,
+        is_global_scope: bool = False,
+        session: AsyncSession | None = None,
+    ) -> CompanionAgentStreamIterator:
+        """Stream bounded `<= 3`-round `ATEM` events (`commentary`, `action_card`, `user_delta`)."""
+        holder: list[CompanionAgentStreamIterator] = []
+
+        async def _gen() -> AsyncIterator[CompanionAgentStreamEvent]:
+            prep = await self._prepare_companion_execution(
+                payload,
+                is_global_scope=is_global_scope,
+            )
+            task_name = prep.task_name
+            masked_payload = prep.masked_payload
+            rendered = prep.rendered_prompt
+            spec = self._routing.tasks[task_name]
+            timeout_sec = self._resolve_timeout(task_name)
+            base_allowed_ids = set(
+                initial_allowed_record_ids
+                if initial_allowed_record_ids is not None
+                else self._allowed_record_ids(masked_payload)
+            )
+            max_tool_rounds = sandbox.max_rounds if sandbox is not None else 0
+            tool_decls = CUPID_ATEM_TOOL_DECLARATIONS if sandbox is not None else ()
+
+            last_err: Exception | None = None
+            for provider_name in self._provider_chain():
+                self._assert_provider_allowed(provider_name)
+                adapter_key = self._adapter_key_for_task(task_name, provider_name)
+                adapter = self._adapters.get(adapter_key)
+                if adapter is None:
+                    continue
+                self._assert_provider_allowed(adapter.provider_name)
+                breaker = self._breakers[adapter_key]
+                model_name = self._resolve_model(task_name, provider_name)
+                if not breaker.allow_request():
+                    continue
+
+                allowed_ids = set(base_allowed_ids)
+                turn_vault: PiiVaultMap = dict(prep.pii_vault)
+                extractor = StreamingReplyExtractor()
+                processor = StreamingCitationProcessor(allowed_record_ids=allowed_ids)
+                sentence_guard = StreamingSentenceGuard(
+                    tier=masked_payload.tier,
+                    pii_vault=turn_vault,
+                )
+                commentary_steps: list[str] = []
+                proposed_cards: list[ProposedActionCard] = []
+                conversation_messages: list[dict[str, Any]] = [
+                    {"role": "user", "content": rendered.rendered_text}
+                ]
+                emitted_parts: list[str] = []
+                emitted_chars = 0
+                emitted_any_sse = False
+                commentary_step_seq = 0
+                t0 = time.perf_counter()
+
+                try:
+                    self._assert_provider_configured(
+                        adapter.provider_name,
+                        adapter_key=adapter_key,
+                    )
+                    for round_idx in range(max_tool_rounds + 1):
+                        is_final_forced_round = round_idx == max_tool_rounds and round_idx > 0
+                        if is_final_forced_round:
+                            conversation_messages.append(
+                                {
+                                    "role": "user",
+                                    "content": "已达最大工具检索轮次，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。",
+                                }
+                            )
+
+                        req = AdapterCallRequest(
+                            task=task_name,
+                            model=model_name,
+                            prompt=rendered.rendered_text,
+                            temperature=spec.temperature,
+                            timeout_seconds=timeout_sec,
+                            response_schema=CompanionChatOutput,
+                            structured_context={"payload": masked_payload.model_dump(mode="json")},
+                            system_instruction=prep.system_instruction,
+                            thinking_level=prep.thinking_level,
+                            fallback_models=self._fallback_models_for(task_name, provider_name),
+                            json_schema=(
+                                None
+                                if sandbox is not None
+                                else self._json_schema_for(provider_name, CompanionChatOutput)
+                            ),
+                            messages=tuple(conversation_messages),
+                            tools=() if is_final_forced_round else tool_decls,
+                            raw_atem_passthrough=(sandbox is not None),
+                        )
+
+                        atem_parser = AtemStreamingParser()
+                        raw_round_chunks: list[str] = []
+                        round_comm_parts: list[str] = []
+                        round_comm_emitted = False
+                        streamed_user_raw_len = 0
+
+                        async for raw_chunk in adapter.stream(req):
+                            if not raw_chunk:
+                                continue
+                            raw_round_chunks.append(raw_chunk)
+                            step_delta = atem_parser.feed(raw_chunk)
+                            if step_delta.commentary_delta:
+                                round_comm_parts.append(step_delta.commentary_delta)
+                            if step_delta.user_delta:
+                                if round_comm_parts and not round_comm_emitted:
+                                    round_comm_emitted = True
+                                    clean_comm = self._clean_and_rehydrate_commentary(
+                                        "".join(round_comm_parts),
+                                        turn_vault,
+                                    )
+                                    if clean_comm:
+                                        commentary_step_seq += 1
+                                        commentary_steps.append(clean_comm)
+                                        emitted_any_sse = True
+                                        yield CompanionAgentStreamEvent(
+                                            kind="commentary",
+                                            step=commentary_step_seq,
+                                            text=clean_comm,
+                                            tool_names=(),
+                                        )
+
+                                streamed_user_raw_len += len(step_delta.user_delta)
+                                body_chunk = extractor.feed(step_delta.user_delta)
+                                if body_chunk:
+                                    cit_chunk = processor.feed(body_chunk)
+                                    if cit_chunk:
+                                        safe_chunk = sentence_guard.push(cit_chunk)
+                                        if safe_chunk:
+                                            emitted_parts.append(safe_chunk)
+                                            emitted_chars += len(safe_chunk)
+                                            emitted_any_sse = True
+                                            yield CompanionAgentStreamEvent(
+                                                kind="user_delta",
+                                                text=safe_chunk,
+                                            )
+
+                        parsed_round = atem_parser.finalize()
+                        if len(parsed_round.user_text) > streamed_user_raw_len:
+                            unflushed_user = parsed_round.user_text[streamed_user_raw_len:]
+                            body_chunk = extractor.feed(unflushed_user)
+                            if body_chunk:
+                                cit_chunk = processor.feed(body_chunk)
+                                if cit_chunk:
+                                    safe_chunk = sentence_guard.push(cit_chunk)
+                                    if safe_chunk:
+                                        emitted_parts.append(safe_chunk)
+                                        emitted_chars += len(safe_chunk)
+                                        emitted_any_sse = True
+                                        yield CompanionAgentStreamEvent(
+                                            kind="user_delta",
+                                            text=safe_chunk,
+                                        )
+
+                        tool_names_tuple = tuple(c.name for c in parsed_round.tool_calls)
+                        if parsed_round.commentary_text.strip() and not round_comm_emitted:
+                            round_comm_emitted = True
+                            clean_comm = self._clean_and_rehydrate_commentary(
+                                parsed_round.commentary_text,
+                                turn_vault,
+                            )
+                            if clean_comm:
+                                commentary_step_seq += 1
+                                commentary_steps.append(clean_comm)
+                                emitted_any_sse = True
+                                yield CompanionAgentStreamEvent(
+                                    kind="commentary",
+                                    step=commentary_step_seq,
+                                    text=clean_comm,
+                                    tool_names=tool_names_tuple,
+                                )
+
+                        if (
+                            parsed_round.tool_calls
+                            and sandbox is not None
+                            and not is_final_forced_round
+                        ):
+                            prev_card_count = len(sandbox.proposed_cards)
+                            tool_results = sandbox.execute_round(parsed_round.tool_calls)
+                            discovered = (
+                                self._parse_discovered_record_uuids(sandbox.discovered_record_ids)
+                                - allowed_ids
+                            )
+                            if discovered:
+                                allowed_ids.update(discovered)
+                                processor.allowed_record_ids.update(discovered)
+                                yield CompanionAgentStreamEvent(
+                                    kind="discovered_records",
+                                    discovered_record_ids=frozenset(discovered),
+                                )
+
+                            for raw_card in sandbox.proposed_cards[prev_card_count:]:
+                                clean_card = self._rehydrate_proposed_card(raw_card, turn_vault)
+                                proposed_cards.append(clean_card)
+                                emitted_any_sse = True
+                                yield CompanionAgentStreamEvent(
+                                    kind="action_card",
+                                    card=clean_card,
+                                )
+
+                            if not parsed_round.user_text.strip():
+                                raw_results_xml = format_atem_function_results(tool_results)
+                                masked_results_xml = self._mask_text_merging_vault(
+                                    raw_results_xml,
+                                    turn_vault,
+                                )
+                                conversation_messages.append(
+                                    {"role": "assistant", "content": "".join(raw_round_chunks)}
+                                )
+                                conversation_messages.append(
+                                    {"role": "tool", "content": masked_results_xml}
+                                )
+                                continue
+
+                        break
+
+                    rem_body = extractor.finalize()
+                    cit_tail = (processor.feed(rem_body) if rem_body else "") + processor.flush()
+                    safe_tail = (
+                        sentence_guard.push(cit_tail) if cit_tail else ""
+                    ) + sentence_guard.flush()
+                    if safe_tail:
+                        emitted_parts.append(safe_tail)
+                        emitted_chars += len(safe_tail)
+                        emitted_any_sse = True
+                        yield CompanionAgentStreamEvent(
+                            kind="user_delta",
+                            text=safe_tail,
+                        )
+
+                    assembled_reply = "".join(emitted_parts)
+                    parsed_out = extractor.parse_structured_output(
+                        default_safety=masked_payload.safety_override,
+                        fallback_reply=assembled_reply,
+                    )
+                    if parsed_out is None:
+                        parsed_out = CompanionChatOutput(
+                            safety_flag=masked_payload.safety_override,
+                            reply_text=assembled_reply,
+                        )
+
+                    guarded_out = _finalize_companion_output(
+                        parsed_out,
+                        allowed_ids=allowed_ids,
+                        tier=masked_payload.tier,
+                        is_global=prep.is_global,
+                        vault=turn_vault,
+                        streamed_reply_text=assembled_reply,
+                    )
+                    if holder:
+                        holder[0].turn_result = CompanionAgentTurnResult(
+                            output=guarded_out,
+                            prompt_version=rendered.version_tag,
+                            model_profile=f"{provider_name}:{model_name}",
+                            allowed_record_ids=frozenset(allowed_ids),
+                            commentary_steps=commentary_steps,
+                            proposed_cards=proposed_cards,
+                        )
+
+                    breaker.record_success()
+                    lat_ms = int((time.perf_counter() - t0) * 1000)
+                    await self._meter.record(
+                        scope=scope,
+                        task=task_name,
+                        provider=provider_name,
+                        model=model_name,
+                        prompt_id=rendered.prompt_id,
+                        prompt_version=rendered.version,
+                        prompt_hash=rendered.sha256,
+                        input_tokens=estimate_token_count(rendered.rendered_text),
+                        output_tokens=max(1, (emitted_chars + 1) // 2),
+                        latency_ms=lat_ms,
+                        outcome="stream_ok",
+                        session=session,
+                    )
+                    return
+                except UpstreamAIError:
+                    raise
+                except Exception as exc:
+                    last_err = exc
+                    breaker.record_failure()
+                    lat_ms = int((time.perf_counter() - t0) * 1000)
+                    await self._meter.record(
+                        scope=scope,
+                        task=task_name,
+                        provider=provider_name,
+                        model=model_name,
+                        prompt_id=rendered.prompt_id,
+                        prompt_version=rendered.version,
+                        prompt_hash=rendered.sha256,
+                        input_tokens=estimate_token_count(rendered.rendered_text),
+                        output_tokens=max(0, emitted_chars // 2),
+                        latency_ms=lat_ms,
+                        outcome="stream_error",
+                        session=session,
+                    )
+                    if emitted_any_sse:
+                        break
+
+            raise UpstreamAIError(
+                "Streaming companion agent turn failed across configured providers"
+            ) from last_err
+
+        wrapper = CompanionAgentStreamIterator(_gen())
         holder.append(wrapper)
         return wrapper
 

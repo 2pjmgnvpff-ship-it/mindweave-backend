@@ -66,6 +66,9 @@ from mindweave.modules.memory.domain.inbox_policy import (
 )
 from mindweave.modules.memory.domain.peer_representation import PeerRepresentationCard
 from mindweave.modules.memory.domain.profile_slots import ProfileSlotEntry
+from mindweave.modules.memory.infra.forget_provenance import (
+    scrub_forgotten_provenance_in_session,
+)
 from mindweave.modules.memory.infra.image_sanitizer import validate_and_strip_image_exif
 from mindweave.modules.memory.infra.reminders_helper import (
     cancel_reminders_for_facts,
@@ -959,10 +962,22 @@ class MemoryService:
             if row is None:
                 raise NotFoundError("Material not found")
             await _load_material_owner_or_404(session, scope=scope, person_id=row.person_id)
+            dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
             row.deleted_at = now
             row.updated_at = now
             row.version += 1
+            await scrub_forgotten_provenance_in_session(
+                session,
+                cipher=self.container.cipher,
+                dek=dek,
+                scope=scope,
+                record_ids=[row.id],
+                scoped_person_id=row.person_id,
+                delete_chat_messages=False,
+                dry_run=False,
+                now=now,
+            )
             await session.flush()
 
             assert idem_row is not None
@@ -1420,6 +1435,7 @@ class MemoryService:
                 raise NotFoundError("Fact not found")
             if row.person_id is not None:
                 await require_person_row(session, scope, row.person_id)
+            dek = await self.container.load_user_dek(session, scope)
             now = self.container.clock.now()
             row.status = FactStatus.REJECTED.value
             row.invalid_at = now
@@ -1429,6 +1445,17 @@ class MemoryService:
                 session,
                 user_id=scope.user_id,
                 fact_ids=[row.id],
+                now=now,
+            )
+            await scrub_forgotten_provenance_in_session(
+                session,
+                cipher=self.container.cipher,
+                dek=dek,
+                scope=scope,
+                fact_ids=[row.id],
+                scoped_person_id=row.person_id,
+                delete_chat_messages=False,
+                dry_run=False,
                 now=now,
             )
             await session.flush()

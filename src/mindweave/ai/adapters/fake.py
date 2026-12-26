@@ -12,7 +12,7 @@ import asyncio
 import datetime as dt
 import json
 import re
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
@@ -422,10 +422,18 @@ class FakeFaultConfig:
 class FakeAdapter:
     """Deterministic, general-purpose offline model adapter."""
 
-    def __init__(self, *, fault_config: FakeFaultConfig | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        fault_config: FakeFaultConfig | None = None,
+        atem_turn_handler: Callable[[AdapterCallRequest], str] | None = None,
+        scripted_atem_rounds: Sequence[str] = (),
+    ) -> None:
         self._faults = fault_config or FakeFaultConfig()
         self._l1 = L1SafetyEngine()
         self.recorded_requests: list[AdapterCallRequest] = []
+        self.atem_turn_handler: Callable[[AdapterCallRequest], str] | None = atem_turn_handler
+        self.scripted_atem_rounds: list[str] = list(scripted_atem_rounds)
 
     @property
     def provider_name(self) -> str:
@@ -434,6 +442,15 @@ class FakeAdapter:
     @property
     def faults(self) -> FakeFaultConfig:
         return self._faults
+
+    def _maybe_scripted_atem_output(self, request: AdapterCallRequest) -> str | None:
+        if request.task not in ("ask_relationship", "ask_global_circle"):
+            return None
+        if self.atem_turn_handler is not None:
+            return self.atem_turn_handler(request)
+        if self.scripted_atem_rounds:
+            return self.scripted_atem_rounds.pop(0)
+        return None
 
     async def _check_faults(self, request: AdapterCallRequest) -> str | None:
         self.recorded_requests.append(request)
@@ -482,11 +499,15 @@ class FakeAdapter:
             out_model = self._handle_extract_record(ctx, request=request)
             text = out_model.model_dump_json()
         elif request.task in ("ask_relationship", "ask_global_circle"):
-            out_model = self._handle_companion_reply(
-                ctx,
-                force_global=(request.task == "ask_global_circle"),
-            )
-            text = out_model.model_dump_json()
+            scripted = self._maybe_scripted_atem_output(request)
+            if scripted is not None:
+                text = scripted
+            else:
+                out_model = self._handle_companion_reply(
+                    ctx,
+                    force_global=(request.task == "ask_global_circle"),
+                )
+                text = out_model.model_dump_json()
         elif request.task == "consolidate_memory":
             out_model = self._handle_consolidate_memory(ctx)
             text = out_model.model_dump_json()
@@ -507,6 +528,14 @@ class FakeAdapter:
 
     async def stream(self, request: AdapterCallRequest) -> AsyncIterator[str]:
         await self._check_faults(request)
+        scripted = self._maybe_scripted_atem_output(request)
+        if scripted is not None:
+            step = 11
+            for idx in range(0, len(scripted), step):
+                await asyncio.sleep(0)
+                yield scripted[idx : idx + step]
+            return
+
         ctx = request.structured_context or {}
         reply_out = self._handle_companion_reply(
             ctx,

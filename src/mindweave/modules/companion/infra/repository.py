@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import and_, delete, or_, select
@@ -68,6 +68,7 @@ class HydratedChatMessage:
     client_message_id: str | None
     created_at: datetime
     crisis_card: CrisisCardPayload | None = None
+    proposed_cards: list[dict[str, Any]] = field(default_factory=list)
 
 
 class CompanionRepository:
@@ -202,6 +203,7 @@ class CompanionRepository:
         whisper_note: str | None = None,
         perspectives: Sequence[str] = (),
         suggestions: Sequence[str] = (),
+        proposed_cards: Sequence[dict[str, Any]] = (),
         referenced_record_ids: Sequence[UUID] = (),
         safety_category: SafetyCategory = SafetyCategory.NORMAL,
         has_unrecorded_gap: bool = False,
@@ -256,6 +258,19 @@ class CompanionRepository:
             if suggestions_list
             else None
         )
+        cards_list = [dict(item) for item in proposed_cards]
+        proposed_cards_enc = (
+            self._cipher.encrypt_json(
+                dek,
+                cards_list,
+                user_id=scope.user_id,
+                table="chat_messages",
+                column="proposed_cards_enc",
+                row_id=msg_id,
+            )
+            if cards_list
+            else None
+        )
 
         row = ChatMessageRow(
             id=msg_id,
@@ -267,6 +282,7 @@ class CompanionRepository:
             whisper_enc=whisper_enc,
             perspectives_enc=perspectives_enc,
             suggestions_enc=suggestions_enc,
+            proposed_cards_enc=proposed_cards_enc,
             referenced_record_ids=list(referenced_record_ids),
             tier_snapshot=tier_snapshot.value,
             safety_category=safety_category.value,
@@ -358,6 +374,19 @@ class CompanionRepository:
             if isinstance(raw_s, list):
                 suggestions = [str(x) for x in raw_s if isinstance(x, str)]
 
+        proposed_cards: list[dict[str, Any]] = []
+        if row.proposed_cards_enc is not None:
+            raw_cards = self._cipher.decrypt_json(
+                dek,
+                row.proposed_cards_enc,
+                user_id=scope.user_id,
+                table="chat_messages",
+                column="proposed_cards_enc",
+                row_id=row.id,
+            )
+            if isinstance(raw_cards, list):
+                proposed_cards = [dict(x) for x in raw_cards if isinstance(x, dict)]
+
         role_enum = ChatRole(row.role)
         safety_cat = SafetyCategory(row.safety_category)
         crisis_card = (
@@ -367,6 +396,7 @@ class CompanionRepository:
             whisper = None
             perspectives = []
             suggestions = []
+            proposed_cards = []
 
         return HydratedChatMessage(
             id=row.id,
@@ -385,6 +415,7 @@ class CompanionRepository:
             client_message_id=row.client_message_id,
             created_at=row.created_at,
             crisis_card=crisis_card,
+            proposed_cards=proposed_cards,
         )
 
     async def list_messages(

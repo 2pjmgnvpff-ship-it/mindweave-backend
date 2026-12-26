@@ -223,6 +223,27 @@
         "title": "AppleReauthRequest",
         "type": "object"
       },
+      "ApplyActionCardRequest": {
+        "additionalProperties": false,
+        "description": "Optional edits provided when confirming a proposed action card.",
+        "properties": {
+          "editedBody": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Editedbody"
+          }
+        },
+        "title": "ApplyActionCardRequest",
+        "type": "object"
+      },
       "AuthTokensResponse": {
         "additionalProperties": false,
         "properties": {
@@ -1246,6 +1267,13 @@
             ],
             "title": "Clientmessageid"
           },
+          "commentarySteps": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Commentarysteps",
+            "type": "array"
+          },
           "content": {
             "title": "Content",
             "type": "string"
@@ -1285,6 +1313,13 @@
               "type": "string"
             },
             "title": "Perspectives",
+            "type": "array"
+          },
+          "proposedCards": {
+            "items": {
+              "$ref": "#/components/schemas/ProposedActionCardDto"
+            },
+            "title": "Proposedcards",
             "type": "array"
           },
           "referencedMaterialIds": {
@@ -1361,7 +1396,7 @@
       },
       "ChatTurnResponse": {
         "additionalProperties": false,
-        "description": "Non-streaming JSON response for `POST /persons/{person_id}/chat/messages?stream=false`.",
+        "description": "Non-streaming JSON response for a companion chat turn.",
         "properties": {
           "AIGC": {
             "additionalProperties": {
@@ -1379,6 +1414,13 @@
               "type": "string"
             },
             "title": "Citedmaterialids",
+            "type": "array"
+          },
+          "commentarySteps": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Commentarysteps",
             "type": "array"
           },
           "crisisCard": {
@@ -1400,6 +1442,13 @@
             "format": "uuid",
             "title": "Messageid",
             "type": "string"
+          },
+          "proposedCards": {
+            "items": {
+              "$ref": "#/components/schemas/ProposedActionCardDto"
+            },
+            "title": "Proposedcards",
+            "type": "array"
           },
           "tierSnapshot": {
             "$ref": "#/components/schemas/Tier"
@@ -1424,6 +1473,102 @@
         "title": "ChatTurnResponse",
         "type": "object"
       },
+      "CircleListResponse": {
+        "additionalProperties": false,
+        "description": "Collection of friend circles belonging to the current user.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CircleLivingPageDto"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "title": "CircleListResponse",
+        "type": "object"
+      },
+      "CircleLivingPageDto": {
+        "additionalProperties": false,
+        "description": "Living relationship page for a multi-person friend circle.",
+        "properties": {
+          "circleId": {
+            "format": "uuid",
+            "title": "Circleid",
+            "type": "string"
+          },
+          "circleVibe": {
+            "title": "Circlevibe",
+            "type": "string"
+          },
+          "displayName": {
+            "title": "Displayname",
+            "type": "string"
+          },
+          "groupDynamics": {
+            "items": {
+              "$ref": "#/components/schemas/TraitClaimItemDto"
+            },
+            "title": "Groupdynamics",
+            "type": "array"
+          },
+          "markdown": {
+            "title": "Markdown",
+            "type": "string"
+          },
+          "memberPersonIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Memberpersonids",
+            "type": "array"
+          },
+          "sharedEpisodes": {
+            "items": {
+              "$ref": "#/components/schemas/SharedMilestoneDto"
+            },
+            "title": "Sharedepisodes",
+            "type": "array"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          },
+          "sourceCursorSeq": {
+            "default": 0,
+            "title": "Sourcecursorseq",
+            "type": "integer"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "title": "Updatedat",
+            "type": "string"
+          },
+          "userLockedFields": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Userlockedfields",
+            "type": "array"
+          },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "circleId",
+          "slug",
+          "displayName",
+          "circleVibe",
+          "markdown",
+          "updatedAt"
+        ],
+        "title": "CircleLivingPageDto",
+        "type": "object"
+      },
       "ClearChatHistoryResponse": {
         "additionalProperties": false,
         "properties": {
@@ -1442,6 +1587,64 @@
           "deletedCount"
         ],
         "title": "ClearChatHistoryResponse",
+        "type": "object"
+      },
+      "CompanionForgetRequest": {
+        "additionalProperties": false,
+        "description": "Request to permanently forget specific records, facts, or topics.",
+        "properties": {
+          "deleteChatMessages": {
+            "default": false,
+            "title": "Deletechatmessages",
+            "type": "boolean"
+          },
+          "dryRun": {
+            "default": false,
+            "title": "Dryrun",
+            "type": "boolean"
+          },
+          "factIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Factids",
+            "type": "array"
+          },
+          "personId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Personid"
+          },
+          "recordIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Recordids",
+            "type": "array"
+          },
+          "topicQuery": {
+            "anyOf": [
+              {
+                "maxLength": 240,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Topicquery"
+          }
+        },
+        "title": "CompanionForgetRequest",
         "type": "object"
       },
       "ConsentItemResponse": {
@@ -1515,6 +1718,57 @@
           "items"
         ],
         "title": "ConsentsListResponse",
+        "type": "object"
+      },
+      "CreateCircleRequest": {
+        "additionalProperties": false,
+        "description": "Payload to create a friend circle.",
+        "properties": {
+          "circleVibe": {
+            "anyOf": [
+              {
+                "maxLength": 400,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Circlevibe"
+          },
+          "displayName": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Displayname",
+            "type": "string"
+          },
+          "memberPersonIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 16,
+            "title": "Memberpersonids",
+            "type": "array"
+          },
+          "slug": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slug"
+          }
+        },
+        "required": [
+          "displayName"
+        ],
+        "title": "CreateCircleRequest",
         "type": "object"
       },
       "CreateExportRequest": {
@@ -2952,6 +3206,84 @@
         "title": "FactType",
         "type": "string"
       },
+      "ForgetReceiptDto": {
+        "additionalProperties": false,
+        "description": "Summary receipt of scrubbed memories, conversation context, and rebuilt pages.",
+        "properties": {
+          "deletedChatMessageCount": {
+            "default": 0,
+            "title": "Deletedchatmessagecount",
+            "type": "integer"
+          },
+          "dryRun": {
+            "default": false,
+            "title": "Dryrun",
+            "type": "boolean"
+          },
+          "excludedChatMessageCount": {
+            "title": "Excludedchatmessagecount",
+            "type": "integer"
+          },
+          "matchedFactIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Matchedfactids",
+            "type": "array"
+          },
+          "matchedRecordIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Matchedrecordids",
+            "type": "array"
+          },
+          "matchedSnippets": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Matchedsnippets",
+            "type": "array"
+          },
+          "purgedSparkCount": {
+            "title": "Purgedsparkcount",
+            "type": "integer"
+          },
+          "rebuiltCirclePageCount": {
+            "title": "Rebuiltcirclepagecount",
+            "type": "integer"
+          },
+          "rebuiltPersonPageCount": {
+            "title": "Rebuiltpersonpagecount",
+            "type": "integer"
+          },
+          "resetThreadSummaryCount": {
+            "title": "Resetthreadsummarycount",
+            "type": "integer"
+          },
+          "scrubbedFactCount": {
+            "title": "Scrubbedfactcount",
+            "type": "integer"
+          },
+          "scrubbedRecordCount": {
+            "title": "Scrubbedrecordcount",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scrubbedRecordCount",
+          "scrubbedFactCount",
+          "excludedChatMessageCount",
+          "resetThreadSummaryCount",
+          "rebuiltPersonPageCount",
+          "rebuiltCirclePageCount",
+          "purgedSparkCount"
+        ],
+        "title": "ForgetReceiptDto",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -3627,6 +3959,137 @@
         "title": "OtpPurpose",
         "type": "string"
       },
+      "PatchCircleRequest": {
+        "additionalProperties": false,
+        "description": "Payload to update a friend circle.",
+        "properties": {
+          "circleVibe": {
+            "anyOf": [
+              {
+                "maxLength": 400,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Circlevibe"
+          },
+          "displayName": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Displayname"
+          },
+          "memberPersonIds": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memberpersonids"
+          },
+          "userLockedFields": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Userlockedfields"
+          }
+        },
+        "title": "PatchCircleRequest",
+        "type": "object"
+      },
+      "PatchPersonLivingPageRequest": {
+        "additionalProperties": false,
+        "description": "User updates and pinned overrides for a person relationship page.",
+        "properties": {
+          "epistemicGaps": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epistemicgaps"
+          },
+          "practicalNotes": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 4,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Practicalnotes"
+          },
+          "relationshipArc": {
+            "anyOf": [
+              {
+                "maxLength": 480,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Relationshiparc"
+          },
+          "userPinnedOverrides": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 12,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Userpinnedoverrides"
+          }
+        },
+        "title": "PatchPersonLivingPageRequest",
+        "type": "object"
+      },
       "PendingReason": {
         "enum": [
           "ambiguous_person",
@@ -4019,6 +4482,97 @@
         "title": "PersonListResponse",
         "type": "object"
       },
+      "PersonLivingPageDto": {
+        "additionalProperties": false,
+        "description": "Living relationship page for an individual contact.",
+        "properties": {
+          "epistemicGaps": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Epistemicgaps",
+            "type": "array"
+          },
+          "markdown": {
+            "title": "Markdown",
+            "type": "string"
+          },
+          "peerCard": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peercard"
+          },
+          "personId": {
+            "format": "uuid",
+            "title": "Personid",
+            "type": "string"
+          },
+          "personName": {
+            "title": "Personname",
+            "type": "string"
+          },
+          "practicalNotes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Practicalnotes",
+            "type": "array"
+          },
+          "relationshipArc": {
+            "title": "Relationshiparc",
+            "type": "string"
+          },
+          "sharedMilestones": {
+            "items": {
+              "$ref": "#/components/schemas/SharedMilestoneDto"
+            },
+            "title": "Sharedmilestones",
+            "type": "array"
+          },
+          "sourceCursorSeq": {
+            "default": 0,
+            "title": "Sourcecursorseq",
+            "type": "integer"
+          },
+          "tier": {
+            "$ref": "#/components/schemas/Tier"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "title": "Updatedat",
+            "type": "string"
+          },
+          "userPinnedOverrides": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Userpinnedoverrides",
+            "type": "array"
+          },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "personId",
+          "personName",
+          "tier",
+          "relationshipArc",
+          "markdown",
+          "updatedAt"
+        ],
+        "title": "PersonLivingPageDto",
+        "type": "object"
+      },
       "PersonMoveRequest": {
         "additionalProperties": false,
         "description": "Request body for `POST /persons/{person_id}:move`.",
@@ -4319,6 +4873,240 @@
           "version"
         ],
         "title": "PreferencesResponse",
+        "type": "object"
+      },
+      "ProactiveSparkDto": {
+        "additionalProperties": false,
+        "description": "Low-interruption relationship follow-up idea.",
+        "properties": {
+          "body": {
+            "title": "Body",
+            "type": "string"
+          },
+          "circleId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Circleid"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "title": "Createdat",
+            "type": "string"
+          },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expiresat"
+          },
+          "feedbackAction": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feedbackaction"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "personId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Personid"
+          },
+          "resolvedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolvedat"
+          },
+          "sourceRecordIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Sourcerecordids",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "utilityScore": {
+            "title": "Utilityscore",
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "status",
+          "utilityScore",
+          "title",
+          "body",
+          "createdAt"
+        ],
+        "title": "ProactiveSparkDto",
+        "type": "object"
+      },
+      "ProposedActionCardDto": {
+        "additionalProperties": false,
+        "description": "User-approved in-app action proposal card.",
+        "properties": {
+          "appliedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Appliedat"
+          },
+          "cardId": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Cardid",
+            "type": "string"
+          },
+          "createdFactId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Createdfactid"
+          },
+          "kind": {
+            "enum": [
+              "draft_reply",
+              "hangout_plan",
+              "memory_edit"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "memoryFactType": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memoryfacttype"
+          },
+          "memoryPolarity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Memorypolarity"
+          },
+          "messageId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Messageid"
+          },
+          "previewBody": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Previewbody",
+            "type": "string"
+          },
+          "status": {
+            "default": "proposed",
+            "enum": [
+              "proposed",
+              "applied"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "taintVerified": {
+            "default": true,
+            "title": "Taintverified",
+            "type": "boolean"
+          },
+          "targetPersonIds": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Targetpersonids",
+            "type": "array"
+          },
+          "title": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cardId",
+          "kind",
+          "title",
+          "previewBody"
+        ],
+        "title": "ProposedActionCardDto",
         "type": "object"
       },
       "PushPlatform": {
@@ -4718,7 +5506,7 @@
       },
       "SendChatMessageRequest": {
         "additionalProperties": false,
-        "description": "Request payload for `POST /persons/{person_id}/chat/messages`.",
+        "description": "Request payload for sending a companion chat message.",
         "properties": {
           "clientMessageId": {
             "anyOf": [
@@ -4807,6 +5595,37 @@
         "title": "SetBackgroundFromMaterialRequest",
         "type": "object"
       },
+      "SharedMilestoneDto": {
+        "additionalProperties": false,
+        "description": "Dated shared memory bullet on a person or friend circle page.",
+        "properties": {
+          "happenedOn": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Happenedon"
+          },
+          "recordId": {
+            "title": "Recordid",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "recordId",
+          "summary"
+        ],
+        "title": "SharedMilestoneDto",
+        "type": "object"
+      },
       "SourceSpeaker": {
         "enum": [
           "target_person",
@@ -4817,9 +5636,98 @@
         "title": "SourceSpeaker",
         "type": "string"
       },
+      "SparkFeedbackRequest": {
+        "additionalProperties": false,
+        "description": "User feedback on a relationship follow-up idea.",
+        "properties": {
+          "action": {
+            "enum": [
+              "engage",
+              "dismiss",
+              "snooze"
+            ],
+            "title": "Action",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "SparkFeedbackRequest",
+        "type": "object"
+      },
+      "SparkFeedbackResponse": {
+        "additionalProperties": false,
+        "description": "Updated spark state and tuned interruption threshold.",
+        "properties": {
+          "feedbackAction": {
+            "enum": [
+              "engage",
+              "dismiss",
+              "snooze"
+            ],
+            "title": "Feedbackaction",
+            "type": "string"
+          },
+          "previousInterruptionBar": {
+            "title": "Previousinterruptionbar",
+            "type": "number"
+          },
+          "proactiveInterruptionBar": {
+            "title": "Proactiveinterruptionbar",
+            "type": "number"
+          },
+          "resolvedAt": {
+            "format": "date-time",
+            "title": "Resolvedat",
+            "type": "string"
+          },
+          "sparkId": {
+            "format": "uuid",
+            "title": "Sparkid",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sparkId",
+          "status",
+          "feedbackAction",
+          "previousInterruptionBar",
+          "proactiveInterruptionBar",
+          "resolvedAt"
+        ],
+        "title": "SparkFeedbackResponse",
+        "type": "object"
+      },
+      "SparkListResponse": {
+        "additionalProperties": false,
+        "description": "Active relationship follow-up ideas and current interruption threshold.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ProactiveSparkDto"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "proactiveInterruptionBar": {
+            "title": "Proactiveinterruptionbar",
+            "type": "number"
+          }
+        },
+        "required": [
+          "proactiveInterruptionBar"
+        ],
+        "title": "SparkListResponse",
+        "type": "object"
+      },
       "StreamChatRequest": {
         "additionalProperties": false,
-        "description": "V10 frontend SSE compatibility payload for `POST /persons/{person_id}/chat/stream`.",
+        "description": "Request payload for streaming a companion chat message.",
         "properties": {
           "clientMessageId": {
             "anyOf": [
@@ -5117,6 +6025,33 @@
         ],
         "title": "TimeStatus",
         "type": "string"
+      },
+      "TraitClaimItemDto": {
+        "additionalProperties": false,
+        "description": "Evidence-backed interaction observation grounded in first-hand records.",
+        "properties": {
+          "claim": {
+            "title": "Claim",
+            "type": "string"
+          },
+          "confidence": {
+            "default": 0.85,
+            "title": "Confidence",
+            "type": "number"
+          },
+          "evidenceRecordIds": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Evidencerecordids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "claim"
+        ],
+        "title": "TraitClaimItemDto",
+        "type": "object"
       },
       "UpdateAiConsentRequest": {
         "additionalProperties": false,
@@ -6162,6 +7097,378 @@
         ]
       }
     },
+    "/v1/circles": {
+      "get": {
+        "operationId": "list_friend_circles_v1_circles_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "discover",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Discover",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircleListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List friend circles and shared story pages",
+        "tags": [
+          "companion"
+        ]
+      },
+      "post": {
+        "operationId": "create_friend_circle_v1_circles_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCircleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircleLivingPageDto"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create a friend circle page for shared group memories",
+        "tags": [
+          "companion"
+        ]
+      }
+    },
+    "/v1/circles/{circle_id}": {
+      "get": {
+        "operationId": "get_friend_circle_v1_circles__circle_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "circle_id",
+            "required": true,
+            "schema": {
+              "title": "Circle Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircleLivingPageDto"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get a friend circle page with shared group episodes",
+        "tags": [
+          "companion"
+        ]
+      },
+      "patch": {
+        "operationId": "patch_friend_circle_v1_circles__circle_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "circle_id",
+            "required": true,
+            "schema": {
+              "title": "Circle Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchCircleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircleLivingPageDto"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Update friend circle members, display name, or locked vibe",
+        "tags": [
+          "companion"
+        ]
+      }
+    },
+    "/v1/companion/action-cards/{card_id}:apply": {
+      "post": {
+        "operationId": "apply_companion_action_card_v1_companion_action_cards__card_id__apply_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "card_id",
+            "required": true,
+            "schema": {
+              "title": "Card Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApplyActionCardRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProposedActionCardDto"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Confirm and apply a proposed in-app action card",
+        "tags": [
+          "companion"
+        ]
+      }
+    },
+    "/v1/companion/forget": {
+      "post": {
+        "operationId": "forget_companion_memories_v1_companion_forget_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompanionForgetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForgetReceiptDto"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Permanently forget specific memories or topics across pages and chat",
+        "tags": [
+          "companion"
+        ]
+      }
+    },
     "/v1/companion/global/chat": {
       "post": {
         "operationId": "send_global_chat_message_v1_companion_global_chat_post",
@@ -6541,6 +7848,134 @@
           }
         ],
         "summary": "Stream global cross-friend Cupid reply over SSE",
+        "tags": [
+          "companion"
+        ]
+      }
+    },
+    "/v1/companion/sparks": {
+      "get": {
+        "operationId": "list_companion_sparks_v1_companion_sparks_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "default": "open",
+              "enum": [
+                "open",
+                "engaged",
+                "dismissed",
+                "snoozed",
+                "all"
+              ],
+              "title": "Status",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SparkListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List gentle follow-up sparks and current interruption preference",
+        "tags": [
+          "companion"
+        ]
+      }
+    },
+    "/v1/companion/sparks/{spark_id}/feedback": {
+      "post": {
+        "operationId": "record_companion_spark_feedback_v1_companion_sparks__spark_id__feedback_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "spark_id",
+            "required": true,
+            "schema": {
+              "title": "Spark Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SparkFeedbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SparkFeedbackResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Record feedback on a follow-up spark and tune future frequency",
         "tags": [
           "companion"
         ]
@@ -9266,6 +10701,124 @@
         "summary": "Create Person Fact",
         "tags": [
           "memory"
+        ]
+      }
+    },
+    "/v1/persons/{person_id}/living-page": {
+      "get": {
+        "operationId": "get_person_living_page_v1_persons__person_id__living_page_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "person_id",
+            "required": true,
+            "schema": {
+              "title": "Person Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonLivingPageDto"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get the living relationship page for a person",
+        "tags": [
+          "companion"
+        ]
+      },
+      "patch": {
+        "operationId": "patch_person_living_page_v1_persons__person_id__living_page_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "person_id",
+            "required": true,
+            "schema": {
+              "title": "Person Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchPersonLivingPageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonLivingPageDto"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Update pinned user notes or relationship summary on a living page",
+        "tags": [
+          "companion"
         ]
       }
     },

@@ -75,6 +75,8 @@ def _strip_leading_think_block(content: str) -> tuple[str, str]:
 
 
 def _build_response_format(request: AdapterCallRequest) -> dict[str, Any] | None:
+    if request.raw_atem_passthrough or request.tools:
+        return None
     if request.json_schema is not None:
         raw_schema = request.json_schema
         schema_name = str(raw_schema.get("title") or request.task or "mindweave_output")
@@ -217,7 +219,11 @@ class OpenAICompatibleAdapter:
                     f"语音识别联系人与专有热词表（请优先匹配，严防同音字误写）：{'、'.join(hotwords)}"
                 )
 
-        if request.response_schema is not None and request.json_schema is None:
+        if (
+            request.response_schema is not None
+            and request.json_schema is None
+            and not request.raw_atem_passthrough
+        ):
             schema_str = json.dumps(
                 request.response_schema.model_json_schema(),
                 ensure_ascii=False,
@@ -225,6 +231,27 @@ class OpenAICompatibleAdapter:
             system_parts.append(
                 f"请严格输出符合以下 JSON Schema 的合法 JSON 对象，严禁输出额外文字：\n{schema_str}"
             )
+
+        if request.messages:
+            first_is_system = request.messages[0].get("role") == "system"
+            if system_parts and not first_is_system:
+                messages.append({"role": "system", "content": "\n\n".join(system_parts)})
+            prev_had_oai_tool_calls = False
+            for raw_msg in request.messages:
+                msg_copy = dict(raw_msg)
+                role = str(msg_copy.get("role") or "user")
+                if role == "assistant":
+                    prev_had_oai_tool_calls = bool(msg_copy.get("tool_calls"))
+                    messages.append(msg_copy)
+                elif (
+                    role == "tool" and self._provider_name != "lora" and not prev_had_oai_tool_calls
+                ):
+                    # Commercial OpenAI endpoints require `assistant.tool_calls` for `role: "tool"`;
+                    # pass `<atem:function_results>` as a user continuation message on non-LoRA fallbacks.
+                    messages.append({"role": "user", "content": str(msg_copy.get("content") or "")})
+                else:
+                    messages.append(msg_copy)
+            return messages
 
         if system_parts:
             messages.append({"role": "system", "content": "\n\n".join(system_parts)})
@@ -291,6 +318,13 @@ class OpenAICompatibleAdapter:
             "temperature": request.temperature,
             "stream": False,
         }
+        if request.tools and self._provider_name != "lora":
+            body["tools"] = [
+                {"type": "function", "function": dict(t["function"])}
+                if "function" in t
+                else dict(t)
+                for t in request.tools
+            ]
         resp_fmt = _build_response_format(request)
         if resp_fmt is not None:
             body["response_format"] = resp_fmt
@@ -318,7 +352,15 @@ class OpenAICompatibleAdapter:
             message = (choices[0].get("message") if choices else None) or {}
             raw_content = str(message.get("content") or "")
             reasoning_content = str(message.get("reasoning_content") or "")
-            clean_content, inline_think = _strip_leading_think_block(raw_content)
+            stripped_content, inline_think = _strip_leading_think_block(raw_content)
+            clean_content = raw_content if request.raw_atem_passthrough else stripped_content
+
+            raw_tcs = message.get("tool_calls")
+            tool_calls = (
+                tuple(dict(tc) for tc in raw_tcs if isinstance(tc, dict))
+                if isinstance(raw_tcs, list)
+                else ()
+            )
 
             usage = data.get("usage") or {}
             in_tok = int(usage.get("prompt_tokens") or 0) or estimate_token_count(request.prompt)
@@ -339,7 +381,7 @@ class OpenAICompatibleAdapter:
             segments = _parse_oai_audio_segments(
                 message=message,
                 data=data,
-                clean_text=clean_content,
+                clean_text=stripped_content,
                 is_audio_request=is_audio,
             )
         except Exception as exc:
@@ -354,6 +396,7 @@ class OpenAICompatibleAdapter:
             output_tokens=out_tok,
             thinking_tokens=reasoning_tok,
             transcript_segments=segments,
+            tool_calls=tool_calls,
         )
 
     async def stream(self, request: AdapterCallRequest) -> AsyncIterator[str]:
@@ -369,14 +412,22 @@ class OpenAICompatibleAdapter:
             "temperature": request.temperature,
             "stream": True,
         }
+        if request.tools and self._provider_name != "lora":
+            body["tools"] = [
+                {"type": "function", "function": dict(t["function"])}
+                if "function" in t
+                else dict(t)
+                for t in request.tools
+            ]
         resp_fmt = _build_response_format(request)
         if resp_fmt is not None:
             body["response_format"] = resp_fmt
         url = f"{self._base_url}/chat/completions"
 
-        # State machine to suppress leading `<think>...</think>` blocks in Qwen3 SSE streams
-        think_state = "detect"
+        # State machine to suppress leading `<think>...</think>` blocks unless ATEM parser owns stream
+        think_state = "passthrough" if request.raw_atem_passthrough else "detect"
         think_buf = ""
+        streamed_tool_slots: dict[int, dict[str, Any]] = {}
 
         try:
             async with (
@@ -410,6 +461,26 @@ class OpenAICompatibleAdapter:
                     if not choices:
                         continue
                     delta = choices[0].get("delta") or {}
+
+                    raw_delta_tcs = delta.get("tool_calls")
+                    if isinstance(raw_delta_tcs, list):
+                        for idx_pos, tc_item in enumerate(raw_delta_tcs):
+                            if not isinstance(tc_item, dict):
+                                continue
+                            slot_idx = int(tc_item.get("index", idx_pos))
+                            slot = streamed_tool_slots.setdefault(
+                                slot_idx,
+                                {"id": "", "name": "", "arguments_parts": []},
+                            )
+                            if isinstance(tc_item.get("id"), str) and tc_item["id"].strip():
+                                slot["id"] = tc_item["id"].strip()
+                            fn_part = tc_item.get("function")
+                            if isinstance(fn_part, dict):
+                                if isinstance(fn_part.get("name"), str):
+                                    slot["name"] += fn_part["name"]
+                                if isinstance(fn_part.get("arguments"), str):
+                                    slot["arguments_parts"].append(fn_part["arguments"])
+
                     piece = delta.get("content")
                     if not piece:
                         continue
@@ -445,6 +516,29 @@ class OpenAICompatibleAdapter:
                             think_state = "passthrough"
                             if after_think:
                                 yield after_think
+
+                if streamed_tool_slots:
+                    assembled_calls: list[dict[str, Any]] = []
+                    for slot_idx in sorted(streamed_tool_slots):
+                        slot = streamed_tool_slots[slot_idx]
+                        name = str(slot["name"]).strip()
+                        if not name:
+                            continue
+                        raw_arg_str = "".join(slot["arguments_parts"]).strip()
+                        try:
+                            parsed_args = json.loads(raw_arg_str) if raw_arg_str else {}
+                        except json.JSONDecodeError:
+                            parsed_args = {}
+                        assembled_calls.append(
+                            {
+                                "id": str(slot["id"]).strip() or f"call_{slot_idx + 1}",
+                                "name": name,
+                                "arguments": parsed_args,
+                            }
+                        )
+                    if assembled_calls:
+                        serialized_calls = json.dumps(assembled_calls, ensure_ascii=False)
+                        yield f"<atem:function_calls>{serialized_calls}</atem:function_calls>"
         except (TimeoutError, httpx.TimeoutException, httpx.TransportError) as exc:
             raise AdapterTransientError(
                 f"{self._provider_name} stream transport/timeout error: {type(exc).__name__}"

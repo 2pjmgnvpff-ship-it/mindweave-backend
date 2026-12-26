@@ -259,6 +259,8 @@ class AgentMemorySandbox:
         sentinel: SentinelTaintTracker,
         max_rounds: int = 3,
         max_calls_per_round: int = 4,
+        *,
+        person_tiers: Mapping[str, Tier] | None = None,
     ) -> None:
         self.mode: Literal["person", "global"] = mode
         self.scoped_person_id: str | None = (
@@ -269,12 +271,20 @@ class AgentMemorySandbox:
         self.max_calls_per_round: int = max(1, int(max_calls_per_round))
 
         self._records_by_key: dict[str, SandboxRecordEntry] = {}
-        self._person_tiers: dict[str, Tier] = {}
+        self._person_tiers: dict[str, Tier] = self.sentinel.known_person_tiers()
         self._person_names: dict[str, str] = {}
         self._ref_to_person_id: dict[str, str] = {}
         self._retriever_alias_map: dict[str, str] = {}
         self._silver_record_ids: set[str] = set()
         self._silver_record_owners: dict[str, str] = {}
+
+        if person_tiers is not None:
+            for raw_pid, ptier in person_tiers.items():
+                clean_pid = str(raw_pid).strip()
+                if clean_pid:
+                    self._person_tiers[clean_pid] = ptier
+                    self.sentinel.register_person_tier(clean_pid, ptier)
+                    self._ref_to_person_id.setdefault(clean_pid.lower(), clean_pid)
 
         if self.scoped_person_id is not None:
             self._ref_to_person_id[self.scoped_person_id.lower()] = self.scoped_person_id

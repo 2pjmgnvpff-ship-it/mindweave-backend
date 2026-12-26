@@ -279,6 +279,10 @@ class SentinelTaintTracker:
         if tier is Tier.SILVER:
             self._silver_person_ids.add(clean_pid)
 
+    def known_person_tiers(self) -> dict[str, Tier]:
+        """Return a snapshot of all registered `person_id -> Tier` mappings."""
+        return dict(self._person_tiers)
+
     @property
     def tainted_by_silver(self) -> bool:
         """True once any `Tier.SILVER` record/page has been read during a `mode='global'` turn."""

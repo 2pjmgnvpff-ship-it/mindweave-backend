@@ -175,6 +175,10 @@ class StreamingCitationProcessor:
     def allowed_record_ids(self) -> frozenset[UUID]:
         return self._allowed
 
+    def allow_record_ids(self, record_ids: Iterable[UUID]) -> None:
+        """Dynamically expand allowed record UUIDs discovered mid-turn via `memory.search`."""
+        self._allowed = self._allowed | frozenset(record_ids)
+
     @property
     def verified_citations(self) -> tuple[VerifiedCitation, ...]:
         return tuple(self._citations_ordered)

@@ -44,6 +44,9 @@ class AdapterCallRequest:
     fallback_models: tuple[str, ...] = ()
     custom_vocabulary: tuple[str, ...] = ()
     json_schema: dict[str, Any] | None = None
+    messages: tuple[dict[str, Any], ...] = ()
+    tools: tuple[dict[str, Any], ...] = ()
+    raw_atem_passthrough: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +59,7 @@ class AdapterCallResponse:
     output_tokens: int
     thinking_tokens: int = 0
     transcript_segments: tuple[AudioTranscriptSegment, ...] = ()
+    tool_calls: tuple[dict[str, Any], ...] = ()
 
 
 class ProviderAdapter(Protocol):

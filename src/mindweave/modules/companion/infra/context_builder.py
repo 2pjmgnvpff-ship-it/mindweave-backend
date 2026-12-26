@@ -730,6 +730,7 @@ class ContextBuilder:
         recent_stmt = select(ChatMessageRow).where(
             ChatMessageRow.user_id == scope.user_id,
             ChatMessageRow.person_id == scope.person_id,
+            ChatMessageRow.excluded_from_context.is_(False),
         )
         if exclude_message_id is not None:
             recent_stmt = recent_stmt.where(ChatMessageRow.id != exclude_message_id)
@@ -1330,6 +1331,7 @@ class ContextBuilder:
         recent_stmt = select(ChatMessageRow).where(
             ChatMessageRow.user_id == user_scope.user_id,
             ChatMessageRow.person_id == global_anchor_id,
+            ChatMessageRow.excluded_from_context.is_(False),
         )
         if exclude_message_id is not None:
             recent_stmt = recent_stmt.where(ChatMessageRow.id != exclude_message_id)

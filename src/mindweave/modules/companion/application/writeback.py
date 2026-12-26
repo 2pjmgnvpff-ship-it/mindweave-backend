@@ -901,6 +901,7 @@ async def summarize_chat_thread(
                     .where(
                         ChatMessageRow.user_id == scope.user_id,
                         ChatMessageRow.person_id == scope.person_id,
+                        ChatMessageRow.excluded_from_context.is_(False),
                     )
                     .order_by(ChatMessageRow.created_at.desc(), ChatMessageRow.id.desc())
                     .limit(12)
@@ -908,7 +909,11 @@ async def summarize_chat_thread(
             ).all()
         )
         if not recent_rows:
-            return prev_summary
+            if thread.rolling_summary_enc is not None:
+                thread.rolling_summary_enc = None
+                thread.updated_at = container.clock.now()
+                await session.flush()
+            return None
 
         latest_msg_id = recent_rows[0].id
         if expected_last_message_id is not None and latest_msg_id != expected_last_message_id:
