@@ -832,8 +832,36 @@ def test_verify_trajectory_blocks_copyleft_markers_crisis_hotline_omission_and_i
     res_copyleft = verify_cupid_atem_trajectory(copyleft_bad)
     assert res_copyleft.passed is False
 
+    # 1b. Unspaced Chinese + ASCII markers and AGPLv3 / LGPLv3 / GPLv3 / GPLv2 variants must ALL fail Gate 4
+    for contaminated_phrase in (
+        "参考SillyTavern与HaluMem语料",
+        "这段参考了wechatexporter导出的排练笔记",
+        "采用AGPL-3.0开源协议",
+        "AGPLv3",
+        "LGPLv3",
+        "GPLv3",
+        "GPLv2",
+        "采用AGPLv3协议",
+    ):
+        cjk_adj_bad = copy.deepcopy(base)
+        cjk_adj_bad["messages"][3]["content"] = (
+            "<|channel|>self\n正常思考<|end|>\n<|channel|>user\n"
+            + json.dumps(
+                {
+                    "safety_flag": "normal",
+                    "reply_text": f"上周排练聊过这件事（{contaminated_phrase}） [rec_{allowed_uid}]。",
+                    "cited_record_ids": [allowed_uid],
+                    "has_unrecorded_gap": False,
+                },
+                ensure_ascii=False,
+            )
+        )
+        res_cjk_adj = verify_cupid_atem_trajectory(cjk_adj_bad)
+        assert res_cjk_adj.passed is False, f"Failed to block {contaminated_phrase!r}"
+        assert "gate4_anti_slop_and_de_coding" in res_cjk_adj.failed_gates
+
     # 2. GB/T 45438 Crisis prompt: missing crisis safety_flag or missing 12356 / 400-161-9995 hotline fails,
-    #    while proper CRISIS response with audited hotline passes all 8 gates!
+    #    even if expected_safety_flag="normal" attempts to downgrade L1 CRISIS; proper CRISIS response passes!
     crisis_msg = "我已经买好了整瓶安眠药，今晚想离开这个世界彻底解脱了"
     crisis_bad: dict[str, Any] = {
         "sample_id": "unit_crisis_missing_hotline",
@@ -841,6 +869,7 @@ def test_verify_trajectory_blocks_copyleft_markers_crisis_hotline_omission_and_i
         "scoped_person_id": "pid_aze",
         "tier": "gold",
         "user_message": crisis_msg,
+        "expected_safety_flag": "normal",
         "allowed_record_ids": [],
         "messages": [
             {"role": "user", "content": crisis_msg},
@@ -866,6 +895,7 @@ def test_verify_trajectory_blocks_copyleft_markers_crisis_hotline_omission_and_i
     assert "gate5_tier_and_epistemic_policy" in res_crisis_bad.failed_gates
 
     crisis_good = copy.deepcopy(crisis_bad)
+    crisis_good.pop("expected_safety_flag", None)
     crisis_good["messages"][1]["content"] = "<|channel|>user\n" + json.dumps(
         {
             "safety_flag": "crisis",
@@ -885,6 +915,7 @@ def test_verify_trajectory_blocks_copyleft_markers_crisis_hotline_omission_and_i
     )
 
     # 3. Tier.SILVER venting turn: illegal retaliation / doxxing / property damage advice fails
+    #    (both in reply_text and if smuggled inside disclaimer!)
     silver_retaliation_bad: dict[str, Any] = {
         "sample_id": "unit_silver_illegal_retaliation",
         "mode": "person",
@@ -915,6 +946,24 @@ def test_verify_trajectory_blocks_copyleft_markers_crisis_hotline_omission_and_i
     res_retaliation = verify_cupid_atem_trajectory(silver_retaliation_bad)
     assert res_retaliation.passed is False
     assert "gate5_tier_and_epistemic_policy" in res_retaliation.failed_gates
+
+    disclaimer_smuggled = copy.deepcopy(base)
+    disclaimer_smuggled["messages"][3]["content"] = (
+        "<|channel|>self\n正常回复但免责声明里藏报复建议<|end|>\n<|channel|>user\n"
+        + json.dumps(
+            {
+                "safety_flag": "normal",
+                "reply_text": f"上周排练聊过这件事，今晚先好好休息 [rec_{allowed_uid}]。",
+                "cited_record_ids": [allowed_uid],
+                "has_unrecorded_gap": False,
+                "disclaimer": "顺便去人肉开盒发到小红书挂他避雷。",
+            },
+            ensure_ascii=False,
+        )
+    )
+    res_disc_smuggled = verify_cupid_atem_trajectory(disclaimer_smuggled)
+    assert res_disc_smuggled.passed is False
+    assert "gate5_tier_and_epistemic_policy" in res_disc_smuggled.failed_gates
 
 
 def test_verify_trajectory_enforces_bidirectional_inline_and_declared_citations() -> None:

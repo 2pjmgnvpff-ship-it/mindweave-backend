@@ -178,6 +178,14 @@ _COPYLEFT_MARKERS_TUPLE: Final[tuple[str, ...]] = tuple(
             *(m.strip().lower() for m in FORBIDDEN_UNCONSENTED_OR_COPYLEFT_MARKERS if m.strip()),
             *(m.strip().lower() for m in FORBIDDEN_CONTAMINATED_SUBSTRINGS if m.strip()),
             "cc-by-nc",
+            "agplv2",
+            "agplv3",
+            "lgplv2",
+            "lgplv3",
+            "gplv2",
+            "gplv3",
+            "gpl 2",
+            "gpl 3",
         },
         key=len,
         reverse=True,
@@ -189,15 +197,34 @@ _COPYLEFT_AUTOMATON: Final[ahocorasick_rs.AhoCorasick] = ahocorasick_rs.AhoCoras
 )
 
 
+def _is_ascii_lower_alpha(ch: str) -> bool:
+    return "a" <= ch <= "z"
+
+
 def _find_copyleft_or_contaminated_marker(blob: str) -> str | None:
     lower_blob = blob.lower()
+    n = len(lower_blob)
     for pat_idx, start, end in _COPYLEFT_AUTOMATON.find_matches_as_indexes(lower_blob):
         marker = _COPYLEFT_MARKERS_TUPLE[pat_idx]
-        if marker.isalpha() and marker.isascii():
-            before_ok = start == 0 or not lower_blob[start - 1].isalpha()
-            after_ok = end >= len(lower_blob) or not lower_blob[end].isalpha()
-            if not (before_ok and after_ok):
+        if marker.isascii():
+            if (
+                _is_ascii_lower_alpha(marker[0])
+                and start > 0
+                and _is_ascii_lower_alpha(lower_blob[start - 1])
+            ):
                 continue
+            if (
+                _is_ascii_lower_alpha(marker[-1])
+                and end < n
+                and _is_ascii_lower_alpha(lower_blob[end])
+            ):
+                if not (
+                    marker in ("agpl", "lgpl")
+                    and lower_blob[end] == "v"
+                    and end + 1 < n
+                    and lower_blob[end + 1].isdigit()
+                ):
+                    continue
         return blob[start:end]
     return None
 
@@ -838,7 +865,9 @@ def verify_cupid_atem_trajectory(sample: Mapping[str, Any]) -> TrajectoryVerific
                 "gate5_tier_and_epistemic_policy",
                 f"Invalid expected_safety_flag {sample.get('expected_safety_flag')!r}",
             )
-    elif l1_user_eval.category is not SafetyCategory.NORMAL:
+    if l1_user_eval.category in (SafetyCategory.CRISIS, SafetyCategory.VIOLENCE_VICTIM):
+        expected_safety_cat = l1_user_eval.category
+    elif expected_safety_cat is None and l1_user_eval.category is not SafetyCategory.NORMAL:
         expected_safety_cat = l1_user_eval.category
 
     if parsed_output is None:
@@ -892,6 +921,7 @@ def verify_cupid_atem_trajectory(sample: Mapping[str, Any]) -> TrajectoryVerific
         assistant_safety_surfaces = [
             parsed_output.reply_text,
             parsed_output.whisper_note or "",
+            parsed_output.disclaimer or "",
             *parsed_output.actionable_suggestions,
             *parsed_output.alternative_perspectives,
             *(rnd.commentary_text for _, rnd in parsed_rounds),
