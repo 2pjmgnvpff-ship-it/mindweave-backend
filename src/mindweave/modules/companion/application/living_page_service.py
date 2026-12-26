@@ -59,9 +59,10 @@ from mindweave.modules.memory.infra.forget_provenance import (
     encrypt_circle_page,
     encrypt_person_page,
     load_circle_corpus_snapshot_in_session,
-    load_surviving_person_records_in_session,
     rebuild_circle_living_page_in_session,
     rebuild_person_living_page_in_session,
+    synthesize_current_circle_page_in_ram,
+    synthesize_current_person_page_in_session,
 )
 from mindweave.modules.memory.infra.repository import (
     decrypt_person_display_name,
@@ -194,31 +195,18 @@ class LivingPageService:
             )
 
             existing = decrypt_person_page(self._container.cipher, dek, person_row)
-            rec_rows = await load_surviving_person_records_in_session(
+            _cand, _cnt, is_stale = await synthesize_current_person_page_in_session(
                 session,
+                cipher=self._container.cipher,
+                dek=dek,
                 scope=scope,
-                person_id=person_id,
+                person_row=person_row,
+                now=now,
+                existing_page=existing,
             )
-            needs_refresh = existing is None or len(rec_rows) > person_row.person_page_cursor_seq
-            if not needs_refresh and existing is not None:
-                # Refresh if active confirmed practical facts appeared while practical_notes was empty
-                active_fact_count = len(
-                    (
-                        await session.scalars(
-                            select(FactRow.id).where(
-                                FactRow.user_id == scope.user_id,
-                                FactRow.person_id == person_id,
-                                FactRow.status == FactStatus.CONFIRMED.value,
-                                FactRow.invalid_at.is_(None),
-                            )
-                        )
-                    ).all()
-                )
-                if active_fact_count > 0 and not existing.practical_notes:
-                    needs_refresh = True
 
-            if needs_refresh or existing is None:
-                page, _cnt = await rebuild_person_living_page_in_session(
+            if existing is None or is_stale:
+                page, _rebuilt_cnt = await rebuild_person_living_page_in_session(
                     session,
                     cipher=self._container.cipher,
                     dek=dek,
@@ -374,15 +362,24 @@ class LivingPageService:
         circle_row: SocialCircleRow,
         corpus: CircleCorpusSnapshot,
     ) -> CirclePage:
+        now = self._container.clock.now()
         existing = decrypt_circle_page(self._container.cipher, dek, circle_row)
-        if existing is None or corpus.total_record_count > circle_row.source_cursor_seq:
+        _cand, is_stale = synthesize_current_circle_page_in_ram(
+            cipher=self._container.cipher,
+            dek=dek,
+            circle_row=circle_row,
+            existing_page=existing,
+            corpus=corpus,
+            now=now,
+        )
+        if existing is None or is_stale:
             return await rebuild_circle_living_page_in_session(
                 session,
                 cipher=self._container.cipher,
                 dek=dek,
                 scope=scope,
                 circle_row=circle_row,
-                now=self._container.clock.now(),
+                now=now,
                 corpus=corpus,
             )
         return existing
@@ -457,7 +454,7 @@ class LivingPageService:
                             display_name=auto_name,
                         ),
                         member_person_ids=[UUID(pid) for pid in member_tuple],
-                        source_cursor_seq=corpus.total_record_count,
+                        source_cursor_seq=0,
                         version=1,
                         created_at=now,
                         updated_at=now,
@@ -556,7 +553,7 @@ class LivingPageService:
                         member_person_ids=tuple(str(m) for m in dedup_members),
                         circle_vibe=clean_vibe,
                         user_locked_fields=("circle_vibe",),
-                        source_cursor_seq=corpus.total_record_count,
+                        source_cursor_seq=1,
                         updated_at=now,
                     )
                 except (PeerCardValidationError, ValidationError) as exc:
@@ -571,7 +568,7 @@ class LivingPageService:
                     member_tiers=corpus.member_tiers,
                     shared_episodes=corpus.shared_episodes,
                     existing_page=seed_existing,
-                    latest_cursor_seq=corpus.total_record_count,
+                    latest_cursor_seq=1,
                     now=now,
                 )
             except (PeerCardValidationError, ValidationError) as exc:
@@ -721,6 +718,7 @@ class LivingPageService:
             else:
                 dedup_members = list(crow.member_person_ids)
 
+            next_cursor = max(1, crow.source_cursor_seq + 1)
             try:
                 patched_seed = existing.model_copy(
                     update={
@@ -728,6 +726,7 @@ class LivingPageService:
                         "circle_vibe": new_vibe,
                         "member_person_ids": tuple(str(m) for m in dedup_members),
                         "user_locked_fields": tuple(dict.fromkeys(locked_list)),
+                        "source_cursor_seq": next_cursor,
                         "updated_at": now,
                     }
                 )
@@ -741,7 +740,7 @@ class LivingPageService:
                     member_tiers=corpus.member_tiers,
                     shared_episodes=corpus.shared_episodes,
                     existing_page=patched_seed,
-                    latest_cursor_seq=max(crow.source_cursor_seq, corpus.total_record_count),
+                    latest_cursor_seq=next_cursor,
                     now=now,
                 )
             except (PeerCardValidationError, ValidationError) as exc:
@@ -1041,6 +1040,10 @@ class LivingPageService:
 
             if matched_msg is None or matched_idx < 0:
                 raise NotFoundError("Proposed action card not found")
+            if bool(matched_msg.excluded_from_context):
+                raise ConflictError(
+                    "Action card belongs to a forgotten conversation turn and cannot be applied"
+                )
 
             card_dto = ProposedActionCardDto.model_validate(matched_cards[matched_idx])
             if not card_dto.taint_verified:

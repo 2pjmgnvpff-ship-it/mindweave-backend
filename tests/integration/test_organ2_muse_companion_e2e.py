@@ -1178,3 +1178,581 @@ async def test_openai_compatible_adapter_passes_multiturn_atem_messages_cleanly(
     assert sent_msgs[0]["role"] == "system"
     assert [m["role"] for m in sent_msgs[1:]] == ["user", "assistant", "tool"]
     assert "<atem:function_results>" in sent_msgs[3]["content"]
+
+
+@pytest.mark.asyncio
+async def test_forget_non_topic_scrubs_locked_pages_fact_sparks_excluded_cards_and_skips_queued_writeback(
+    db_container: AppContainer,
+) -> None:
+    from mindweave.core.orm import FactRow, SocialCircleRow
+    from mindweave.modules.companion.application.writeback import (
+        writeback_facts_from_chat_message,
+    )
+    from mindweave.shared.enums import FactStatus
+
+    fake_adapter, gateway = _install_fake_gateway(db_container)
+    app = create_app(container=db_container)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        user_id, auth_headers = await _register_authenticated_user(
+            client,
+            email="muse-fix1-forget@example.com",
+        )
+        p_aze = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "阿泽", "roleTag": "乐队室友", "tier": "gold"},
+        )
+        p_man = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "漫漫", "roleTag": "乐队主唱", "tier": "gold"},
+        )
+        assert p_aze.status_code == 201 and p_man.status_code == 201
+        aze_id = p_aze.json()["id"]
+        man_id = p_man.json()["id"]
+
+        keep_mat = await client.post(
+            f"/v1/persons/{aze_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "周四排练室试音",
+                "body": "阿泽和漫漫在排练室调好了新合成器音色。",
+                "happenedOn": "2026-12-10",
+            },
+        )
+        secret_mat = await client.post(
+            f"/v1/persons/{aze_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "夜莺冰岛秘密计划",
+                "body": "阿泽和漫漫秘密策划代号夜莺计划去雷克雅未克长住。",
+                "happenedOn": "2026-12-12",
+            },
+        )
+        secret_fact = await client.post(
+            f"/v1/persons/{aze_id}/facts",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "type": "taboo",
+                "polarity": "negative",
+                "content": "对火龙果严重过敏千万别点",
+            },
+        )
+        assert (
+            keep_mat.status_code == 201
+            and secret_mat.status_code == 201
+            and secret_fact.status_code == 201
+        )
+        secret_rec_id = secret_mat.json()["id"]
+        secret_fact_id = secret_fact.json()["id"]
+
+        # Pin userPinnedOverrides mentioning both secrets + one safe rule
+        patch_person = await client.patch(
+            f"/v1/persons/{aze_id}/living-page",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "userPinnedOverrides": [
+                    "代号夜莺去冰岛这事千万别外传",
+                    "聚餐记得避开火龙果过敏",
+                    "平时排练别迟到",
+                ]
+            },
+        )
+        assert patch_person.status_code == 200
+
+        # Create CirclePage and lock BOTH displayName and circleVibe with secret terms
+        create_circle = await client.post(
+            "/v1/circles",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "displayName": "乐队日常圈",
+                "slug": "band-fix1",
+                "memberPersonIds": [aze_id, man_id],
+            },
+        )
+        assert create_circle.status_code == 201
+        circle_id = create_circle.json()["circleId"]
+
+        patch_circle = await client.patch(
+            f"/v1/circles/{circle_id}",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "displayName": "夜莺冰岛出逃小分队",
+                "circleVibe": "一起筹备代号夜莺去雷克雅未克的小圈子",
+            },
+        )
+        assert patch_circle.status_code == 200
+        assert set(patch_circle.json()["userLockedFields"]) >= {"display_name", "circle_vibe"}
+
+        # Seed a fact-derived ProactiveSparkRow (`source_record_ids=[]`) echoing the dragonfruit fact
+        fact_spark_id = new_id()
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            dek = await db_container.load_user_dek(sess, UserScope(user_id))
+            now = db_container.clock.now()
+            sess.add(
+                ProactiveSparkRow(
+                    id=fact_spark_id,
+                    user_id=user_id,
+                    person_id=UUID(aze_id),
+                    circle_id=None,
+                    kind="care_reminder",
+                    status="open",
+                    utility_score=0.79,
+                    source_record_ids=[],
+                    payload_enc=db_container.cipher.encrypt_json(
+                        dek,
+                        {
+                            "title": "火龙果甜品避雷提醒",
+                            "body": "下次约阿泽吃甜品注意他对火龙果过敏",
+                        },
+                        user_id=user_id,
+                        table="proactive_sparks",
+                        column="payload_enc",
+                        row_id=fact_spark_id,
+                    ),
+                    created_at=now,
+                )
+            )
+
+        # Chat turn proposing an unapplied `memory_edit` card referencing the secret
+        def _propose_secret_card(req: AdapterCallRequest) -> str:
+            has_res = any(
+                "<atem:function_results>" in str(m.get("content") or "") for m in req.messages
+            )
+            if not has_res:
+                calls = [
+                    {
+                        "id": "sc_1",
+                        "name": "actions.propose_card",
+                        "arguments": {
+                            "kind": "memory_edit",
+                            "title": "更新夜莺冰岛计划",
+                            "preview_body": "阿泽明年三月启动代号夜莺搬去雷克雅未克",
+                            "target_person_ids": [aze_id],
+                            "memory_fact_type": "event",
+                        },
+                    }
+                ]
+                return f"<atem:function_calls>{json.dumps(calls, ensure_ascii=False)}</atem:function_calls>"
+            reply = {
+                "safety_flag": "normal",
+                "reply_text": f"帮你记下代号夜莺去雷克雅未克的卡片草稿啦 [rec_{secret_rec_id}]。",
+                "whisper_note": None,
+                "cited_record_ids": [secret_rec_id],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": [],
+            }
+            return f"<|channel|>user\n{json.dumps(reply, ensure_ascii=False)}<|end|>"
+
+        fake_adapter.atem_turn_handler = _propose_secret_card
+        chat_turn = await client.post(
+            f"/v1/persons/{aze_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "message": "帮我记一下阿泽代号夜莺明年三月搬去雷克雅未克",
+                "referencedMaterialIds": [secret_rec_id],
+            },
+        )
+        fake_adapter.atem_turn_handler = None
+        assert chat_turn.status_code == 200
+        excluded_user_msg_id = UUID(chat_turn.json()["userMessage"]["id"])
+        unapplied_card_id = chat_turn.json()["proposedCards"][0]["cardId"]
+
+        # 1. DELETE /v1/facts/{secret_fact_id} -> scrubs dragonfruit pin & purges fact-derived spark!
+        del_fact = await client.delete(
+            f"/v1/facts/{secret_fact_id}",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+        )
+        assert del_fact.status_code == 204
+
+        page_after_fact = await client.get(
+            f"/v1/persons/{aze_id}/living-page", headers=auth_headers
+        )
+        assert page_after_fact.status_code == 200
+        assert "聚餐记得避开火龙果过敏" not in page_after_fact.json()["userPinnedOverrides"]
+        assert "平时排练别迟到" in page_after_fact.json()["userPinnedOverrides"]
+
+        sparks_after_fact = await client.get("/v1/companion/sparks", headers=auth_headers)
+        assert sparks_after_fact.status_code == 200
+        assert all(s["id"] != str(fact_spark_id) for s in sparks_after_fact.json()["items"])
+
+        # 2. POST /v1/companion/forget with recordIds (NO topicQuery, deleteChatMessages=False)
+        forget_rec = await client.post(
+            "/v1/companion/forget",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "personId": aze_id,
+                "recordIds": [secret_rec_id],
+                "deleteChatMessages": False,
+                "dryRun": False,
+            },
+        )
+        assert forget_rec.status_code == 200
+
+        # Verify PersonPage userPinnedOverrides scrubbed of nightingale/Iceland while preserving safe pin
+        page_after_rec = await client.get(f"/v1/persons/{aze_id}/living-page", headers=auth_headers)
+        assert page_after_rec.status_code == 200
+        assert page_after_rec.json()["userPinnedOverrides"] == ["平时排练别迟到"]
+        assert "夜莺" not in json.dumps(page_after_rec.json(), ensure_ascii=False)
+
+        # Verify CirclePage locked displayName & circleVibe AND SocialCircleRow.display_name_enc scrubbed
+        circle_after_rec = await client.get(f"/v1/circles/{circle_id}", headers=auth_headers)
+        assert circle_after_rec.status_code == 200
+        circle_dump = json.dumps(circle_after_rec.json(), ensure_ascii=False)
+        assert "夜莺" not in circle_dump
+        assert "雷克雅未克" not in circle_dump
+        assert "冰岛" not in circle_dump
+
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            dek = await db_container.load_user_dek(sess, UserScope(user_id))
+            crow = await sess.get(SocialCircleRow, UUID(circle_id))
+            assert crow is not None
+            raw_db_circle_name = db_container.cipher.decrypt_str(
+                dek,
+                crow.display_name_enc,
+                user_id=user_id,
+                table="social_circles",
+                column="display_name_enc",
+                row_id=crow.id,
+            )
+            assert "夜莺" not in raw_db_circle_name and "冰岛" not in raw_db_circle_name
+
+        # Verify `:apply` on excluded message's unapplied memory_edit card is REJECTED (404 or 409)
+        apply_after_forget = await client.post(
+            f"/v1/companion/action-cards/{unapplied_card_id}:apply",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+        )
+        assert apply_after_forget.status_code in (404, 409)
+
+        # Verify queued worker `writeback_facts_from_chat_message` on excluded message skips cleanly
+        person_scope = UserScope(user_id).person(UUID(aze_id))
+        wb_excluded = await writeback_facts_from_chat_message(
+            db_container,
+            scope=person_scope,
+            message_id=excluded_user_msg_id,
+            model_gateway=gateway,
+        )
+        assert wb_excluded.status == "skipped"
+        assert wb_excluded.record_ids == []
+        assert wb_excluded.confirmed_fact_ids == []
+
+        # Confirm zero active FactRows resurrected "夜莺" or "雷克雅未克"
+        async with db_container.db.user_session(UserScope(user_id)) as sess:
+            dek = await db_container.load_user_dek(sess, UserScope(user_id))
+            active_facts = (
+                await sess.scalars(
+                    select(FactRow).where(
+                        FactRow.user_id == user_id,
+                        FactRow.person_id == UUID(aze_id),
+                        FactRow.status == FactStatus.CONFIRMED.value,
+                        FactRow.invalid_at.is_(None),
+                    )
+                )
+            ).all()
+            for frow in active_facts:
+                ftxt = db_container.cipher.decrypt_str(
+                    dek,
+                    frow.content_enc,
+                    user_id=user_id,
+                    table="facts",
+                    column="content_enc",
+                    row_id=frow.id,
+                )
+                assert "夜莺" not in ftxt and "雷克雅未克" not in ftxt
+
+        # Verify `writeback_facts_from_chat_message` on a physically deleted message (`deleteChatMessages=True`) also skips without error
+        mat_del_test = await client.post(
+            f"/v1/persons/{aze_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "银杏八号暗箱",
+                "body": "阿泽把银杏八号钥匙放在旧储物柜。",
+                "happenedOn": "2026-12-15",
+            },
+        )
+        assert mat_del_test.status_code == 201
+        rec_del_id = mat_del_test.json()["id"]
+        chat_del = await client.post(
+            f"/v1/persons/{aze_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "message": "阿泽把银杏八号钥匙放在旧储物柜里了",
+                "referencedMaterialIds": [rec_del_id],
+            },
+        )
+        assert chat_del.status_code == 200
+        deleted_user_msg_id = UUID(chat_del.json()["userMessage"]["id"])
+
+        forget_phys_del = await client.post(
+            "/v1/companion/forget",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "personId": aze_id,
+                "recordIds": [rec_del_id],
+                "deleteChatMessages": True,
+                "dryRun": False,
+            },
+        )
+        assert forget_phys_del.status_code == 200
+
+        wb_deleted = await writeback_facts_from_chat_message(
+            db_container,
+            scope=person_scope,
+            message_id=deleted_user_msg_id,
+            model_gateway=gateway,
+        )
+        assert wb_deleted.status == "skipped"
+        assert wb_deleted.record_ids == []
+
+
+@pytest.mark.asyncio
+async def test_living_pages_and_agent_sandbox_stay_fresh_after_deletes_memory_edits_and_second_facts(
+    db_container: AppContainer,
+) -> None:
+    fake_adapter, _gateway = _install_fake_gateway(db_container)
+    app = create_app(container=db_container)
+
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        _user_id, auth_headers = await _register_authenticated_user(
+            client,
+            email="muse-fix1-freshness@example.com",
+        )
+        p_zhou = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "小周", "roleTag": "骑行搭子", "tier": "gold"},
+        )
+        p_aze = await client.post(
+            "/v1/persons",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"nameCn": "阿泽", "roleTag": "乐队室友", "tier": "gold"},
+        )
+        assert p_zhou.status_code == 201 and p_aze.status_code == 201
+        zhou_id = p_zhou.json()["id"]
+        aze_id = p_aze.json()["id"]
+
+        # 1. Apply a `memory_edit` card on 0-record person `小周` (bumping cursor_seq >= 1 while records == 0)
+        def _card_turn(req: AdapterCallRequest) -> str:
+            has_res = any(
+                "<atem:function_results>" in str(m.get("content") or "") for m in req.messages
+            )
+            if not has_res:
+                calls = [
+                    {
+                        "id": "c1",
+                        "name": "actions.propose_card",
+                        "arguments": {
+                            "kind": "memory_edit",
+                            "title": "记录小周咖啡习惯",
+                            "preview_body": "早上骑车前爱喝热燕麦拿铁",
+                            "target_person_ids": [zhou_id],
+                            "memory_fact_type": "preference",
+                            "memory_polarity": "positive",
+                        },
+                    }
+                ]
+                return f"<atem:function_calls>{json.dumps(calls, ensure_ascii=False)}</atem:function_calls>"
+            reply = {
+                "safety_flag": "normal",
+                "reply_text": "帮你拟好燕麦拿铁卡片啦。",
+                "whisper_note": None,
+                "cited_record_ids": [],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": [],
+            }
+            return f"<|channel|>user\n{json.dumps(reply, ensure_ascii=False)}<|end|>"
+
+        fake_adapter.atem_turn_handler = _card_turn
+        turn_resp = await client.post(
+            f"/v1/persons/{zhou_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "帮我记一下小周早上骑车前爱喝热燕麦拿铁"},
+        )
+        fake_adapter.atem_turn_handler = None
+        assert turn_resp.status_code == 200
+        card_id = turn_resp.json()["proposedCards"][0]["cardId"]
+
+        apply_resp = await client.post(
+            f"/v1/companion/action-cards/{card_id}:apply",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+        )
+        assert apply_resp.status_code == 200
+
+        # 2. Add 1st material (len(rec_rows) == 1 <= cursor_seq) -> MUST immediately appear on living page!
+        m1 = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "十月西湖夜骑",
+                "body": "和小周、阿泽绕西湖夜骑二十公里吹晚风。",
+                "happenedOn": "2026-10-18",
+            },
+        )
+        assert m1.status_code == 201
+        m1_id = m1.json()["id"]
+
+        page_1 = await client.get(f"/v1/persons/{zhou_id}/living-page", headers=auth_headers)
+        assert page_1.status_code == 200
+        assert any("西湖夜骑" in ms["summary"] for ms in page_1.json()["sharedMilestones"])
+
+        # 3. Add 2nd confirmed FactRow while practicalNotes is already non-empty -> MUST appear!
+        f2 = await client.post(
+            f"/v1/persons/{zhou_id}/facts",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "type": "taboo",
+                "polarity": "negative",
+                "content": "对芒果果肉轻微过敏",
+            },
+        )
+        assert f2.status_code == 201
+
+        page_2 = await client.get(f"/v1/persons/{zhou_id}/living-page", headers=auth_headers)
+        assert page_2.status_code == 200
+        assert any("燕麦拿铁" in n for n in page_2.json()["practicalNotes"])
+        assert any("芒果" in n for n in page_2.json()["practicalNotes"])
+
+        # 4. Create circle, add 2nd record, DELETE both records (bumping cursor_seq), then add a new record
+        circle_resp = await client.post(
+            "/v1/circles",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "displayName": "夜骑小分队",
+                "slug": "night-riders",
+                "memberPersonIds": [zhou_id, aze_id],
+            },
+        )
+        assert circle_resp.status_code == 201
+        circle_id = circle_resp.json()["circleId"]
+
+        m2 = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "十一月九溪徒步",
+                "body": "小周和阿泽去九溪拍红叶。",
+                "happenedOn": "2026-11-11",
+            },
+        )
+        assert m2.status_code == 201
+        m2_id = m2.json()["id"]
+
+        for del_id in (m1_id, m2_id):
+            d_resp = await client.delete(
+                f"/v1/materials/{del_id}",
+                headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            )
+            assert d_resp.status_code == 204
+
+        # Add brand-new record while surviving count (1) < bumped cursor_seq (>= 3)
+        m3 = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "冬至铜锅涮肉局",
+                "body": "冬至晚和小周、阿泽围炉吃铜锅涮肉聊明年骑行路线。",
+                "happenedOn": "2026-12-21",
+            },
+        )
+        assert m3.status_code == 201
+
+        page_after_del_add = await client.get(
+            f"/v1/persons/{zhou_id}/living-page",
+            headers=auth_headers,
+        )
+        assert page_after_del_add.status_code == 200
+        assert any(
+            "铜锅涮肉" in ms["summary"] for ms in page_after_del_add.json()["sharedMilestones"]
+        )
+
+        circle_after_del_add = await client.get(
+            f"/v1/circles/{circle_id}",
+            headers=auth_headers,
+        )
+        assert circle_after_del_add.status_code == 200
+        assert any(
+            "铜锅涮肉" in ep["summary"] for ep in circle_after_del_add.json()["sharedEpisodes"]
+        )
+
+        # 5. Add one more material + 3rd fact WITHOUT calling GET /living-page first,
+        #    and verify `people.get_page` inside a chat turn sees the fresh in-RAM PersonPage!
+        m4 = await client.post(
+            f"/v1/persons/{zhou_id}/materials",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "kind": "note",
+                "title": "跨年江边看烟花",
+                "body": "和小周、阿泽在钱塘江边看跨年烟花。",
+                "happenedOn": "2026-12-25",
+            },
+        )
+        f3 = await client.post(
+            f"/v1/persons/{zhou_id}/facts",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={
+                "type": "date",
+                "polarity": "neutral",
+                "content": "生日是每年三月十八日",
+            },
+        )
+        assert m4.status_code == 201 and f3.status_code == 201
+
+        observed_tool_results: list[str] = []
+
+        def _inspect_live_page_in_sandbox(req: AdapterCallRequest) -> str:
+            tool_msgs = [
+                str(m.get("content") or "")
+                for m in req.messages
+                if "<atem:function_results>" in str(m.get("content") or "")
+            ]
+            if not tool_msgs:
+                calls = [
+                    {
+                        "id": "gp_1",
+                        "name": "people.get_page",
+                        "arguments": {
+                            "person_ref": "小周",
+                            "include_practical_notes": True,
+                        },
+                    },
+                    {
+                        "id": "gc_1",
+                        "name": "circles.get_page",
+                        "arguments": {"circle_ref": "night-riders"},
+                    },
+                ]
+                return f"<atem:function_calls>{json.dumps(calls, ensure_ascii=False)}</atem:function_calls>"
+            observed_tool_results.extend(tool_msgs)
+            reply = {
+                "safety_flag": "normal",
+                "reply_text": "翻到你们跨年看烟花和小周三月十八日生日的记录啦。",
+                "whisper_note": None,
+                "cited_record_ids": [],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": [],
+            }
+            return f"<|channel|>user\n{json.dumps(reply, ensure_ascii=False)}<|end|>"
+
+        fake_adapter.atem_turn_handler = _inspect_live_page_in_sandbox
+        sandbox_chat = await client.post(
+            f"/v1/persons/{zhou_id}/chat/messages?stream=false",
+            headers={**auth_headers, "Idempotency-Key": f"idem-{uuid4()}"},
+            json={"message": "下个月给小周准备生日礼物和聚餐要注意啥？"},
+        )
+        fake_adapter.atem_turn_handler = None
+        assert sandbox_chat.status_code == 200
+        assert len(observed_tool_results) == 1
+        assert "跨年江边看烟花" in observed_tool_results[0]
+        assert "三月十八日" in observed_tool_results[0]

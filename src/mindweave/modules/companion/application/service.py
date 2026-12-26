@@ -102,10 +102,15 @@ from mindweave.modules.memory.domain.living_pages import (
     is_practical_note_fact_type,
     synthesize_deterministic_person_page,
 )
-from mindweave.modules.memory.domain.peer_representation import RawEpisodeBullet
+from mindweave.modules.memory.domain.peer_representation import (
+    RawEpisodeBullet,
+    validate_first_hand_peer_card,
+)
 from mindweave.modules.memory.infra.forget_provenance import (
     decrypt_circle_page,
     decrypt_person_page,
+    load_circle_corpus_snapshot_in_session,
+    synthesize_current_circle_page_in_ram,
 )
 from mindweave.modules.memory.infra.repository import (
     decrypt_fact_content,
@@ -870,6 +875,8 @@ class CompanionService:
         sandbox_catalog: dict[UUID, CitationRecordMeta] = dict(context.record_catalog)
         episodes_by_pid: dict[UUID, list[RawEpisodeBullet]] = {}
         practical_notes_by_pid: dict[UUID, list[str]] = {}
+        latest_rec_ts_by_pid: dict[UUID, datetime] = {}
+        latest_fact_ts_by_pid: dict[UUID, datetime] = {}
 
         if target_pids:
             alias_rows = (
@@ -961,6 +968,10 @@ class CompanionService:
             for frow in fact_rows:
                 if frow.person_id is None:
                     continue
+                f_ts = frow.updated_at or frow.created_at
+                prev_f_ts = latest_fact_ts_by_pid.get(frow.person_id)
+                if f_ts is not None and (prev_f_ts is None or f_ts > prev_f_ts):
+                    latest_fact_ts_by_pid[frow.person_id] = f_ts
                 f_content = decrypt_fact_content(self._container.cipher, dek, frow).strip()
                 if not f_content:
                     continue
@@ -977,6 +988,10 @@ class CompanionService:
                     practical_notes_by_pid.setdefault(frow.person_id, []).append(note_txt)
 
             for rec in rec_rows:
+                r_ts = rec.updated_at or rec.created_at
+                prev_r_ts = latest_rec_ts_by_pid.get(rec.person_id)
+                if r_ts is not None and (prev_r_ts is None or r_ts > prev_r_ts):
+                    latest_rec_ts_by_pid[rec.person_id] = r_ts
                 raw_title, raw_body, raw_snip = decrypt_record_fields(
                     self._container.cipher, dek, rec
                 )
@@ -1114,38 +1129,85 @@ class CompanionService:
         person_pages_map: dict[str, PersonPage] = {}
         for prow in person_rows:
             pid_str = str(prow.id)
-            page = decrypt_person_page(self._container.cipher, dek, prow)
-            if page is None:
-                eps = episodes_by_pid.get(prow.id, [])
-                page = synthesize_deterministic_person_page(
-                    person_id=pid_str,
-                    person_name=person_names.get(prow.id, "好友"),
-                    role_tag=person_roles.get(prow.id, ""),
-                    tier=person_tiers.get(pid_str, context.tier),
-                    episodes=eps,
-                    practical_notes=practical_notes_by_pid.get(prow.id, []),
-                    peer_card=None,
-                    existing_page=None,
-                    latest_cursor_seq=len(eps),
-                    now=now,
+            existing_page = decrypt_person_page(self._container.cipher, dek, prow)
+            eps = episodes_by_pid.get(prow.id, [])
+            surviving_rec_ids = {str(ep.record_id) for ep in eps}
+            pruned_peer_card = None
+            if existing_page is not None and existing_page.peer_card is not None:
+                try:
+                    pruned_peer_card = validate_first_hand_peer_card(
+                        existing_page.peer_card,
+                        allowed_person_record_ids=surviving_rec_ids,
+                    )
+                except Exception:
+                    pruned_peer_card = None
+            candidate_page = synthesize_deterministic_person_page(
+                person_id=pid_str,
+                person_name=person_names.get(prow.id, "好友"),
+                role_tag=person_roles.get(prow.id, ""),
+                tier=person_tiers.get(pid_str, context.tier),
+                episodes=eps,
+                practical_notes=practical_notes_by_pid.get(prow.id, []),
+                peer_card=pruned_peer_card,
+                existing_page=existing_page,
+                latest_cursor_seq=(
+                    existing_page.source_cursor_seq
+                    if existing_page is not None
+                    else max(1, len(eps))
+                ),
+                now=now,
+            )
+            latest_f_ts = latest_fact_ts_by_pid.get(prow.id)
+            latest_r_ts = latest_rec_ts_by_pid.get(prow.id)
+            if (
+                existing_page is None
+                or candidate_page.shared_milestones != existing_page.shared_milestones
+                or candidate_page.peer_card != existing_page.peer_card
+                or (
+                    candidate_page.practical_notes != existing_page.practical_notes
+                    and (latest_f_ts is None or latest_f_ts >= existing_page.updated_at)
                 )
-            person_pages_map[pid_str] = page
+                or (latest_r_ts is not None and latest_r_ts > existing_page.updated_at)
+            ):
+                person_pages_map[pid_str] = candidate_page
+            else:
+                person_pages_map[pid_str] = existing_page
 
         circle_pages_map: dict[str, CirclePage] = {}
-        circle_rows = (
-            await session.scalars(
-                select(SocialCircleRow).where(
-                    SocialCircleRow.user_id == resolved_user_scope.user_id,
-                    SocialCircleRow.deleted_at.is_(None),
+        circle_rows = list(
+            (
+                await session.scalars(
+                    select(SocialCircleRow).where(
+                        SocialCircleRow.user_id == resolved_user_scope.user_id,
+                        SocialCircleRow.deleted_at.is_(None),
+                    )
                 )
+            ).all()
+        )
+        in_scope_circles = [
+            crow
+            for crow in circle_rows
+            if is_global or effective_scope.person_id in (crow.member_person_ids or [])
+        ]
+        if in_scope_circles:
+            circle_corpus = await load_circle_corpus_snapshot_in_session(
+                session,
+                cipher=self._container.cipher,
+                dek=dek,
+                scope=resolved_user_scope,
             )
-        ).all()
-        for crow in circle_rows:
-            if not is_global and effective_scope.person_id not in (crow.member_person_ids or []):
-                continue
-            cpage = decrypt_circle_page(self._container.cipher, dek, crow)
-            if cpage is not None:
-                circle_pages_map[cpage.circle_id] = cpage
+            for crow in in_scope_circles:
+                existing_cpage = decrypt_circle_page(self._container.cipher, dek, crow)
+                cand_cpage, c_stale = synthesize_current_circle_page_in_ram(
+                    cipher=self._container.cipher,
+                    dek=dek,
+                    circle_row=crow,
+                    existing_page=existing_cpage,
+                    corpus=circle_corpus,
+                    now=now,
+                )
+                final_cpage = cand_cpage if (existing_cpage is None or c_stale) else existing_cpage
+                circle_pages_map[final_cpage.circle_id] = final_cpage
 
         mode_lit: Literal["person", "global"] = "global" if is_global else "person"
         scoped_pid_str = None if is_global else str(effective_scope.person_id)

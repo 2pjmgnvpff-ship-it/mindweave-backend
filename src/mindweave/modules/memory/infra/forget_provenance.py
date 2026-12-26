@@ -341,7 +341,7 @@ async def _prune_or_load_peer_card_for_person(
     return pruned
 
 
-async def rebuild_person_living_page_in_session(
+async def synthesize_current_person_page_in_session(
     session: AsyncSession,
     *,
     cipher: EnvelopeCipher,
@@ -349,10 +349,12 @@ async def rebuild_person_living_page_in_session(
     scope: UserScope,
     person_row: PersonRow,
     now: datetime,
-    bump_cursor: bool = False,
+    existing_page: PersonPage | None = None,
     scrub_phrases: Sequence[str] = (),
-) -> tuple[PersonPage, int]:
-    """Deterministically rebuild and persist `PersonRow.person_page_enc` from surviving records & facts."""
+    allow_mutate_peer_card: bool = False,
+    latest_cursor_seq: int | None = None,
+) -> tuple[PersonPage, int, bool]:
+    """Synthesize deterministic `PersonPage` from current surviving records/facts and report staleness."""
     person_name = decrypt_person_display_name(cipher, dek, person_row).strip() or "这位朋友"
     role_tag = decrypt_person_role_tag(cipher, dek, person_row).strip()
     tier = Tier.from_any(person_row.tier)
@@ -364,7 +366,11 @@ async def rebuild_person_living_page_in_session(
     )
     episodes: list[RawEpisodeBullet] = []
     surviving_rec_id_strs: set[str] = set()
+    latest_record_ts: datetime | None = None
     for rec in rec_rows:
+        rec_ts = rec.updated_at or rec.created_at
+        if rec_ts is not None and (latest_record_ts is None or rec_ts > latest_record_ts):
+            latest_record_ts = rec_ts
         title, body, _snip = decrypt_record_fields(cipher, dek, rec)
         summary = _format_episode_summary(title, body)
         if not summary:
@@ -408,7 +414,11 @@ async def rebuild_person_living_page_in_session(
     )
     fact_pairs = (await session.execute(fact_stmt)).all()
     practical_notes: list[str] = []
+    latest_fact_ts: datetime | None = None
     for frow, _rrow in fact_pairs:
+        f_ts = frow.updated_at or frow.created_at
+        if f_ts is not None and (latest_fact_ts is None or f_ts > latest_fact_ts):
+            latest_fact_ts = f_ts
         ftype = FactType(frow.type)
         content = decrypt_fact_content(cipher, dek, frow).strip()
         if not content:
@@ -419,15 +429,23 @@ async def rebuild_person_living_page_in_session(
             else:
                 practical_notes.append(content)
 
-    existing_page = decrypt_person_page(cipher, dek, person_row)
+    loaded_existing = (
+        existing_page if existing_page is not None else decrypt_person_page(cipher, dek, person_row)
+    )
+    scrubbed_existing = loaded_existing
     lowered_scrub = [p.strip().lower() for p in scrub_phrases if len(p.strip()) >= 2]
-    if existing_page is not None and lowered_scrub:
+    pins_scrubbed = False
+    if scrubbed_existing is not None and lowered_scrub:
         filtered_pins = tuple(
             pin
-            for pin in existing_page.user_pinned_overrides
+            for pin in scrubbed_existing.user_pinned_overrides
             if not any(sp in pin.lower() for sp in lowered_scrub)
         )
-        existing_page = existing_page.model_copy(update={"user_pinned_overrides": filtered_pins})
+        if filtered_pins != scrubbed_existing.user_pinned_overrides:
+            pins_scrubbed = True
+            scrubbed_existing = scrubbed_existing.model_copy(
+                update={"user_pinned_overrides": filtered_pins}
+            )
 
     peer_card = await _prune_or_load_peer_card_for_person(
         session,
@@ -437,15 +455,15 @@ async def rebuild_person_living_page_in_session(
         person_row=person_row,
         surviving_record_ids=surviving_rec_id_strs,
         now=now,
-        allow_mutate=True,
+        allow_mutate=allow_mutate_peer_card,
     )
 
-    record_count = len(rec_rows)
-    next_cursor = max(
-        record_count,
-        person_row.person_page_cursor_seq + (1 if bump_cursor else 0),
+    resolved_cursor = (
+        latest_cursor_seq
+        if latest_cursor_seq is not None
+        else max(1, person_row.person_page_cursor_seq)
     )
-    rebuilt = synthesize_deterministic_person_page(
+    candidate = synthesize_deterministic_person_page(
         person_id=str(person_row.id),
         person_name=person_name,
         role_tag=role_tag,
@@ -453,9 +471,53 @@ async def rebuild_person_living_page_in_session(
         episodes=episodes,
         practical_notes=practical_notes,
         peer_card=peer_card,
-        existing_page=existing_page,
-        latest_cursor_seq=next_cursor,
+        existing_page=scrubbed_existing,
+        latest_cursor_seq=resolved_cursor,
         now=now,
+    )
+
+    is_stale = False
+    if loaded_existing is None or pins_scrubbed or bool(lowered_scrub):
+        is_stale = True
+    elif (
+        candidate.shared_milestones != loaded_existing.shared_milestones
+        or candidate.peer_card != loaded_existing.peer_card
+    ):
+        is_stale = True
+    elif candidate.practical_notes != loaded_existing.practical_notes and (
+        latest_fact_ts is None or latest_fact_ts >= loaded_existing.updated_at
+    ):
+        is_stale = True
+    elif latest_record_ts is not None and latest_record_ts > loaded_existing.updated_at:
+        is_stale = True
+
+    return candidate, len(rec_rows), is_stale
+
+
+async def rebuild_person_living_page_in_session(
+    session: AsyncSession,
+    *,
+    cipher: EnvelopeCipher,
+    dek: bytes,
+    scope: UserScope,
+    person_row: PersonRow,
+    now: datetime,
+    bump_cursor: bool = False,
+    scrub_phrases: Sequence[str] = (),
+) -> tuple[PersonPage, int]:
+    """Deterministically rebuild and persist `PersonRow.person_page_enc` from surviving records & facts."""
+    _ = bump_cursor  # cursor_seq advances monotonically on every persisted rebuild
+    next_cursor = max(1, person_row.person_page_cursor_seq + 1)
+    rebuilt, record_count, _stale = await synthesize_current_person_page_in_session(
+        session,
+        cipher=cipher,
+        dek=dek,
+        scope=scope,
+        person_row=person_row,
+        now=now,
+        scrub_phrases=scrub_phrases,
+        allow_mutate_peer_card=True,
+        latest_cursor_seq=next_cursor,
     )
     person_row.person_page_enc = encrypt_person_page(
         cipher,
@@ -627,6 +689,49 @@ async def load_circle_corpus_snapshot_in_session(
     )
 
 
+def synthesize_current_circle_page_in_ram(
+    *,
+    cipher: EnvelopeCipher,
+    dek: bytes,
+    circle_row: SocialCircleRow,
+    existing_page: CirclePage | None,
+    corpus: CircleCorpusSnapshot,
+    now: datetime,
+) -> tuple[CirclePage, bool]:
+    """Synthesize deterministic `CirclePage` in-RAM and detect whether `existing_page` is stale."""
+    display_name = decrypt_circle_display_name(cipher, dek, circle_row).strip() or circle_row.slug
+    surviving_member_uuids = [
+        pid for pid in circle_row.member_person_ids if pid in corpus.active_person_ids
+    ]
+    member_id_strs = [str(pid) for pid in surviving_member_uuids]
+    cursor_val = (
+        existing_page.source_cursor_seq
+        if existing_page is not None
+        else max(1, circle_row.source_cursor_seq)
+    )
+    candidate = synthesize_deterministic_circle_page(
+        circle_id=str(circle_row.id),
+        slug=circle_row.slug,
+        display_name=display_name,
+        member_person_ids=member_id_strs,
+        member_tiers=corpus.member_tiers,
+        shared_episodes=corpus.shared_episodes,
+        existing_page=existing_page,
+        latest_cursor_seq=cursor_val,
+        now=existing_page.updated_at if existing_page is not None else now,
+    )
+    if existing_page is None:
+        return candidate, True
+    is_stale = (
+        tuple(member_id_strs) != existing_page.member_person_ids
+        or candidate.shared_episodes != existing_page.shared_episodes
+        or candidate.group_dynamics != existing_page.group_dynamics
+        or candidate.circle_vibe != existing_page.circle_vibe
+        or candidate.display_name != existing_page.display_name
+    )
+    return candidate, is_stale
+
+
 async def rebuild_circle_living_page_in_session(
     session: AsyncSession,
     *,
@@ -640,29 +745,16 @@ async def rebuild_circle_living_page_in_session(
     scrub_phrases: Sequence[str] = (),
 ) -> CirclePage:
     """Deterministically rebuild and persist `SocialCircleRow.circle_page_enc`."""
+    _ = bump_cursor
     snap = corpus or await load_circle_corpus_snapshot_in_session(
         session,
         cipher=cipher,
         dek=dek,
         scope=scope,
     )
-    display_name = decrypt_circle_display_name(cipher, dek, circle_row).strip() or circle_row.slug
+    raw_decrypted_name = decrypt_circle_display_name(cipher, dek, circle_row).strip()
+    display_name = raw_decrypted_name or circle_row.slug
     existing_page = decrypt_circle_page(cipher, dek, circle_row)
-
-    lowered_scrub = [p.strip().lower() for p in scrub_phrases if len(p.strip()) >= 2]
-    if existing_page is not None and lowered_scrub:
-        kept_locks: list[str] = []
-        for field_key in existing_page.user_locked_fields:
-            if field_key == "circle_vibe" and any(
-                sp in existing_page.circle_vibe.lower() for sp in lowered_scrub
-            ):
-                continue
-            if field_key == "display_name" and any(
-                sp in existing_page.display_name.lower() for sp in lowered_scrub
-            ):
-                continue
-            kept_locks.append(field_key)
-        existing_page = existing_page.model_copy(update={"user_locked_fields": tuple(kept_locks)})
 
     surviving_member_uuids = [
         pid for pid in circle_row.member_person_ids if pid in snap.active_person_ids
@@ -670,11 +762,40 @@ async def rebuild_circle_living_page_in_session(
     if surviving_member_uuids != list(circle_row.member_person_ids):
         circle_row.member_person_ids = surviving_member_uuids
 
-    member_id_strs = [str(pid) for pid in surviving_member_uuids]
-    next_cursor = max(
-        snap.total_record_count,
-        circle_row.source_cursor_seq + (1 if bump_cursor else 0),
+    lowered_scrub = [p.strip().lower() for p in scrub_phrases if len(p.strip()) >= 2]
+    name_matches_scrub = bool(
+        lowered_scrub
+        and (
+            any(sp in display_name.lower() for sp in lowered_scrub)
+            or (
+                existing_page is not None
+                and any(sp in existing_page.display_name.lower() for sp in lowered_scrub)
+            )
+        )
     )
+    if name_matches_scrub:
+        member_labels = [
+            snap.member_names.get(str(pid), "好友") for pid in surviving_member_uuids[:3]
+        ]
+        display_name = f"{'、'.join(member_labels)}的小圈子" if member_labels else "好友小圈子"
+
+    if existing_page is not None and lowered_scrub:
+        kept_locks: list[str] = []
+        for field_key in existing_page.user_locked_fields:
+            if field_key == "circle_vibe" and any(
+                sp in existing_page.circle_vibe.lower() for sp in lowered_scrub
+            ):
+                continue
+            if field_key == "display_name" and name_matches_scrub:
+                continue
+            kept_locks.append(field_key)
+        page_updates: dict[str, object] = {"user_locked_fields": tuple(kept_locks)}
+        if name_matches_scrub:
+            page_updates["display_name"] = display_name
+        existing_page = existing_page.model_copy(update=page_updates)
+
+    member_id_strs = [str(pid) for pid in surviving_member_uuids]
+    next_cursor = max(1, circle_row.source_cursor_seq + 1)
     rebuilt = synthesize_deterministic_circle_page(
         circle_id=str(circle_row.id),
         slug=circle_row.slug,
@@ -686,6 +807,14 @@ async def rebuild_circle_living_page_in_session(
         latest_cursor_seq=next_cursor,
         now=now,
     )
+    if rebuilt.display_name != raw_decrypted_name:
+        circle_row.display_name_enc = encrypt_circle_display_name(
+            cipher,
+            dek,
+            user_id=scope.user_id,
+            circle_id=circle_row.id,
+            display_name=rebuilt.display_name,
+        )
     circle_row.circle_page_enc = encrypt_circle_page(
         cipher,
         dek,
@@ -748,6 +877,73 @@ def _extract_distinctive_secret_terms(
     return tuple(terms)
 
 
+_GENERIC_SCRUB_STOP_TERMS: frozenset[str] = frozenset(
+    {
+        "我们",
+        "他们",
+        "她们",
+        "你们",
+        "自己",
+        "对方",
+        "大家",
+        "好友",
+        "朋友",
+        "圈子",
+        "小圈子",
+        "小分队",
+        "今天",
+        "明天",
+        "昨天",
+        "上周",
+        "下周",
+        "周末",
+        "周四",
+        "明年",
+        "春天",
+        "三月",
+        "平时",
+        "经常",
+        "最近",
+        "每次",
+        "总是",
+        "一直",
+        "已经",
+        "正在",
+        "打算",
+        "准备",
+        "筹备",
+        "一起",
+        "可以",
+        "不能",
+        "不要",
+        "千万",
+        "别点",
+        "外传",
+        "注意",
+        "记得",
+        "避开",
+        "非常",
+        "特别",
+        "严重",
+        "轻微",
+        "喜欢",
+        "讨厌",
+        "一点",
+        "一下",
+        "什么",
+        "怎么",
+        "时候",
+        "地方",
+        "事情",
+        "问题",
+        "状态",
+        "结果",
+        "聚餐",
+        "甜品",
+    }
+)
+
+
 async def scrub_forgotten_provenance_in_session(
     session: AsyncSession,
     *,
@@ -788,6 +984,7 @@ async def scrub_forgotten_provenance_in_session(
     matched_record_rows: dict[UUID, RecordRow] = {}
     matched_fact_rows: dict[UUID, FactRow] = {}
     forgotten_titles: list[str] = []
+    forgotten_fact_texts: list[str] = []
     forgotten_texts: list[str] = []
     matched_snippets: list[str] = []
 
@@ -916,6 +1113,7 @@ async def scrub_forgotten_provenance_in_session(
             affected_person_ids.add(frow.person_id)
         f_txt = decrypt_fact_content(cipher, dek, frow).strip()
         if f_txt:
+            forgotten_fact_texts.append(f_txt)
             forgotten_texts.append(f_txt)
             _register_snippet(f_txt)
 
@@ -933,6 +1131,76 @@ async def scrub_forgotten_provenance_in_session(
         excluded_person_names=set(person_names.values()),
     )
     lowered_titles = tuple(t.lower() for t in forgotten_titles if len(t.strip()) >= 2)
+    lowered_fact_texts = tuple(ft.lower() for ft in forgotten_fact_texts if len(ft.strip()) >= 2)
+
+    # Collect tokens present in surviving (non-forgotten) records/facts so exclusive forgotten terms
+    # scrub locked overrides, circle names/vibes, and fact-derived sparks without hitting unrelated pins.
+    surviving_terms: set[str] = set()
+    rec_has_any_fact = exists(
+        select(FactRow.id).where(
+            FactRow.user_id == uid,
+            FactRow.record_id == RecordRow.id,
+        )
+    )
+    surviving_fact_predicates = [
+        FactRow.user_id == uid,
+        FactRow.record_id == RecordRow.id,
+        FactRow.status == FactStatus.CONFIRMED.value,
+        FactRow.invalid_at.is_(None),
+    ]
+    if matched_fact_id_set:
+        surviving_fact_predicates.append(FactRow.id.not_in(list(matched_fact_id_set)))
+    rec_has_surviving_fact = exists(select(FactRow.id).where(*surviving_fact_predicates))
+
+    surviving_rec_stmt = select(RecordRow).where(
+        RecordRow.user_id == uid,
+        RecordRow.deleted_at.is_(None),
+        RecordRow.review_state != RecordReviewState.HELD.value,
+        or_(~rec_has_any_fact, rec_has_surviving_fact),
+    )
+    if matched_record_id_set:
+        surviving_rec_stmt = surviving_rec_stmt.where(
+            RecordRow.id.not_in(list(matched_record_id_set))
+        )
+    for srec in (await session.scalars(surviving_rec_stmt)).all():
+        stitle, sbody, _ssnip = decrypt_record_fields(cipher, dek, srec)
+        for stok in tokenize_for_ephemeral_search(f"{stitle} {sbody}"):
+            if len(stok.strip()) >= 2:
+                surviving_terms.add(stok.strip().lower())
+
+    surviving_fact_stmt = select(FactRow).where(
+        FactRow.user_id == uid,
+        FactRow.status != FactStatus.REJECTED.value,
+        FactRow.invalid_at.is_(None),
+    )
+    if matched_fact_id_set:
+        surviving_fact_stmt = surviving_fact_stmt.where(
+            FactRow.id.not_in(list(matched_fact_id_set))
+        )
+    for sfrow in (await session.scalars(surviving_fact_stmt)).all():
+        sf_txt = decrypt_fact_content(cipher, dek, sfrow)
+        for stok in tokenize_for_ephemeral_search(sf_txt):
+            if len(stok.strip()) >= 2:
+                surviving_terms.add(stok.strip().lower())
+
+    exclusive_secret_terms = tuple(
+        dt
+        for dt in distinctive_terms
+        if dt not in _GENERIC_SCRUB_STOP_TERMS and dt not in surviving_terms
+    )
+    scrub_phrase_list = list(
+        dict.fromkeys(
+            p.strip()
+            for p in (
+                clean_topic,
+                *forgotten_titles,
+                *forgotten_fact_texts,
+                *exclusive_secret_terms,
+            )
+            if len(p.strip()) >= 2
+        )
+    )
+    lowered_scrub_phrases = tuple(p.lower() for p in scrub_phrase_list)
 
     # 2. Match ChatCitationRows & ChatMessageRows
     cited_msg_ids: set[UUID] = set()
@@ -971,6 +1239,7 @@ async def scrub_forgotten_provenance_in_session(
 
     matched_msgs_by_id: dict[UUID, ChatMessageRow] = {}
     decrypted_msg_text: dict[UUID, str] = {}
+    decrypted_msg_cards: dict[UUID, list[dict[str, object]]] = {}
 
     for mrow in all_candidate_msgs:
         m_text = cipher.decrypt_str(
@@ -981,8 +1250,29 @@ async def scrub_forgotten_provenance_in_session(
             column="content_enc",
             row_id=mrow.id,
         )
+        card_blob_parts: list[str] = []
+        if mrow.proposed_cards_enc is not None:
+            raw_cards = cipher.decrypt_json(
+                dek,
+                mrow.proposed_cards_enc,
+                user_id=uid,
+                table="chat_messages",
+                column="proposed_cards_enc",
+                row_id=mrow.id,
+            )
+            if isinstance(raw_cards, list):
+                dict_cards = [dict(c) for c in raw_cards if isinstance(c, Mapping)]
+                decrypted_msg_cards[mrow.id] = dict_cards
+                for cdict in dict_cards:
+                    card_blob_parts.append(
+                        f"{cdict.get('title', '')} {cdict.get('previewBody', '')} {cdict.get('preview_body', '')}"
+                    )
+
+        combined_msg_and_cards = (
+            f"{m_text}\n{' '.join(card_blob_parts)}".strip() if card_blob_parts else m_text
+        )
         decrypted_msg_text[mrow.id] = m_text
-        low_m = m_text.lower()
+        low_m = combined_msg_and_cards.lower()
 
         is_hit = False
         if mrow.id in cited_msg_ids:
@@ -996,11 +1286,15 @@ async def scrub_forgotten_provenance_in_session(
         elif clean_topic and _matches_topic_query(
             clean_topic=clean_topic,
             topic_tokens=topic_tokens,
-            text=m_text,
+            text=combined_msg_and_cards,
             retriever=retriever,
         ):
             is_hit = True
         elif lowered_titles and any(t_low in low_m for t_low in lowered_titles):
+            is_hit = True
+        elif lowered_fact_texts and any(f_low in low_m for f_low in lowered_fact_texts):
+            is_hit = True
+        elif lowered_scrub_phrases and any(sp in low_m for sp in lowered_scrub_phrases):
             is_hit = True
         elif len(distinctive_terms) >= 2 and sum(1 for dt in distinctive_terms if dt in low_m) >= 2:
             is_hit = True
@@ -1049,7 +1343,7 @@ async def scrub_forgotten_provenance_in_session(
                 and bool(affected_person_ids or affected_thread_ids)
             )
         )
-        if not should_reset and (clean_topic or lowered_titles or distinctive_terms):
+        if not should_reset and (lowered_scrub_phrases or distinctive_terms):
             dec_sum = cipher.decrypt_str(
                 dek,
                 trow.rolling_summary_enc,
@@ -1058,13 +1352,9 @@ async def scrub_forgotten_provenance_in_session(
                 column="rolling_summary_enc",
                 row_id=trow.id,
             ).lower()
-            if (
-                (clean_topic and clean_topic.lower() in dec_sum)
-                or any(t_low in dec_sum for t_low in lowered_titles)
-                or (
-                    len(distinctive_terms) >= 2
-                    and sum(1 for dt in distinctive_terms if dt in dec_sum) >= 2
-                )
+            if any(sp in dec_sum for sp in lowered_scrub_phrases) or (
+                len(distinctive_terms) >= 2
+                and sum(1 for dt in distinctive_terms if dt in dec_sum) >= 2
             ):
                 should_reset = True
         if should_reset:
@@ -1079,13 +1369,14 @@ async def scrub_forgotten_provenance_in_session(
         existing_pp = decrypt_person_page(cipher, dek, prow)
         if existing_pp is None:
             continue
+        pp_json_low = existing_pp.model_dump_json().lower()
         if any(
             UUID(ms.record_id) in matched_record_id_set
             for ms in existing_pp.shared_milestones
             if _is_valid_uuid(ms.record_id)
         ):
             affected_person_ids.add(prow.id)
-        elif clean_topic and clean_topic.lower() in existing_pp.model_dump_json().lower():
+        elif any(sp in pp_json_low for sp in lowered_scrub_phrases):
             affected_person_ids.add(prow.id)
 
     circle_rows = list(
@@ -1102,11 +1393,12 @@ async def scrub_forgotten_provenance_in_session(
     for crow in circle_rows:
         member_overlap = bool(set(crow.member_person_ids) & affected_person_ids)
         cpage = decrypt_circle_page(cipher, dek, crow)
-        page_cites_target = False
-        if cpage is not None:
+        raw_cname_low = decrypt_circle_display_name(cipher, dek, crow).lower()
+        page_cites_target = any(sp in raw_cname_low for sp in lowered_scrub_phrases)
+        if cpage is not None and not page_cites_target:
             cpage_json_low = cpage.model_dump_json().lower()
             page_cites_target = any(id_str in cpage_json_low for id_str in matched_id_strings) or (
-                bool(clean_topic) and clean_topic.lower() in cpage_json_low
+                any(sp in cpage_json_low for sp in lowered_scrub_phrases)
             )
         if member_overlap or page_cites_target:
             circles_to_rebuild.append(crow)
@@ -1120,7 +1412,7 @@ async def scrub_forgotten_provenance_in_session(
     for srow in spark_rows:
         cites_rec = bool(set(srow.source_record_ids or ()) & matched_record_id_set)
         matches_text = False
-        if not cites_rec and (clean_topic or lowered_titles or distinctive_terms):
+        if not cites_rec and (lowered_scrub_phrases or distinctive_terms):
             if scoped_person_id is None or srow.person_id in (None, scoped_person_id):
                 raw_sp = cipher.decrypt_json(
                     dek,
@@ -1136,9 +1428,12 @@ async def scrub_forgotten_provenance_in_session(
                     else str(raw_sp)
                 )
                 sp_low = sp_text.lower()
-                matches_text = (bool(clean_topic) and clean_topic.lower() in sp_low) or any(
-                    t_low in sp_low for t_low in lowered_titles
+                matches_text = any(sp in sp_low for sp in lowered_scrub_phrases) or (
+                    len(distinctive_terms) >= 2
+                    and sum(1 for dt in distinctive_terms if dt in sp_low) >= 2
                 )
+                if not matches_text and len(distinctive_terms) == 1:
+                    matches_text = distinctive_terms[0] in sp_low
         if cites_rec or matches_text:
             sparks_to_purge.append(srow)
 
@@ -1226,6 +1521,29 @@ async def scrub_forgotten_provenance_in_session(
                 m.referenced_record_ids = [
                     rid for rid in m.referenced_record_ids if rid not in matched_record_id_set
                 ]
+            if m.proposed_cards_enc is not None:
+                existing_cards = decrypted_msg_cards.get(m.id, [])
+                kept_applied_cards = [
+                    cdict
+                    for cdict in existing_cards
+                    if str(cdict.get("status") or "") == "applied"
+                    and not any(
+                        sp
+                        in f"{cdict.get('title', '')} {cdict.get('previewBody', '')} {cdict.get('preview_body', '')}".lower()
+                        for sp in lowered_scrub_phrases
+                    )
+                ]
+                if kept_applied_cards:
+                    m.proposed_cards_enc = cipher.encrypt_json(
+                        dek,
+                        kept_applied_cards,
+                        user_id=uid,
+                        table="chat_messages",
+                        column="proposed_cards_enc",
+                        row_id=m.id,
+                    )
+                else:
+                    m.proposed_cards_enc = None
 
     # Target 3: Reset ChatThreadRow.rolling_summary_enc = None
     thread_by_id = {t.id: t for t in thread_rows}
@@ -1252,7 +1570,6 @@ async def scrub_forgotten_provenance_in_session(
     await session.flush()
 
     # Target 4: Synchronously rebuild affected PersonPages & CirclePages from surviving records
-    scrub_phrase_list = [p for p in ([clean_topic] if clean_topic else []) if p]
     rebuilt_person_count = 0
     for pid in sorted(affected_person_ids, key=str):
         prow_target = person_by_id.get(pid)

@@ -118,6 +118,35 @@ async def writeback_facts_from_chat_message(
                 CaptureRow.idempotency_key == idem_key,
             )
         )
+
+        person_row = await session.scalar(
+            select(PersonRow).where(
+                PersonRow.user_id == scope.user_id,
+                PersonRow.id == scope.person_id,
+                PersonRow.deleted_at.is_(None),
+                PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
+            )
+        )
+        if person_row is None:
+            raise NotFoundError("Person not found for chat fact write-back")
+
+        msg_row = await session.scalar(
+            select(ChatMessageRow).where(
+                ChatMessageRow.user_id == scope.user_id,
+                ChatMessageRow.person_id == scope.person_id,
+                ChatMessageRow.id == message_id,
+            )
+        )
+        if msg_row is None or bool(msg_row.excluded_from_context):
+            return WritebackResult(
+                capture_id=existing_capture.id if existing_capture is not None else new_id(),
+                record_ids=[],
+                confirmed_fact_ids=[],
+                pending_fact_ids=[],
+                inbox_item_ids=[],
+                status="skipped",
+            )
+
         if existing_capture is not None and existing_capture.status in (
             CaptureStatus.COMPLETED.value,
             CaptureStatus.NEEDS_REVIEW.value,
@@ -129,6 +158,7 @@ async def writeback_facts_from_chat_message(
                         select(RecordRow.id).where(
                             RecordRow.user_id == scope.user_id,
                             RecordRow.capture_id == existing_capture.id,
+                            RecordRow.deleted_at.is_(None),
                         )
                     )
                 ).all()
@@ -139,6 +169,7 @@ async def writeback_facts_from_chat_message(
                         select(FactRow).where(
                             FactRow.user_id == scope.user_id,
                             FactRow.capture_id == existing_capture.id,
+                            FactRow.invalid_at.is_(None),
                         )
                     )
                 ).all()
@@ -163,27 +194,6 @@ async def writeback_facts_from_chat_message(
                 inbox_item_ids=inbox_ids,
                 status=existing_capture.status,
             )
-
-        person_row = await session.scalar(
-            select(PersonRow).where(
-                PersonRow.user_id == scope.user_id,
-                PersonRow.id == scope.person_id,
-                PersonRow.deleted_at.is_(None),
-                PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
-            )
-        )
-        if person_row is None:
-            raise NotFoundError("Person not found for chat fact write-back")
-
-        msg_row = await session.scalar(
-            select(ChatMessageRow).where(
-                ChatMessageRow.user_id == scope.user_id,
-                ChatMessageRow.person_id == scope.person_id,
-                ChatMessageRow.id == message_id,
-            )
-        )
-        if msg_row is None:
-            raise NotFoundError("Chat message not found for fact write-back")
 
         dek = await container.load_user_dek(session, scope.user_scope)
         now = container.clock.now()
