@@ -211,6 +211,10 @@ class UserPreferenceRow(Base):
     wallpaper_vignette: Mapped[int] = mapped_column(Integer, nullable=False, default=20)
     app_lock_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     late_night_care_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    cupid_soul_prefs_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    proactive_interruption_bar: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.55, server_default="0.55"
+    )
     timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="Asia/Shanghai")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     updated_at: Mapped[datetime] = mapped_column(
@@ -279,6 +283,10 @@ class PersonRow(Base):
     context_sub_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     short_memo_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     traits_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    person_page_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    person_page_cursor_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     has_photo: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     avatar_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     main_photo_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -597,6 +605,10 @@ class ChatMessageRow(Base):
     whisper_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     perspectives_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     suggestions_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    proposed_cards_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    excluded_from_context: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     referenced_record_ids: Mapped[list[UUID]] = mapped_column(
         ARRAY(PG_UUID(as_uuid=True)), nullable=False, default=list
     )
@@ -716,6 +728,64 @@ class IdempotencyKeyRow(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class SocialCircleRow(Base):
+    __tablename__ = "social_circles"
+    __table_args__ = (UniqueConstraint("user_id", "slug", name="uq_social_circles_user_slug"),)
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    slug: Mapped[str] = mapped_column(String(64), nullable=False)
+    display_name_enc: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    member_person_ids: Mapped[list[UUID]] = mapped_column(
+        ARRAY(PG_UUID(as_uuid=True)), nullable=False, default=list
+    )
+    circle_page_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    source_cursor_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ProactiveSparkRow(Base):
+    __tablename__ = "proactive_sparks"
+    __table_args__ = (Index("ix_proactive_sparks_user_status", "user_id", "status", "created_at"),)
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    person_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("persons.id", ondelete="CASCADE"), nullable=True
+    )
+    circle_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("social_circles.id", ondelete="SET NULL"), nullable=True
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="open", server_default="open"
+    )
+    utility_score: Mapped[float] = mapped_column(Float, nullable=False)
+    source_record_ids: Mapped[list[UUID]] = mapped_column(
+        ARRAY(PG_UUID(as_uuid=True)), nullable=False, default=list
+    )
+    payload_enc: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    feedback_action: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 # Canonical list of RLS-protected user-scoped tables
 RLS_PROTECTED_TABLES: tuple[str, ...] = (
     "user_keys",
@@ -733,6 +803,8 @@ RLS_PROTECTED_TABLES: tuple[str, ...] = (
     "chat_threads",
     "chat_messages",
     "chat_citations",
+    "social_circles",
+    "proactive_sparks",
     "ai_calls",
     "export_jobs",
     "telemetry_events",
@@ -788,6 +860,10 @@ def _register_all_user_tables() -> None:
         DataTableRegistration("chat_threads", "companion", "chatThreads", "cascade_from_users"),
         DataTableRegistration("chat_messages", "companion", "chatMessages", "cascade_from_users"),
         DataTableRegistration("chat_citations", "companion", "chatCitations", "cascade_from_users"),
+        DataTableRegistration("social_circles", "companion", "socialCircles", "cascade_from_users"),
+        DataTableRegistration(
+            "proactive_sparks", "companion", "proactiveSparks", "cascade_from_users"
+        ),
         DataTableRegistration("ai_calls", "ai", "aiUsageSummary", "cascade_from_users"),
         DataTableRegistration(
             "export_jobs",

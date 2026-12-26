@@ -31,9 +31,11 @@ from mindweave.core.orm import (
     InboxItemRow,
     PersonAliasRow,
     PersonRow,
+    ProactiveSparkRow,
     RecordRow,
     ReminderDeliveryRow,
     ReminderRow,
+    SocialCircleRow,
     TelemetryEventRow,
     UserKeyRow,
     UserPreferenceRow,
@@ -103,6 +105,80 @@ def _decrypt_opt_json(
         return raw
 
 
+def _filter_proposed_cards(
+    cards_payload: Any,
+    *,
+    hidden_person_id_strs: set[str],
+) -> Any:
+    if not isinstance(cards_payload, list) or not hidden_person_id_strs:
+        return cards_payload
+    filtered: list[Any] = []
+    for card in cards_payload:
+        if isinstance(card, dict):
+            targets = card.get("targetPersonIds") or card.get("target_person_ids") or []
+            if isinstance(targets, list) and any(
+                str(tid) in hidden_person_id_strs for tid in targets
+            ):
+                continue
+        filtered.append(card)
+    return filtered
+
+
+def _scrub_circle_page_json(
+    circle_page: Any,
+    *,
+    hidden_person_id_strs: set[str],
+    deleted_or_held_record_id_strs: set[str],
+) -> Any:
+    if not isinstance(circle_page, dict) or (
+        not hidden_person_id_strs and not deleted_or_held_record_id_strs
+    ):
+        return circle_page
+    cleaned: dict[str, Any] = dict(circle_page)
+    for member_key in ("member_person_ids", "memberPersonIds"):
+        raw_members = cleaned.get(member_key)
+        if isinstance(raw_members, list) and hidden_person_id_strs:
+            cleaned[member_key] = [
+                pid for pid in raw_members if str(pid) not in hidden_person_id_strs
+            ]
+    for ep_key in ("shared_episodes", "sharedEpisodes"):
+        raw_eps = cleaned.get(ep_key)
+        if isinstance(raw_eps, list) and deleted_or_held_record_id_strs:
+            cleaned[ep_key] = [
+                ep
+                for ep in raw_eps
+                if not (
+                    isinstance(ep, dict)
+                    and str(ep.get("record_id") or ep.get("recordId") or "")
+                    in deleted_or_held_record_id_strs
+                )
+            ]
+    return cleaned
+
+
+def _scrub_person_page_json(
+    person_page: Any,
+    *,
+    deleted_or_held_record_id_strs: set[str],
+) -> Any:
+    if not isinstance(person_page, dict) or not deleted_or_held_record_id_strs:
+        return person_page
+    cleaned: dict[str, Any] = dict(person_page)
+    for ms_key in ("shared_milestones", "sharedMilestones"):
+        raw_ms = cleaned.get(ms_key)
+        if isinstance(raw_ms, list):
+            cleaned[ms_key] = [
+                ms
+                for ms in raw_ms
+                if not (
+                    isinstance(ms, dict)
+                    and str(ms.get("record_id") or ms.get("recordId") or "")
+                    in deleted_or_held_record_id_strs
+                )
+            ]
+    return cleaned
+
+
 class DataRightsRepository:
     """Persistence & field-AAD decryption adapter across all registered user-scoped tables."""
 
@@ -170,6 +246,16 @@ class DataRightsRepository:
                 "wallpaperVignette": pref_row.wallpaper_vignette,
                 "appLockEnabled": pref_row.app_lock_enabled,
                 "lateNightCareEnabled": pref_row.late_night_care_enabled,
+                "cupidSoulPrefs": _decrypt_opt_json(
+                    cipher,
+                    dek,
+                    pref_row.cupid_soul_prefs_enc,
+                    user_id=uid,
+                    table="user_preferences",
+                    column="cupid_soul_prefs_enc",
+                    row_id=pref_row.user_id,
+                ),
+                "proactiveInterruptionBar": pref_row.proactive_interruption_bar,
                 "timezone": pref_row.timezone,
                 "version": pref_row.version,
                 "updatedAt": pref_row.updated_at.isoformat(),
@@ -333,6 +419,16 @@ class DataRightsRepository:
                         column="traits_enc",
                         row_id=p.id,
                     ),
+                    "personPage": _decrypt_opt_json(
+                        cipher,
+                        dek,
+                        p.person_page_enc,
+                        user_id=uid,
+                        table="persons",
+                        column="person_page_enc",
+                        row_id=p.id,
+                    ),
+                    "personPageCursorSeq": p.person_page_cursor_seq,
                     "hasPhoto": p.has_photo,
                     "avatarObjectKey": p.avatar_object_key,
                     "mainPhotoObjectKey": p.main_photo_object_key,
@@ -485,6 +581,13 @@ class DataRightsRepository:
 
         deleted_person_id_strs: set[str] = {str(pid) for pid in deleted_person_ids}
         deleted_or_held_record_id_strs: set[str] = {str(rid) for rid in deleted_or_held_record_ids}
+        if deleted_or_held_record_id_strs:
+            for person_entry in persons:
+                if person_entry.get("personPage") is not None:
+                    person_entry["personPage"] = _scrub_person_page_json(
+                        person_entry["personPage"],
+                        deleted_or_held_record_id_strs=deleted_or_held_record_id_strs,
+                    )
 
         # 8. inbox_items (partitioned before captures so excluded inboxItemIds are scrubbed from splitsSummary)
         inbox_rows = (
@@ -916,6 +1019,19 @@ class DataRightsRepository:
                         column="suggestions_enc",
                         row_id=m.id,
                     ),
+                    "proposedCards": _filter_proposed_cards(
+                        _decrypt_opt_json(
+                            cipher,
+                            dek,
+                            m.proposed_cards_enc,
+                            user_id=uid,
+                            table="chat_messages",
+                            column="proposed_cards_enc",
+                            row_id=m.id,
+                        ),
+                        hidden_person_id_strs={str(pid) for pid in hidden_person_ids},
+                    ),
+                    "excludedFromContext": m.excluded_from_context,
                     "referencedRecordIds": [
                         str(rid)
                         for rid in m.referenced_record_ids
@@ -951,7 +1067,99 @@ class DataRightsRepository:
             and cit.record_id not in deleted_or_held_record_ids
         ]
 
-        # 16. ai_calls -> aiUsageSummary
+        # 16. social_circles (exclude soft-deleted circles and hidden/deleted member IDs)
+        hidden_person_id_strs: set[str] = {str(pid) for pid in hidden_person_ids}
+        circle_rows = (
+            await user_session.scalars(
+                select(SocialCircleRow)
+                .where(SocialCircleRow.user_id == uid)
+                .order_by(SocialCircleRow.created_at.asc(), SocialCircleRow.slug.asc())
+            )
+        ).all()
+        deleted_circle_ids: set[UUID] = set()
+        social_circles: list[dict[str, Any]] = []
+        for circle in circle_rows:
+            if circle.deleted_at is not None:
+                deleted_circle_ids.add(circle.id)
+                continue
+            raw_circle_page = _decrypt_opt_json(
+                cipher,
+                dek,
+                circle.circle_page_enc,
+                user_id=uid,
+                table="social_circles",
+                column="circle_page_enc",
+                row_id=circle.id,
+            )
+            social_circles.append(
+                {
+                    "id": str(circle.id),
+                    "slug": circle.slug,
+                    "displayName": cipher.decrypt_str(
+                        dek,
+                        circle.display_name_enc,
+                        user_id=uid,
+                        table="social_circles",
+                        column="display_name_enc",
+                        row_id=circle.id,
+                    ),
+                    "memberPersonIds": [
+                        str(pid) for pid in circle.member_person_ids if pid not in hidden_person_ids
+                    ],
+                    "circlePage": _scrub_circle_page_json(
+                        raw_circle_page,
+                        hidden_person_id_strs=hidden_person_id_strs,
+                        deleted_or_held_record_id_strs=deleted_or_held_record_id_strs,
+                    ),
+                    "sourceCursorSeq": circle.source_cursor_seq,
+                    "version": circle.version,
+                    "createdAt": circle.created_at.isoformat(),
+                    "updatedAt": circle.updated_at.isoformat(),
+                }
+            )
+
+        # 17. proactive_sparks (exclude sparks referencing deleted/hidden persons, deleted circles, or deleted/held records)
+        spark_rows = (
+            await user_session.scalars(
+                select(ProactiveSparkRow)
+                .where(ProactiveSparkRow.user_id == uid)
+                .order_by(ProactiveSparkRow.created_at.asc())
+            )
+        ).all()
+        proactive_sparks: list[dict[str, Any]] = []
+        for sp in spark_rows:
+            if (
+                (sp.person_id is not None and sp.person_id in hidden_person_ids)
+                or (sp.circle_id is not None and sp.circle_id in deleted_circle_ids)
+                or any(rid in deleted_or_held_record_ids for rid in sp.source_record_ids)
+            ):
+                continue
+            proactive_sparks.append(
+                {
+                    "id": str(sp.id),
+                    "personId": _public_person_id(sp.person_id),
+                    "circleId": str(sp.circle_id) if sp.circle_id else None,
+                    "kind": sp.kind,
+                    "status": sp.status,
+                    "utilityScore": sp.utility_score,
+                    "sourceRecordIds": [str(rid) for rid in sp.source_record_ids],
+                    "payload": _decrypt_opt_json(
+                        cipher,
+                        dek,
+                        sp.payload_enc,
+                        user_id=uid,
+                        table="proactive_sparks",
+                        column="payload_enc",
+                        row_id=sp.id,
+                    ),
+                    "feedbackAction": sp.feedback_action,
+                    "expiresAt": _iso(sp.expires_at),
+                    "resolvedAt": _iso(sp.resolved_at),
+                    "createdAt": sp.created_at.isoformat(),
+                }
+            )
+
+        # 18. ai_calls -> aiUsageSummary
         ai_rows = (
             await user_session.scalars(
                 select(AiCallRow)
@@ -987,7 +1195,7 @@ class DataRightsRepository:
             ],
         }
 
-        # 17. telemetry_events
+        # 19. telemetry_events
         telemetry_rows = (
             await user_session.scalars(
                 select(TelemetryEventRow)
@@ -1022,6 +1230,8 @@ class DataRightsRepository:
             "chatThreads": chat_threads,
             "chatMessages": chat_messages,
             "chatCitations": chat_citations,
+            "socialCircles": social_circles,
+            "proactiveSparks": proactive_sparks,
             "aiUsageSummary": ai_usage_summary,
             "telemetryEvents": telemetry_events,
         }
@@ -1211,7 +1421,7 @@ class DataRightsRepository:
             .values(target_id=replacement_target)
         )
 
-        # 5. Physically delete UserRow (cascading across auth_identities, refresh_tokens, and all 19 RLS tables)
+        # 5. Physically delete UserRow (cascading across auth_identities, refresh_tokens, and all 21 RLS tables)
         _ = now
         await system_session.execute(delete(UserRow).where(UserRow.id == user_id))
         await system_session.flush()

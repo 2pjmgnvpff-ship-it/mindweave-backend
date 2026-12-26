@@ -2,7 +2,7 @@
 
 1. Every SQLAlchemy table in `Base.metadata.tables` MUST be in `SYSTEM_SCOPED_TABLES`
    or registered in `data_rights_registry` (Invariant I8).
-2. All 19 `RLS_PROTECTED_TABLES` on live PostgreSQL MUST have both `ENABLE ROW LEVEL SECURITY`
+2. All 21 `RLS_PROTECTED_TABLES` on live PostgreSQL MUST have both `ENABLE ROW LEVEL SECURITY`
    and `FORCE ROW LEVEL SECURITY` plus an active `tenant_isolation` policy, and `mindweave_app`
    MUST have `rolbypassrls == False` and `rolsuper == False` (Invariant I1).
 3. `lint-imports` MUST exit with code 0 enforcing hexagonal domain purity & vendor SDK isolation.
@@ -62,7 +62,7 @@ def assert_data_rights_completeness(
 
 def test_invariant_i8_every_sqlalchemy_table_is_registered_for_data_rights() -> None:
     all_orm_tables = set(Base.metadata.tables.keys())
-    assert len(RLS_PROTECTED_TABLES) == 19
+    assert len(RLS_PROTECTED_TABLES) == 21
     assert set(RLS_PROTECTED_TABLES).issubset(all_orm_tables)
 
     # Every ORM table must be either system-scoped or registered in DataRightsRegistry
@@ -72,7 +72,7 @@ def test_invariant_i8_every_sqlalchemy_table_is_registered_for_data_rights() -> 
         registry=data_rights_registry,
     )
 
-    # Specifically, ALL 19 RLS-protected tables must be explicitly registered in DataRightsRegistry
+    # Specifically, ALL 21 RLS-protected tables must be explicitly registered in DataRightsRegistry
     registrations = data_rights_registry.all_registrations()
     for rls_table in RLS_PROTECTED_TABLES:
         assert rls_table in registrations, (
@@ -92,10 +92,10 @@ def test_invariant_i8_every_sqlalchemy_table_is_registered_for_data_rights() -> 
 async def test_invariant_i1_postgres_rls_enabled_forced_and_least_privilege_app_role(
     db_container: AppContainer,
 ) -> None:
-    assert len(RLS_PROTECTED_TABLES) == 19
+    assert len(RLS_PROTECTED_TABLES) == 21
 
     async with db_container.db.system_session() as sys_sess:
-        # 1. Verify relrowsecurity & relforcerowsecurity on pg_class for ALL 19 user-scoped tables
+        # 1. Verify relrowsecurity & relforcerowsecurity on pg_class for ALL 21 user-scoped tables
         class_rows = (
             await sys_sess.execute(
                 text(
