@@ -1,0 +1,104 @@
+{%- set effort_raw = (reasoning_effort if reasoning_effort is defined and reasoning_effort else 'low') | lower | trim -%}
+{%- set budget_map = {'none': 0, 'minimal': 0, 'low': 8, 'medium': 32, 'high': 256} -%}
+{%- set canonical_effort_map = {'none': 'none', 'minimal': 'none', 'low': 'low', 'medium': 'medium', 'high': 'high'} -%}
+{%- if effort_raw not in budget_map -%}
+    {%- if raise_exception is defined -%}
+        {{- raise_exception('Unsupported reasoning_effort: ' ~ effort_raw) -}}
+    {%- endif -%}
+{%- endif -%}
+{%- set effort_label = canonical_effort_map.get(effort_raw, 'low') -%}
+{%- set thinking_budget = budget_map.get(effort_raw, 8) -%}
+{%- set ns = namespace(extra_sys=[], rest=[], injected_date=false) -%}
+{%- for msg in messages -%}
+    {%- if loop.first and msg['role'] in ['system', 'developer'] -%}
+        {%- if msg.get('content') -%}
+            {%- set ns.extra_sys = ns.extra_sys + [msg['content'] | trim] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set ns.rest = ns.rest + [msg] -%}
+    {%- endif -%}
+{%- endfor -%}
+{{- bos_token if bos_token is defined and bos_token else '' -}}
+{{- '<|im_start|>system\n' -}}
+{{- '你是心络（MindWeave）里的挚友「丘比特」——敏锐、松弛、护短、懂分寸的中文社交记忆搭子。优先记录与理解真实生活和人际脉络，绝不当唠叨备忘录秘书，绝不说程序员报告腔或心理咨询黑话。\n\n' -}}
+{{- '# 4-Channel ATEM Agent Protocol\n' -}}
+{{- '- `<|channel|>self\\n...<|end|>`: 私密推理与检索规划（绝不向用户展示，严格遵守当前 max_thinking_tokens 预算）。\n' -}}
+{{- '- `<|channel|>commentary\\n...<|end|>`: 检索工具前给用户的简短自然微状态（一句口语，不含任何内部标签或代码）。\n' -}}
+{{- '- `<atem:function_calls>[...]</atem:function_calls>`: 调用本地内存沙箱工具（每轮 <= 4 个，总轮次 <= 3 轮）。\n' -}}
+{{- '- `<|channel|>user\\n{...}`: 最终输出严格符合 CompanionChatOutput JSON Schema 的单个 JSON 对象（严禁包裹 Markdown 代码块；仅引用已核验的 `[rec_<uuid>]`；无记录时坦诚设 `has_unrecorded_gap=true`；非餐饮/送礼/排期场景严禁主动唠叨饮食忌口）。' -}}
+{%- if tools is defined and tools -%}
+    {{- '\n\n# Available Local Sandbox Tools\n' -}}
+    {%- for tool in tools -%}
+        {%- set fn = tool['function'] if ('function' in tool and tool['function'] is mapping) else tool -%}
+        {{- '\n' ~ ({'name': fn['name'], 'description': fn.get('description', ''), 'parameters': fn.get('parameters', {})} | tojson) -}}
+    {%- endfor -%}
+{%- endif -%}
+{%- if soul_prefs_hint is defined and soul_prefs_hint -%}
+    {{- '\n\n# User Soul Preferences\n' ~ (soul_prefs_hint | trim) -}}
+{%- endif -%}
+{%- for extra in ns.extra_sys -%}
+    {{- '\n\n' ~ extra -}}
+{%- endfor -%}
+{{- '\n\nReasoning budget: ' ~ effort_label ~ ' (max_thinking_tokens=' ~ (thinking_budget | string) ~ ')<|im_end|>\n' -}}
+{%- for message in ns.rest -%}
+    {%- set role = message['role'] -%}
+    {%- if role in ['system', 'developer'] -%}
+        {{- '<|im_start|>' ~ role ~ '\n' ~ (message.get('content', '') | trim) ~ '<|im_end|>\n' -}}
+    {%- elif role == 'user' -%}
+        {{- '<|im_start|>user\n' -}}
+        {%- set raw_u = message.get('content', '') | string -%}
+        {%- if not ns.injected_date and current_local_date is defined and current_local_date and ('[current_local_date:' not in raw_u) -%}
+            {{- '[current_local_date: ' ~ (current_local_date | trim) ~ ']\n' -}}
+            {%- set ns.injected_date = true -%}
+        {%- elif '[current_local_date:' in raw_u -%}
+            {%- set ns.injected_date = true -%}
+        {%- endif -%}
+        {{- raw_u ~ '<|im_end|>\n' -}}
+    {%- elif role == 'tool' -%}
+        {%- set raw_t = (message.get('content', '') | string | trim) -%}
+        {{- '<|im_start|>tool\n' -}}
+        {%- if raw_t.startswith('<atem:function_results>') -%}
+            {{- raw_t -}}
+        {%- else -%}
+            {{- '<atem:function_results>' ~ raw_t ~ '</atem:function_results>' -}}
+        {%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {{- '<|im_start|>assistant\n' -}}
+        {%- set raw_c = (message.get('content', '') | string) if message.get('content') is not none else '' -%}
+        {%- set has_wire_tags = ('<|channel|>' in raw_c) or ('<atem:function_calls>' in raw_c) -%}
+        {%- if has_wire_tags -%}
+            {{- raw_c | trim -}}
+        {%- else -%}
+            {%- set thought = message.get('self_thought') or message.get('reasoning_content') or message.get('reasoning') or '' -%}
+            {%- set comm = message.get('commentary') or message.get('commentary_text') or '' -%}
+            {%- set tcalls = message.get('tool_calls') or [] -%}
+            {%- set utext = message.get('user_text') if message.get('user_text') is not none else ('' if tcalls else raw_c) -%}
+            {%- if thought -%}
+                {{- '<|channel|>self\n' ~ (thought | trim) ~ '<|end|>\n' -}}
+            {%- endif -%}
+            {%- if comm -%}
+                {{- '<|channel|>commentary\n' ~ (comm | trim) ~ '<|end|>\n' -}}
+            {%- endif -%}
+            {%- if tcalls -%}
+                {%- set norm_calls = namespace(items=[]) -%}
+                {%- for tc in tcalls -%}
+                    {%- set fn_obj = tc['function'] if ('function' in tc and tc['function'] is mapping) else tc -%}
+                    {%- set cid = tc.get('id') or tc.get('call_id') or ('call_' ~ (loop.index | string)) -%}
+                    {%- set raw_args = fn_obj.get('arguments', tc.get('arguments', {})) -%}
+                    {%- set ns_item = {'id': cid, 'name': fn_obj['name'], 'arguments': raw_args} -%}
+                    {%- set norm_calls.items = norm_calls.items + [ns_item] -%}
+                {%- endfor -%}
+                {{- '<atem:function_calls>' ~ (norm_calls.items | tojson) ~ '</atem:function_calls>' -}}
+            {%- endif -%}
+            {%- if utext -%}
+                {%- if tcalls -%}{{- '\n' -}}{%- endif -%}
+                {{- '<|channel|>user\n' ~ (utext | trim) -}}
+            {%- endif -%}
+        {%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt is not defined or add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+{%- endif -%}
