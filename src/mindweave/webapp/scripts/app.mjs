@@ -608,7 +608,23 @@ const state = {
   cupidAttachedIds: new Set(),
   cupidPerspectiveOpen: false,
   cupidPerspectiveOpenByKey: new Set(),
+  cupidCommentaryOpenByKey: new Set(),
+  cupidEditingCardIds: new Set(),
   cupidAskedPromptsByPerson: new Map(), // personId -> Set<string>
+  livingPagesByPerson: new Map(), // personId -> PersonLivingPageDto
+  livingPageLoadingIds: new Set(),
+  livingPageEditOpen: false,
+  sparks: [],
+  sparksInterruptionBar: 0.55,
+  sparksLoaded: false,
+  circles: [],
+  circlesLoaded: false,
+  dirCirclesExpanded: false,
+  dirCircleCreateOpen: false,
+  dirActiveCircleId: null,
+  dirCircleEditId: null,
+  aiConsent: null,
+  forgetModalState: null, // { personId, personName, lastPreview }
   dossierEditPersonOpen: false,
   dossierEditFactId: null,
   dossierDeletePersonConfirm: false,
@@ -1332,6 +1348,248 @@ function openConfirmModal({
   });
 }
 
+const ACTION_CARD_KIND_LABELS = {
+  memory_writeback: '写入关系档案',
+  draft_message: '消息草稿',
+  living_page_update: '整理关系活页',
+  care_reminder: '记挂日程建议',
+};
+
+function actionCardKindLabel(kind) {
+  return ACTION_CARD_KIND_LABELS[kind] || '行动建议';
+}
+
+function closeForgetModal() {
+  const modal = document.getElementById('mwForgetModal');
+  if (modal) {
+    modal.classList.remove('is-open');
+    modal.setAttribute('aria-hidden', 'true');
+  }
+  state.forgetModalState = null;
+  const previewBox = document.getElementById('mwForgetPreviewBox');
+  const statusEl = document.getElementById('mwForgetStatus');
+  const previewBtn = document.getElementById('btnForgetPreview');
+  const execBtn = document.getElementById('btnForgetExecute');
+  if (previewBox) {
+    previewBox.hidden = true;
+    previewBox.innerHTML = '';
+  }
+  if (statusEl) statusEl.textContent = '';
+  if (previewBtn) {
+    previewBtn.hidden = false;
+    previewBtn.disabled = false;
+  }
+  if (execBtn) {
+    execBtn.hidden = true;
+    execBtn.disabled = false;
+  }
+  if (typeof syncModalAriaState === 'function') syncModalAriaState();
+  if (typeof syncNativeStatusBar === 'function') syncNativeStatusBar();
+}
+
+function openForgetModal({ personId = null, personName = '' } = {}) {
+  const modal = document.getElementById('mwForgetModal');
+  if (!modal) return;
+  const scopeDesc = document.getElementById('mwForgetScopeDesc');
+  const topicInput = document.getElementById('mwForgetTopicInput');
+  const delChatCheck = document.getElementById('mwForgetDeleteChatCheck');
+  const previewBox = document.getElementById('mwForgetPreviewBox');
+  const statusEl = document.getElementById('mwForgetStatus');
+  const previewBtn = document.getElementById('btnForgetPreview');
+  const execBtn = document.getElementById('btnForgetExecute');
+
+  state.forgetModalState = {
+    personId: personId && UUID_RE.test(personId) ? personId : null,
+    personName: personName || '',
+    lastPreview: null,
+  };
+  if (scopeDesc) {
+    scopeDesc.textContent = state.forgetModalState.personId
+      ? `当前范围：仅「${state.forgetModalState.personName || '此好友'}」。将同步抹除匹配的手帐原件、喜好玉签、对话引用、活页摘要与提醒火花，不可恢复。`
+      : '当前范围：全部好友档案与对话。将同步抹除匹配的手帐原件、喜好玉签、对话引用、活页摘要与提醒火花，不可恢复。';
+  }
+  if (topicInput) topicInput.value = '';
+  if (delChatCheck) delChatCheck.checked = false;
+  if (previewBox) {
+    previewBox.hidden = true;
+    previewBox.innerHTML = '';
+  }
+  if (statusEl) statusEl.textContent = '';
+  if (previewBtn) {
+    previewBtn.hidden = false;
+    previewBtn.disabled = false;
+  }
+  if (execBtn) {
+    execBtn.hidden = true;
+    execBtn.disabled = false;
+  }
+  modal.classList.add('is-open');
+  modal.setAttribute('aria-hidden', 'false');
+  if (typeof syncModalAriaState === 'function') syncModalAriaState();
+  if (typeof syncNativeStatusBar === 'function') syncNativeStatusBar();
+}
+
+async function runForgetWorkflow({ dryRun = true } = {}) {
+  const fState = state.forgetModalState;
+  if (!fState) return;
+  const topicInput = document.getElementById('mwForgetTopicInput');
+  const delChatCheck = document.getElementById('mwForgetDeleteChatCheck');
+  const previewBox = document.getElementById('mwForgetPreviewBox');
+  const statusEl = document.getElementById('mwForgetStatus');
+  const previewBtn = document.getElementById('btnForgetPreview');
+  const execBtn = document.getElementById('btnForgetExecute');
+
+  const topicQuery = (topicInput?.value || '').trim();
+  if (!topicQuery) {
+    if (statusEl) statusEl.textContent = '请先输入要彻底遗忘的关键词或话题';
+    return;
+  }
+  const deleteChatMessages = Boolean(delChatCheck?.checked);
+  const payload = {
+    topicQuery,
+    deleteChatMessages,
+    dryRun: Boolean(dryRun),
+  };
+  if (fState.personId) payload.personId = fState.personId;
+
+  if (previewBtn) previewBtn.disabled = true;
+  if (execBtn) execBtn.disabled = true;
+  if (statusEl) statusEl.textContent = dryRun ? '正在核对受影响记忆范围…' : '正在执行加密抹除并重建关系活页…';
+
+  try {
+    const receipt = await apiJson('/companion/forget', {
+      method: 'POST',
+      body: payload,
+    });
+    if (dryRun) {
+      fState.lastPreview = { topicQuery, deleteChatMessages, receipt };
+      const recCnt = Number(receipt?.scrubbedRecordCount || 0);
+      const factCnt = Number(receipt?.scrubbedFactCount || 0);
+      const chatCnt = Number(receipt?.excludedChatMessageCount || 0) + Number(receipt?.deletedChatMessageCount || 0);
+      const pageCnt = Number(receipt?.rebuiltPersonPageCount || 0) + Number(receipt?.rebuiltCirclePageCount || 0);
+      const sparkCnt = Number(receipt?.purgedSparkCount || 0);
+      const snippets = Array.isArray(receipt?.matchedSnippets) ? receipt.matchedSnippets.slice(0, 4) : [];
+      const totalHits = recCnt + factCnt + chatCnt + sparkCnt;
+
+      if (previewBox) {
+        previewBox.hidden = false;
+        previewBox.innerHTML = totalHits > 0
+          ? `
+            <strong>预览结果（尚未删除）</strong>
+            <div>将抹除：${recCnt} 条手帐原件 · ${factCnt} 条喜好玉签 · ${chatCnt} 条对话上下文 · ${sparkCnt} 条火花，并重建 ${pageCnt} 页关系活页。</div>
+            ${snippets.map((s) => `<div class="mw-forget-snippet">${escapeHtml(String(s).slice(0, 88))}</div>`).join('')}
+          `
+          : '<strong>未检索到与该关键词匹配的记录</strong><div>可换一个更短的关键词重试。</div>';
+      }
+      if (statusEl) statusEl.textContent = totalHits > 0 ? '请核对以上范围，确认无误后点击「确认永久抹除」。' : '';
+      if (previewBtn) previewBtn.hidden = totalHits > 0;
+      if (execBtn) {
+        execBtn.hidden = totalHits === 0;
+        execBtn.disabled = totalHits === 0;
+      }
+    } else {
+      const recCnt = Number(receipt?.scrubbedRecordCount || 0);
+      const factCnt = Number(receipt?.scrubbedFactCount || 0);
+      const chatCnt = Number(receipt?.excludedChatMessageCount || 0) + Number(receipt?.deletedChatMessageCount || 0);
+      state.livingPagesByPerson.clear();
+      state.sparksLoaded = false;
+      state.sparks = [];
+      state.circlesLoaded = false;
+      state.cupidLoaded.clear();
+      state.cupidMessages = {};
+      state.globalCupidMessages = [];
+      closeForgetModal();
+      await refreshBootstrap({ keepPersonId: true });
+      if (document.getElementById('dossierSheet')?.classList.contains('is-open')) {
+        openDossierSheet();
+      }
+      if (document.getElementById('cupidFullscreen')?.classList.contains('is-open')) {
+        renderCupidChat({ forceScroll: true });
+        loadCupidThreadHistory(getActiveCupidThreadKey());
+        loadCompanionSparks({ force: true });
+      }
+      showToast(`✓ 已彻底遗忘：抹除 ${recCnt} 条手帐、${factCnt} 条玉签与 ${chatCnt} 条对话上下文`);
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = err.message || '执行遗忘操作失败，请稍后重试';
+  } finally {
+    if (previewBtn) previewBtn.disabled = false;
+    if (execBtn && !execBtn.hidden) execBtn.disabled = false;
+  }
+}
+
+function formatLivingGapDisplay(rawText) {
+  return String(rawText || '')
+    .replace(/\s*[（(][a-z0-9_]+[:：][^）)]*[）)]/gi, '')
+    .trim();
+}
+
+async function loadPersonLivingPage(personId, { force = false } = {}) {
+  if (!personId || !UUID_RE.test(personId) || !state.session?.accessToken) return null;
+  if (!force && state.livingPagesByPerson.has(personId)) {
+    return state.livingPagesByPerson.get(personId);
+  }
+  if (state.livingPageLoadingIds.has(personId)) return null;
+  state.livingPageLoadingIds.add(personId);
+  try {
+    const dto = await apiJson(`/persons/${personId}/living-page`);
+    if (dto && dto.personId) {
+      state.livingPagesByPerson.set(personId, dto);
+      const cur = currentPerson();
+      if (
+        document.getElementById('dossierSheet')?.classList.contains('is-open')
+        && cur
+        && cur.id === personId
+      ) {
+        if (typeof renderDossierLivingPageCard === 'function') {
+          renderDossierLivingPageCard(cur);
+        }
+      }
+      return dto;
+    }
+  } catch (err) {
+    logDebugError('loadPersonLivingPage', err);
+  } finally {
+    state.livingPageLoadingIds.delete(personId);
+  }
+  return null;
+}
+
+async function loadCompanionSparks({ force = false } = {}) {
+  if (!state.session?.accessToken) return [];
+  if (!force && state.sparksLoaded) return state.sparks;
+  try {
+    const res = await apiJson('/companion/sparks?status=open');
+    state.sparks = Array.isArray(res?.items) ? res.items : [];
+    if (typeof res?.proactiveInterruptionBar === 'number') {
+      state.sparksInterruptionBar = res.proactiveInterruptionBar;
+    }
+    state.sparksLoaded = true;
+    if (document.getElementById('cupidFullscreen')?.classList.contains('is-open')) {
+      renderCupidChat({ preserveScroll: true });
+    }
+  } catch (err) {
+    logDebugError('loadCompanionSparks', err);
+  }
+  return state.sparks;
+}
+
+async function loadFriendCircles({ discover = true, force = false } = {}) {
+  if (!state.session?.accessToken) return [];
+  if (!force && state.circlesLoaded) return state.circles;
+  try {
+    const res = await apiJson(`/circles?discover=${discover ? 'true' : 'false'}`);
+    state.circles = Array.isArray(res?.items) ? res.items : [];
+    state.circlesLoaded = true;
+    if (document.getElementById('directorySheet')?.classList.contains('is-open')) {
+      renderDirectorySheet();
+    }
+  } catch (err) {
+    logDebugError('loadFriendCircles', err);
+  }
+  return state.circles;
+}
+
 /* ============================================================================
    1. SESSION STORAGE & AUTHENTICATED FASTAPI CLIENT (`/v1/*`)
    ============================================================================ */
@@ -1854,7 +2112,10 @@ function syncNativeStatusBar() {
   const voiceOpen = Boolean(document.getElementById('voiceArcStage')?.classList.contains('is-open'));
   const crisisOpen = Boolean(document.getElementById('crisisModalOverlay')?.classList.contains('is-open'));
   const stepUpOpen = Boolean(document.getElementById('stepUpOtpModal')?.classList.contains('is-open'));
-  const confirmOpen = Boolean(document.getElementById('mwConfirmModal')?.classList.contains('is-open'));
+  const confirmOpen = Boolean(
+    document.getElementById('mwConfirmModal')?.classList.contains('is-open')
+    || document.getElementById('mwForgetModal')?.classList.contains('is-open'),
+  );
   const cupidOpen = Boolean(document.getElementById('cupidFullscreen')?.classList.contains('is-open'));
   const p = currentPerson();
   const isLightSurface = !p || isSilverPerson(p) || !p.mainPhotoUrl;
@@ -2992,7 +3253,10 @@ function getVisibleOrbTarget() {
   const voiceOpen = Boolean(document.getElementById('voiceArcStage')?.classList.contains('is-open'));
   const crisisOpen = Boolean(document.getElementById('crisisModalOverlay')?.classList.contains('is-open'));
   const stepUpOpen = Boolean(document.getElementById('stepUpOtpModal')?.classList.contains('is-open'));
-  const confirmOpen = Boolean(document.getElementById('mwConfirmModal')?.classList.contains('is-open'));
+  const confirmOpen = Boolean(
+    document.getElementById('mwConfirmModal')?.classList.contains('is-open')
+    || document.getElementById('mwForgetModal')?.classList.contains('is-open'),
+  );
   const pinOpen = Boolean(document.getElementById('mwPinModal')?.classList.contains('is-open'));
   const citePeekOpen = Boolean(document.getElementById('cupidCitePeekDrawer')?.classList.contains('is-open'));
   const matDrawerOpen = Boolean(document.getElementById('cupidMatDrawer')?.classList.contains('is-open'));
@@ -5719,6 +5983,12 @@ async function loadCupidThreadHistory(threadKey) {
       const wb = Array.isArray(m.writebackFacts)
         ? m.writebackFacts
         : (Array.isArray(m.writeback_facts) ? m.writeback_facts : []);
+      const cSteps = Array.isArray(m.commentarySteps)
+        ? m.commentarySteps
+        : (Array.isArray(m.commentary_steps) ? m.commentary_steps : []);
+      const pCards = Array.isArray(m.proposedCards)
+        ? m.proposedCards
+        : (Array.isArray(m.proposed_cards) ? m.proposed_cards : []);
       return {
         id: m.id,
         role,
@@ -5729,6 +5999,8 @@ async function loadCupidThreadHistory(threadKey) {
         perspectives: p && p.tier === 'gold' && Array.isArray(m.perspectives) ? m.perspectives : [],
         citations: Array.isArray(m.citations) ? m.citations : [],
         suggestions: Array.isArray(m.suggestions) ? m.suggestions : [],
+        commentarySteps: cSteps,
+        proposedCards: pCards,
         writebackFacts: wb,
         safetyCategory,
         crisis: isCrisisRole ? normalizeCrisisCard(rawCrisis, safetyCategory, m.content || '') : null,
@@ -5759,6 +6031,7 @@ async function setCupidScope(nextScope) {
   state.cupidScope = resolved;
   syncCupidScopeHeaderUi();
   renderCupidChat({ forceScroll: true });
+  loadCompanionSparks({ force: false });
   await loadCupidThreadHistory(getActiveCupidThreadKey());
 }
 
@@ -5797,6 +6070,7 @@ async function openCupid(requestedScope = null) {
   if (p) renderMatDrawer();
   renderCupidChat({ forceScroll: true });
 
+  loadCompanionSparks({ force: false });
   await loadCupidThreadHistory(getActiveCupidThreadKey());
 }
 
@@ -6087,12 +6361,50 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
   const citeMap = new Map();
   let citeSeq = 0;
 
+  const isSilverChat = !isGlobal && p?.tier === 'silver';
+  const openSparks = (!lastIsCrisis && !isSilverChat && Array.isArray(state.sparks))
+    ? state.sparks.filter((sp) => {
+      if (!sp || sp.status !== 'open') return false;
+      const owner = sp.personId ? state.people.find((x) => x.id === sp.personId) : null;
+      if (owner && isSilverPerson(owner)) return false;
+      if (isGlobal) return true;
+      return Boolean(p && sp.personId === p.id);
+    }).slice(0, isGlobal ? 3 : 2)
+    : [];
+
+  const sparksHtml = openSparks.length ? `
+    <div class="cupid-sparks-strip" id="cupidSparksStrip" role="region" aria-label="轻触关怀火花">
+      ${openSparks.map((sp) => {
+        const owner = sp.personId ? state.people.find((x) => x.id === sp.personId) : null;
+        const badge = owner ? owner.name : '友圈火花';
+        return `
+          <div class="cupid-spark-card" data-spark-id="${escapeHtml(sp.id)}">
+            <div class="cupid-spark-head">
+              <span>✦ ${escapeHtml(sp.title || '轻声提醒')}</span>
+              <span class="cupid-spark-badge">${escapeHtml(badge)}</span>
+            </div>
+            <div class="cupid-spark-body">${escapeHtml(sp.body || '')}</div>
+            <div class="cupid-spark-actions">
+              <button class="cupid-spark-btn is-primary" data-spark-act="engage" data-spark-id="${escapeHtml(sp.id)}" type="button" ${isThisThinking ? 'disabled' : ''}>✦ 聊这个</button>
+              <button class="cupid-spark-btn" data-spark-act="snooze" data-spark-id="${escapeHtml(sp.id)}" type="button">稍后</button>
+              <button class="cupid-spark-btn" data-spark-act="dismiss" data-spark-id="${escapeHtml(sp.id)}" type="button">不再打扰</button>
+            </div>
+          </div>
+        `;
+      }).join('')}
+    </div>
+  ` : '';
+
+  const actionCardMap = new Map();
+
   body.innerHTML = `
     <div class="cupid-meta-line">${escapeHtml(metaLine)}</div>
 
     <div class="cupid-msg is-ai">
       <div class="cupid-msg-text is-markdown">${renderSafeCupidMarkdown(introLetter)}</div>
     </div>
+
+    ${sparksHtml}
 
     ${thread.map((m, mIdx) => {
       if (m.role === 'user') {
@@ -6123,6 +6435,54 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
            </div>`
         : '';
 
+      const commKey = `${activeKey}:${m.id || mIdx}`;
+      const commSteps = Array.isArray(m.commentarySteps) ? m.commentarySteps.filter(Boolean) : [];
+      const isCommOpen = state.cupidCommentaryOpenByKey.has(commKey);
+      const commHtml = commSteps.length
+        ? `<div class="cupid-commentary-wrap">
+             <button class="cupid-commentary-toggle" data-toggle-comm="${escapeHtml(commKey)}" type="button" aria-expanded="${isCommOpen ? 'true' : 'false'}">
+               <span>✦ 丘比特查阅了 ${commSteps.length} 步记忆</span>
+               <span aria-hidden="true">${isCommOpen ? '▴' : '▾'}</span>
+             </button>
+             ${isCommOpen ? `<div class="cupid-commentary-steps">${commSteps.map((st, idx) => `<div>${idx + 1}. ${escapeHtml(st)}</div>`).join('')}</div>` : ''}
+           </div>`
+        : '';
+
+      const cardsList = Array.isArray(m.proposedCards) ? m.proposedCards : [];
+      const cardsHtml = cardsList.length
+        ? `<div class="cupid-action-cards-list">
+             ${cardsList.map((card) => {
+               const cid = String(card.cardId || card.card_id || '');
+               if (!cid) return '';
+               actionCardMap.set(cid, { msg: m, card });
+               const applied = card.status === 'applied';
+               const editing = !applied && state.cupidEditingCardIds.has(cid);
+               const previewBody = String(card.previewBody || card.preview_body || '');
+               return `
+                 <div class="cupid-action-card ${applied ? 'is-applied' : ''}" data-action-card-id="${escapeHtml(cid)}">
+                   <div class="cupid-action-card-head">
+                     <span>${escapeHtml(card.title || '行动提案')}</span>
+                     <span class="cupid-action-kind-chip">${escapeHtml(actionCardKindLabel(card.kind))}</span>
+                   </div>
+                   ${editing
+                     ? `<textarea class="cupid-action-card-edit" data-card-edit-input="${escapeHtml(cid)}" rows="3" maxlength="4000" aria-label="微调提案内容">${escapeHtml(previewBody)}</textarea>`
+                     : `<div class="cupid-action-card-body">${escapeHtml(previewBody)}</div>`
+                   }
+                   <div class="cupid-action-card-foot">
+                     ${applied
+                       ? '<span class="cupid-action-applied-pill" role="status">✓ 已确认应用</span>'
+                       : `
+                         <button class="cupid-spark-btn" data-toggle-edit-card="${escapeHtml(cid)}" type="button">${editing ? '取消微调' : '微调内容'}</button>
+                         <button class="cupid-spark-btn is-primary" data-apply-card="${escapeHtml(cid)}" type="button">✓ 确认应用</button>
+                       `
+                     }
+                   </div>
+                 </div>
+               `;
+             }).join('')}
+           </div>`
+        : '';
+
       const perspKey = `${activeKey}:${m.id || mIdx}`;
       const isPerspOpen = state.cupidPerspectiveOpenByKey.has(perspKey);
       const perspHtml = !isGlobal && p?.tier === 'gold' && m.perspectives && m.perspectives.length
@@ -6136,14 +6496,17 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
         : '';
       const streamAttr = m._streamId ? ` data-cupid-stream-id="${escapeHtml(m._streamId)}"` : '';
       const showThinkingDots = Boolean(m._streamId && isThisThinking && !m.text);
-      const thinkingLabel = isGlobal ? '正在检索全部好友记忆…' : (p.tier === 'silver' ? '正在核对时间线…' : '正在翻阅手帐…');
+      const latestStep = commSteps.length ? commSteps[commSteps.length - 1] : '';
+      const thinkingLabel = latestStep || (isGlobal ? '正在检索全部好友记忆…' : (p.tier === 'silver' ? '正在核对时间线…' : '正在翻阅手帐…'));
       return `<div class="cupid-msg is-ai"${streamAttr}>
         ${showThinkingDots ? `
-          <div class="cupid-thinking-dots" role="status" aria-label="${thinkingLabel}">
-            <span></span><span></span><span></span><em class="cupid-thinking-label">${thinkingLabel}</em>
+          <div class="cupid-thinking-dots" role="status" aria-label="${escapeHtml(thinkingLabel)}">
+            <span></span><span></span><span></span><em class="cupid-thinking-label">${escapeHtml(thinkingLabel)}</em>
           </div>
         ` : ''}
+        ${!showThinkingDots ? commHtml : ''}
         <div class="cupid-msg-text is-markdown">${renderSafeCupidMarkdown(m.text)}</div>
+        ${cardsHtml}
         ${wbHtml}
         ${m.isFallback ? '<div class="cupid-fallback-badge">本地手帐检索摘要</div>' : ''}
         ${cits ? `<div class="cupid-cites-row">${cits}</div>` : ''}
@@ -6159,13 +6522,19 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
       </div>
     ` : ''}
 
-    ${thread.length && !isThisThinking ? `
+    ${!isThisThinking && !lastIsCrisis ? `
       <div class="cupid-thread-danger-bar">
         ${!state.cupidClearConfirmOpen ? `
-          <button class="cupid-clear-danger-btn" id="btnClearCupidThread" type="button" aria-label="清空全部对话记录">
-            <span aria-hidden="true">🗑</span>
-            <span>清空对话</span>
+          <button class="cupid-forget-btn" id="btnCupidForgetTopic" type="button" aria-label="彻底遗忘某段记忆">
+            <span aria-hidden="true">🧹</span>
+            <span>遗忘某段记忆</span>
           </button>
+          ${thread.length ? `
+            <button class="cupid-clear-danger-btn" id="btnClearCupidThread" type="button" aria-label="清空全部对话记录">
+              <span aria-hidden="true">🗑</span>
+              <span>清空对话</span>
+            </button>
+          ` : ''}
         ` : `
           <div class="cupid-clear-confirm-box" id="cupidClearConfirmBox" role="alert">
             <strong>确认清空全部对话记录？此操作不可撤销</strong>
@@ -6181,6 +6550,96 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
 
   syncCupidComposerState();
   renderAttachedTray();
+
+  // Wire Proactive Sparks feedback actions (`engage` | `snooze` | `dismiss`)
+  body.querySelectorAll('[data-spark-act]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const sparkId = btn.dataset.sparkId;
+      const action = btn.dataset.sparkAct;
+      const spark = state.sparks.find((x) => x.id === sparkId);
+      if (!spark || !action) return;
+      btn.disabled = true;
+      try {
+        const resp = await apiJson(`/companion/sparks/${sparkId}/feedback`, {
+          method: 'POST',
+          body: { action },
+        });
+        if (typeof resp?.proactiveInterruptionBar === 'number') {
+          state.sparksInterruptionBar = resp.proactiveInterruptionBar;
+        }
+        state.sparks = state.sparks.filter((x) => x.id !== sparkId);
+        renderCupidChat({ preserveScroll: true });
+        if (action === 'engage') {
+          const prompt = spark.title ? `聊聊「${spark.title}」这件事吧：${spark.body || ''}`.slice(0, 180) : (spark.body || '帮我聊聊这个近况吧');
+          if (!state.cupidThinking) {
+            sendCupidQuestion(prompt);
+          }
+        } else if (action === 'snooze') {
+          showToast('已延后提醒，丘比特会放慢打扰频率');
+        } else {
+          showToast('已收起，丘比特将减少同类打扰');
+        }
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message || '处理火花反馈失败');
+      }
+    });
+  });
+
+  // Wire Commentary step trace toggles
+  body.querySelectorAll('[data-toggle-comm]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.toggleComm;
+      if (state.cupidCommentaryOpenByKey.has(key)) state.cupidCommentaryOpenByKey.delete(key);
+      else state.cupidCommentaryOpenByKey.add(key);
+      renderCupidChat({ preserveScroll: true });
+    });
+  });
+
+  // Wire Proposed Action Cards edit & apply (`POST /v1/companion/action-cards/{cardId}:apply`)
+  body.querySelectorAll('[data-card-edit-input]').forEach((ta) => attachImeEnterGuard(ta));
+  body.querySelectorAll('[data-toggle-edit-card]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cid = btn.dataset.toggleEditCard;
+      if (state.cupidEditingCardIds.has(cid)) state.cupidEditingCardIds.delete(cid);
+      else state.cupidEditingCardIds.add(cid);
+      renderCupidChat({ preserveScroll: true });
+    });
+  });
+  body.querySelectorAll('[data-apply-card]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const cid = btn.dataset.applyCard;
+      const entry = actionCardMap.get(cid);
+      if (!entry || entry.card.status === 'applied') return;
+      const editInput = body.querySelector(`[data-card-edit-input="${CSS.escape ? CSS.escape(cid) : cid}"]`);
+      const editedBody = editInput ? (editInput.value || '').trim() : null;
+      btn.disabled = true;
+      try {
+        const applied = await apiJson(`/companion/action-cards/${encodeURIComponent(cid)}:apply`, {
+          method: 'POST',
+          body: editedBody ? { editedBody } : {},
+        });
+        entry.card.status = applied?.status || 'applied';
+        if (applied?.previewBody) entry.card.previewBody = applied.previewBody;
+        state.cupidEditingCardIds.delete(cid);
+        state.livingPagesByPerson.clear();
+        await refreshBootstrap({ keepPersonId: true });
+        renderCupidChat({ preserveScroll: true });
+        triggerHaptic('selection');
+        showToast('✓ 已确认并应用该提案');
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message || '应用提案失败');
+      }
+    });
+  });
+
+  body.querySelector('#btnCupidForgetTopic')?.addEventListener('click', () => {
+    openForgetModal({
+      personId: isGlobal ? null : p?.id,
+      personName: isGlobal ? '' : (p?.name || ''),
+    });
+  });
 
   body.querySelectorAll('[data-toggle-persp]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -6302,6 +6761,8 @@ async function sendCupidQuestion(qText) {
     perspectives: [],
     citations: [],
     suggestions: [],
+    commentarySteps: [],
+    proposedCards: [],
     writebackFacts: [],
     safetyCategory: 'normal',
     crisis: null,
@@ -6371,6 +6832,15 @@ async function sendCupidQuestion(qText) {
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
 
+    const upsertProposedCard = (cardObj) => {
+      if (!cardObj || typeof cardObj !== 'object') return;
+      const cid = String(cardObj.cardId || cardObj.card_id || '');
+      if (!cid) return;
+      const idx = aiMsg.proposedCards.findIndex((x) => String(x.cardId || x.card_id || '') === cid);
+      if (idx >= 0) aiMsg.proposedCards[idx] = cardObj;
+      else aiMsg.proposedCards.push(cardObj);
+    };
+
     const handleBlock = (block) => {
       if (isStaleStream()) return;
       const lines = block.split(/\r?\n/);
@@ -6389,6 +6859,18 @@ async function sendCupidQuestion(qText) {
         if (!updateStreamTextInPlace() && isStillOnSameThread()) {
           renderCupidChat();
         }
+      } else if (evName === 'commentary' && payload?.text) {
+        const stepTxt = String(payload.text).trim();
+        if (stepTxt && !aiMsg.commentarySteps.includes(stepTxt)) {
+          aiMsg.commentarySteps.push(stepTxt);
+        }
+        if (isStillOnSameThread() && !aiMsg.text) {
+          const lbl = document.querySelector(`[data-cupid-stream-id="${streamId}"] .cupid-thinking-label`);
+          if (lbl) lbl.textContent = stepTxt;
+        }
+      } else if (evName === 'action_card' && payload) {
+        upsertProposedCard(payload);
+        if (isStillOnSameThread()) renderCupidChat({ preserveScroll: true });
       } else if (evName === 'citation' && (payload?.materialId || payload?.recordId)) {
         const cid = payload.materialId || payload.recordId;
         if (!aiMsg.citations.some((c) => (c.materialId || c.recordId) === cid)) {
@@ -6424,6 +6906,16 @@ async function sendCupidQuestion(qText) {
         if (Array.isArray(payload.citations) && payload.citations.length && !aiMsg.citations.length) {
           aiMsg.citations = payload.citations;
         }
+        const doneSteps = Array.isArray(payload.commentarySteps)
+          ? payload.commentarySteps
+          : (Array.isArray(payload.commentary_steps) ? payload.commentary_steps : []);
+        if (doneSteps.length && !aiMsg.commentarySteps.length) {
+          aiMsg.commentarySteps = doneSteps;
+        }
+        const doneCards = Array.isArray(payload.proposedCards)
+          ? payload.proposedCards
+          : (Array.isArray(payload.proposed_cards) ? payload.proposed_cards : []);
+        doneCards.forEach(upsertProposedCard);
         const wbDone = Array.isArray(payload.writebackFacts)
           ? payload.writebackFacts
           : (Array.isArray(payload.writeback_facts) ? payload.writeback_facts : []);
@@ -6460,6 +6952,7 @@ async function sendCupidQuestion(qText) {
     }
     if (didWriteback) {
       try {
+        state.livingPagesByPerson.clear();
         await refreshBootstrap({ keepPersonId: true });
         if (document.getElementById('cupidFullscreen')?.classList.contains('is-open')) {
           syncCupidScopeHeaderUi();
@@ -6502,11 +6995,12 @@ async function sendCupidQuestion(qText) {
 }
 
 /* ============================================================================
-   8. LIQUID GLASS SHEETS & 18-MODAL FOCUS TRAP / INERT / RETURN-FOCUS MANAGER (MW-083)
+   8. LIQUID GLASS SHEETS & 19-MODAL FOCUS TRAP / INERT / RETURN-FOCUS MANAGER (MW-083)
    ============================================================================ */
 const MODAL_STACK_ORDER = [
   'mwPinModal',
   'mwConfirmModal',
+  'mwForgetModal',
   'stepUpOtpModal',
   'crisisModalOverlay',
   'authGateOverlay',
@@ -6753,13 +7247,129 @@ function closeAllSheets({ suppressReturnFocus = false } = {}) {
   state.dossierEditPersonOpen = false;
   state.dossierEditFactId = null;
   state.dossierDeletePersonConfirm = false;
+  state.livingPageEditOpen = false;
   state.wheelEditReminderId = null;
   state.cardActionTarget = null;
   state.inboxRevealedIds.clear();
   syncModalAriaState({ suppressReturnFocus });
 }
 
-/* Sheet 1: 人物档案口袋 (Full CRUD: Person, Background Portrait, Reminders, Facts + Taboo Category Picker) */
+/* Sheet 1: 人物档案口袋 (Full CRUD: Person, Living Page, Background Portrait, Reminders, Facts + Forget) */
+function buildDossierLivingPageInnerHtml(p, dossierVeiled) {
+  const livingPage = state.livingPagesByPerson.get(p.id) || null;
+  const livingLoading = state.livingPageLoadingIds.has(p.id);
+  const lpPins = Array.isArray(livingPage?.userPinnedOverrides) ? livingPage.userPinnedOverrides : [];
+  const lpMilestones = Array.isArray(livingPage?.sharedMilestones) ? livingPage.sharedMilestones.slice(0, 4) : [];
+  const lpNotes = Array.isArray(livingPage?.practicalNotes) ? livingPage.practicalNotes.slice(0, 4) : [];
+  const lpGaps = (Array.isArray(livingPage?.epistemicGaps) ? livingPage.epistemicGaps : [])
+    .map(formatLivingGapDisplay)
+    .filter(Boolean)
+    .slice(0, 3);
+  return `
+    <div class="s-label">
+      <span>关系活页 · 自动沉淀</span>
+      ${!dossierVeiled && livingPage ? `
+        <button class="dossier-mini-btn" id="btnDossierEditLivingPage" type="button">${state.livingPageEditOpen ? '收起编辑' : '编辑置顶'}</button>
+      ` : `<span>${livingLoading ? '整理中…' : (livingPage ? `v${livingPage.version || 1}` : '手帐同步')}</span>`}
+    </div>
+    ${dossierVeiled ? `
+      <div class="fluted-veil-box is-veiled is-compact">
+        <div class="fluted-raw-text">边界关系活页已收起</div>
+        <div class="fluted-glass-overlay">
+          <span style="font-size:12px;color:#243445;font-weight:500;">边界关系活页已收起 · 轻触展开档案</span>
+          <button class="fluted-unveil-btn" id="btnDossierUnveilLiving" type="button">查看活页</button>
+        </div>
+      </div>
+    ` : state.livingPageEditOpen && livingPage ? `
+      <form class="dossier-inline-form" id="editLivingPageForm">
+        <textarea class="dossier-inline-textarea living-page-textarea" id="editLivingArcInput" rows="3" maxlength="480" placeholder="关系近况与相处脉络…" aria-label="关系活页近况摘要">${escapeHtml(livingPage.relationshipArc || '')}</textarea>
+        <textarea class="dossier-inline-textarea living-page-textarea" id="editLivingPinsInput" rows="3" placeholder="置顶你的自定备注（每行一条，AI 永远优先尊重）…" aria-label="关系活页置顶备注">${escapeHtml(lpPins.join('\n'))}</textarea>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="s-pill" id="btnCancelLivingPageEdit" type="button">取消</button>
+          <button class="s-btn-primary" id="btnSaveLivingPageEdit" type="submit" style="height:34px;padding:0 16px;font-size:12.5px;">保存活页</button>
+        </div>
+      </form>
+    ` : livingPage ? `
+      <div class="living-page-arc">${escapeHtml(livingPage.relationshipArc || `已为「${p.name}」建立关系活页。`)}</div>
+      ${lpPins.length ? `
+        <div class="living-page-pins">
+          ${lpPins.map((pin) => `<span class="living-page-pin-chip">📌 ${escapeHtml(pin)}</span>`).join('')}
+        </div>
+      ` : ''}
+      ${lpMilestones.length ? `
+        <div class="living-page-milestones">
+          ${lpMilestones.map((ms) => `
+            <div class="living-page-milestone-row">
+              ${ms.happenedOn ? `<span class="living-page-date-tag">${escapeHtml(ms.happenedOn)}</span>` : ''}
+              <span>${escapeHtml(ms.summary || '')}</span>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+      ${lpNotes.length ? `
+        <div class="living-page-notes-row">
+          ${lpNotes.map((nt) => `<span class="living-page-note-chip">${escapeHtml(nt)}</span>`).join('')}
+        </div>
+      ` : ''}
+      ${lpGaps.length ? `
+        <div class="living-page-gap-line">仍待了解：${escapeHtml(lpGaps.join('；'))}</div>
+      ` : ''}
+    ` : `
+      <div style="font-size:12.5px;opacity:0.78;">${livingLoading ? '正在整理你们的共同记忆与相处脉络…' : '随着日常手帐累积，这里会自动沉淀你们的共同故事与置顶备注。'}</div>
+    `}
+  `;
+}
+
+function wireDossierLivingPageCard(card, p, onUnveil) {
+  if (!card || !p) return;
+  attachImeEnterGuard(card.querySelector('#editLivingArcInput'));
+  attachImeEnterGuard(card.querySelector('#editLivingPinsInput'));
+  card.querySelector('#btnDossierUnveilLiving')?.addEventListener('click', () => {
+    if (typeof onUnveil === 'function') onUnveil();
+  });
+  card.querySelector('#btnDossierEditLivingPage')?.addEventListener('click', () => {
+    state.livingPageEditOpen = !state.livingPageEditOpen;
+    renderDossierLivingPageCard(p, onUnveil);
+  });
+  card.querySelector('#btnCancelLivingPageEdit')?.addEventListener('click', () => {
+    state.livingPageEditOpen = false;
+    renderDossierLivingPageCard(p, onUnveil);
+  });
+  card.querySelector('#editLivingPageForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const arcVal = (card.querySelector('#editLivingArcInput')?.value || '').trim();
+    const pinsRaw = card.querySelector('#editLivingPinsInput')?.value || '';
+    const pinsList = pinsRaw.split(/\r?\n/).map((ln) => ln.trim()).filter(Boolean).slice(0, 12);
+    const saveBtn = card.querySelector('#btnSaveLivingPageEdit');
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const patchBody = { userPinnedOverrides: pinsList };
+      if (arcVal) patchBody.relationshipArc = arcVal;
+      const updated = await apiJson(`/persons/${p.id}/living-page`, {
+        method: 'PATCH',
+        body: patchBody,
+      });
+      if (updated && updated.personId) {
+        state.livingPagesByPerson.set(p.id, updated);
+      }
+      state.livingPageEditOpen = false;
+      renderDossierLivingPageCard(p, onUnveil);
+      showToast('✓ 已保存关系活页与置顶备注');
+    } catch (err) {
+      if (saveBtn) saveBtn.disabled = false;
+      showToast(err.message || '保存关系活页失败');
+    }
+  });
+}
+
+function renderDossierLivingPageCard(p, onUnveil = null) {
+  const card = document.getElementById('dossierLivingPageCard');
+  if (!card || !p) return;
+  const dossierVeiled = isSilverPerson(p) && !state.shieldGlobalOpen && !state.dossierRevealedIds.has(p.id);
+  card.innerHTML = buildDossierLivingPageInnerHtml(p, dossierVeiled);
+  wireDossierLivingPageCard(card, p, onUnveil);
+}
+
 function openDossierSheet() {
   const p = currentPerson();
   if (!p) return;
@@ -6779,6 +7389,8 @@ function openDossierSheet() {
   const canRestoreOrig = Boolean(origPortraitUrl && (p.backgroundHidden || p.activeHeroMaterialId));
   const defaultNewFactCat = isSilver ? 'boundary' : 'preference';
   const lastFadedFact = state.lastFadedFactByPerson.get(p.id) || null;
+  const livingPage = state.livingPagesByPerson.get(p.id) || null;
+  const livingLoading = state.livingPageLoadingIds.has(p.id);
 
   body.innerHTML = `
     <div class="s-card">
@@ -6809,6 +7421,10 @@ function openDossierSheet() {
         <div style="font-family:var(--font-serif);font-size:14px;line-height:1.68;">${escapeHtml(p.shortMemo || p.contextSub || `已为「${p.name}」建立独立加密关系档案。`)}</div>
       `}
       <button class="s-btn-primary" id="btnDossierToCupid" type="button" style="width:fit-content;height:34px;font-size:12.5px;">让丘比特帮我准备 →</button>
+    </div>
+
+    <div class="s-card living-page-card" id="dossierLivingPageCard">
+      ${buildDossierLivingPageInnerHtml(p, dossierVeiled)}
     </div>
 
     ${!isSilver ? `
@@ -6945,7 +7561,10 @@ function openDossierSheet() {
     <div class="s-card is-danger-card" id="dossierDangerCard">
       <div class="s-label"><span>管理此人物页</span><span>不可撤销</span></div>
       ${!state.dossierDeletePersonConfirm ? `
-        <button class="s-btn-danger" id="btnDossierDeletePerson" type="button">删除「${escapeHtml(p.name)}」与手帐页</button>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          <button class="s-btn-ghost" id="btnDossierForgetTopic" type="button" style="min-height:40px;">🧹 彻底遗忘关于「${escapeHtml(p.name)}」的某段记忆…</button>
+          <button class="s-btn-danger" id="btnDossierDeletePerson" type="button">删除「${escapeHtml(p.name)}」与手帐页</button>
+        </div>
       ` : `
         <div class="delete-confirm-box" id="deletePersonConfirmBox">
           <strong>确认删除「${escapeHtml(p.name)}」？</strong>
@@ -6964,6 +7583,10 @@ function openDossierSheet() {
   attachImeEnterGuard(body.querySelector('#editPersonRole'));
   attachImeEnterGuard(body.querySelector('#editFactContentInput'));
   attachImeEnterGuard(body.querySelector('#newFactInput'));
+
+  body.querySelector('#btnDossierForgetTopic')?.addEventListener('click', () => {
+    openForgetModal({ personId: p.id, personName: p.name });
+  });
 
   // Wire Person Edit & Delete (MW-072)
   body.querySelector('#btnDossierEditPerson')?.addEventListener('click', () => {
@@ -7017,6 +7640,7 @@ function openDossierSheet() {
       await apiJson(`/persons/${p.id}`, { method: 'DELETE' });
       delete state.cupidMessages[p.id];
       state.cupidLoaded.delete(p.id);
+      state.livingPagesByPerson.delete(p.id);
       state.lastFadedFactByPerson.delete(p.id);
       state.dossierDeletePersonConfirm = false;
       closeAllSheets();
@@ -7049,6 +7673,7 @@ function openDossierSheet() {
   body.querySelector('#btnToggleDossierVeil')?.addEventListener('click', toggleDossierVeil);
   body.querySelector('#btnDossierUnveilBrief')?.addEventListener('click', toggleDossierVeil);
   body.querySelector('#btnDossierUnveilFacts')?.addEventListener('click', toggleDossierVeil);
+  wireDossierLivingPageCard(body.querySelector('#dossierLivingPageCard'), p, toggleDossierVeil);
 
   const upBtn = body.querySelector('#btnDossierUploadBg');
   if (upBtn) {
@@ -7309,6 +7934,7 @@ function openDossierSheet() {
         method: 'POST',
         body: { type: spec.type, polarity: spec.polarity, content: txt },
       });
+      state.livingPagesByPerson.delete(p.id);
       await refreshBootstrap({ keepPersonId: true });
       openDossierSheet();
       showToast(`✦ 已以「${spec.label}」加密记入档案`);
@@ -7321,6 +7947,10 @@ function openDossierSheet() {
     requestAnimationFrame(() => { body.scrollTop = 0; });
   } else {
     body.scrollTop = prevScrollTop;
+  }
+
+  if (!dossierVeiled && !livingPage && !livingLoading) {
+    loadPersonLivingPage(p.id, { force: false });
   }
 }
 
@@ -7618,6 +8248,83 @@ function renderDirectorySheet() {
       ${renderDirectoryPersonRowsHtml()}
     </div>
 
+    <!-- Organ-2: Collapsible Friend Circles Living Story Pages (Non-Silver Contacts Only) -->
+    <div class="s-card" id="dirCirclesSection" style="margin-top:8px;">
+      <button class="dir-person-row" id="btnToggleDirCircles" type="button" aria-expanded="${state.dirCirclesExpanded ? 'true' : 'false'}" style="min-height:44px;">
+        <span class="dir-avatar" style="background:rgba(230,190,134,0.20);">✦</span>
+        <span style="flex:1;min-width:0;text-align:left;">
+          <strong style="font-size:13.5px;">友圈故事页${state.circlesLoaded ? ` (${state.circles.length})` : ''}</strong>
+          <div style="font-size:11.5px;opacity:0.74;">多人聚会记忆与小圈子动态活页</div>
+        </span>
+        <span style="font-size:12px;opacity:0.78;">${state.dirCirclesExpanded ? '收起 ▴' : '展开 ▾'}</span>
+      </button>
+      ${state.dirCirclesExpanded ? `
+        <div class="dir-circles-drawer" id="dirCirclesDrawer">
+          <div class="s-label" style="margin-top:4px;">
+            <span>已沉淀友圈</span>
+            <button class="s-pill ${state.dirCircleCreateOpen ? 'is-active' : ''}" id="btnToggleCreateCircle" type="button" style="height:26px;font-size:11px;">${state.dirCircleCreateOpen ? '收起新建' : '+ 新建友圈'}</button>
+          </div>
+          ${state.dirCircleCreateOpen ? `
+            <form class="dossier-inline-form" id="createCircleForm">
+              <input class="s-field-input" id="newCircleNameInput" type="text" maxlength="80" required placeholder="友圈名称（如：周末火锅搭子）" aria-label="友圈名称" style="font-size:16px;" />
+              <input class="s-field-input" id="newCircleVibeInput" type="text" maxlength="400" placeholder="一句圈子氛围（选填，如：轻松不催酒的深夜饭局）" aria-label="友圈氛围" style="font-size:16px;" />
+              ${nonSilverPeople.length ? `
+                <div class="s-pill-row" id="newCircleMembersRow" role="group" aria-label="选择友圈成员">
+                  ${nonSilverPeople.slice(0, 12).map((np) => `
+                    <button class="s-pill" data-circle-pick-member="${escapeHtml(np.id)}" type="button" aria-pressed="false">${escapeHtml(np.name)}</button>
+                  `).join('')}
+                </div>
+              ` : ''}
+              <button class="s-btn-primary" id="btnSubmitCreateCircle" type="submit" style="min-height:38px;">创建友圈故事页</button>
+            </form>
+          ` : ''}
+          ${!state.circlesLoaded ? `
+            <div style="font-size:12px;opacity:0.76;">正在整理你的多人聚会与友圈活页…</div>
+          ` : state.circles.length ? state.circles.map((c) => {
+            const memberNames = (Array.isArray(c.memberPersonIds) ? c.memberPersonIds : [])
+              .map((pid) => state.people.find((x) => x.id === pid))
+              .filter((x) => x && !isSilverPerson(x))
+              .map((x) => x.name);
+            const episodes = Array.isArray(c.sharedEpisodes) ? c.sharedEpisodes.slice(0, 3) : [];
+            const isEditing = state.dirCircleEditId === c.circleId;
+            return `
+              <div class="s-card dir-circle-card" data-circle-id="${escapeHtml(c.circleId)}">
+                <div class="s-label">
+                  <span>${escapeHtml(c.displayName || '友圈')}</span>
+                  <button class="dossier-mini-btn" data-circle-edit="${escapeHtml(c.circleId)}" type="button">${isEditing ? '收起' : '编辑'}</button>
+                </div>
+                ${isEditing ? `
+                  <form class="dossier-inline-form" data-circle-edit-form="${escapeHtml(c.circleId)}">
+                    <input class="s-field-input" name="displayName" type="text" maxlength="80" required value="${escapeHtml(c.displayName || '')}" aria-label="编辑友圈名称" style="font-size:16px;" />
+                    <textarea class="dossier-inline-textarea living-page-textarea" name="circleVibe" rows="2" maxlength="400" placeholder="圈子氛围描述…" aria-label="编辑友圈氛围">${escapeHtml(c.circleVibe || '')}</textarea>
+                    <div style="display:flex;gap:8px;justify-content:flex-end;">
+                      <button class="s-pill" data-circle-edit-cancel type="button">取消</button>
+                      <button class="s-btn-primary" type="submit" style="height:32px;padding:0 14px;font-size:12px;">保存</button>
+                    </div>
+                  </form>
+                ` : `
+                  ${memberNames.length ? `<div class="dir-circle-members">${memberNames.map((nm) => `<span class="dir-circle-member-chip">${escapeHtml(nm)}</span>`).join('')}</div>` : ''}
+                  <div class="living-page-arc" style="font-size:12.5px;">${escapeHtml(c.circleVibe || '一起留下的日常点滴正在汇总中。')}</div>
+                  ${episodes.length ? `
+                    <div class="living-page-milestones">
+                      ${episodes.map((ep) => `
+                        <div class="living-page-milestone-row">
+                          ${ep.happenedOn ? `<span class="living-page-date-tag">${escapeHtml(ep.happenedOn)}</span>` : ''}
+                          <span>${escapeHtml(ep.summary || '')}</span>
+                        </div>
+                      `).join('')}
+                    </div>
+                  ` : ''}
+                `}
+              </div>
+            `;
+          }).join('') : `
+            <div style="font-size:12px;opacity:0.76;">暂无友圈故事页，点击右上角「+ 新建友圈」或多人语音记一笔后会自动沉淀。</div>
+          `}
+        </div>
+      ` : ''}
+    </div>
+
     <!-- Decision #3: Discreet Stealth Silver Vault 2.0 Folder at Very Bottom (Zero Plaintext Silver Names Until PIN Unlocked!) -->
     <div class="s-card dir-silver-vault-folder" id="dirSilverVaultFolder" style="margin-top:8px;">
       ${!state.silverVaultUnlocked ? `
@@ -7700,6 +8407,96 @@ function renderDirectorySheet() {
     state.dirInboxExpanded = !state.dirInboxExpanded;
     renderDirectorySheet();
   });
+
+  // Wire Organ-2 Friend Circles drawer (`GET/POST /v1/circles`, `PATCH /v1/circles/{id}`)
+  body.querySelector('#btnToggleDirCircles')?.addEventListener('click', () => {
+    state.dirCirclesExpanded = !state.dirCirclesExpanded;
+    renderDirectorySheet();
+    if (state.dirCirclesExpanded && !state.circlesLoaded) {
+      loadFriendCircles({ discover: true, force: false });
+    }
+  });
+  body.querySelector('#btnToggleCreateCircle')?.addEventListener('click', () => {
+    state.dirCircleCreateOpen = !state.dirCircleCreateOpen;
+    renderDirectorySheet();
+  });
+  const createCircleForm = body.querySelector('#createCircleForm');
+  if (createCircleForm) {
+    attachImeEnterGuard(createCircleForm.querySelector('#newCircleNameInput'));
+    attachImeEnterGuard(createCircleForm.querySelector('#newCircleVibeInput'));
+    const pickedMembers = new Set();
+    createCircleForm.querySelectorAll('[data-circle-pick-member]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pid = btn.dataset.circlePickMember;
+        if (pickedMembers.has(pid)) pickedMembers.delete(pid);
+        else pickedMembers.add(pid);
+        const act = pickedMembers.has(pid);
+        btn.classList.toggle('is-active', act);
+        btn.setAttribute('aria-pressed', act ? 'true' : 'false');
+      });
+    });
+    createCircleForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const displayName = (createCircleForm.querySelector('#newCircleNameInput')?.value || '').trim();
+      const circleVibe = (createCircleForm.querySelector('#newCircleVibeInput')?.value || '').trim();
+      if (!displayName) return;
+      const submitBtn = createCircleForm.querySelector('#btnSubmitCreateCircle');
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const payload = { displayName, memberPersonIds: [...pickedMembers] };
+        if (circleVibe) payload.circleVibe = circleVibe;
+        const created = await apiJson('/circles', { method: 'POST', body: payload });
+        if (created && created.circleId) {
+          state.circles = [created, ...state.circles.filter((x) => x.circleId !== created.circleId)];
+          state.circlesLoaded = true;
+        }
+        state.dirCircleCreateOpen = false;
+        renderDirectorySheet();
+        showToast(`✦ 已创建友圈「${displayName}」`);
+      } catch (err) {
+        if (submitBtn) submitBtn.disabled = false;
+        showToast(err.message || '创建友圈失败');
+      }
+    });
+  }
+  body.querySelectorAll('[data-circle-edit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cid = btn.dataset.circleEdit;
+      state.dirCircleEditId = state.dirCircleEditId === cid ? null : cid;
+      renderDirectorySheet();
+    });
+  });
+  body.querySelectorAll('[data-circle-edit-cancel]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.dirCircleEditId = null;
+      renderDirectorySheet();
+    });
+  });
+  body.querySelectorAll('[data-circle-edit-form]').forEach((form) => {
+    attachImeEnterGuard(form.querySelector('input[name="displayName"]'));
+    attachImeEnterGuard(form.querySelector('textarea[name="circleVibe"]'));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const cid = form.dataset.circleEditForm;
+      const displayName = (form.querySelector('input[name="displayName"]')?.value || '').trim();
+      const circleVibe = (form.querySelector('textarea[name="circleVibe"]')?.value || '').trim();
+      if (!displayName) return;
+      try {
+        const patchBody = { displayName };
+        if (circleVibe) patchBody.circleVibe = circleVibe;
+        const updated = await apiJson(`/circles/${cid}`, { method: 'PATCH', body: patchBody });
+        if (updated && updated.circleId) {
+          state.circles = state.circles.map((x) => (x.circleId === cid ? updated : x));
+        }
+        state.dirCircleEditId = null;
+        renderDirectorySheet();
+        showToast('✓ 已更新友圈故事页');
+      } catch (err) {
+        showToast(err.message || '更新友圈失败');
+      }
+    });
+  });
+
   body.querySelector('#btnToggleSilverVault')?.addEventListener('click', () => {
     _dirSilverPinPanelOpen = !_dirSilverPinPanelOpen;
     renderDirectorySheet();
@@ -10152,6 +10949,10 @@ function renderSettingsConsentsList(container, items) {
           },
         });
         await loadAndRenderConsents(container);
+        const aiMount = document.getElementById('settingsAiConsentMount');
+        if (aiMount && kind === 'ai_processing') {
+          loadAndRenderAiConsent(aiMount, container);
+        }
         showToast(nextGranted ? '✓ 已记录你的隐私授权同意' : '已撤回该项隐私授权');
       } catch (err) {
         btn.disabled = false;
@@ -10169,6 +10970,60 @@ async function loadAndRenderConsents(container) {
     renderSettingsConsentsList(container, state.consents);
   } catch (err) {
     container.innerHTML = `<div style="font-size:12px;opacity:0.72;">暂无法载入同意记录：${escapeHtml(err.message || '请稍后重试')}</div>`;
+  }
+}
+
+function renderSettingsAiConsentBox(container, consentsContainer, aiConsent) {
+  if (!container) return;
+  const granted = Boolean(aiConsent && aiConsent.granted);
+  const stdLabel = aiConsent?.aigcStandard || 'GB 45438-2025';
+  const verLabel = aiConsent?.policyVersion || PIPL_POLICY_VERSION;
+  const noTrain = aiConsent?.trainAiOptOut !== false;
+  container.innerHTML = `
+    <div class="settings-ai-consent-box" id="settingsAiConsentBox">
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:13px;font-weight:600;">AI 伴侣深度处理授权（零训练承诺）</div>
+        <div style="font-size:11.5px;opacity:0.78;margin-top:2px;">
+          ${escapeHtml(stdLabel)} · ${noTrain ? '默认永不用于模型训练' : '受隐私协议约束'} · 版本 ${escapeHtml(verLabel)}
+        </div>
+      </div>
+      <button class="s-pill ${granted ? 'is-active' : ''}" id="btnToggleAiConsent" type="button" aria-pressed="${granted ? 'true' : 'false'}">${granted ? '已授权' : '已撤回'}</button>
+    </div>
+  `;
+  const toggleBtn = container.querySelector('#btnToggleAiConsent');
+  if (toggleBtn) {
+    toggleBtn.addEventListener('click', async () => {
+      const nextGranted = !granted;
+      toggleBtn.disabled = true;
+      try {
+        const updated = await apiJson('/me/ai-consent', {
+          method: 'PUT',
+          body: {
+            granted: nextGranted,
+            policyVersion: verLabel,
+          },
+        });
+        state.aiConsent = updated;
+        renderSettingsAiConsentBox(container, consentsContainer, updated);
+        if (consentsContainer) loadAndRenderConsents(consentsContainer);
+        showToast(nextGranted ? '✓ 已开启 AI 伴侣处理授权（永不用于训练）' : '已撤回 AI 伴侣处理授权');
+      } catch (err) {
+        toggleBtn.disabled = false;
+        showToast(err.message || '更新 AI 处理授权失败');
+      }
+    });
+  }
+}
+
+async function loadAndRenderAiConsent(container, consentsContainer = null) {
+  if (!container) return;
+  try {
+    const resp = await apiJson('/me/ai-consent');
+    state.aiConsent = resp || null;
+    renderSettingsAiConsentBox(container, consentsContainer, state.aiConsent);
+  } catch (err) {
+    logDebugError('loadAndRenderAiConsent', err);
+    container.innerHTML = '';
   }
 }
 
@@ -10407,6 +11262,7 @@ function openSettingsSheet() {
 
     <div class="s-card">
       <div class="s-label"><span>隐私同意管理（《个保法》第 14/15 条）</span><span>可随时撤回</span></div>
+      <div id="settingsAiConsentMount"></div>
       <div id="settingsConsentsList" style="display:flex;flex-direction:column;gap:4px;">
         <div style="font-size:12px;opacity:0.78;">正在读取你的隐私同意记录…</div>
       </div>
@@ -10520,7 +11376,9 @@ function openSettingsSheet() {
 
   openSheet('settingsSheet');
   body.scrollTop = 0;
-  loadAndRenderConsents(body.querySelector('#settingsConsentsList'));
+  const consentsListEl = body.querySelector('#settingsConsentsList');
+  loadAndRenderAiConsent(body.querySelector('#settingsAiConsentMount'), consentsListEl);
+  loadAndRenderConsents(consentsListEl);
   loadAndRenderExportHistory(exportHistoryEl);
   if (nativeBio) {
     syncBiometricsFromNative().then(() => {
@@ -12235,7 +13093,23 @@ function resetAllAccountState() {
   state.cupidClearConfirmOpen = false;
   state.cupidPerspectiveOpen = false;
   state.cupidPerspectiveOpenByKey.clear();
+  state.cupidCommentaryOpenByKey.clear();
+  state.cupidEditingCardIds.clear();
   state.cupidAskedPromptsByPerson.clear();
+  state.livingPagesByPerson.clear();
+  state.livingPageLoadingIds.clear();
+  state.livingPageEditOpen = false;
+  state.sparks = [];
+  state.sparksInterruptionBar = 0.55;
+  state.sparksLoaded = false;
+  state.circles = [];
+  state.circlesLoaded = false;
+  state.dirCirclesExpanded = false;
+  state.dirCircleCreateOpen = false;
+  state.dirActiveCircleId = null;
+  state.dirCircleEditId = null;
+  state.aiConsent = null;
+  state.forgetModalState = null;
   state.dossierEditPersonOpen = false;
   state.dossierEditFactId = null;
   state.dossierDeletePersonConfirm = false;
@@ -12292,6 +13166,7 @@ function resetAllAccountState() {
   closeLightbox();
   closeCrisisModal();
   closeStepUpModal(null);
+  closeForgetModal();
   closeConfirmModal(false);
   closeSilverPinModal(false);
   renderDirectoryBadge();
@@ -12758,6 +13633,33 @@ function wireEvents() {
   document.getElementById('btnConfirmModalOk')?.addEventListener('click', () => closeConfirmModal(true));
   document.getElementById('mwConfirmModal')?.addEventListener('click', (e) => {
     if (e.target === e.currentTarget) closeConfirmModal(false);
+  });
+
+  // Reusable In-App True Cryptographic Forget Modal (Organ-2 — dry-run preview + permanent scrub)
+  const forgetForm = document.getElementById('mwForgetForm');
+  const forgetTopicEl = document.getElementById('mwForgetTopicInput');
+  attachImeEnterGuard(forgetTopicEl);
+  const resetForgetPreviewUi = () => {
+    const previewBtn = document.getElementById('btnForgetPreview');
+    const execBtn = document.getElementById('btnForgetExecute');
+    const previewBox = document.getElementById('mwForgetPreviewBox');
+    if (previewBtn) previewBtn.hidden = false;
+    if (execBtn) execBtn.hidden = true;
+    if (previewBox) previewBox.hidden = true;
+  };
+  forgetTopicEl?.addEventListener('input', resetForgetPreviewUi);
+  document.getElementById('mwForgetDeleteChatCheck')?.addEventListener('change', resetForgetPreviewUi);
+  forgetForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    runForgetWorkflow({ dryRun: true });
+  });
+  document.getElementById('btnForgetExecute')?.addEventListener('click', () => {
+    runForgetWorkflow({ dryRun: false });
+  });
+  document.getElementById('btnForgetCancel')?.addEventListener('click', closeForgetModal);
+  document.getElementById('btnForgetModalClose')?.addEventListener('click', closeForgetModal);
+  document.getElementById('mwForgetModal')?.addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeForgetModal();
   });
 
   // Reusable Silver Vault 4-Digit PIN Modal
@@ -13434,6 +14336,7 @@ function wireEvents() {
         || document.getElementById('cupidFullscreen')?.classList.contains('is-open')
         || document.getElementById('crisisModalOverlay')?.classList.contains('is-open')
         || document.getElementById('stepUpOtpModal')?.classList.contains('is-open')
+        || document.getElementById('mwForgetModal')?.classList.contains('is-open')
         || document.getElementById('mwConfirmModal')?.classList.contains('is-open')
         || document.getElementById('voiceArcStage')?.classList.contains('is-open')
         || document.getElementById('mwTicketModal')?.classList.contains('is-open')
@@ -13495,6 +14398,11 @@ function wireEvents() {
       if (state.confirmModalState || document.getElementById('mwConfirmModal')?.classList.contains('is-open')) {
         e.preventDefault();
         closeConfirmModal(false);
+        return;
+      }
+      if (state.forgetModalState || document.getElementById('mwForgetModal')?.classList.contains('is-open')) {
+        e.preventDefault();
+        closeForgetModal();
         return;
       }
       if (state.stepUpState || document.getElementById('stepUpOtpModal')?.classList.contains('is-open')) {

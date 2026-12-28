@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>心络 MindWeave · Lumina 关系手帐</title>
-  <link rel="stylesheet" href="/styles/app.css?v=23" />
+  <link rel="stylesheet" href="/styles/app.css?v=24" />
 </head>
 <body>
 
@@ -662,6 +662,31 @@
       </div>
     </section>
 
+    <!-- Reusable In-App True Cryptographic Forget Modal (Organ-2 — dry-run preview + permanent scrub) -->
+    <section class="mw-confirm-overlay mw-forget-overlay" id="mwForgetModal" role="dialog" aria-modal="true" aria-labelledby="mwForgetTitle" aria-hidden="true">
+      <div class="mw-confirm-card mw-forget-card">
+        <div class="stepup-modal-head">
+          <h2 class="mw-confirm-title" id="mwForgetTitle">🧹 彻底遗忘某段记忆</h2>
+          <button class="sheet-close-btn" id="btnForgetModalClose" type="button" aria-label="关闭遗忘记忆弹窗">✕</button>
+        </div>
+        <p class="mw-confirm-desc" id="mwForgetScopeDesc">将同步抹除关联手帐原件、喜好玉签、对话引用、关系活页与提醒火花，不可恢复。</p>
+        <form id="mwForgetForm" class="mw-forget-form">
+          <input class="s-field-input mw-forget-input" id="mwForgetTopicInput" type="text" maxlength="240" autocomplete="off" placeholder="输入要永久抹除的关键词或话题（如：芒果、前任、租房）…" aria-label="要永久遗忘的话题关键词" />
+          <label class="mw-forget-check-row" for="mwForgetDeleteChatCheck">
+            <input type="checkbox" id="mwForgetDeleteChatCheck" />
+            <span>同时永久删除包含该话题的丘比特对话原句</span>
+          </label>
+          <div class="mw-forget-preview-box" id="mwForgetPreviewBox" hidden></div>
+          <div class="mw-forget-status" id="mwForgetStatus" role="status" aria-live="polite"></div>
+          <div class="mw-confirm-actions">
+            <button class="s-btn-ghost mw-confirm-btn" id="btnForgetCancel" type="button">取消</button>
+            <button class="s-btn-primary mw-confirm-btn" id="btnForgetPreview" type="submit">预览范围</button>
+            <button class="s-btn-danger mw-confirm-btn" id="btnForgetExecute" type="button" hidden>确认永久抹除</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
     <!-- Reusable In-App Confirmation Dialog (iOS WKWebView safe — zero window.confirm) -->
     <section class="mw-confirm-overlay" id="mwConfirmModal" role="alertdialog" aria-modal="true" aria-labelledby="mwConfirmTitle" aria-describedby="mwConfirmDesc" aria-hidden="true">
       <div class="mw-confirm-card">
@@ -683,6 +708,6 @@
 <input type="file" id="dossierBgUploadInput" accept="image/*" aria-label="上传人物背景照片" hidden />
 <input type="file" id="silverEvidenceFileInput" accept="image/*" multiple aria-label="上传银盾凭证截图" hidden />
 
-<script type="module" src="/scripts/app.mjs?v=23"></script>
+<script type="module" src="/scripts/app.mjs?v=24"></script>
 </body>
 </html>
