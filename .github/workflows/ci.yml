@@ -54,6 +54,14 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --extra dev --extra eval --extra ml
 
+      - name: Install CJK fonts & Playwright Chromium for pre-archive renderer tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fontconfig
+          fc-cache -f
+          fc-list :lang=zh family | head -n 5
+          uv run playwright install chromium --with-deps
+
       - name: Ruff lint, format & audit script compile check
         run: |
           uv run ruff check .
