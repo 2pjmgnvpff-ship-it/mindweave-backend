@@ -1935,3 +1935,80 @@ def test_gate5_shlex_stop_cmd_and_live_ckpts_preemption_restore(
     orig_run([bash_bin, "-c", harness], check=True)
     assert _find_latest_step_checkpoint(sft_out_dir) == (100, sft_out_dir / "checkpoint-100")
     assert _find_latest_step_checkpoint(dpo_out_dir) == (50, dpo_out_dir / "checkpoint-50")
+
+
+@pytest.mark.asyncio
+async def test_lora_adapter_enforces_glimmer_stop_sequences_and_max_tokens_in_complete_and_stream() -> (
+    None
+):
+    """Self-hosted lora adapter must emit Muse-Glimmer stop sequences + max_tokens in complete & stream."""
+    from mindweave.ai.adapters.base import AdapterCallRequest
+    from mindweave.ai.adapters.openai_compatible import OpenAICompatibleAdapter
+
+    captured: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        if body.get("stream"):
+            sse = 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, text=sse)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"reply_text":"hi"}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    transport = httpx.MockTransport(_handler)
+    lora_adapter = OpenAICompatibleAdapter(
+        provider_name="lora",
+        api_key="EMPTY",
+        base_url="http://mock-vllm/v1",
+        default_model="mw-cupid-v22-lora",
+        transport=transport,
+    )
+    req = AdapterCallRequest(
+        task="ask_relationship",
+        prompt="test prompt",
+        model="mw-cupid-v22-lora",
+    )
+    await lora_adapter.complete(req)
+    chunks = [c async for c in lora_adapter.stream(req)]
+    assert "".join(chunks) == "hello"
+    assert len(captured) == 2
+    for body in captured:
+        assert body["stop"] == ["<|im_end|>", "<|im_start|>", "<|end_of_text|>", "<|eot|>"]
+        assert body["max_tokens"] == 1024
+
+    # Non-lora OpenAI-compatible providers should not be forced with Glimmer stop strings
+    ds_adapter = OpenAICompatibleAdapter(
+        provider_name="deepseek",
+        api_key="sk-test",
+        base_url="http://mock-ds/v1",
+        default_model="deepseek-chat",
+        transport=transport,
+    )
+    await ds_adapter.complete(
+        AdapterCallRequest(task="ask_relationship", prompt="hi", model="deepseek-chat")
+    )
+    assert "stop" not in captured[-1]
+    assert "max_tokens" not in captured[-1]
+
+
+def test_g4_hotpatches_vllm_lora_alias_eviction_and_sft_init_adapter_dir() -> None:
+    """Verify G4 runner LoRA served-model isolation, 16384 ctx, HER-RM eviction & SFT --init-adapter-dir."""
+    script_text = G4_RUNNER_SH.read_text(encoding="utf-8")
+    assert 'base_served_name="${served_name}-base"' in script_text
+    assert "--max-model-len 16384" in script_text
+    assert "--language-model-only" in script_text
+    assert "models--ChengyuDu0123--HER-RM-32B" in script_text
+    assert "target_blobs - other_blobs" in script_text
+
+    # Verify train_cupid_glimmer_g4.py exposes --init-adapter-dir on sft CLI
+    from ml.lora import train_cupid_glimmer_g4 as train_mod
+
+    src = Path(train_mod.__file__).read_text(encoding="utf-8")
+    assert "--init-adapter-dir" in src
+    assert "init_adapter_dir=resume_ckpt or init_adapter_dir" in src

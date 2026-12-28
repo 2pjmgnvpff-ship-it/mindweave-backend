@@ -556,15 +556,26 @@ def run_step_b5_export_4bit(
                     scheme="W4A16",
                     ignore=ignore_list,
                 )
+                preloaded_model = meta_cls.from_pretrained(
+                    str(merged_bf16_dir),
+                    torch_dtype=torch.bfloat16,
+                    device_map="cpu",
+                    trust_remote_code=True,
+                )
                 llmc_mod.oneshot(
-                    model=str(merged_bf16_dir),
+                    model=preloaded_model,
+                    tokenizer=tokenizer,
+                    tie_word_embeddings=False,
                     dataset=cal_ds,
                     recipe=recipe,
-                    max_seq_length=4096,
+                    max_seq_length=2048,
                     num_calibration_samples=len(cal_texts),
                     output_dir=str(export_4bit_dir),
                     trust_remote_code_model=True,
                 )
+                del preloaded_model
+                gc.collect()
+                torch.cuda.empty_cache()
                 tokenizer.save_pretrained(str(export_4bit_dir))
                 used_llmcompressor = True
             except Exception as exc:
@@ -600,6 +611,12 @@ def run_step_b5_export_4bit(
         if tpl_src.is_file():
             (export_4bit_dir / "chat_template.jinja").write_text(
                 tpl_src.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        proc_src = merged_bf16_dir / "processor_config.json"
+        if proc_src.is_file() and not (export_4bit_dir / "processor_config.json").is_file():
+            (export_4bit_dir / "processor_config.json").write_text(
+                proc_src.read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
     elif (export_4bit_dir / "config.json").is_file():

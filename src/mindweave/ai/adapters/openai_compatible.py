@@ -25,6 +25,15 @@ from mindweave.ai.metering import estimate_token_count
 from mindweave.ai.schemas.radar import AudioTranscriptSegment
 
 _TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+# Muse-Glimmer-1.5-30B tokenizes `<|im_end|>` as 5 BPE tokens (not in eos_token_id); explicit
+# stop sequences + bounded max_tokens prevent runaway loops & timeouts on self-hosted vLLM.
+_LORA_DEFAULT_STOP_SEQUENCES: tuple[str, ...] = (
+    "<|im_end|>",
+    "<|im_start|>",
+    "<|end_of_text|>",
+    "<|eot|>",
+)
+_LORA_DEFAULT_MAX_TOKENS: int = 1024
 _LEADING_THINK_BLOCK_RE = re.compile(r"^\s*<think>([\s\S]*?)</think>\s*", re.IGNORECASE)
 _INLINE_EMOTION_TAG_RE = re.compile(
     r"<\|(?P<tag>HAPPY|SAD|ANGRY|NEUTRAL|FEARFUL|DISGUSTED|SURPRISED|Cry|Laughter|Breath)\|>",
@@ -400,6 +409,9 @@ class OpenAICompatibleAdapter:
                 else dict(t)
                 for t in request.tools
             ]
+        if self._provider_name == "lora":
+            body.setdefault("stop", list(_LORA_DEFAULT_STOP_SEQUENCES))
+            body.setdefault("max_tokens", _LORA_DEFAULT_MAX_TOKENS)
         tpl_kwargs = self._build_chat_template_kwargs(request)
         if tpl_kwargs is not None:
             body["chat_template_kwargs"] = tpl_kwargs
@@ -518,6 +530,9 @@ class OpenAICompatibleAdapter:
                 else dict(t)
                 for t in request.tools
             ]
+        if self._provider_name == "lora":
+            body.setdefault("stop", list(_LORA_DEFAULT_STOP_SEQUENCES))
+            body.setdefault("max_tokens", _LORA_DEFAULT_MAX_TOKENS)
         tpl_kwargs = self._build_chat_template_kwargs(request)
         if tpl_kwargs is not None:
             body["chat_template_kwargs"] = tpl_kwargs

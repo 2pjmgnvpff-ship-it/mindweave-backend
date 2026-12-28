@@ -203,14 +203,19 @@ launch_glimmer_endpoint_with_fallback() {
   local adapter_path="${3:-}"
   local log_file="$4"
 
+  local base_served_name="${served_name}"
+  if [[ -n "${adapter_path}" ]] && [[ -f "${adapter_path}/adapter_config.json" ]]; then
+    base_served_name="${served_name}-base"
+  fi
   local vllm_args=(
     serve "${BASE_MODEL_ID}"
     --host 127.0.0.1
     --port "${port}"
     --dtype bfloat16
-    --served-model-name "${served_name}"
+    --served-model-name "${base_served_name}"
     --chat-template "${REPO_ROOT}/ml/lora/templates/cupid_glimmer.jinja"
-    --max-model-len 8192
+    --language-model-only
+    --max-model-len 16384
     --gpu-memory-utilization 0.86
     --trust-remote-code
   )
@@ -839,9 +844,44 @@ fi
 # ---------------------------------------------------------------------------
 # Step B5: User-Confirmed Option B — Merge & Export 24 GB L4-Ready W4A16 4-Bit Whole Model
 # ---------------------------------------------------------------------------
-echo "[Step B5] Merging BF16 LoRA & exporting 24 GB L4-ready W4A16 4-bit model (< 20 GB smoke gate)..."
+echo "[Step B5] Evicting exclusive HER-RM-32B HF cache blobs to guarantee >135 GiB free disk for BF16 merge + W4A16..."
 stop_gpu_server
 wait_for_vram_below_mib 3500 60
+"${MW_PYTHON}" - "${HF_HOME}" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+hub = Path(sys.argv[1]) / "hub"
+target = hub / "models--ChengyuDu0123--HER-RM-32B"
+if target.exists():
+    def _repo_blobs(repo_dir: Path) -> set[Path]:
+        out: set[Path] = set()
+        snaps = repo_dir / "snapshots"
+        if snaps.exists():
+            for p in snaps.rglob("*"):
+                if p.is_symlink():
+                    try:
+                        out.add(p.resolve())
+                    except OSError:
+                        pass
+        return out
+
+    target_blobs = _repo_blobs(target)
+    other_blobs: set[Path] = set()
+    for d in hub.iterdir():
+        if d.is_dir() and d.name.startswith("models--") and d != target:
+            other_blobs |= _repo_blobs(d)
+    freed = 0
+    for b in target_blobs - other_blobs:
+        if b.exists():
+            freed += b.stat().st_size
+            b.unlink()
+    shutil.rmtree(target)
+    print(f"[Step B5] Evicted HER-RM-32B exclusive blobs: freed={freed / float(1024**3):.2f} GiB")
+PY
+
+echo "[Step B5] Merging BF16 LoRA & exporting 24 GB L4-ready W4A16 4-bit model (< 20 GB smoke gate)..."
 
 EXPORT_ARGS=(
   -m ml.lora.export_cupid_4bit_g4 export

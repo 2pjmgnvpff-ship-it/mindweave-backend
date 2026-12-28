@@ -430,7 +430,10 @@ git commit -m "feat(companion): wire Organ-2 Muse ATEM multi-step runtime, livin
 # tests/unit/test_organ2_cupid_muse_phase_a.py
 from pathlib import Path
 from ml.lora.build_cupid_muse_worlds import render_cupid_glimmer_prompt, synthesize_social_worlds
-from ml.lora.verify_cupid_muse_corpus import parse_her_rm_rubric_margin, verify_cupid_atem_trajectory
+from ml.lora.verify_cupid_muse_corpus import (
+    parse_her_rm_rubric_margin,
+    verify_cupid_atem_trajectory,
+)
 
 
 def test_cupid_glimmer_jinja_strips_meta_header_and_preserves_static_kv_prefix() -> None:
@@ -454,7 +457,7 @@ def test_cupid_glimmer_jinja_strips_meta_header_and_preserves_static_kv_prefix()
 
 def test_her_rm_generative_rubric_margin_parser_enforces_020_threshold() -> None:
     raw = (
-        '<think>分析两条回复的自然度…</think>\n```json\n'
+        "<think>分析两条回复的自然度…</think>\n```json\n"
         '{"principles":[{"id":1,"winner":"cand_2"},{"id":2,"winner":"cand_2"},'
         '{"id":3,"winner":"cand_2"},{"id":4,"winner":"cand_1"}],'
         '"better_response":"cand_2"}\n```'
@@ -533,13 +536,21 @@ def test_chunked_vocab_cross_entropy_matches_exact_full_logits_ce_with_ignore_in
     logits = hidden[:, :-1, :] @ weight.T
     shift_labels = labels[:, 1:]
     valid_mask = shift_labels != -100
-    log_probs = logits - np.log(np.sum(np.exp(logits - logits.max(axis=-1, keepdims=True)), axis=-1, keepdims=True)) - logits.max(axis=-1, keepdims=True)
+    log_probs = (
+        logits
+        - np.log(
+            np.sum(np.exp(logits - logits.max(axis=-1, keepdims=True)), axis=-1, keepdims=True)
+        )
+        - logits.max(axis=-1, keepdims=True)
+    )
     picked = np.take_along_axis(log_probs, np.maximum(shift_labels, 0)[..., None], axis=-1)[..., 0]
     loss_ref = float(-picked[valid_mask].mean())
     assert abs(loss_chunked - loss_ref) < 1e-5
 
 
-def test_atem_label_masking_masks_function_results_to_minus_100_and_resets_packed_positions() -> None:
+def test_atem_label_masking_masks_function_results_to_minus_100_and_resets_packed_positions() -> (
+    None
+):
     # Verify <atem:function_results>...</atem:function_results> and user/system spans get label == -100,
     # while </atem:function_calls> and to=user JSON get supervised labels != -100,
     # and pack_masked_sequences resets position_ids to 0 at the start of the second packed trajectory.

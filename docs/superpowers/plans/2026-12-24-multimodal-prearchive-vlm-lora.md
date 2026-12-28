@@ -119,8 +119,12 @@ git commit -m "feat(ai): wire multimodal Qwen3-VL pre-archive contracts and dual
 @pytest.mark.asyncio
 async def test_bare_photo_ephemeral_capture_extracts_note_and_purges_bytes() -> None: ...
 
+
 @pytest.mark.asyncio
-async def test_gold_photo_with_keep_media_creates_photo_ticket_and_forwards_bytes_to_extract() -> None: ...
+async def test_gold_photo_with_keep_media_creates_photo_ticket_and_forwards_bytes_to_extract() -> (
+    None
+): ...
+
 
 @pytest.mark.asyncio
 async def test_silver_keep_media_lifestyle_photo_purges_blob_and_blocks_photo_card() -> None: ...
@@ -222,7 +226,9 @@ git commit -m "feat(ml): add 9-source zero-leakage ingestion splitter and 7-gate
 ```python
 # tests/unit/test_prearchive_playwright_renderer.py
 @pytest.mark.asyncio
-async def test_playwright_renders_non_empty_webp_chat_and_receipt_with_exact_v1_manifest(tmp_path: Path) -> None: ...
+async def test_playwright_renders_non_empty_webp_chat_and_receipt_with_exact_v1_manifest(
+    tmp_path: Path,
+) -> None: ...
 ```
 
 - [ ] **Step 2: Run test to verify it fails**

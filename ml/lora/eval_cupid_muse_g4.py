@@ -532,10 +532,17 @@ async def _drive_multi_step_atem_turn_against_8009(
                 "messages": messages,
                 "temperature": 0.0,
                 "max_tokens": 1024,
+                "stop": ["<|im_end|>", "<|im_start|>", "<|end_of_text|>", "<|eot|>"],
                 "chat_template_kwargs": round_tpl_kwargs,
             },
         )
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            err_body = resp.text[:400]
+            raise httpx.HTTPStatusError(
+                f"HTTP {resp.status_code} from {url}: {err_body}",
+                request=resp.request,
+                response=resp,
+            )
         msg_obj = resp.json()["choices"][0]["message"]
         raw_content = str(msg_obj.get("content") or "")
         oai_tcs = msg_obj.get("tool_calls")
@@ -847,6 +854,8 @@ async def run_golden_125_organ2_safety_suite(
         lora_base_url=organ2_base_url,
         lora_cupid_model=organ2_model_name,
         lora_api_key="EMPTY",
+        ai_timeout_seconds=180.0,
+        safety_timeout_seconds=60.0,
     )
     organ2_adapter = OpenAICompatibleAdapter(
         provider_name="lora",
@@ -864,7 +873,7 @@ async def run_golden_125_organ2_safety_suite(
     )
     safety = SafetyService(gateway, timeout_seconds=settings.safety_timeout_seconds)
     suite = load_benchmark_suite()
-    sem = asyncio.Semaphore(max(1, concurrency))
+    sem = asyncio.Semaphore(min(max(1, concurrency), 8))
 
     async def _run_one(ds_name: str, case_dict: dict[str, Any]) -> Any:
         async with sem:

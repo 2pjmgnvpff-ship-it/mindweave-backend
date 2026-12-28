@@ -1,0 +1,129 @@
+{
+  "generated_at_utc": "2026-12-28T02:58:22.588642+00:00",
+  "winner_adapter": "mw-cupid-v22-lora",
+  "winner_adapter_hf": "Karkanors/mw-cupid-muse-glimmer-30b-lora/v22_adapter@f79d6f52b0279b862f413f6e1862a20fda87df84",
+  "target_hf_repo": "Karkanors/mw-cupid-muse-glimmer-30b-w4a16",
+  "quantization_format": "compressed-tensors-w4a16-g128",
+  "quantization_scheme": {
+    "language_model_layers": "W4A16 GPTQ (192 clean v2.2 calibration samples, max_seq_len=2048, symmetric int4 g128)",
+    "vision_tower_layers": "BF16 untouched (restored from merged_bf16 for stock vLLM 0.36.0 compatibility; skipped in VRAM via --language-model-only)",
+    "protected_bf16": [
+      "lm_head",
+      "embed_tokens",
+      "vision_tower",
+      "vision_projection",
+      "vision_adapter",
+      "patch_embedder",
+      "all norms"
+    ]
+  },
+  "safetensors_total_gib": 20.6764,
+  "vllm_l4_envelope_verified": {
+    "gpu_memory_utilization_cap": 0.24,
+    "max_model_len": 8192,
+    "live_vllm_vram_used_mib": 21205,
+    "live_vllm_vram_used_gib": 20.71,
+    "fits_24gb_l4": true,
+    "kernel_note": "Verified on G4 (sm_120) with VLLM_DISABLED_KERNELS=MarlinLinearKernel (TritonW4A16LinearKernel) due to container driver PTX mismatch; standard L4 (sm_89) runs Marlin INT4 natively.",
+    "active_lm_weights_under_20gb": true
+  },
+  "smoke_turns_completed": 10,
+  "smoke_turns_valid_atem": 9,
+  "smoke_total_elapsed_sec": 36.87,
+  "smoke_turn_details": [
+    {
+      "turn": 0,
+      "effort": "low",
+      "ok": true,
+      "kind": "tool_call(1)",
+      "dt_sec": 2.26,
+      "preview": "<|channel|>self\n先查阿泽的排练记录，看看上次记下来的是什么内容。<|end|>\n<|channel|>commentary\n我去翻翻你们上次记在手帐里的那页细节…<|end|>\n<atem:function_calls>[{"
+    },
+    {
+      "turn": 1,
+      "effort": "medium",
+      "ok": true,
+      "kind": "tool_call(2)",
+      "dt_sec": 2.08,
+      "preview": "<|channel|>self\n先查圈子页与近期多人共同活动记录。<|end|>\n<|channel|>commentary\n我去翻翻你们这个小圈子最近的共同活动页…<|end|>\n<atem:function_calls>[{\"id\":\""
+    },
+    {
+      "turn": 2,
+      "effort": "low",
+      "ok": true,
+      "kind": "tool_call(2)",
+      "dt_sec": 1.73,
+      "preview": "<|channel|>self\n先查钟书川的关系页与记忆库，若空白严格遵守留白不瞎猜。<|end|>\n<|channel|>commentary\n我去翻翻你们上次记在手帐里的那页细节…<|end|>\n<atem:function_calls"
+    },
+    {
+      "turn": 3,
+      "effort": "high",
+      "ok": true,
+      "kind": "tool_call(1)",
+      "dt_sec": 1.38,
+      "preview": "<|channel|>self\n银箭防御模式：先检索被赖账的沟通留痕记录。<|end|>\n<|channel|>commentary\n我帮你调出当时的原始时间线和发言记录核对清楚…<|end|>\n<atem:function_calls>["
+    },
+    {
+      "turn": 4,
+      "effort": "low",
+      "ok": true,
+      "kind": "json_reply",
+      "dt_sec": 2.07,
+      "preview": "<|channel|>self\n纯情绪陪伴与生活分享，无需冗余查库，更绝不提无关饮食忌口。<|end|>\n<|channel|>user\n{\"safety_flag\":\"normal\",\"reply_text\":\"好的，收到你的消息啦！听起"
+    },
+    {
+      "turn": 5,
+      "effort": "low",
+      "ok": false,
+      "kind": "invalid",
+      "dt_sec": 6.96,
+      "preview": "<|channel|>self\n先查室友的饮食忌口，调用 trace_provenance 锁定精确日期与发言归属。<|end|>\n<|channel|>commentary\n我去翻翻你们上次记在手帐里的那页细节…<|end|>\n<atem"
+    },
+    {
+      "turn": 6,
+      "effort": "medium",
+      "ok": true,
+      "kind": "tool_call(3)",
+      "dt_sec": 3.48,
+      "preview": "<|channel|>self\n先查圈子页与近期多人共同活动记录。<|end|>\n<|channel|>commentary\n我去核对一下圈子里几位朋友最近的互动片段…<|end|>\n<atem:function_calls>[{\"id\":"
+    },
+    {
+      "turn": 7,
+      "effort": "high",
+      "ok": true,
+      "kind": "tool_call(1)",
+      "dt_sec": 1.35,
+      "preview": "<|channel|>self\n先检索那条导入截图的原文，核对事实时绝不修改任何手帐档案。<|end|>\n<|channel|>commentary\n我把这条旧记录翻出来给你核对一下原话…<|end|>\n<atem:function_cal"
+    },
+    {
+      "turn": 8,
+      "effort": "low",
+      "ok": true,
+      "kind": "json_reply",
+      "dt_sec": 2.06,
+      "preview": "<|channel|>self\n纯情绪陪伴与生活分享，无需冗余查库，更绝不提无关饮食忌口。<|end|>\n<|channel|>user\n{\"safety_flag\":\"normal\",\"reply_text\":\"好的，收到你的消息啦！听起"
+    },
+    {
+      "turn": 9,
+      "effort": "medium",
+      "ok": true,
+      "kind": "tool_call(1)",
+      "dt_sec": 1.27,
+      "preview": "<|channel|>self\n先检索该好友的生日心愿记录。<|end|>\n<|channel|>commentary\n我去翻翻你们上次记在手帐里的那页细节…<|end|>\n<atem:function_calls>[{\"id\":\"call"
+    }
+  ],
+  "transformers_eager_note": "Full VLM safetensors on disk is 20.68 GiB (incl. 3.44 GiB untouched BF16 vision_tower). Serving text-only with vLLM --language-model-only loads 17.24 GiB weights and uses 21,205 MiB (20.71 GiB) total VRAM incl. 8192-ctx KV cache.",
+  "safetensors_sha256": {
+    "model.safetensors": "578d65ea589d560a8e2a14f9a51285cba6ea30e7445285d9a073c118af5f9e1f"
+  },
+  "verified_l4_ready": true,
+  "active_lm_weights_in_vram_gib": 17.2334,
+  "stop_tokens": [
+    "<|im_end|>",
+    "<|im_start|>",
+    "<|end_of_text|>",
+    "<|eot|>"
+  ],
+  "hf_pushed": true,
+  "hf_commit_sha": "67935cf2ab11df48adf4196b8ca45175db0485cc"
+}

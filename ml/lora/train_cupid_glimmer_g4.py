@@ -2138,6 +2138,8 @@ def _load_glimmer_bf16_with_rslora(
     for pname, param in peft_model.named_parameters():
         if is_frozen_vision_param_name(pname):
             param.requires_grad_(False)
+        elif param.requires_grad and param.dtype == torch.float32:
+            param.data = param.data.to(dtype=torch.bfloat16)
 
     return peft_model, tokenizer
 
@@ -2170,6 +2172,7 @@ def run_step_b2_packed_sft(
     chunk_tokens: int = 512,
     save_steps: int = 50,
     sync_hook_cmd: str | None = None,
+    init_adapter_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute Step B2: `4,096`-packed full `BF16` `rsLoRA` Stage-1 Multi-Step `ATEM` Soul SFT."""
     torch = _lazy_gpu_import("torch")
@@ -2178,7 +2181,7 @@ def run_step_b2_packed_sft(
     resume_step, resume_ckpt = _find_latest_step_checkpoint(output_dir)
     model, tokenizer = _load_glimmer_bf16_with_rslora(
         base_model_id=base_model_id,
-        init_adapter_dir=resume_ckpt,
+        init_adapter_dir=resume_ckpt or init_adapter_dir,
     )
 
     def _encode_fn(txt: str) -> list[int]:
@@ -2575,6 +2578,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_b2.add_argument("--chunk-tokens", type=int, default=512)
     p_b2.add_argument("--save-steps", type=int, default=50)
     p_b2.add_argument("--sync-hook-cmd", type=str, default="")
+    p_b2.add_argument("--init-adapter-dir", type=Path, default=None)
 
     p_b3 = sub.add_parser("dpo", help="Step B3 Cached-Ref DPO+RPO or ORPO fast-track stage.")
     p_b3.add_argument(
@@ -2646,6 +2650,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             chunk_tokens=args.chunk_tokens,
             save_steps=args.save_steps,
             sync_hook_cmd=args.sync_hook_cmd or None,
+            init_adapter_dir=args.init_adapter_dir,
         )
         print(json.dumps(res, ensure_ascii=False))
         return 0
