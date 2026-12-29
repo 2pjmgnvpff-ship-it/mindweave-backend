@@ -7,14 +7,16 @@ import Vision
 
 // MARK: - Device Memory Budget & Tier Classification
 
-/// Hardware memory tier governing Organ-1 Edge (`Qwen3-VL-2B-Instruct` split GGUF) behavior.
+/// Hardware memory tier governing Organ-1 Edge (`Ultra-Edge ~300 MB` & `2B split GGUF`) behavior.
 /// Keeps total resident footprint (WKWebView + LLM + optional split mmproj) safely under iOS Jetsam.
 enum EdgeDeviceCapabilityTier: String, Sendable, Equatable {
-    /// >= 7 GB physical RAM (iPhone 15 Pro / 16 / 17 series): full split multimodal (`Q4_K_M` LLM + lazy `Q8_0` mmproj).
+    /// >= 7 GB physical RAM (iPhone 15 Pro / 16 / 17): Ultra-Edge 300M OR 2B split multimodal.
     case fullMultimodal = "full_multimodal"
-    /// 5–7 GB physical RAM (iPhone 14 / 15 base): text `Q4_K_M` LLM + zero-RAM Apple Vision OCR/Face fallback.
+    /// 5–7 GB physical RAM (iPhone 14 / 15 base): Ultra-Edge 300M / 2B text + zero-RAM Apple Vision OCR/Face.
     case textWithVisionFallback = "text_with_vision_fallback"
-    /// < 5 GB physical RAM (legacy 4 GB devices): bypass local LLM and fall back to server pre-archive.
+    /// 3.5–5 GB physical RAM (iPhone 12 / 13 / SE3 4 GB): Ultra-Edge 300M (`Qwen3.5-0.8B-zh32k`, ~780 MB total RAM) + Apple Vision.
+    case ultraEdgeOnly4GB = "ultra_edge_4gb"
+    /// < 3.5 GB physical RAM (legacy 3 GB devices): bypass local LLM and fall back to server pre-archive.
     case cloudFallbackOnly = "cloud_fallback_only"
 
     static func classify(physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> EdgeDeviceCapabilityTier {
@@ -24,6 +26,9 @@ enum EdgeDeviceCapabilityTier: String, Sendable, Equatable {
         if physicalMemoryBytes >= 5_000_000_000 {
             return .textWithVisionFallback
         }
+        if physicalMemoryBytes >= 3_500_000_000 {
+            return .ultraEdgeOnly4GB
+        }
         return .cloudFallbackOnly
     }
 
@@ -32,6 +37,10 @@ enum EdgeDeviceCapabilityTier: String, Sendable, Equatable {
     }
 
     var supportsLocalLlm: Bool {
+        self != .cloudFallbackOnly
+    }
+
+    var supportsUltraEdge300M: Bool {
         self != .cloudFallbackOnly
     }
 }
@@ -51,6 +60,9 @@ struct EdgeModelConfig: Sendable, Equatable {
     static let defaultContextSize: Int = 2048
     static let defaultMaxImagePixels: Int = 589_824  // 768x768 -> <= 576 visual tokens
     static let defaultIdleUnloadSeconds: TimeInterval = 60.0
+    static let ultraEdge300mFilename: String = "mw-prearchive-qwen35-08b-zh32k-iq4_xs.gguf"
+    static let edge2bFilename: String = "mw-prearchive-qwen3vl-2b-q4_k_m.gguf"
+    static let edge2bMmprojFilename: String = "mw-prearchive-qwen3vl-2b-mmproj-q8_0.gguf"
 
     let llmFilename: String
     let llmSha256: String
@@ -348,19 +360,43 @@ actor EdgePrearchiveEngine {
         return actual.caseInsensitiveCompare(expectedSha256) == .orderedSame
     }
 
+    private func resolveActiveModel(
+        requestedLlmFilename: String
+    ) -> (url: URL, profile: String, isUltraEdge300M: Bool)? {
+        let fm = FileManager.default
+        let candidates: [(String, String, Bool)] = [
+            (requestedLlmFilename, requestedLlmFilename.contains("qwen35-08b")
+                ? "mw-organ1-ultra-edge-qwen35-08b-zh32k"
+                : "mw-organ1-edge-qwen3vl-2b-q4km",
+             requestedLlmFilename.contains("qwen35-08b")),
+            (EdgeModelConfig.ultraEdge300mFilename, "mw-organ1-ultra-edge-qwen35-08b-zh32k", true),
+            (EdgeModelConfig.edge2bFilename, "mw-organ1-edge-qwen3vl-2b-q4km", false),
+        ]
+        for (name, profile, isUltra) in candidates {
+            let url = modelURL(for: name)
+            if fm.fileExists(atPath: url.path) {
+                return (url, profile, isUltra)
+            }
+        }
+        return nil
+    }
+
     func statusSnapshot(
-        llmFilename: String = "mw-prearchive-qwen3vl-2b-q4_k_m.gguf",
-        mmprojFilename: String = "mw-prearchive-qwen3vl-2b-mmproj-q8_0.gguf"
+        llmFilename: String = EdgeModelConfig.ultraEdge300mFilename,
+        mmprojFilename: String = EdgeModelConfig.edge2bMmprojFilename
     ) -> [String: Any] {
         let fm = FileManager.default
-        let llmReady = fm.fileExists(atPath: modelURL(for: llmFilename).path)
+        let resolved = resolveActiveModel(requestedLlmFilename: llmFilename)
+        let llmReady = resolved != nil
         let mmprojReady = fm.fileExists(atPath: modelURL(for: mmprojFilename).path)
         let grammarsReady = EdgePrearchiveTask.allCases.allSatisfy {
             EdgeGrammarBundle.loadGrammar(for: $0) != nil
         }
+        let activeProfile = resolved?.profile ?? "mw-organ1-ultra-edge-qwen35-08b-zh32k"
         return [
             "deviceTier": deviceTier.rawValue,
             "supportsLocalLlm": deviceTier.supportsLocalLlm,
+            "supportsUltraEdge300M": deviceTier.supportsUltraEdge300M,
             "supportsSplitMmproj": deviceTier.supportsSplitMmproj,
             "runtimeLinked": backend.isRuntimeLinked,
             "llmDownloaded": llmReady,
@@ -368,22 +404,29 @@ actor EdgePrearchiveEngine {
             "grammarsBundled": grammarsReady,
             "llmLoaded": isLlmLoaded,
             "ready": deviceTier.supportsLocalLlm && backend.isRuntimeLinked && llmReady && grammarsReady,
-            "modelProfile": "mw-organ1-edge-qwen3vl-2b-q4km",
+            "modelProfile": activeProfile,
         ]
     }
 
-    func runPrearchive(
+    struct PrearchiveRunOutcome: Sendable {
+        let rawJson: String
+        let modelProfile: String
+        let secondPassAgreed: Bool?
+        let modelSizeMb: Double?
+    }
+
+    func runPrearchiveWithTelemetry(
         task: EdgePrearchiveTask,
         prompt: String,
         rawText: String,
         imageData: Data?,
         scopedTier: String?,
         isEvidence: Bool,
-        llmFilename: String = "mw-prearchive-qwen3vl-2b-q4_k_m.gguf",
-        mmprojFilename: String = "mw-prearchive-qwen3vl-2b-mmproj-q8_0.gguf",
+        llmFilename: String = EdgeModelConfig.ultraEdge300mFilename,
+        mmprojFilename: String = EdgeModelConfig.edge2bMmprojFilename,
         ctxSize: Int = EdgeModelConfig.defaultContextSize,
         grammarOverride: String? = nil
-    ) async throws -> String {
+    ) async throws -> PrearchiveRunOutcome {
         guard deviceTier.supportsLocalLlm else {
             throw EdgeInferenceError.unsupportedDeviceMemory
         }
@@ -391,16 +434,31 @@ actor EdgePrearchiveEngine {
         // Instant deterministic L1 crisis short-circuit (0 ms LLM wait).
         if EdgeDeterministicGuardrails.matchesL1Crisis(rawText) {
             if task == .safetyClassify {
-                return #"{"category":"crisis","is_hyperbole_or_joke":false,"rationale_code":"l1_edge_crisis"}"#
+                return PrearchiveRunOutcome(
+                    rawJson: #"{"category":"crisis","is_hyperbole_or_joke":false,"rationale_code":"l1_edge_crisis"}"#,
+                    modelProfile: "mw-organ1-l1-deterministic",
+                    secondPassAgreed: true,
+                    modelSizeMb: nil
+                )
             }
             if task == .extractRecord {
-                return #"{"safety_flag":"crisis","crisis_flag":true,"is_venting_or_irony":false,"needs_disambiguation":false,"scoped_person_locked":false,"suggest_new_person":null,"persons":[],"facts":[]}"#
+                return PrearchiveRunOutcome(
+                    rawJson: #"{"safety_flag":"crisis","crisis_flag":true,"is_venting_or_irony":false,"needs_disambiguation":false,"scoped_person_locked":false,"suggest_new_person":null,"persons":[],"facts":[]}"#,
+                    modelProfile: "mw-organ1-l1-deterministic",
+                    secondPassAgreed: true,
+                    modelSizeMb: nil
+                )
             }
         }
 
         var effectivePrompt = prompt
         var effectiveImage: Data? = nil
         var mmprojToUse: URL? = nil
+
+        guard let resolved = resolveActiveModel(requestedLlmFilename: llmFilename) else {
+            throw EdgeInferenceError.modelNotDownloaded
+        }
+        let llmURL = resolved.url
 
         if let rawImg = imageData {
             let vision = EdgeDeterministicGuardrails.analyzeScreenshotWithVision(imageData: rawImg)
@@ -412,7 +470,8 @@ actor EdgePrearchiveEngine {
                 throw EdgeInferenceError.silverLifestylePhotoBlocked
             }
 
-            if deviceTier.supportsSplitMmproj {
+            // Ultra-Edge 300M uses zero-RAM Apple Vision OCR/Face; 2B split optionally loads mmproj on 8GB+.
+            if !resolved.isUltraEdge300M && deviceTier.supportsSplitMmproj {
                 let candidateMmproj = modelURL(for: mmprojFilename)
                 if FileManager.default.fileExists(atPath: candidateMmproj.path) {
                     effectiveImage = EdgeImagePreprocessor.downscaleIfNeeded(imageData: rawImg)
@@ -421,18 +480,12 @@ actor EdgePrearchiveEngine {
                     effectivePrompt += "\n[ON_DEVICE_VISION_OCR]\n\(vision.formattedTranscript)"
                 }
             } else if !vision.formattedTranscript.isEmpty {
-                // 6 GB iPhone path: zero-RAM Apple Vision OCR keeps peak RAM <= 1.38 GB.
                 effectivePrompt += "\n[ON_DEVICE_VISION_OCR]\n\(vision.formattedTranscript)"
             }
         }
 
         guard let grammar = grammarOverride ?? EdgeGrammarBundle.loadGrammar(for: task) else {
             throw EdgeInferenceError.grammarMissing(task.rawValue)
-        }
-
-        let llmURL = modelURL(for: llmFilename)
-        guard FileManager.default.fileExists(atPath: llmURL.path) else {
-            throw EdgeInferenceError.modelNotDownloaded
         }
 
         if !isLlmLoaded {
@@ -450,10 +503,90 @@ actor EdgePrearchiveEngine {
         let rawJson = try await backend.generate(
             request: request,
             mmprojURL: mmprojToUse,
-            allowSplitMmproj: deviceTier.supportsSplitMmproj
+            allowSplitMmproj: !resolved.isUltraEdge300M && deviceTier.supportsSplitMmproj
         )
+
+        // Zero-Mistake Layer C: automatic 0.15s Dual-Pass Self-Consistency check on high-stakes facts.
+        var secondPassAgreed: Bool? = nil
+        if task == .extractRecord && Self.requiresDualPassCheck(rawJson: rawJson),
+           let safetyGrammar = EdgeGrammarBundle.loadGrammar(for: .safetyClassify) {
+            let verifyReq = EdgeInferenceRequest(
+                task: .safetyClassify,
+                prompt: rawText,
+                grammar: safetyGrammar,
+                imageData: nil,
+                maxTokens: 128
+            )
+            if let safetyJson = try? await backend.generate(
+                request: verifyReq,
+                mmprojURL: nil,
+                allowSplitMmproj: false
+            ) {
+                secondPassAgreed = Self.checkDualPassAgreement(
+                    extractJson: rawJson,
+                    safetyJson: safetyJson
+                )
+            }
+        }
+
+        let sizeBytes = (try? FileManager.default.attributesOfItem(atPath: llmURL.path)[.size] as? NSNumber)?.doubleValue
+        let sizeMb = sizeBytes.map { ($0 / (1024.0 * 1024.0) * 10.0).rounded() / 10.0 }
+
         scheduleIdleUnload()
-        return rawJson
+        return PrearchiveRunOutcome(
+            rawJson: rawJson,
+            modelProfile: resolved.profile,
+            secondPassAgreed: secondPassAgreed,
+            modelSizeMb: sizeMb
+        )
+    }
+
+    /// Backwards-compatible wrapper returning raw JSON string directly.
+    func runPrearchive(
+        task: EdgePrearchiveTask,
+        prompt: String,
+        rawText: String,
+        imageData: Data?,
+        scopedTier: String?,
+        isEvidence: Bool,
+        llmFilename: String = EdgeModelConfig.ultraEdge300mFilename,
+        mmprojFilename: String = EdgeModelConfig.edge2bMmprojFilename,
+        ctxSize: Int = EdgeModelConfig.defaultContextSize,
+        grammarOverride: String? = nil
+    ) async throws -> String {
+        let outcome = try await runPrearchiveWithTelemetry(
+            task: task,
+            prompt: prompt,
+            rawText: rawText,
+            imageData: imageData,
+            scopedTier: scopedTier,
+            isEvidence: isEvidence,
+            llmFilename: llmFilename,
+            mmprojFilename: mmprojFilename,
+            ctxSize: ctxSize,
+            grammarOverride: grammarOverride
+        )
+        return outcome.rawJson
+    }
+
+    private static func requiresDualPassCheck(rawJson: String) -> Bool {
+        rawJson.contains(#""fact_type":"taboo""#)
+            || rawJson.contains(#""polarity":"negative""#)
+            || rawJson.contains(#""crisis_flag":true"#)
+            || rawJson.contains(#""is_venting_or_irony":true"#)
+            || (!rawJson.contains(#""safety_flag":"normal""#) && rawJson.contains(#""safety_flag""#))
+    }
+
+    private static func checkDualPassAgreement(extractJson: String, safetyJson: String) -> Bool {
+        guard let eData = extractJson.data(using: .utf8),
+              let sData = safetyJson.data(using: .utf8),
+              let eObj = try? JSONSerialization.jsonObject(with: eData) as? [String: Any],
+              let sObj = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] else {
+            return false
+        }
+        let eFlag = (eObj["safety_flag"] as? String) ?? "normal"
+        let sCat = (sObj["category"] as? String) ?? "normal"
+        return eFlag == sCat
     }
 
     func unloadImmediately(reason: String) async {
@@ -531,8 +664,8 @@ final class EdgePrearchiveCoordinator {
 
         switch action {
         case "status":
-            let llmFile = (dict["llmFilename"] as? String) ?? "mw-prearchive-qwen3vl-2b-q4_k_m.gguf"
-            let mmprojFile = (dict["mmprojFilename"] as? String) ?? "mw-prearchive-qwen3vl-2b-mmproj-q8_0.gguf"
+            let llmFile = (dict["llmFilename"] as? String) ?? EdgeModelConfig.ultraEdge300mFilename
+            let mmprojFile = (dict["mmprojFilename"] as? String) ?? EdgeModelConfig.edge2bMmprojFilename
             Task { [weak self] in
                 guard let self else { return }
                 let snap = await self.engine.statusSnapshot(llmFilename: llmFile, mmprojFilename: mmprojFile)
@@ -560,7 +693,7 @@ final class EdgePrearchiveCoordinator {
             Task { [weak self] in
                 guard let self else { return }
                 do {
-                    let rawJson = try await self.engine.runPrearchive(
+                    let outcome = try await self.engine.runPrearchiveWithTelemetry(
                         task: task,
                         prompt: prompt,
                         rawText: rawText,
@@ -568,13 +701,21 @@ final class EdgePrearchiveCoordinator {
                         scopedTier: scopedTier,
                         isEvidence: isEvidence
                     )
+                    var telemetryDict: [String: Any] = [:]
+                    if let agreed = outcome.secondPassAgreed {
+                        telemetryDict["secondPassAgreed"] = agreed
+                    }
+                    if let sz = outcome.modelSizeMb {
+                        telemetryDict["modelSizeMb"] = sz
+                    }
                     self.emitEvent([
                         "type": "edgePrearchive.result",
                         "reqId": reqId,
                         "ok": true,
                         "task": task.rawValue,
-                        "modelProfile": "mw-organ1-edge-qwen3vl-2b-q4km",
-                        "rawJson": rawJson,
+                        "modelProfile": outcome.modelProfile,
+                        "rawJson": outcome.rawJson,
+                        "telemetry": telemetryDict,
                     ])
                 } catch let err as EdgeInferenceError {
                     self.emitEvent([

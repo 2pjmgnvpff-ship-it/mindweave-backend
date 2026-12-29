@@ -14,6 +14,7 @@ from mindweave.ai.schemas.contracts import (
     ScreenshotParseOutput,
 )
 from mindweave.core.dto import CamelModel
+from mindweave.modules.capture.domain.edge_certainty_gate import EdgeInferenceTelemetry
 from mindweave.shared.enums import (
     CaptureSource,
     CaptureStatus,
@@ -71,6 +72,7 @@ class CaptureCreateJsonRequest(CamelModel):
     edge_extraction: ExtractRecordOutput | None = None
     edge_screenshot_parse: ScreenshotParseOutput | None = None
     edge_model_profile: str | None = Field(default=None, max_length=96)
+    edge_telemetry: EdgeInferenceTelemetry | None = None
 
 
 class CaptureResponse(CamelModel):

@@ -285,3 +285,89 @@ async def test_edge_extraction_zero_cloud_llm_consent_bypass_and_l1_crisis_guard
             db_container.extras["model_gateway"] = orig_gateway
         else:
             db_container.extras.pop("model_gateway", None)
+
+
+@pytest.mark.asyncio
+async def test_ultra_edge_zero_mistake_gate_holds_uncertain_facts_in_pending_review(
+    db_container: AppContainer,
+) -> None:
+    """Verify Ultra-Edge (~300 MB) borderline/disagreed telemetry NEVER silently auto-commits."""
+    spy_gateway = _ExplodingCloudGateway()
+    orig_gateway = db_container.extras.get("model_gateway")
+    db_container.extras["model_gateway"] = spy_gateway
+    try:
+        app = create_app(container=db_container)
+        transport = ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            headers = await _login_new_user(client, f"ultra300.{uuid4().hex[:8]}@example.com")
+
+            # Cloud AI consent remains revoked (0 cloud calls allowed)
+            consent_resp = await client.put(
+                "/v1/me/ai-consent",
+                headers=headers,
+                json={"granted": False, "policyVersion": "2026.12"},
+            )
+            assert consent_resp.status_code == 200
+
+            person_resp = await client.post(
+                "/v1/persons",
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+                json={"nameCn": "阿宁", "tier": "gold", "roleTag": "朋友"},
+            )
+            assert person_resp.status_code == 201
+            person_id = person_resp.json()["id"]
+
+            # On-device Ultra-Edge claims 0.96 confidence on a TABOO fact, BUT telemetry shows
+            # low worst-token logprob (-2.35) AND dual-pass self-consistency disagreement!
+            borderline_edge = ExtractRecordOutput(
+                safety_flag=SafetyCategory.NORMAL,
+                crisis_flag=False,
+                persons=[ExtractedPersonCandidate(mention="阿宁", confidence=0.95)],
+                facts=[
+                    ExtractedFactItem(
+                        person_mention="阿宁",
+                        fact_type=FactType.TABOO,
+                        polarity=Polarity.NEGATIVE,
+                        time_status=TimeStatus.CURRENT,
+                        source_speaker=SourceSpeaker.NARRATOR,
+                        title="疑似花生过敏",
+                        content="阿宁好像不能吃花生（语音有杂音不确定）",
+                        confidence=0.96,
+                    )
+                ],
+            )
+            resp = await client.post(
+                "/v1/captures?sync=true",
+                headers={**headers, "Idempotency-Key": str(uuid4())},
+                json={
+                    "source": "text",
+                    "routeMode": "current",
+                    "activePersonId": person_id,
+                    "text": "阿宁好像不能吃花生，刚才太吵没听清",
+                    "edgeExtraction": borderline_edge.model_dump(mode="json"),
+                    "edgeModelProfile": "mw-organ1-ultra-edge-qwen35-08b-zh32k",
+                    "edgeTelemetry": {
+                        "meanLogprob": -0.44,
+                        "minTokenLogprob": -2.35,
+                        "secondPassAgreed": False,
+                        "modelSizeMb": 285.0,
+                    },
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            body = resp.json()
+            assert spy_gateway.calls == []
+            # Zero-Mistake Gate MUST hold uncertain fact in 1-tap confirmation inbox!
+            assert body["pendingCount"] >= 1
+            assert len(body["inboxItemIds"]) >= 1
+
+            facts_resp = await client.get(f"/v1/persons/{person_id}/facts", headers=headers)
+            assert facts_resp.status_code == 200
+            matching = [f for f in facts_resp.json()["items"] if "花生" in f.get("content", "")]
+            assert len(matching) == 1
+            assert matching[0]["status"] == "pending"
+    finally:
+        if orig_gateway is not None:
+            db_container.extras["model_gateway"] = orig_gateway
+        else:
+            db_container.extras.pop("model_gateway", None)

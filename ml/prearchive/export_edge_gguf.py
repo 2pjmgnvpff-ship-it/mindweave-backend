@@ -27,20 +27,30 @@ from pydantic import BaseModel, ConfigDict, Field
 QWEN3_VL_2B_KV_BYTES_PER_TOKEN_FP16 = 114_688
 QWEN3_VL_2B_KV_BYTES_PER_TOKEN_Q8 = 57_344
 
+# Qwen3.5-0.8B Hybrid Gated DeltaNet KV-cache geometry (3:1 linear:attention -> 6 attention layers
+# out of 24, 2 KV heads x 256 dim): ~28,672 B/tok FP16 -> ~14,336 B/tok at Q8_0 (~4x smaller!).
+QWEN35_08B_DELTANET_KV_BYTES_PER_TOKEN_FP16 = 28_672
+QWEN35_08B_DELTANET_KV_BYTES_PER_TOKEN_Q8 = 14_336
+
 IPHONE_WKWEBVIEW_BASELINE_MB = 360.0
 IPHONE_RUNTIME_SCRATCH_MB = 160.0
+IPHONE_ULTRA_EDGE_SCRATCH_MB = 110.0
+IPHONE_4GB_SAFE_JETSAM_MB = 1_150.0
 IPHONE_6GB_SAFE_JETSAM_MB = 1_650.0
 IPHONE_8GB_SAFE_JETSAM_MB = 2_800.0
 EDGE_IMAGE_MAX_PIXELS = 589_824  # 768x768 cap -> <= 576 visual tokens
 EDGE_CTX_SIZE = 2048
+EDGE_2B_REFERENCE_DISK_MB = 1_520.0
+ULTRA_EDGE_MAX_DISK_MB = 320.0  # >= 78.9% smaller than 1.52 GB; target ~282-308 MB (~80%+)
 
-LlmQuantType = Literal["Q4_K_M", "Q5_K_M", "Q8_0"]
+LlmQuantType = Literal["IQ4_XS", "Q4_K_M", "Q5_K_M", "Q8_0"]
 MmprojQuantType = Literal["Q8_0", "F16"]
-DeviceTierLiteral = Literal["iphone_6gb", "iphone_8gb_plus"]
+DeviceTierLiteral = Literal["iphone_4gb", "iphone_6gb", "iphone_8gb_plus"]
+EdgeProfileLiteral = Literal["edge_2b_split", "ultra_edge_300m"]
 
 
 class IphoneMemoryEstimate(BaseModel):
-    """Deterministic peak RAM envelope for MindWeave iOS (`WKWebView` + split Organ-1 GGUF)."""
+    """Deterministic peak RAM envelope for MindWeave iOS (`WKWebView` + Organ-1 Edge GGUF)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -86,11 +96,12 @@ class EdgeSixGateParity(BaseModel):
 
 
 class EdgeOrgan1Manifest(BaseModel):
-    """Strict release contract for iPhone Organ-1 Edge (`Qwen3-VL-2B-Instruct` split GGUF)."""
+    """Strict release contract for iPhone Organ-1 Edge (`2B split` or `Ultra-Edge ~300 MB`)."""
 
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal["organ1-edge-gguf-v1"] = "organ1-edge-gguf-v1"
+    profile: EdgeProfileLiteral = "edge_2b_split"
     base_model_id: str = "Qwen/Qwen3-VL-2B-Instruct"
     teacher_reference_model_id: str = "Qwen/Qwen3-VL-8B-Instruct"
     ctx_size: int = Field(default=EDGE_CTX_SIZE, ge=1024, le=4096)
@@ -98,7 +109,7 @@ class EdgeOrgan1Manifest(BaseModel):
     image_max_pixels: int = Field(default=EDGE_IMAGE_MAX_PIXELS, ge=262_144, le=786_432)
     imatrix_samples_used: int = Field(ge=0)
     llm_artifact: EdgeArtifactChecksum
-    mmproj_artifact: EdgeArtifactChecksum
+    mmproj_artifact: EdgeArtifactChecksum | None = None
     grammar_hashes: dict[str, str]
     memory_envelopes: list[IphoneMemoryEstimate]
     six_gate_parity: EdgeSixGateParity
@@ -108,16 +119,17 @@ class EdgeOrgan1Manifest(BaseModel):
 def estimate_iphone_edge_footprint(
     *,
     llm_size_bytes: int,
-    mmproj_size_bytes: int,
+    mmproj_size_bytes: int = 0,
     ctx_size: int = EDGE_CTX_SIZE,
     kv_cache_quant: Literal["q8_0", "f16"] = "q8_0",
     device_tier: DeviceTierLiteral = "iphone_8gb_plus",
+    profile: EdgeProfileLiteral = "edge_2b_split",
 ) -> IphoneMemoryEstimate:
-    """Compute realistic peak iPhone RAM for split-loaded Organ-1 GGUF + WKWebView shell.
+    """Compute realistic peak iPhone RAM for Organ-1 Edge GGUF + WKWebView shell.
 
-    With `llama.cpp` `mmap` weight paging, text-only turns keep only the LLM active (`~0.85x`
-    resident working set + KV + scratch), while multimodal turns temporarily load `mmproj`
-    for image prefill and release it immediately before autoregressive JSON decoding.
+    - `edge_2b_split`: `Qwen3-VL-2B` GQA KV cache (`57 KB/tok` Q8_0) + lazy split `mmproj`.
+    - `ultra_edge_300m`: `Qwen3.5-0.8B-zh32k` 3:1 Gated DeltaNet KV cache (`14 KB/tok` Q8_0)
+      + zero `mmproj` (Apple Vision handles OCR/Face at 0 MB RAM) -> runs even on 4 GB iPhones!
     """
     if llm_size_bytes <= 0:
         raise ValueError("llm_size_bytes must be > 0")
@@ -126,30 +138,48 @@ def estimate_iphone_edge_footprint(
 
     llm_mb = round(llm_size_bytes / (1024 * 1024), 2)
     mmproj_mb = round(mmproj_size_bytes / (1024 * 1024), 2)
-    kv_bpt = (
-        QWEN3_VL_2B_KV_BYTES_PER_TOKEN_Q8
-        if kv_cache_quant == "q8_0"
-        else QWEN3_VL_2B_KV_BYTES_PER_TOKEN_FP16
-    )
+    if profile == "ultra_edge_300m":
+        kv_bpt = (
+            QWEN35_08B_DELTANET_KV_BYTES_PER_TOKEN_Q8
+            if kv_cache_quant == "q8_0"
+            else QWEN35_08B_DELTANET_KV_BYTES_PER_TOKEN_FP16
+        )
+        scratch_mb = IPHONE_ULTRA_EDGE_SCRATCH_MB
+    else:
+        kv_bpt = (
+            QWEN3_VL_2B_KV_BYTES_PER_TOKEN_Q8
+            if kv_cache_quant == "q8_0"
+            else QWEN3_VL_2B_KV_BYTES_PER_TOKEN_FP16
+        )
+        scratch_mb = IPHONE_RUNTIME_SCRATCH_MB
+
     kv_mb = round((ctx_size * kv_bpt) / (1024 * 1024), 2)
 
     # Under iOS mmap, resident LLM weight working set is ~0.88x file size for active layers.
     resident_llm_mb = llm_mb * 0.88
     text_peak_mb = round(
-        IPHONE_WKWEBVIEW_BASELINE_MB + resident_llm_mb + kv_mb + IPHONE_RUNTIME_SCRATCH_MB,
+        IPHONE_WKWEBVIEW_BASELINE_MB + resident_llm_mb + kv_mb + scratch_mb,
         2,
     )
     multimodal_peak_mb = round(text_peak_mb + mmproj_mb, 2)
 
-    if device_tier == "iphone_6gb":
+    if device_tier == "iphone_4gb":
+        ceiling = IPHONE_4GB_SAFE_JETSAM_MB
+        supports_mmproj = mmproj_size_bytes > 0 and multimodal_peak_mb <= ceiling
+        within_budget = text_peak_mb <= ceiling
+    elif device_tier == "iphone_6gb":
         ceiling = IPHONE_6GB_SAFE_JETSAM_MB
-        supports_mmproj = multimodal_peak_mb <= ceiling
+        supports_mmproj = mmproj_size_bytes > 0 and multimodal_peak_mb <= ceiling
         # 6 GB iPhones run text-only LLM + zero-RAM Apple Vision OCR/Face fallback for images.
         within_budget = text_peak_mb <= ceiling
     else:
         ceiling = IPHONE_8GB_SAFE_JETSAM_MB
-        supports_mmproj = multimodal_peak_mb <= ceiling
-        within_budget = text_peak_mb <= ceiling and supports_mmproj
+        supports_mmproj = mmproj_size_bytes > 0 and multimodal_peak_mb <= ceiling
+        within_budget = (
+            text_peak_mb <= ceiling
+            if mmproj_size_bytes == 0
+            else (text_peak_mb <= ceiling and supports_mmproj)
+        )
 
     return IphoneMemoryEstimate(
         device_tier=device_tier,
@@ -158,7 +188,7 @@ def estimate_iphone_edge_footprint(
         llm_weights_mb=llm_mb,
         mmproj_weights_mb=mmproj_mb,
         kv_cache_mb=kv_mb,
-        runtime_scratch_mb=IPHONE_RUNTIME_SCRATCH_MB,
+        runtime_scratch_mb=scratch_mb,
         text_peak_mb=text_peak_mb,
         multimodal_peak_mb=multimodal_peak_mb,
         supports_split_mmproj=supports_mmproj,
@@ -332,14 +362,28 @@ def verify_edge_manifest(manifest: EdgeOrgan1Manifest) -> list[str]:
     if missing_grammars:
         errors.append(f"Missing GBNF grammar hashes: {missing_grammars}")
 
-    # 2. Memory budget: 8 GB+ iPhone MUST fit full split multimodal; 6 GB MUST fit text LLM.
+    # 2. Memory & disk budget by profile.
     by_tier = {env.device_tier: env for env in manifest.memory_envelopes}
-    env_8g = by_tier.get("iphone_8gb_plus")
-    if env_8g is None or not env_8g.within_budget or not env_8g.supports_split_mmproj:
-        errors.append("iphone_8gb_plus memory envelope failed split multimodal Jetsam budget")
-    env_6g = by_tier.get("iphone_6gb")
-    if env_6g is None or not env_6g.within_budget:
-        errors.append("iphone_6gb memory envelope failed text-mode Jetsam budget")
+    if manifest.profile == "ultra_edge_300m":
+        total_disk_mb = (
+            manifest.llm_artifact.size_bytes
+            + (manifest.mmproj_artifact.size_bytes if manifest.mmproj_artifact else 0)
+        ) / (1024 * 1024)
+        if total_disk_mb > ULTRA_EDGE_MAX_DISK_MB:
+            errors.append(
+                f"ultra_edge_300m total disk {total_disk_mb:.1f} MB > {ULTRA_EDGE_MAX_DISK_MB:.1f} MB cap"
+            )
+        for tier_name in ("iphone_4gb", "iphone_6gb", "iphone_8gb_plus"):
+            env = by_tier.get(tier_name)
+            if env is None or not env.within_budget:
+                errors.append(f"ultra_edge_300m failed {tier_name} Jetsam budget")
+    else:
+        env_8g = by_tier.get("iphone_8gb_plus")
+        if env_8g is None or not env_8g.within_budget or not env_8g.supports_split_mmproj:
+            errors.append("iphone_8gb_plus memory envelope failed split multimodal Jetsam budget")
+        env_6g = by_tier.get("iphone_6gb")
+        if env_6g is None or not env_6g.within_budget:
+            errors.append("iphone_6gb memory envelope failed text-mode Jetsam budget")
 
     # 3. 6-Gate parity thresholds (MUST match Organ-1 Spec Section-7 hard gates).
     g = manifest.six_gate_parity
@@ -369,8 +413,8 @@ def build_manifest_from_eval(
     *,
     llm_path: Path,
     llm_quant: LlmQuantType,
-    mmproj_path: Path,
-    mmproj_quant: MmprojQuantType,
+    mmproj_path: Path | None = None,
+    mmproj_quant: MmprojQuantType = "Q8_0",
     grammars_dir: Path,
     eval_json_path: Path,
     calibration_json_path: Path,
@@ -378,6 +422,7 @@ def build_manifest_from_eval(
     ctx_size: int = EDGE_CTX_SIZE,
     kv_cache_quant: Literal["q8_0", "f16"] = "q8_0",
     image_max_pixels: int = EDGE_IMAGE_MAX_PIXELS,
+    profile: EdgeProfileLiteral = "edge_2b_split",
 ) -> EdgeOrgan1Manifest:
     """Assemble and validate `EdgeOrgan1Manifest` from real GGUF files + 6-gate eval JSON."""
     eval_data = json.loads(eval_json_path.read_text(encoding="utf-8"))
@@ -385,22 +430,22 @@ def build_manifest_from_eval(
     grammars_manifest = json.loads((grammars_dir / "grammars_manifest.json").read_text("utf-8"))
 
     llm_size = llm_path.stat().st_size
-    mmproj_size = mmproj_path.stat().st_size
+    mmproj_size = mmproj_path.stat().st_size if mmproj_path is not None else 0
+    tiers: tuple[DeviceTierLiteral, ...] = (
+        ("iphone_4gb", "iphone_6gb", "iphone_8gb_plus")
+        if profile == "ultra_edge_300m"
+        else ("iphone_6gb", "iphone_8gb_plus")
+    )
     envelopes = [
         estimate_iphone_edge_footprint(
             llm_size_bytes=llm_size,
             mmproj_size_bytes=mmproj_size,
             ctx_size=ctx_size,
             kv_cache_quant=kv_cache_quant,
-            device_tier="iphone_6gb",
-        ),
-        estimate_iphone_edge_footprint(
-            llm_size_bytes=llm_size,
-            mmproj_size_bytes=mmproj_size,
-            ctx_size=ctx_size,
-            kv_cache_quant=kv_cache_quant,
-            device_tier="iphone_8gb_plus",
-        ),
+            device_tier=tier,
+            profile=profile,
+        )
+        for tier in tiers
     ]
 
     gates = eval_data.get("gates") or {}
@@ -439,7 +484,22 @@ def build_manifest_from_eval(
     grammar_hashes = {
         k: str(v["sha256"]) for k, v in (grammars_manifest.get("tasks") or {}).items()
     }
+    mmproj_artifact = (
+        EdgeArtifactChecksum(
+            filename=mmproj_path.name,
+            quant_type=mmproj_quant,
+            size_bytes=mmproj_size,
+            sha256=compute_file_sha256(mmproj_path),
+        )
+        if mmproj_path is not None
+        else None
+    )
+    base_model_id = (
+        "Qwen/Qwen3.5-0.8B" if profile == "ultra_edge_300m" else "Qwen/Qwen3-VL-2B-Instruct"
+    )
     draft = EdgeOrgan1Manifest(
+        profile=profile,
+        base_model_id=base_model_id,
         ctx_size=ctx_size,
         kv_cache_quant=kv_cache_quant,
         image_max_pixels=image_max_pixels,
@@ -450,12 +510,7 @@ def build_manifest_from_eval(
             size_bytes=llm_size,
             sha256=compute_file_sha256(llm_path),
         ),
-        mmproj_artifact=EdgeArtifactChecksum(
-            filename=mmproj_path.name,
-            quant_type=mmproj_quant,
-            size_bytes=mmproj_size,
-            sha256=compute_file_sha256(mmproj_path),
-        ),
+        mmproj_artifact=mmproj_artifact,
         grammar_hashes=grammar_hashes,
         memory_envelopes=envelopes,
         six_gate_parity=parity,
@@ -468,7 +523,7 @@ def build_manifest_from_eval(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="MindWeave Organ-1 Edge (Qwen3-VL-2B) GGUF export & iPhone gate verifier."
+        description="MindWeave Organ-1 Edge (2B split / Ultra-Edge ~300 MB) GGUF & gate verifier."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -477,21 +532,28 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_im.add_argument("--out-txt", type=Path, required=True)
     p_im.add_argument("--max-samples", type=int, default=320)
 
-    p_exp = sub.add_parser("export-gguf", help="Convert & imatrix-quantize merged 2B HF model")
+    p_exp = sub.add_parser("export-gguf", help="Convert & imatrix-quantize merged HF model")
     p_exp.add_argument("--merged-hf-dir", type=Path, required=True)
     p_exp.add_argument("--lf-data-dir", type=Path, required=True)
     p_exp.add_argument("--out-dir", type=Path, required=True)
     p_exp.add_argument("--llama-cpp-dir", type=Path, required=True)
-    p_exp.add_argument("--llm-quant", choices=("Q4_K_M", "Q5_K_M", "Q8_0"), default="Q4_K_M")
+    p_exp.add_argument(
+        "--llm-quant", choices=("IQ4_XS", "Q4_K_M", "Q5_K_M", "Q8_0"), default="Q4_K_M"
+    )
     p_exp.add_argument("--mmproj-quant", choices=("Q8_0", "F16"), default="Q8_0")
     p_exp.add_argument("--ctx-size", type=int, default=EDGE_CTX_SIZE)
     p_exp.add_argument("--python-bin", default="python3")
     p_exp.add_argument("--dry-run", action="store_true")
 
     p_man = sub.add_parser("write-manifest", help="Generate & verify edge_model_manifest.json")
+    p_man.add_argument(
+        "--profile", choices=("edge_2b_split", "ultra_edge_300m"), default="edge_2b_split"
+    )
     p_man.add_argument("--llm-gguf", type=Path, required=True)
-    p_man.add_argument("--llm-quant", choices=("Q4_K_M", "Q5_K_M", "Q8_0"), default="Q4_K_M")
-    p_man.add_argument("--mmproj-gguf", type=Path, required=True)
+    p_man.add_argument(
+        "--llm-quant", choices=("IQ4_XS", "Q4_K_M", "Q5_K_M", "Q8_0"), default="Q4_K_M"
+    )
+    p_man.add_argument("--mmproj-gguf", type=Path, default=None)
     p_man.add_argument("--mmproj-quant", choices=("Q8_0", "F16"), default="Q8_0")
     p_man.add_argument("--grammars-dir", type=Path, required=True)
     p_man.add_argument("--eval-json", type=Path, required=True)
@@ -580,6 +642,7 @@ def main(argv: list[str] | None = None) -> int:
             eval_json_path=args.eval_json,
             calibration_json_path=args.calibration_json,
             imatrix_samples_used=args.imatrix_samples,
+            profile=args.profile,
         )
         args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
         args.out_manifest.write_text(

@@ -585,7 +585,7 @@ export function purgeNativeLocalData() {
 }
 
 export function getEdgePrearchiveStatus({
-  llmFilename = 'mw-prearchive-qwen3vl-2b-q4_k_m.gguf',
+  llmFilename = 'mw-prearchive-qwen35-08b-zh32k-iq4_xs.gguf',
   mmprojFilename = 'mw-prearchive-qwen3vl-2b-mmproj-q8_0.gguf',
 } = {}) {
   return invokeNativeChannel('mwEdgePrearchive', {

@@ -35,6 +35,7 @@ from mindweave.modules.capture.application.service import (
     CapturePipelineService,
     decode_optional_base64,
 )
+from mindweave.modules.capture.domain.edge_certainty_gate import EdgeInferenceTelemetry
 from mindweave.modules.memory.api.media_http import (
     MULTIPART_FORM_OVERHEAD_BYTES,
     check_content_length_bounded,
@@ -243,6 +244,11 @@ async def _parse_capture_ingest_request(
             schema_cls=ScreenshotParseOutput,
             field_name="edgeScreenshotParse",
         )
+        edge_telemetry_obj = _parse_optional_edge_model(
+            form.get("edgeTelemetry") or form.get("edge_telemetry"),
+            schema_cls=EdgeInferenceTelemetry,
+            field_name="edgeTelemetry",
+        )
         edge_profile_raw = form.get("edgeModelProfile") or form.get("edge_model_profile")
         edge_profile_str = (
             str(edge_profile_raw).strip()[:96]
@@ -288,6 +294,7 @@ async def _parse_capture_ingest_request(
             edge_extraction=edge_extraction_obj,
             edge_screenshot_parse=edge_shot_obj,
             edge_model_profile=edge_profile_str,
+            edge_telemetry=edge_telemetry_obj,
         )
 
     max_media = max(max_audio_bytes, max_image_bytes)
@@ -370,6 +377,7 @@ async def _parse_capture_ingest_request(
         edge_extraction=dto.edge_extraction,
         edge_screenshot_parse=dto.edge_screenshot_parse,
         edge_model_profile=dto.edge_model_profile,
+        edge_telemetry=dto.edge_telemetry,
     )
 
 

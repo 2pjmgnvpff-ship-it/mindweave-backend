@@ -57,6 +57,10 @@ from mindweave.modules.capture.application.dto import (
 )
 from mindweave.modules.capture.domain.audio_duration import probe_audio_duration_ms
 from mindweave.modules.capture.domain.calibration import RuntimeConfidenceCalibrator
+from mindweave.modules.capture.domain.edge_certainty_gate import (
+    EdgeInferenceTelemetry,
+    evaluate_edge_zero_mistake_gate,
+)
 from mindweave.modules.capture.domain.gate_policy import GateConfig, GateInput, decide_gate
 from mindweave.modules.capture.domain.highlighter import (
     build_natural_slip_tag,
@@ -272,6 +276,7 @@ class CaptureIngestCommand:
     edge_extraction: ExtractRecordOutput | None = None
     edge_screenshot_parse: ScreenshotParseOutput | None = None
     edge_model_profile: str | None = None
+    edge_telemetry: EdgeInferenceTelemetry | None = None
 
 
 @dataclass(slots=True)
@@ -621,6 +626,7 @@ class CapturePipelineService:
             edge_extraction=cmd.edge_extraction,
             edge_screenshot_parse=cmd.edge_screenshot_parse,
             edge_model_profile=cmd.edge_model_profile,
+            edge_telemetry=cmd.edge_telemetry,
         )
         return result_dto, None, (200 if force_sync else 201)
 
@@ -703,6 +709,7 @@ class CapturePipelineService:
         edge_extraction: ExtractRecordOutput | None = None,
         edge_screenshot_parse: ScreenshotParseOutput | None = None,
         edge_model_profile: str | None = None,
+        edge_telemetry: EdgeInferenceTelemetry | None = None,
     ) -> CaptureResponse:
         """Process a `received` capture into per-person records, gated facts, inbox items, and reminders."""
         # 1. Load capture metadata & known persons in a short locked session and mark in-progress
@@ -1027,8 +1034,21 @@ class CapturePipelineService:
                     merged_cat, trigger_src = merge_l1_and_l2(l1_res, edge_l2)
                     safety_decision = build_safety_decision(merged_cat, trigger_source=trigger_src)
                     extract_out = normalize_extract_record_output(extract_in, edge_extraction)
+                    edge_gate_decision = evaluate_edge_zero_mistake_gate(
+                        extract_out,
+                        telemetry=edge_telemetry,
+                    )
+                    if edge_gate_decision.action == "hold_for_confirm":
+                        extract_out = edge_gate_decision.safe_output
+                        logger.info(
+                            "capture.edge_zero_mistake_hold",
+                            capture_id=str(capture_id),
+                            reasons=list(edge_gate_decision.reasons),
+                        )
                     prompt_version = "organ1_edge_v1"
-                    raw_profile = (edge_model_profile or "mw-organ1-edge-qwen3vl-2b-q4km").strip()
+                    raw_profile = (
+                        edge_model_profile or "mw-organ1-ultra-edge-qwen35-08b-zh32k"
+                    ).strip()
                     model_profile = (
                         raw_profile if raw_profile.startswith("edge:") else f"edge:{raw_profile}"
                     )

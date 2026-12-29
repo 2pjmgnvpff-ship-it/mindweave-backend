@@ -1,0 +1,49 @@
+### MindWeave Organ-1 Ultra-Edge (~285-308 MB) Recovery SFT Config
+### Target: Vocab-pruned Qwen/Qwen3.5-0.8B (`vocab_size=32,768`, zero mmproj; Apple Vision handles OCR/Face)
+### Compression: ~80.6% smaller than 2B split GGUF (1.52 GB -> ~295 MB) & ~98.2% smaller than 8B BF16
+
+### model
+model_name_or_path: artifacts/organ1_ultra_edge_300m/base_qwen35_08b_zh32k
+trust_remote_code: false
+
+### method
+stage: sft
+do_train: true
+finetuning_type: full
+
+### dataset (reuses verified 9-source Organ-1 text + Vision-OCR-flattened SFT corpus; ZERO corpora dropped)
+dataset_dir: artifacts/prearchive/lf_data
+dataset: prearchive_text_train
+eval_dataset: prearchive_text_val
+template: qwen3_nothink
+cutoff_len: 2048
+overwrite_cache: true
+preprocessing_num_workers: 8
+
+### output
+output_dir: artifacts/organ1_ultra_edge_300m/sft_qwen35_08b_zh32k
+logging_steps: 10
+save_strategy: epoch
+save_total_limit: 2
+plot_loss: true
+overwrite_output_dir: true
+
+### train (stabilized for sub-1B post-vocab-surgery full-parameter recovery + high precision)
+per_device_train_batch_size: 4
+gradient_accumulation_steps: 8
+learning_rate: 3.0e-5
+num_train_epochs: 3.0
+lr_scheduler_type: cosine
+warmup_ratio: 0.08
+weight_decay: 0.01
+max_grad_norm: 1.0
+neftune_noise_alpha: 5.0
+bf16: true
+ddp_timeout: 180000000
+
+### eval
+per_device_eval_batch_size: 4
+eval_strategy: steps
+eval_steps: 100
+load_best_model_at_end: true
+metric_for_best_model: eval_loss

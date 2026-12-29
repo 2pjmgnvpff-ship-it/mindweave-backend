@@ -37,11 +37,14 @@ private actor MockEdgeLlamaBackend: EdgeLlamaBackend {
 
 final class EdgePrearchiveTests: XCTestCase {
     func testDeviceTierClassificationMatchesIphoneMemoryEnvelopes() {
-        XCTAssertEqual(EdgeDeviceCapabilityTier.classify(physicalMemoryBytes: 4_000_000_000), .cloudFallbackOnly)
+        XCTAssertEqual(EdgeDeviceCapabilityTier.classify(physicalMemoryBytes: 3_000_000_000), .cloudFallbackOnly)
+        XCTAssertEqual(EdgeDeviceCapabilityTier.classify(physicalMemoryBytes: 4_000_000_000), .ultraEdgeOnly4GB)
         XCTAssertEqual(EdgeDeviceCapabilityTier.classify(physicalMemoryBytes: 6_000_000_000), .textWithVisionFallback)
         XCTAssertEqual(EdgeDeviceCapabilityTier.classify(physicalMemoryBytes: 8_000_000_000), .fullMultimodal)
         XCTAssertTrue(EdgeDeviceCapabilityTier.fullMultimodal.supportsSplitMmproj)
         XCTAssertFalse(EdgeDeviceCapabilityTier.textWithVisionFallback.supportsSplitMmproj)
+        XCTAssertTrue(EdgeDeviceCapabilityTier.ultraEdgeOnly4GB.supportsUltraEdge300M)
+        XCTAssertFalse(EdgeDeviceCapabilityTier.ultraEdgeOnly4GB.supportsSplitMmproj)
         XCTAssertTrue(EdgeDeviceCapabilityTier.textWithVisionFallback.supportsLocalLlm)
         XCTAssertFalse(EdgeDeviceCapabilityTier.cloudFallbackOnly.supportsLocalLlm)
     }

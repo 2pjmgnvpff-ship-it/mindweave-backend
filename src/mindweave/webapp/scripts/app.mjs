@@ -9710,7 +9710,10 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
         if (edgeRes?.ok && typeof edgeRes.rawJson === 'string' && edgeRes.rawJson.trim()) {
           return {
             parsed: JSON.parse(edgeRes.rawJson),
-            modelProfile: edgeRes.modelProfile || 'mw-organ1-edge-qwen3vl-2b-q4km',
+            modelProfile: edgeRes.modelProfile || 'mw-organ1-ultra-edge-qwen35-08b-zh32k',
+            telemetry: (edgeRes.telemetry && typeof edgeRes.telemetry === 'object')
+              ? edgeRes.telemetry
+              : null,
           };
         }
         if (edgeRes && edgeRes.fallbackToCloud === false) {
@@ -9773,6 +9776,9 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
             });
             if (edgeShotExtract) {
               fd.append('edgeExtraction', JSON.stringify(edgeShotExtract.parsed));
+              if (edgeShotExtract.telemetry) {
+                fd.append('edgeTelemetry', JSON.stringify(edgeShotExtract.telemetry));
+              }
             }
           }
         }
@@ -9797,6 +9803,9 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
         if (edgeVoice) {
           fd.append('edgeExtraction', JSON.stringify(edgeVoice.parsed));
           fd.append('edgeModelProfile', edgeVoice.modelProfile);
+          if (edgeVoice.telemetry) {
+            fd.append('edgeTelemetry', JSON.stringify(edgeVoice.telemetry));
+          }
         }
       }
       try {
@@ -9809,6 +9818,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
         if (edgeVoice) {
           jsonBody.edgeExtraction = edgeVoice.parsed;
           jsonBody.edgeModelProfile = edgeVoice.modelProfile;
+          if (edgeVoice.telemetry) jsonBody.edgeTelemetry = edgeVoice.telemetry;
         }
         res = await apiJson('/captures?sync=true', { method: 'POST', body: jsonBody });
       }
@@ -9821,6 +9831,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       if (edgeText) {
         jsonBody.edgeExtraction = edgeText.parsed;
         jsonBody.edgeModelProfile = edgeText.modelProfile;
+        if (edgeText.telemetry) jsonBody.edgeTelemetry = edgeText.telemetry;
       }
       res = await apiJson('/captures?sync=true', {
         method: 'POST',
