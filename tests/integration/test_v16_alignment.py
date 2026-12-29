@@ -53,7 +53,19 @@ async def _provision_user(container: AppContainer) -> tuple[UUID, UserScope, str
     async with container.db.system_session() as sys_sess:
         sys_sess.add(UserRow(id=user_id, status="active"))
     async with container.db.user_session(scope) as sess:
+        from mindweave.core.orm import ConsentRow
+
         sess.add(UserKeyRow(user_id=user_id, wrapped_dek=wrapped_dek, kek_id=kek_id))
+        sess.add(
+            ConsentRow(
+                id=new_id(),
+                user_id=user_id,
+                consent_kind="ai_processing",
+                policy_version="2026.12",
+                granted=True,
+                granted_at=container.clock.now(),
+            )
+        )
 
     token, _ = container.tokens.create_access_token(user_id, now=container.clock.now())
     return user_id, scope, token, dek

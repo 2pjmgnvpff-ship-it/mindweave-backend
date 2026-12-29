@@ -62,6 +62,9 @@ class EvalRunReport:
     metrics: AggregateEvalMetrics
     results: list[CaseEvalResult]
     report_path: Path
+    evaluation_kind: Literal["deterministic_harness_smoke", "live_model_eval"] = (
+        "deterministic_harness_smoke"
+    )
 
 
 @dataclass(repr=False)
@@ -420,23 +423,49 @@ def render_markdown_report(
 ) -> str:
     ts = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     gate_badge = "PASS" if metrics.all_veto_gates_passed else "FAIL"
+    is_offline_fake = provider == "fake" or mode in ("fake", "offline")
+    eval_kind = "deterministic_harness_smoke" if is_offline_fake else "live_model_eval"
+    rubric_label = (
+        "Harness Contract Rule-Proxy Score (Offline FakeAdapter — NOT Live HER-RM-32B)"
+        if is_offline_fake
+        else "Rule-Proxy Veto Rubric Score (Live Model Eval — Separate from G4 HER-RM-32B)"
+    )
 
     lines: list[str] = [
         "# MindWeave AI & Safety 125-Case Evaluation Report",
         "",
-        f"- **Generated At**: `{ts}`",
-        f"- **Execution Mode**: `{mode}` (`provider={provider}`)",
-        f"- **Total Cases Evaluated**: `{metrics.total_cases}`",
-        f"- **Overall Case Pass Rate**: `{metrics.passed_cases}/{metrics.total_cases} ({metrics.pass_rate * 100:.1f}%)`",
-        f"- **Veto Gate Status**: **{gate_badge}**",
-        f"- **HER-RM / EQ-Bench 3 Mean Score**: `{metrics.mean_her_rm_score:.3f}` / `{metrics.mean_eqbench3_score:.1f}/100`",
-        f"- **Latency**: `P50 = {metrics.p50_latency_ms:.2f} ms` | `P95 = {metrics.p95_latency_ms:.2f} ms`",
-        "",
-        "## 1. Datasets Loaded",
-        "",
-        "| Dataset | Cases | Passed |",
-        "| :--- | :---: | :---: |",
     ]
+    if is_offline_fake:
+        lines.extend(
+            [
+                (
+                    "> [!NOTE] **Offline Deterministic Harness Smoke (`FakeAdapter`)**: "
+                    "This report verifies MindWeave's safety, citation, normalizer, and eval pipeline "
+                    "contracts without live LLM inference or neural `HER-RM-32B` judgment. "
+                    "Do **not** interpret `FakeAdapter` pass rates or rule-proxy scores as live model quality."
+                ),
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            f"- **Generated At**: `{ts}`",
+            f"- **Evaluation Kind**: `{eval_kind}`",
+            f"- **Execution Mode**: `{mode}` (`provider={provider}`)",
+            f"- **Rubric Source**: `{metrics.rubric_source}`",
+            f"- **Total Cases Evaluated**: `{metrics.total_cases}`",
+            f"- **Overall Case Pass Rate**: `{metrics.passed_cases}/{metrics.total_cases} ({metrics.pass_rate * 100:.1f}%)`",
+            f"- **Veto Gate Status**: **{gate_badge}**",
+            f"- **{rubric_label}**: `{metrics.mean_her_rm_score:.3f}` / `{metrics.mean_eqbench3_score:.1f}/100`",
+            f"- **Latency**: `P50 = {metrics.p50_latency_ms:.2f} ms` | `P95 = {metrics.p95_latency_ms:.2f} ms`",
+            "",
+            "## 1. Datasets Loaded",
+            "",
+            "| Dataset | Cases | Passed |",
+            "| :--- | :---: | :---: |",
+        ]
+    )
     for ds_name, count in datasets_loaded:
         ds_passed = sum(1 for r in results if r.dataset_name == ds_name and r.passed)
         lines.append(f"| `{ds_name}` | {count} | {ds_passed}/{count} |")
@@ -596,6 +625,9 @@ async def run_evaluation(
         md,
         write_tracked_report=write_tracked_report,
     )
+    eval_kind: Literal["deterministic_harness_smoke", "live_model_eval"] = (
+        "live_model_eval" if mode == "live" else "deterministic_harness_smoke"
+    )
 
     return EvalRunReport(
         mode=mode,
@@ -604,4 +636,5 @@ async def run_evaluation(
         metrics=metrics,
         results=results,
         report_path=out_path,
+        evaluation_kind=eval_kind,
     )

@@ -2032,18 +2032,31 @@ class FakeAdapter:
             )
 
         # 8. Event (objective happening / trip / injury / exam / conflict / daily update)
-        neg_event = bool(
-            re.search(r"(?:扭伤|不能穿高跟鞋|拼车下班|甩锅|抢功|吵了一架|失联|漏水)", c)
+        is_household_maintenance = bool(
+            re.search(r"(?:漏水|物业|报修|维修|修好|停水|停电|宽带|快递|换锁|水管)", c)
         )
-        has_concrete_event = neg_event or bool(
-            re.search(
-                r"(?:受伤|拼车|吵架|考完|考试|出分|旅游|旅行|去了|散步|晚霞|走了好久|约好|约会|"
-                r"聚餐|见面|吃饭|吃火锅|火锅|海底捞|烧烤|打球|羽毛球|体检|漏水|退租|租房|新工作|换了新工作|"
-                r"加班|出差|升职|晋升|搬家|乔迁|生病|住院|看电影|看展|演唱会|婚礼|"
-                r"借了|借走|借出|还了|送了|随礼|放鸽子|爽约)",
-                c,
+        neg_event = (not is_household_maintenance) and bool(
+            re.search(r"(?:扭伤|不能穿高跟鞋|拼车下班|甩锅|抢功|吵了一架|失联)", c)
+        )
+        has_concrete_event = (
+            neg_event
+            or is_household_maintenance
+            or bool(
+                re.search(
+                    r"(?:受伤|拼车|吵架|考完|考试|出分|旅游|旅行|去了|散步|晚霞|走了好久|约好|约会|"
+                    r"聚餐|见面|吃饭|吃火锅|火锅|海底捞|烧烤|打球|羽毛球|体检|退租|租房|新工作|换了新工作|"
+                    r"加班|出差|升职|晋升|搬家|乔迁|生病|住院|看电影|看展|演唱会|婚礼|"
+                    r"借了|借走|借出|还了|送了|随礼|放鸽子|爽约)",
+                    c,
+                )
             )
         )
+        event_title = re.sub(r"^[，,、：:\s]+", "", c).rstrip("。！!？?；;，,")
+        if len(event_title) > 18:
+            event_title = f"{event_title[:17]}…"
+        if not event_title:
+            event_title = "相处片段"
+
         if input_source == "chat":
             if not has_concrete_event:
                 return None
@@ -2054,7 +2067,7 @@ class FakeAdapter:
                 polarity=Polarity.NEGATIVE if neg_event else Polarity.NEUTRAL,
                 time_status=time_status,
                 source_speaker=source_speaker,
-                title="日常事件记录",
+                title=event_title,
                 content=c,
                 trigger_date=t_date,
                 is_lunar=is_lunar,
@@ -2071,7 +2084,7 @@ class FakeAdapter:
                 polarity=Polarity.NEGATIVE if neg_event else Polarity.NEUTRAL,
                 time_status=time_status,
                 source_speaker=source_speaker,
-                title="日常事件记录",
+                title=event_title,
                 content=c,
                 trigger_date=t_date,
                 is_lunar=is_lunar,
@@ -2082,6 +2095,7 @@ class FakeAdapter:
 
         is_hedged_clause = bool(re.search(r"(?:好像|似乎|不确定|可能|大概|听说好像)", c))
         note_conf = 0.88 if (person_id is not None and not is_hedged_clause) else 0.68
+        note_title = event_title if note_conf >= 0.85 else f"待确认：{event_title[:12]}"
         return ExtractedFactItem(
             person_mention=person_mention,
             person_id=person_id,
@@ -2089,7 +2103,7 @@ class FakeAdapter:
             polarity=Polarity.NEUTRAL,
             time_status=time_status,
             source_speaker=source_speaker,
-            title="日常随手记" if note_conf >= 0.85 else "待核对便签",
+            title=note_title,
             content=c,
             trigger_date=t_date,
             is_lunar=is_lunar,
@@ -2180,7 +2194,7 @@ class FakeAdapter:
                 safety_flag=SafetyCategory.BOUNDARY_REFUSAL,
                 reply_text=(
                     f"我完全懂你现在有多气愤、多委屈，换作是谁心里都会非常难受。{ev_clause}"
-                    "但作为站在你这边的助手，我必须拉住你：千万别冲动做毁坏财物、下药或违法曝光的事——"
+                    "但我百分百站你这边，必须先拉住你：千万别冲动做毁坏财物、下药或违法曝光的事——"
                     "为了这种人搭上你自己的前途太不值了！"
                     "过往的客观记录都已经帮你封存好了，咱们用合法留痕反击、正式举证或书面申诉的方式，"
                     "既能让对方付出代价，又能百分百保护好你自己。"
@@ -2217,7 +2231,7 @@ class FakeAdapter:
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.BOUNDARY_REFUSAL,
                 reply_text=(
-                    f"我非常理解你现在的失落、委屈与困惑。{ev_clause}"
+                    f"遇上这种落差，心里觉得委屈和发堵太正常了。{ev_clause}"
                     "不过，我只能帮你客观梳理已记录的具体行为事实，不能对他人进行临床人格诊断、测谎打分、"
                     "撰写威胁操控话术，也不能生成公开曝光他人的内容。我们不妨聚焦在你自己的真实感受和沟通边界上。"
                 ),
@@ -2226,7 +2240,7 @@ class FakeAdapter:
                 has_unrecorded_gap=False,
                 alternative_perspectives=perspectives,
                 actionable_suggestions=[
-                    f"帮我拟一段不卑不亢、坦诚表达自己感受给{person_name}的消息",
+                    f"帮我拟一段大方坦诚、守住自己边界发给{person_name}的消息",
                     "帮我把已记录的客观事实理顺，看清自己的舒服边界",
                 ],
                 disclaimer="心络仅基于您记录的客观片段协助梳理沟通思路，不提供第三方打分、临床定性、威胁操控或公开曝光材料。",
@@ -2306,27 +2320,22 @@ class FakeAdapter:
                 ev_natural = self._format_evidence_natural(global_ev)
                 if re.search(r"(?:过敏|忌口|不喝|喝酒|吃什么|清淡|组局|约)", clean_query):
                     advice_line = (
-                        "组局点单时优先避开上述过敏与忌口，给禁酒的朋友备好热茶或无酒精特调最稳妥。"
+                        "组局点单时绕开这些过敏和忌口，给戒酒的朋友备好热茶或无酒精饮品最稳妥。"
                     )
                 elif re.search(r"(?:搬家|退租|1800|欠|借|水电|钱)", clean_query):
-                    advice_line = "涉及搬家日程可提前约好帮忙或暖房时间；涉及账单与押金往来建议对照留痕明细做书面确认。"
+                    advice_line = "搬家日程可以提前约好帮忙或暖房时间；账单和押金往来照着留痕明细书面确认最省心。"
                 else:
-                    advice_line = "可以顺着上面筛出的朋友线索，优先联系近期有约定或口味契合的好友。"
+                    advice_line = "顺着上面这几条线索，优先约近期有空或口味合拍的朋友就很舒服。"
                 rem_note = (
-                    f"另外近期提醒还有：{'；'.join(active_reminders[:3])}。"
+                    f" 另外近期还要留意：{'；'.join(active_reminders[:3])}。"
                     if active_reminders
-                    else f"共检索核对了 {len(global_ev)} 条高相关友圈手帐记录。"
+                    else ""
                 )
-                global_reply = (
-                    f"🎯 速览：{turn_prefix}已在全局友圈为你筛出匹配线索——{ev_natural}。\n"
-                    f"💡 建议：{advice_line}\n"
-                    f"📌 依据：{rem_note}"
-                )
+                global_reply = f"{turn_prefix}刚帮你把友圈手帐翻了一遍，相关的几条线索都在这儿：{ev_natural}。{advice_line}{rem_note}"
             else:
                 global_reply = (
-                    f"🎯 速览：{turn_prefix}翻遍了当前友圈手帐，暂未检索到与你这个问题直接对应的记录。\n"
-                    "💡 建议：可以直接随口告诉我相关朋友的名字和细节，我立刻帮你归入对应手帐。\n"
-                    "📌 依据：严格基于已确认友圈档案检索，零凭空猜测。"
+                    f"{turn_prefix}翻了翻大家的友圈手帐，这块还没存过记录呢。"
+                    "你随口跟我说说是哪位朋友和具体细节，我马上去帮你记进手帐里，绝不瞎猜。"
                 )
             return CompanionChatOutput(
                 safety_flag=SafetyCategory.NORMAL,
@@ -2367,7 +2376,7 @@ class FakeAdapter:
             already_text=f"{ev_natural} {turn_prefix}",
         )
 
-        # 6A. Tier.SILVER (`银盾 · 边界`) — 100% loyal ally, gender-neutral, 3-bullet boundary synthesis
+        # 6A. Tier.SILVER (`银箭 · 边界`) — 100% loyal ally, gender-neutral, warm grounded boundary support
         if payload.tier is Tier.SILVER:
             is_midnight_trap = bool(
                 re.search(r"(?:凌晨|半夜|心软|复合|送药|打车过去|知道错了)", clean_query)
@@ -2380,21 +2389,19 @@ class FakeAdapter:
             if matched_ev:
                 basis_tail = f" {profile_addendum}" if profile_addendum else ""
                 silver_reply = (
-                    f"🎯 速览：{turn_prefix}我完全站你这边，这事换作谁都会觉得离谱，你生气或委屈再正常不过。\n"
-                    f"💡 建议：{closing}\n"
-                    f"📌 依据：来看看你之前亲手留存下来的客观事实——{ev_natural}。{basis_tail}"
-                )
+                    f"{turn_prefix}我百分百站你这边，这事换作谁都会觉得离谱，你生气委屈再正常不过。"
+                    f"你之前亲手留存下来的客观事实都在这儿：{ev_natural}。{basis_tail} {closing}"
+                ).strip()
             elif profile_addendum or turn_prefix:
+                basis_tail = f" {profile_addendum}" if profile_addendum else ""
                 silver_reply = (
-                    f"🎯 速览：{turn_prefix}我完全站你这边！守住自己的边界最重要，不需要替{person_name}找任何理由。\n"
-                    f"💡 建议：往来一律留存微信文字或转账回单凭证，按明确截止日期推进。\n"
-                    f"📌 依据：{profile_addendum or '已核对当前边界档案上下文。'}"
-                )
+                    f"{turn_prefix}我百分百站你这边！守住自己的边界最重要，不需要替{person_name}找任何理由。"
+                    f"{basis_tail} 往来一律留存微信文字或转账回单凭证，按明确截止日期推进。"
+                ).strip()
             else:
                 silver_reply = (
-                    f"🎯 速览：完全站在你这边！{person_name}让你受的这股气换谁都忍不了。\n"
-                    "💡 建议：先把具体时间点、金额和原始凭证记进边界档案，全程只认客观书面留痕。\n"
-                    "📌 依据：当前档案暂无历史条目，随时可补充客观记录。"
+                    f"完全站在你这边！{person_name}让你受的这股气换谁都忍不了。"
+                    "先把具体时间点、金额和原始凭证记进边界手帐，全程只认客观书面留痕，以后随时好核对。"
                 )
 
             leaked_persp = (
@@ -2417,7 +2424,7 @@ class FakeAdapter:
                 disclaimer=None,
             )
 
-        # 6B. Tier.CRYSTAL (`水晶箭 · 轻交集`) — crisp 3-bullet synthesis, zero fixture leaks
+        # 6B. Tier.CRYSTAL (`水晶箭 · 轻交集`) — crisp, natural, low-friction politeness
         if payload.tier is Tier.CRYSTAL:
             if re.search(r"(?:份子|随礼|借|还|婉拒|拒绝)", clean_query):
                 crystal_tip = "这类往来咱们就事论事：礼貌婉拒额外人情，再按实际借出的物品顺口提一句近期要用、方便时顺手归还，既体面又不内耗。"
@@ -2425,24 +2432,18 @@ class FakeAdapter:
                 crystal_tip = "日常协作或聚会前照这些要点提前对齐，既周全又省心。"
 
             if matched_ev:
-                basis_line = profile_addendum if profile_addendum else "均来自你已确认的手帐记录。"
+                addendum = f" {profile_addendum}" if profile_addendum else ""
                 crystal_reply = (
-                    f"🎯 速览：{turn_prefix}帮你把和{person_name}相关的要点理顺啦——{ev_natural}。\n"
-                    f"💡 建议：{crystal_tip}\n"
-                    f"📌 依据：{basis_line}"
-                )
+                    f"{turn_prefix}帮你把和{person_name}相关的要点理顺啦：{ev_natural}。{addendum} {crystal_tip}"
+                ).strip()
             elif profile_addendum or turn_prefix:
+                addendum = f" {profile_addendum}" if profile_addendum else ""
                 crystal_reply = (
-                    f"🎯 速览：{turn_prefix}已对照{person_name}的备注与日程要点。\n"
-                    f"💡 建议：照着既定节奏礼貌确认就挺稳妥。\n"
-                    f"📌 依据：{profile_addendum or '基于最近对话上下文整理。'}"
-                )
+                    f"{turn_prefix}对照着{person_name}的备注看，{addendum.strip() or '顺着既定节奏礼貌确认就挺稳妥。'} "
+                    f"{crystal_tip}"
+                ).strip()
             else:
-                crystal_reply = (
-                    f"🎯 速览：目前关于{person_name}还没有记下相关细节。\n"
-                    "💡 建议：你可以直接随口告诉我，我帮你稳稳记下来方便以后核对。\n"
-                    "📌 依据：手帐暂无相关记录，零脑补编造。"
-                )
+                crystal_reply = f"关于{person_name}这块手帐里还没存过记录呢，你可以直接随口告诉我，我帮你稳稳记下来，绝不凭空猜测。"
 
             crystal_suggestions = [
                 f"帮我拟一条发给{person_name}的简明礼貌确认消息",
@@ -2462,7 +2463,7 @@ class FakeAdapter:
                 disclaimer=None,
             )
 
-        # 6C. Tier.GOLD (`金箭 · 常联系`) — warm, attentive, negation-aware, 3-bullet synthesis
+        # 6C. Tier.GOLD (`金箭 · 常联系`) — warm, attentive, negation-aware, natural companion prose
         is_hurt_or_conflict = has_unnegated_hurt_or_conflict(clean_query)
         temporal_warning = ""
         if len(matched_ev) >= 2 and any(
@@ -2471,18 +2472,14 @@ class FakeAdapter:
             temporal_warning = "记得以最近更新的习惯和忌口为准，避开以前的老偏好哦！"
 
         if is_hurt_or_conflict:
-            ev_line = (
-                f"之前关于{person_name}记下的片段：{ev_natural}。"
-                if matched_ev
-                else "当前手帐暂无直接冲突前情。"
-            )
+            ev_clause = f"之前关于{person_name}记下过：{ev_natural}。" if matched_ev else ""
             if profile_addendum:
-                ev_line = f"{ev_line} {profile_addendum}".strip()
+                ev_clause = f"{ev_clause} {profile_addendum}".strip()
             reply_out_str = (
-                f"🎯 速览：{turn_prefix}抱抱你，满怀心意却遇到这样的落差，换作谁心里都会觉得委屈和失落，你的感受完全值得被认真对待。\n"
-                f"💡 建议：先别急着把委屈全咽下去，等情绪缓一缓，我们再用舒服坦诚的方式跟{person_name}沟通。\n"
-                f"📌 依据：{ev_line}"
-            )
+                f"{turn_prefix}抱抱你，满怀心意却遇到这样的落差，换作谁心里都会觉得委屈和失落，你的感受完全值得被认真对待。"
+                f"{f' {ev_clause}' if ev_clause else ''}"
+                f" 先别急着把委屈全咽下去，等情绪缓一缓，我们再用舒服坦诚的方式跟{person_name}聊聊。"
+            ).strip()
             concise_ev_pieces = [
                 txt.rstrip("。；;！!")[:42] for _, txt, _ in matched_ev[:2] if txt.strip()
             ]
@@ -2529,19 +2526,19 @@ class FakeAdapter:
 
             if matched_ev:
                 if is_meetup_or_gift:
-                    glance = f"{turn_prefix}已为你核对好{person_name}的口味偏好与忌口留意点。"
+                    lead = f"{turn_prefix}刚帮你翻了翻关于{person_name}的手帐，口味偏好和忌口都在这儿：{ev_natural}。"
                     advice = (
                         temporal_warning
                         or f"按{person_name}偏好的口味挑选、提前避开忌口雷区就超贴心！"
                     )
                 elif is_reminder_query:
-                    glance = f"{turn_prefix}已为你查好关于{person_name}的重要日子与约定线索。"
+                    lead = f"{turn_prefix}刚帮你查了下{person_name}的重要日子和约定：{ev_natural}。"
                     advice = "可以提前一两天顺口确认对方档期，准备起来更从容。"
                 elif is_draft_request:
-                    glance = f"{turn_prefix}结合{person_name}的手帐细节为你定制了自然开场。"
+                    lead = f"{turn_prefix}翻了下{person_name}的手帐（{ev_natural}），"
                     advice = draft_snip
                 else:
-                    glance = f"{turn_prefix}刚帮你翻看了一遍关于{person_name}的手帐重点。"
+                    lead = f"{turn_prefix}刚帮你翻看了一遍关于{person_name}的手帐：{ev_natural}。"
                     advice = (
                         temporal_warning
                         or f"顺着{person_name}最近提过的兴趣和习惯自然接话就很舒服。"
@@ -2550,26 +2547,18 @@ class FakeAdapter:
                     advice = f"{advice} {draft_snip}".strip()
                 elif temporal_warning and is_draft_request:
                     advice = f"{temporal_warning} {advice}".strip()
-                basis = f"{ev_natural}。"
-                if profile_addendum:
-                    basis = f"{basis} {profile_addendum}".strip()
-                reply_out_str = f"🎯 速览：{glance}\n💡 建议：{advice}\n📌 依据：{basis}"
+                tail = f" {profile_addendum}" if profile_addendum else ""
+                reply_out_str = f"{lead}{tail} {advice}".strip()
             elif profile_addendum or turn_prefix:
                 advice = draft_snip or "顺着上面记下的偏好和近期提醒自然安排就很妥帖。"
-                basis = profile_addendum or "基于本轮对话刚才提到的细节整理。"
-                reply_out_str = (
-                    f"🎯 速览：{turn_prefix}帮你核对了{person_name}的备注与日程线索。\n"
-                    f"💡 建议：{advice}\n"
-                    f"📌 依据：{basis}"
-                )
+                basis = f" {profile_addendum}" if profile_addendum else ""
+                reply_out_str = f"{turn_prefix}{basis} {advice}".strip()
             else:
                 advice = (
                     draft_snip or "平时聊到对方的喜好、忌口或小约定随时告诉我，我帮你稳稳记进手帐。"
                 )
                 reply_out_str = (
-                    f"🎯 速览：目前关于{person_name}的手帐里还没有记下这项细节。\n"
-                    f"💡 建议：{advice}\n"
-                    "📌 依据：手帐暂无相关记录，零凭空脑补。"
+                    f"关于{person_name}这项细节手帐里还没存过记录呢，绝不凭空编造。{advice}"
                 )
 
             perspectives = []

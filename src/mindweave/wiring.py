@@ -8,7 +8,7 @@ from mindweave.core.dependencies import AppContainer
 from mindweave.modules.identity.domain.ports import EmailOtpSenderPort
 from mindweave.modules.identity.infra.apple_verifier import NoopEmailOtpSender
 from mindweave.modules.identity.infra.email_sender import SmtpEmailOtpSender
-from mindweave.modules.reminders.infra.push import CompositePushDispatcher
+from mindweave.modules.reminders.infra.push import build_push_dispatcher
 from mindweave.modules.safety.application.service import SafetyService
 from mindweave.workers.ports import JobQueuePort
 from mindweave.workers.queue import PostgresJobQueue
@@ -84,7 +84,7 @@ def wire_container_services(container: AppContainer) -> AppContainer:
     container.extras["job_queue"] = queue
 
     if "push_provider" not in container.extras and "push" not in container.extras:
-        container.extras["push_provider"] = CompositePushDispatcher()
+        container.extras["push_provider"] = build_push_dispatcher(container.settings)
     elif "push_provider" not in container.extras and "push" in container.extras:
         container.extras["push_provider"] = container.extras["push"]
 

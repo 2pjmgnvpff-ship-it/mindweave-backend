@@ -847,6 +847,7 @@ async def test_mw007_wiring_fail_fast_in_non_dev_without_real_otp_sender(tmp_pat
     prod_no_smtp = Settings(
         environment="prod_cn",
         blob_storage_dir=tmp_path / "blobs",
+        allow_local_blob_storage_in_prod=True,
         ai_primary_provider="dashscope",
         kek_hex="bb" * 32,
         jwt_secret="p" * 40,
@@ -870,6 +871,7 @@ async def test_mw007_wiring_fail_fast_in_non_dev_without_real_otp_sender(tmp_pat
     prod_with_smtp = Settings(
         environment="prod_cn",
         blob_storage_dir=tmp_path / "blobs",
+        allow_local_blob_storage_in_prod=True,
         ai_primary_provider="dashscope",
         kek_hex="bb" * 32,
         jwt_secret="p" * 40,

@@ -69,15 +69,69 @@ EXCEPTION
 END
 $$;
 
--- Existing tables & sequences (idempotent if re-run after Alembic migrations 0001..0003).
--- DML privileges complement the explicit per-migration grants in 0001_baseline and 0003_p0_auth_revocation.
+BEGIN;
+
+-- Existing tables & sequences (idempotent if re-run after Alembic migrations 0001..0005).
+-- Executed atomically inside BEGIN..COMMIT so there is ZERO transient window on non-RLS tables.
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO mindweave_app, mindweave_system;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO mindweave_app, mindweave_system;
 
 -- Future tables & sequences created by `mindweave_owner` during Alembic migrations:
--- automatically inherit least-privilege DML & sequence grants without manual post-migration SQL.
 ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mindweave_app, mindweave_system;
 ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
   GRANT USAGE, SELECT ON SEQUENCES TO mindweave_app, mindweave_system;
+
+-- P0-02 Least-Privilege Hardening (matches migration 0005_harden_app_role_privileges):
+-- Prevent future non-RLS tables from automatically inheriting `mindweave_app` grants,
+-- and strictly enforce dynamically via `pg_class.relrowsecurity` that `mindweave_app` ONLY
+-- holds DML grants on RLS-protected tables (`relrowsecurity = true`) and ZERO privileges on
+-- any non-RLS system/meta table (current or future!).
+ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+  REVOKE ALL ON TABLES FROM mindweave_app;
+
+DO $$
+DECLARE
+  rec record;
+  non_rls_tbl text;
+BEGIN
+  -- 1. Explicitly revoke on the 7 core non-RLS tables if present
+  FOREACH non_rls_tbl IN ARRAY ARRAY[
+    'users',
+    'auth_identities',
+    'refresh_tokens',
+    'email_otp_challenges',
+    'background_jobs',
+    'audit_log',
+    'alembic_version'
+  ] LOOP
+    IF EXISTS (
+      SELECT 1
+      FROM information_schema.tables
+      WHERE table_schema = 'public' AND table_name = non_rls_tbl
+    ) THEN
+      EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM mindweave_app', non_rls_tbl);
+    END IF;
+  END LOOP;
+
+  -- 2. Dynamic fail-closed sweep across ALL public base tables using pg_class.relrowsecurity
+  FOR rec IN
+    SELECT c.relname, c.relrowsecurity
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind = 'r'
+  LOOP
+    IF rec.relrowsecurity THEN
+      EXECUTE format(
+        'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO mindweave_app',
+        rec.relname
+      );
+    ELSE
+      EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM mindweave_app', rec.relname);
+    END IF;
+  END LOOP;
+END
+$$;
+
+COMMIT;
 

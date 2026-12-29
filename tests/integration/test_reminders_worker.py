@@ -133,18 +133,18 @@ async def test_postgres_job_queue_skip_locked_backoff_dead_letter_and_lease_reco
                 user_id=user_id,
             )
 
-    # Enqueue inside user_session with idempotency_key deduplication
+    # Enqueue inside system_session with idempotency_key deduplication (P0-02: mindweave_app has zero access to background_jobs)
     capture_a = new_id()
-    async with db_container.db.user_session(scope) as sess:
+    async with db_container.db.system_session() as sys_sess:
         j1 = await queue.enqueue(
-            sess,
+            sys_sess,
             task_name=TASK_PROCESS_CAPTURE,
             payload={"capture_id": capture_a},
             user_id=user_id,
             idempotency_key=f"cap:{capture_a}",
         )
         j1_dup = await queue.enqueue(
-            sess,
+            sys_sess,
             task_name=TASK_PROCESS_CAPTURE,
             payload={"capture_id": capture_a},
             user_id=user_id,

@@ -70,11 +70,13 @@ final class BiometricLockManager: ObservableObject {
     @Published private(set) var isPrivacyShieldVisible: Bool = false
     @Published private(set) var isAuthenticating: Bool = false
     @Published private(set) var isPasscodeUnavailable: Bool = false
+    @Published private(set) var isAwaitingReauthFallback: Bool = false
     @Published private(set) var graceSeconds: Int
     @Published private(set) var lastErrorMessage: String?
     @Published private(set) var fallbackNoticeMessage: String?
 
     private let userDefaults: UserDefaults
+    private let biometryInfoProvider: () -> (available: Bool, kind: String, label: String)
     private let observerBag = NotificationObserverBag()
     private var userCancelledCurrentSession: Bool = false
     private var backgroundUptime: TimeInterval?
@@ -88,9 +90,11 @@ final class BiometricLockManager: ObservableObject {
     /// Callback consulted before locking so an active voice recording is never interrupted.
     var isVoiceRecordingActive: (() -> Bool)?
 
-    /// Callback invoked when App Lock gracefully disables due to removed device passcode so
-    /// `WebContainerView` can trigger MindWeave session re-auth / display a clear notice (`MW-044`).
-    var onPasscodeDisabledFallback: (@MainActor (String) -> Void)?
+    /// Callback invoked when App Lock degrades due to removed device passcode (`P0-12` / `MW-044`).
+    /// The curtain stays raised (`shouldCoverContent == true`) until `onPasscodeDisabledFallback`
+    /// wipes native sensitive caches + JS session tokens, verifies Auth Gate is shown, and invokes
+    /// its completion closure so private journal content can NEVER be silently exposed.
+    var onPasscodeDisabledFallback: (@MainActor (String, @escaping @MainActor () -> Void) -> Void)?
 
     /// Briefly suppresses ONLY transient foreground `.inactive` flickering while presenting
     /// an out-of-process system modal (e.g. `PHPicker` or permission prompt).
@@ -103,19 +107,23 @@ final class BiometricLockManager: ObservableObject {
         }
     }
 
-    /// Show opaque porcelain privacy veil whenever locked OR when iOS snapshots App Switcher.
+    /// Show opaque porcelain privacy veil whenever locked, awaiting re-auth fallback, or when iOS snapshots App Switcher.
     var shouldCoverContent: Bool {
-        isLocked || isPrivacyShieldVisible
+        isLocked || isPrivacyShieldVisible || isAwaitingReauthFallback
     }
 
-    init(userDefaults: UserDefaults = .standard) {
+    init(
+        userDefaults: UserDefaults = .standard,
+        biometryInfoProvider: @escaping () -> (available: Bool, kind: String, label: String) = BiometricLockManager.queryBiometryInfo
+    ) {
         self.userDefaults = userDefaults
+        self.biometryInfoProvider = biometryInfoProvider
         let savedEnabled = userDefaults.bool(forKey: Self.storageKey)
         let rawGrace = (userDefaults.object(forKey: Self.graceStorageKey) as? Int) ?? 0
         self.isEnabled = savedEnabled
         self.isLocked = savedEnabled
         self.graceSeconds = Self.allowedGraceValues.contains(rawGrace) ? rawGrace : 0
-        let initial = Self.queryBiometryInfo()
+        let initial = biometryInfoProvider()
         self.cachedBiometryKind = initial.kind
         self.cachedBiometryLabelCn = initial.label
         if savedEnabled && !initial.available {
@@ -199,7 +207,7 @@ final class BiometricLockManager: ObservableObject {
     }
 
     func capabilities() -> BiometricCapabilities {
-        let info = Self.queryBiometryInfo()
+        let info = biometryInfoProvider()
         cachedBiometryKind = info.kind
         cachedBiometryLabelCn = info.label
         if isEnabled && !info.available {
@@ -230,9 +238,11 @@ final class BiometricLockManager: ObservableObject {
     /// and hardened against modal-grace background bypass (`MW-044`).
     func handleScenePhaseChange(_ phase: ScenePhase) {
         guard isEnabled else {
-            isPrivacyShieldVisible = false
-            isLocked = false
-            isPasscodeUnavailable = false
+            if !isAwaitingReauthFallback {
+                isPrivacyShieldVisible = false
+                isLocked = false
+                isPasscodeUnavailable = false
+            }
             backgroundUptime = nil
             suppressInactiveUntilUptime = 0
             return
@@ -260,9 +270,11 @@ final class BiometricLockManager: ObservableObject {
                 setPrivacyShieldInstant(true)
             }
         case .active:
-            isPrivacyShieldVisible = false
+            if !isAwaitingReauthFallback {
+                isPrivacyShieldVisible = false
+            }
             // Refresh device passcode availability on return from iOS Settings.
-            let info = Self.queryBiometryInfo()
+            let info = biometryInfoProvider()
             cachedBiometryKind = info.kind
             cachedBiometryLabelCn = info.label
             isPasscodeUnavailable = !info.available
@@ -277,7 +289,7 @@ final class BiometricLockManager: ObservableObject {
                     isLocked = true
                 }
             }
-            if isLocked && !isAuthenticating && !userCancelledCurrentSession {
+            if isLocked && !isAuthenticating && !userCancelledCurrentSession && !isAwaitingReauthFallback {
                 triggerUnlock(userInitiated: false)
             }
         @unknown default:
@@ -302,6 +314,7 @@ final class BiometricLockManager: ObservableObject {
             case .authenticated:
                 NativeHaptics.shared.trigger("memorySeal")
                 self.isPasscodeUnavailable = false
+                self.isAwaitingReauthFallback = false
                 self.lastErrorMessage = nil
                 self.fallbackNoticeMessage = nil
                 self.userCancelledCurrentSession = false
@@ -322,10 +335,12 @@ final class BiometricLockManager: ObservableObject {
         }
     }
 
-    /// Graceful lockout recovery when device passcode/biometry was disabled in iOS Settings (`MW-044`):
-    /// disables App Lock, lifts the curtain, and signals JS to re-verify via MindWeave session with clear notice.
+    /// Fail-closed lockout recovery when device passcode/biometry was disabled in iOS Settings (`P0-12` / `MW-044`):
+    /// immediately purges local audio caches and keeps BOTH the porcelain curtain raised (`shouldCoverContent == true`)
+    /// AND the persisted App Lock flag enabled until `onPasscodeDisabledFallback` finishes clearing native/WebKit
+    /// session caches and confirms JS Auth Gate is displayed, then invokes `completePasscodeFallbackAfterReauthReady()`.
     func recoverFromUnavailablePasscode() {
-        let info = Self.queryBiometryInfo()
+        let info = biometryInfoProvider()
         guard !info.available else {
             // User re-enabled passcode in iOS Settings — proceed directly with normal owner verification!
             isPasscodeUnavailable = false
@@ -333,19 +348,32 @@ final class BiometricLockManager: ObservableObject {
             return
         }
         let notice = "检测到系统已关闭设备密码，已自动关闭应用锁，请重新验证心络账号以继续使用。"
-        isEnabled = false
-        userDefaults.set(false, forKey: Self.storageKey)
-        isLocked = false
-        isPrivacyShieldVisible = false
-        isPasscodeUnavailable = false
+        _ = NativeAudioStore.shared.purgeAllLocalAudio()
         isAuthenticating = false
         userCancelledCurrentSession = false
         backgroundUptime = nil
         suppressInactiveUntilUptime = 0
         lastErrorMessage = nil
         fallbackNoticeMessage = notice
+        // Fail-closed: keep curtain raised & storageKey=true until async WKWebsiteDataStore/JS wipe confirms Auth Gate!
+        isAwaitingReauthFallback = true
+        setPrivacyShieldInstant(true)
+        isLocked = true
         NativeHaptics.shared.trigger("gentleWarn")
-        onPasscodeDisabledFallback?(notice)
+        onPasscodeDisabledFallback?(notice) { [weak self] in
+            self?.completePasscodeFallbackAfterReauthReady()
+        }
+    }
+
+    /// Persists App Lock disabled and lifts the privacy curtain strictly AFTER native session caches
+    /// and JS Auth Gate re-auth wipe are confirmed complete (closes sub-50ms mid-wipe crash window).
+    func completePasscodeFallbackAfterReauthReady() {
+        isEnabled = false
+        userDefaults.set(false, forKey: Self.storageKey)
+        isAwaitingReauthFallback = false
+        isLocked = false
+        isPrivacyShieldVisible = false
+        isPasscodeUnavailable = false
     }
 
     /// Opens iOS Settings so the user can re-enable a device passcode or Face ID / Touch ID.

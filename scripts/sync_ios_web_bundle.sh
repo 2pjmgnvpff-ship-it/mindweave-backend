@@ -106,13 +106,17 @@ rsync "${RSYNC_ARGS[@]}" "${SRC_DIR}/" "${STAGING_DIR}/"
 
 REQUIRED_ARTIFACTS=(
   "index.html"
+  "favicon.ico"
   "styles/app.css"
   "scripts/app.mjs"
+  "scripts/native_bridge.mjs"
+  "scripts/dom_safe.mjs"
+  "scripts/state_epoch.mjs"
   "assets/cupid/arrow_pin_gold.webp"
   "assets/cupid/arrow_pin_silver.webp"
   "assets/cupid/arrow_pin_crystal.webp"
   "assets/v16/seed_bundle.json"
-  "assets/v16/pt_mom_garden.webp"
+  "assets/v16/yf_manzi_hero.webp"
 )
 
 MISSING_COUNT=0

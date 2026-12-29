@@ -20,6 +20,7 @@ IOS_BRIDGE_DIR = REPO_ROOT / "ios" / "MindWeave" / "Bridge"
 IOS_VIEWS_DIR = REPO_ROOT / "ios" / "MindWeave" / "Views"
 IOS_APP_DIR = REPO_ROOT / "ios" / "MindWeave" / "App"
 IOS_UITESTS_DIR = REPO_ROOT / "ios" / "MindWeaveUITests"
+IOS_TESTS_DIR = REPO_ROOT / "ios" / "MindWeaveTests"
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 
 
@@ -140,6 +141,7 @@ def _check_swift_delimiters(source: str, filename: str) -> None:
             *IOS_APP_DIR.glob("*.swift"),
             *IOS_BRIDGE_DIR.glob("*.swift"),
             *IOS_VIEWS_DIR.glob("*.swift"),
+            *IOS_TESTS_DIR.glob("*.swift"),
             *IOS_UITESTS_DIR.glob("*.swift"),
         ]
     ),
@@ -163,6 +165,26 @@ def test_ios_project_and_plist_invariants() -> None:
     assert str(base_settings["SWIFT_VERSION"]) == "6.0"
     assert base_settings["SWIFT_STRICT_CONCURRENCY"] == "complete"
     assert str(base_settings["IPHONEOS_DEPLOYMENT_TARGET"]) == "16.0"
+
+    targets = project_cfg["targets"]
+    assert "MindWeaveTests" in targets
+    assert targets["MindWeaveTests"]["type"] == "bundle.unit-test"
+    assert (IOS_TESTS_DIR / "MindWeaveBridgeTests.swift").is_file()
+    app_deps = [
+        d.get("sdk") for d in targets["MindWeave"].get("dependencies", []) if isinstance(d, dict)
+    ]
+    assert "AuthenticationServices.framework" in app_deps
+    scheme_test_targets = project_cfg["schemes"]["MindWeave"]["test"]["targets"]
+    assert "MindWeaveTests" in scheme_test_targets
+
+    entitlements = plistlib.loads(
+        (REPO_ROOT / "ios" / "MindWeave" / "MindWeave.entitlements").read_bytes()
+    )
+    assert (
+        entitlements.get("com.apple.developer.default-data-protection")
+        == "NSFileProtectionComplete"
+    )
+    assert entitlements.get("com.apple.developer.applesignin") == ["Default"]
 
     plist_data = plistlib.loads(
         (REPO_ROOT / "ios" / "MindWeave" / "Resources" / "Info.plist").read_bytes()
@@ -348,46 +370,74 @@ def test_native_ui_coordinator_no_dead_uimenu_and_guaranteed_reqid_settlement_mw
 def test_github_workflows_yaml_validity_and_mw040_gates() -> None:
     sim_path = WORKFLOWS_DIR / "ios-simulator-eval.yml"
     ci_path = WORKFLOWS_DIR / "ci.yml"
+    ipa_path = WORKFLOWS_DIR / "build-ios-ipa.yml"
     sim_raw = _read(sim_path)
     ci_raw = _read(ci_path)
+    ipa_raw = _read(ipa_path)
 
     sim_doc = yaml.safe_load(sim_raw)
     ci_doc = yaml.safe_load(ci_raw)
+    ipa_doc = yaml.safe_load(ipa_raw)
     assert isinstance(sim_doc, dict)
     assert isinstance(ci_doc, dict)
+    assert isinstance(ipa_doc, dict)
 
     # PyYAML parses bare `on:` as boolean True
     sim_on = sim_doc.get("on", sim_doc.get(True))
     assert isinstance(sim_on, dict)
     assert "pull_request" in sim_on, "ios-simulator-eval.yml must trigger on pull_request!"
     pr_paths = sim_on["pull_request"]["paths"]
-    assert "ios/**" in pr_paths
-    assert "src/mindweave/webapp/**" in pr_paths
-    assert "src/mindweave/modules/**" in pr_paths
-    assert "src/mindweave/core/**" in pr_paths
+    for required_path in (
+        "ios/**",
+        "src/mindweave/webapp/**",
+        "src/mindweave/modules/**",
+        "src/mindweave/core/**",
+        "src/mindweave/ai/**",
+        "src/mindweave/shared/**",
+        "src/mindweave/main.py",
+        "migrations/**",
+        "prompts/**",
+        "pyproject.toml",
+        "uv.lock",
+        "tests/e2e/verify_organ2_webkit_e2e.py",
+    ):
+        assert required_path in pr_paths, (
+            f"ios-simulator-eval.yml missing PR trigger path {required_path!r}"
+        )
 
-    # PostgreSQL 16 parity across BOTH workflows (zero PG15 skew!)
+    # PostgreSQL 16 parity across BOTH workflows (zero PG15 skew!) + ON_ERROR_STOP + DEFAULT PRIVILEGES
     assert "postgresql@15" not in sim_raw
     assert "postgresql@16" in sim_raw
     assert "postgres:16-alpine" in sim_raw
     assert "postgres:16-alpine" in ci_raw
+    assert "psql -v ON_ERROR_STOP=1" in sim_raw
+    assert "ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner" in sim_raw
 
     # Dead/non-existent env vars removed
     assert "MINDWEAVE_EMAIL_PROVIDER" not in sim_raw
     assert "MINDWEAVE_OTP_RESEND_COOLDOWN_SECONDS" not in sim_raw
 
-    # No lockfile drift fallback
+    # Locked Playwright & backend install (zero unlocked `uv pip install playwright` or `|| uv sync`)
     assert "|| uv sync" not in sim_raw
+    assert "uv pip install --python .venv/bin/python playwright" not in sim_raw
+    assert "uv sync --frozen --extra ml" in sim_raw
     assert "uv sync --frozen --no-dev" in sim_raw
+    assert "/readyz" in sim_raw
 
     # Real non-zero 4xx/5xx failure gate (never `grep ... || echo "ZERO..."`)
     assert '|| echo "ZERO 4xx/5xx' not in sim_raw
     assert "HTTP_ERROR_STATUS=1" in sim_raw
     assert "exit 1" in sim_raw
 
-    # CI workflow compiles hardened audit script and runs unit gates
-    assert "py_compile scripts/audit_webkit_e2e.py" in ci_raw
+    # CI workflow compiles audit + Organ-2 E2E scripts, runs node --test, and labels offline smoke honestly
+    assert "py_compile scripts/audit_webkit_e2e.py tests/e2e/verify_organ2_webkit_e2e.py" in ci_raw
     assert "uv sync --frozen --extra dev" in ci_raw
+    assert "node --test tests/js/*.test.mjs" in ci_raw
+    assert "verify_organ2_webkit_e2e.py" in ci_raw
+    assert "FakeAdapter heuristic smoke" in ci_raw
+
+    # build-ios-ipa.yml runs real Swift XCTest unit suite MindWeaveTests
+    assert "-only-testing:MindWeaveTests" in ipa_raw
 
 
 def test_simulator_xcuitest_anti_blindness_mw049() -> None:
@@ -405,10 +455,18 @@ def test_simulator_xcuitest_anti_blindness_mw049() -> None:
     assert 'if tapButtonExpecting("寻句检索"' not in src
     assert 'if tapButtonExpecting("设置与数据主权"' not in src
     assert 'if tapButtonExpecting("打开手帐抽屉"' not in src
-    # Required new assertions: consent, Silver veil multi-view, Crisis reload persistence, Inbox Gold preservation, Step-Up OTP
+    # Youth seed & binary scale alignment (drop retired 月册 / 年轮)
+    assert '"载入示范手帐"' in src
+    assert '"满子"' in src
+    assert '"拾光"' in src
+    assert '"新添好友"' in src
+    assert 'tapButton(containing: "月册"' not in src
+    assert 'tapButton(containing: "年轮"' not in src
+    # Required assertions: consent, Silver veil multi-view, Stealth PIN #mwPinModal, Crisis reload persistence, Inbox Gold preservation, Step-Up OTP
     assert "acceptAuthConsent()" in src
-    assert "S3: Silver veiled text MUST NOT leak in 月册" in src
-    assert "S3: Silver veiled text MUST NOT leak in 年轮" in src
+    assert "S3: Silver veiled text MUST NOT leak in 拾光" in src
+    assert "unlockSilverPinModalIfPresented" in src
+    assert "#mwPinModal" in src
     assert "app.terminate()" in src
     assert "Crisis 12356 safety card MUST persist after app reload!" in src
     assert "MUST preserve Gold (金箭) tier" in src
@@ -416,35 +474,44 @@ def test_simulator_xcuitest_anti_blindness_mw049() -> None:
 
 
 # =============================================================================
-# 7. MW-039: Hardened In-Repo WebKit E2E Audit Gate (`scripts/audit_webkit_e2e.py`)
+# 7. MW-039 & P0-14: Hardened WebKit E2E & Standalone Organ-2 E2E Gates
 # =============================================================================
 
 
 def test_hardened_webkit_e2e_script_syntax_and_coverage_mw039() -> None:
     script_path = REPO_ROOT / "scripts" / "audit_webkit_e2e.py"
+    organ2_path = REPO_ROOT / "tests" / "e2e" / "verify_organ2_webkit_e2e.py"
     assert script_path.is_file(), "scripts/audit_webkit_e2e.py must exist!"
+    assert organ2_path.is_file(), "tests/e2e/verify_organ2_webkit_e2e.py must exist!"
     src = _read(script_path)
+    organ2_src = _read(organ2_path)
 
     # Valid Python AST & bytecode compilation
-    tree = ast.parse(src, filename=str(script_path))
-    compile(tree, str(script_path), "exec")
+    for path, content in ((script_path, src), (organ2_path, organ2_src)):
+        tree = ast.parse(content, filename=str(path))
+        compile(tree, str(path), "exec")
 
-    # Zero hardcoded calendar dates
+    # Zero hardcoded calendar dates and zero retired rings tab taps
     assert "2026-12-16" not in src
     assert "2026-12-17" not in src
     assert not re.search(r"2026·12·1[67]", src)
+    assert "Silver View 3 (Rings)" not in src
+    assert ".scale-tab[data-scale='rings']\").tap()" not in src
 
     # Verify required audit coverage & strict exit-code gate
     for required_marker in (
         "authConsentCheckbox",
         "/v1/me/consents",
+        "'满子'",
+        "#dockQuickAddBtn",
+        "#btnToggleDirInboxBanner",
+        "#mwPinModal",
         "Silver View 1 (Folio)",
         "Silver View 2 (Season)",
-        "Silver View 3 (Rings)",
-        "Silver View 4 (Dossier)",
-        "Silver View 5 (Directory)",
-        "Silver View 6 (Spotlight)",
-        "Silver View 7 (Cupid Drawer)",
+        "Silver View 3 (Dossier)",
+        "Silver View 4 (Directory)",
+        "Silver View 5 (Spotlight)",
+        "Silver View 6 (Cupid Drawer)",
         "crisisModalOverlay.is-open",
         "btnCrisisAck",
         "cupid-crisis-card",
@@ -458,9 +525,26 @@ def test_hardened_webkit_e2e_script_syntax_and_coverage_mw039() -> None:
         "pageerror",
         "requestfailed",
         "stepUpOtpModal.is-open",
+        "verify_organ2_webkit_e2e",
         "return 1",
     ):
         assert required_marker in src, f"scripts/audit_webkit_e2e.py missing {required_marker!r}"
+
+    # Verify Organ-2 E2E script covers all 7 Organ-2 + P0/P1 WebKit assertions
+    for o2_marker in (
+        "/living-page",
+        "/companion/sparks/",
+        "/chat/stream",
+        "/v1/companion/forget",
+        "/v1/circles",
+        "/v1/me/ai-consent",
+        "ai_consent_required",
+        "/dispute-ledger",
+        "2,112.00",
+        ".voice-seg",
+        "4.5",
+    ):
+        assert o2_marker in organ2_src, f"verify_organ2_webkit_e2e.py missing {o2_marker!r}"
 
     # Dynamically import pure helper `dynamic_future_date` and confirm it always yields a future date
     spec = importlib.util.spec_from_file_location("audit_webkit_e2e", script_path)
@@ -477,7 +561,85 @@ def test_hardened_webkit_e2e_script_syntax_and_coverage_mw039() -> None:
 
 
 # =============================================================================
-# 8. Real iPhone Simulator S2 Cupid SSE & WebKit CPU Starvation Regression Gates
+# 8. P0-12 / P1 / P2 iOS Bridge Hardening & WebApp Cross-Layer Gates
+# =============================================================================
+
+
+def test_ios_native_shell_csp_nocache_readyz_passcode_and_silver_evidence_hardening() -> None:
+    scheme_src = _read(IOS_BRIDGE_DIR / "MindWeaveSchemeHandler.swift")
+    server_sheet_src = _read(IOS_VIEWS_DIR / "ServerConfigSheet.swift")
+    bio_src = _read(IOS_BRIDGE_DIR / "BiometricLockManager.swift")
+    web_src = _read(IOS_BRIDGE_DIR / "WebContainerView.swift")
+    ui_src = _read(IOS_BRIDGE_DIR / "NativeUICoordinator.swift")
+    auth_src = _read(IOS_BRIDGE_DIR / "NativeAuthCoordinator.swift")
+    app_mjs = _read(REPO_ROOT / "src" / "mindweave" / "webapp" / "scripts" / "app.mjs")
+
+    # 1. MindWeaveSchemeHandler: zero 1-year immutable trap, 2 MB RAM cache, strict CSP, app-origin ACAO
+    assert "max-age=31536000" not in scheme_src
+    assert ", immutable" not in scheme_src
+    assert 'let cacheControl = "no-cache"' in scheme_src
+    assert "maxCachedAssetBytes = 2 * 1024 * 1024" in scheme_src
+    assert 'allowOrigin: "*"' not in scheme_src
+    assert '"Access-Control-Allow-Origin": "*"' not in scheme_src
+    assert "Content-Security-Policy" in scheme_src
+    assert "default-src 'self'" in scheme_src
+    assert "frame-ancestors 'none'" in scheme_src
+    assert "func healthProbeURLs(for baseURL: URL)" in scheme_src
+    assert "func shouldFallbackToHealthz(" in scheme_src
+
+    # 2. ServerConfigSheet probes /readyz first (Cloud Run GFE safe)
+    assert "MindWeaveSchemeHandler.healthProbeURLs(for: baseURL)" in server_sheet_src
+    assert "正在检测 /readyz" in server_sheet_src
+    assert "shouldFallbackToHealthz(" in server_sheet_src
+
+    # 3. BiometricLockManager + WebContainerView: fail-closed passcodeFallback + crash-window safe persistence + JS listener
+    assert "isAwaitingReauthFallback" in bio_src
+    assert "func completePasscodeFallbackAfterReauthReady()" in bio_src
+    assert "NativeAudioStore.shared.purgeAllLocalAudio()" in bio_src
+    recover_body = bio_src.split("func recoverFromUnavailablePasscode()", 1)[1].split(
+        "func completePasscodeFallbackAfterReauthReady()", 1
+    )[0]
+    complete_body = bio_src.split("func completePasscodeFallbackAfterReauthReady()", 1)[1].split(
+        "func openSystemSettings()", 1
+    )[0]
+    assert "userDefaults.set(false, forKey: Self.storageKey)" not in recover_body
+    assert "userDefaults.set(false, forKey: Self.storageKey)" in complete_body
+    assert "handlePasscodeDisabledFallback(" in web_src
+    assert "schemeHandler.clearSessionCookies()" in web_src
+    assert "biometrics.passcodeFallback" in app_mjs, (
+        "WebApp must listen for biometrics.passcodeFallback!"
+    )
+
+    # 4. Single-fired network.ready (zero duplicate __mwOnNetworkPathReady call)
+    assert "__mwOnNetworkPathReady" not in web_src
+    assert '"type": "network.ready"' in web_src
+
+    # 5. NativeUICoordinator explicit silver_evidence support + WebApp mwShare base64Data fix
+    assert 'normalizedPurpose == "silver_evidence"' in ui_src
+    assert "func allowsPhotoPicker(" in ui_src
+    assert "silver_evidence" in app_mjs
+    assert "hasNativeChannel('mwShare')" in app_mjs
+    assert re.search(r"shareNativeFile\(\{[^}]*\bbase64Data\b", app_mjs, re.DOTALL)
+    assert "shareNativeFile({ filename, mimeType: 'text/markdown', base64:" not in app_mjs
+
+    # 6. Sign in with Apple bridge wired on mwAuth (matching native_bridge.mjs signInWithApple)
+    assert 'case auth = "mwAuth"' in web_src
+    assert "NativeAuthCoordinator" in web_src
+    assert "ASAuthorizationAppleIDProvider" in auth_src
+    assert '"signinwithapple"' in auth_src
+    assert "buildAppleAuthResultPayload(" in auth_src
+
+    # 7. Canonical 金箭 / 银箭 product naming (zero stray 银盾 in user-facing iOS/WebApp copy)
+    index_html = _read(REPO_ROOT / "src" / "mindweave" / "webapp" / "index.html")
+    assert "银盾" not in ui_src
+    assert "银盾" not in index_html
+    assert "银盾" not in app_mjs
+    assert "银箭" in ui_src
+    assert "银箭" in index_html
+
+
+# =============================================================================
+# 9. Real iPhone Simulator S2 Cupid SSE & WebKit CPU Starvation Regression Gates
 # =============================================================================
 
 

@@ -100,6 +100,45 @@ jobs:
           (cd ios && xcodegen generate)
           xcodebuild -project ios/MindWeave.xcodeproj -list
 
+      - name: Run Swift XCTest unit suite (MindWeaveTests)
+        run: |
+          set -euo pipefail
+          mkdir -p ios/build
+          SIM_UDID="$(python3 - <<'PY'
+          import json, subprocess, sys
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"]).decode()
+          data = json.loads(raw)["devices"]
+          candidates = []
+          for runtime, devs in data.items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if not d.get("isAvailable", True):
+                      continue
+                  name = d.get("name", "")
+                  if "iPhone" not in name:
+                      continue
+                  score = 100 if ("16 Pro" in name and "Max" not in name) else (90 if "16" in name else 50)
+                  candidates.append((score, runtime, name, d["udid"]))
+          candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+          if not candidates:
+              sys.exit(1)
+          print(candidates[0][3])
+          PY
+          )"
+          xcrun simctl boot "${SIM_UDID}" || true
+          xcrun simctl bootstatus "${SIM_UDID}" -b
+          xcodebuild \
+            -project ios/MindWeave.xcodeproj \
+            -scheme MindWeave \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=${SIM_UDID}" \
+            -only-testing:MindWeaveTests \
+            CODE_SIGNING_ALLOWED=NO \
+            test 2>&1 | tee ios/build/xctest.log
+          xcrun simctl shutdown "${SIM_UDID}" || true
+
       - name: Build unsigned Release arm64 app and package MindWeave.ipa
         env:
           MARKETING_VERSION_OVERRIDE: ${{ inputs.marketing_version }}

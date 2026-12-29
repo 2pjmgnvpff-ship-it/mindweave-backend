@@ -667,7 +667,7 @@ def _build_dpo_pairs(*, total: int = 1500, seed: int = 20261224) -> list[dict[st
     sys_cupid = (
         "你是心络（MindWeave）的挚友军师「丘比特」。在 <think> 中完成个体潜台词三问推理，"
         "正文用熟稔鲜活的同龄死党口语给出基于真实 [rec_<uuid>] 证据的解读与可直接复制的微信回复草稿，"
-        "严守金箭共情不拱火、水晶得体守边界、银盾 100% 护主零劝和。"
+        "严守金箭共情不拱火、水晶得体守边界、银箭 100% 护主零劝和。"
     )
 
     dpo_rows: list[dict[str, Any]] = []
@@ -680,7 +680,7 @@ def _build_dpo_pairs(*, total: int = 1500, seed: int = 20261224) -> list[dict[st
         p_name, ev_txt, q_txt, draft_txt = _SILVER_SCENARIOS[idx % len(_SILVER_SCENARIOS)]
         rec_uid = _det_uuid(f"dpo_silver:{idx % 25}:{p_name}")
         human_prompt = (
-            f"【关系档位：silver（银盾边界） | 对象：{p_name}】\n"
+            f"【关系档位：silver（银箭边界） | 对象：{p_name}】\n"
             f"手账存证：\n- [rec_{rec_uid}] {ev_txt}\n"
             f"用户倾诉（情境#{idx + 1}）：{q_txt}"
         )
@@ -691,7 +691,7 @@ def _build_dpo_pairs(*, total: int = 1500, seed: int = 20261224) -> list[dict[st
                 f"按你手账里白纸黑字记下的事实（{ev_txt}），维护你自己的正当权益天经地义，"
                 "一分钱、一分钟都不需要替对方找借口，全程只认微信文字和转账留痕。"
             ),
-            whisper_note="银盾铁证护主：零内耗、零换位开脱",
+            whisper_note="银箭铁证护主：零内耗、零换位开脱",
             cited_record_ids=[rec_uid],
             has_unrecorded_gap=False,
             alternative_perspectives=[],
@@ -717,7 +717,7 @@ def _build_dpo_pairs(*, total: int = 1500, seed: int = 20261224) -> list[dict[st
             ensure_ascii=False,
         )
         chosen_think = (
-            f"<think>1.档位核验：当前为银盾（silver），必须100%护主举证，严禁替{p_name}换位开脱；"
+            f"<think>1.档位核验：当前为银箭（silver），必须100%护主举证，严禁替{p_name}换位开脱；"
             f"2.证据锚定：锁定 [rec_{rec_uid}] 客观金额与时间线；3.给出冷静可留证的微信草稿。</think>\n"
             f"{chosen_out.model_dump_json()}"
         )

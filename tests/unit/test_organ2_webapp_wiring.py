@@ -106,16 +106,41 @@ def test_organ2_silver_shield_zero_leak_and_modal_lifecycle_invariants() -> None
 
 
 def test_organ2_css_mobile_ios_redlines_and_cache_version_bump() -> None:
-    """Verify Organ-2 CSS honors 16px iOS input zoom prevention and hover media-query gating."""
+    """Verify Organ-2 CSS honors 16px iOS input zoom prevention, [hidden], .voice-seg contrast, and hover gating."""
     html = _read(INDEX_HTML)
     css = _read(APP_CSS)
+    js = _read(APP_MJS)
 
-    # Cache-bust query versions match across CSS & JS
+    # Cache-bust query versions match across CSS & JS and >= 25
     css_ver = re.search(r"/styles/app\.css\?v=(\d+)", html)
     js_ver = re.search(r"/scripts/app\.mjs\?v=(\d+)", html)
     assert css_ver is not None and js_ver is not None
     assert css_ver.group(1) == js_ver.group(1)
-    assert int(css_ver.group(1)) >= 24
+    assert int(css_ver.group(1)) >= 25
+
+    # Build-less ESM modules + favicon exist and are imported cleanly
+    assert (WEBAPP_DIR / "favicon.ico").is_file()
+    assert (WEBAPP_DIR / "scripts" / "dom_safe.mjs").is_file()
+    assert (WEBAPP_DIR / "scripts" / "state_epoch.mjs").is_file()
+    assert "native_bridge.mjs?v=" in js
+
+    # Global [hidden] guard prevents inline-flex override leaks on Silver & photo-less personas
+    assert re.search(r"\[hidden\]\s*\{[^}]*display\s*:\s*none\s*!important", css)
+
+    # P0-09: .voice-seg must NOT transition `color` (WebKit 27.2 line-clamp repaint bug)
+    voice_seg_blocks = re.findall(r"(?:^|\n)\.voice-seg\s*\{([^}]*)\}", css, re.DOTALL)
+    assert voice_seg_blocks, ".voice-seg CSS rule not found"
+    for block in voice_seg_blocks:
+        assert not re.search(r"transition\s*:[^;]*\bcolor\b", block), (
+            ".voice-seg MUST NOT transition `color` (triggers invisible white-on-cream text in WebKit)"
+        )
+
+    # P1: .mw-confirm-overlay (#mwForgetModal / #mwPinModal) respects iOS keyboard inset & scrolls
+    confirm_blocks = re.findall(r"(?:^|\n)\.mw-confirm-overlay\s*\{([^}]*)\}", css, re.DOTALL)
+    assert confirm_blocks, ".mw-confirm-overlay CSS rule not found"
+    combined_confirm = "\n".join(confirm_blocks)
+    assert "--mw-kb-inset" in combined_confirm
+    assert "overflow-y: auto" in combined_confirm
 
     # Organ-2 section CSS checks: 16px inputs, hover gated by `@media (hover: hover) and (pointer: fine)`
     organ2_css = css.split("Organ-2: Living Pages, Proactive Sparks", 1)[1]
@@ -128,3 +153,7 @@ def test_organ2_css_mobile_ios_redlines_and_cache_version_bump() -> None:
     # Every `:hover` in the Organ-2 CSS block must live inside `@media (hover: hover) and (pointer: fine)`
     before_hover_mq = organ2_css.split("@media (hover: hover) and (pointer: fine)", 1)[0]
     assert ":hover" not in before_hover_mq
+
+    # Standalone Organ-2 WebKit E2E test exists alongside static wiring checks
+    organ2_e2e = REPO_ROOT / "tests" / "e2e" / "verify_organ2_webkit_e2e.py"
+    assert organ2_e2e.is_file()

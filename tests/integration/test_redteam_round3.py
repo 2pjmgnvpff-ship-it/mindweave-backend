@@ -72,7 +72,14 @@ async def _signup_and_headers(
     )
     assert r2.status_code == 200, r2.text
     d2 = r2.json()
-    return {"Authorization": f"Bearer {d2['accessToken']}"}, str(d2["userId"])
+    hdrs = {"Authorization": f"Bearer {d2['accessToken']}"}
+    c_resp = await client.put(
+        "/v1/me/ai-consent",
+        headers=hdrs,
+        json={"granted": True, "policyVersion": "2026.12"},
+    )
+    assert c_resp.status_code == 200, c_resp.text
+    return hdrs, str(d2["userId"])
 
 
 async def _get_reauth_token(

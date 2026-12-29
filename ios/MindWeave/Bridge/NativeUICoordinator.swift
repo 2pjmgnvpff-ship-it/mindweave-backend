@@ -288,18 +288,35 @@ final class NativeUICoordinator: NSObject,
         }
     }
 
+    /// Purges temporary QuickLook preview directories without tearing down active observers.
+    func purgeTransientCaches() {
+        cleanupQuickLookTempDir()
+    }
+
     // MARK: - 1. Native Photo Picker (`PHPickerViewController` + `ImageIO` Zero-OOM)
+
+    /// Silver Shield blocks lifestyle/portrait photos, while explicitly permitting
+    /// `purpose == "silver_evidence"` for boundary evidence screenshot archival (no `tier: "crystal"` spoofing!).
+    nonisolated static func allowsPhotoPicker(tier: String, purpose: String?) -> Bool {
+        let normalizedTier = tier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedPurpose = (purpose ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedTier == "silver" {
+            return normalizedPurpose == "silver_evidence"
+        }
+        return true
+    }
 
     private func handlePickPhoto(_ dict: [String: Any], reqId: String) {
         let tier = ((dict["tier"] as? String) ?? "").lowercased()
-        if tier == "silver" {
+        let purpose = dict["purpose"] as? String
+        if !Self.allowsPhotoPicker(tier: tier, purpose: purpose) {
             settleRequest(reqId: reqId, payload: [
                 "type": "nativeUI.photoResult",
                 "reqId": reqId,
                 "ok": false,
                 "cancelled": false,
                 "images": [],
-                "error": "银盾边界模式不展示或附加照片",
+                "error": "银箭边界模式不展示或附加照片",
             ])
             return
         }
@@ -475,7 +492,7 @@ final class NativeUICoordinator: NSObject,
                 "type": "nativeUI.previewResult",
                 "reqId": reqId,
                 "ok": false,
-                "error": "银盾边界模式不展示照片预览",
+                "error": "银箭边界模式不展示照片预览",
             ])
             return
         }

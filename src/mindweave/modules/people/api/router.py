@@ -496,11 +496,13 @@ async def upload_person_photo(
     idem_key: str = Depends(require_idempotency_key),
     container: AppContainer = Depends(get_container),
 ) -> PersonDTO:
+    from mindweave.core.dependencies import extract_client_ip
+
     enforce_route_rate_limit(
         container,
         bucket="person_photo_upload",
         user_id=scope.user_id,
-        client_ip=request.client.host if request.client is not None else None,
+        client_ip=extract_client_ip(request),
         prod_capacity=20,
         dev_capacity=200,
         window_seconds=60.0,

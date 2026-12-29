@@ -15,13 +15,15 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import datetime as dt
 import json
 import math
+import sys
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from mapie.risk_control import BinaryClassificationController, precision
@@ -34,6 +36,7 @@ DEFAULT_CALIBRATION_OUTPUT_PATH = (
     REPO_ROOT / "src" / "mindweave" / "modules" / "capture" / "domain" / "calibration_params.json"
 )
 CALIBRATION_SCHEMA_VERSION = "1.0.0"
+CalibrationSourceLiteral = Literal["synthetic_prior", "empirical_holdout"]
 _EPS = 1e-6
 
 
@@ -53,6 +56,9 @@ class CalibrationFitReport:
     held_out_calibrated_probs: list[float]
     held_out_labels: list[int]
     output_path: Path
+    calibration_source: CalibrationSourceLiteral = "synthetic_prior"
+    n_empirical_samples: int = 0
+    calibrated_at_utc: str = ""
 
 
 def _clip_prob(p: float) -> float:
@@ -357,54 +363,74 @@ def load_empirical_calibration_splits(
 
     p_test = raw_probs[test_idx].copy()
     y_test = labels[test_idx].copy()
-    p_pool = raw_probs[fit_idx]
-    y_pool = labels[fit_idx]
+    p_pool = raw_probs[fit_idx].copy()
+    y_pool = labels[fit_idx].copy()
 
-    if n_total < 1600:
-        n_fit = 2400
-        pool_pos = np.flatnonzero(y_pool == 1)
-        pool_neg = np.flatnonzero(y_pool == 0)
+    # Strictly un-duplicated stratified 3-way split (temp ~25% / iso ~30% / ltt ~45%)
+    # so MAPIE Clopper-Pearson bounds reflect true finite-sample empirical counts (zero bootstrap inflation).
+    pool_pos = rng.permutation(np.flatnonzero(y_pool == 1))
+    pool_neg = rng.permutation(np.flatnonzero(y_pool == 0))
 
-        def _balanced_draw(indices: np.ndarray, target_k: int) -> np.ndarray:
-            reps, rem = divmod(target_k, len(indices))
-            parts = [rng.permutation(indices) for _ in range(reps)]
-            if rem > 0:
-                parts.append(rng.choice(indices, size=rem, replace=False))
-            return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+    def _split_three(indices: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        n_idx = len(indices)
+        if n_idx == 0:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty, empty
+        if n_idx == 1:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), indices
+        if n_idx == 2:
+            return indices[:1], np.empty(0, dtype=np.int64), indices[1:]
+        c1 = max(1, round(n_idx * 0.25))
+        c2 = max(c1 + 1, min(n_idx - 1, round(n_idx * 0.55)))
+        return indices[:c1], indices[c1:c2], indices[c2:]
 
-        if len(pool_pos) > 0 and len(pool_neg) > 0:
-            n_boot_pos = max(1, min(n_fit - 1, round(n_fit * (len(pool_pos) / len(y_pool)))))
-            n_boot_neg = n_fit - n_boot_pos
-            boot_pos = _balanced_draw(pool_pos, n_boot_pos)
-            boot_neg = _balanced_draw(pool_neg, n_boot_neg)
-            boot_idx = rng.permutation(np.concatenate([boot_pos, boot_neg]))
-        else:
-            boot_idx = rng.permutation(_balanced_draw(np.arange(len(y_pool)), n_fit))
-        p_fit = np.clip(
-            p_pool[boot_idx] + rng.normal(0.0, 1e-4, size=n_fit),
-            1e-4,
-            1.0 - 1e-4,
-        )
-        y_fit = y_pool[boot_idx].copy()
-    else:
-        p_fit = p_pool.copy()
-        y_fit = y_pool.copy()
+    t_pos, i_pos, l_pos = _split_three(pool_pos)
+    t_neg, i_neg, l_neg = _split_three(pool_neg)
 
-    n_f = len(p_fit)
-    i1 = round(n_f * 0.25)
-    i2 = round(n_f * 0.55)
+    temp_idx = rng.permutation(np.concatenate([t_pos, t_neg]))
+    iso_idx = rng.permutation(np.concatenate([i_pos, i_neg]))
+    ltt_idx = rng.permutation(np.concatenate([l_pos, l_neg]))
+
     return (
-        (p_fit[:i1], y_fit[:i1]),
-        (p_fit[i1:i2], y_fit[i1:i2]),
-        (p_fit[i2:], y_fit[i2:]),
+        (p_pool[temp_idx], y_pool[temp_idx]),
+        (p_pool[iso_idx], y_pool[iso_idx]),
+        (p_pool[ltt_idx], y_pool[ltt_idx]),
         (p_test, y_test),
     )
+
+
+def _count_valid_empirical_rows(jsonl_path: Path) -> int:
+    count = 0
+    for raw_line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, Mapping):
+            continue
+        rp_raw = obj.get("raw_prob")
+        lbl_raw = obj.get("label")
+        if (
+            isinstance(rp_raw, bool)
+            or not isinstance(rp_raw, int | float)
+            or isinstance(lbl_raw, bool)
+            or not isinstance(lbl_raw, int)
+        ):
+            continue
+        rp = float(rp_raw)
+        if math.isfinite(rp) and (0.0 < rp < 1.0) and lbl_raw in (0, 1):
+            count += 1
+    return count
 
 
 def fit_and_export_calibration(
     *,
     output_path: Path = DEFAULT_CALIBRATION_OUTPUT_PATH,
     empirical_jsonl_path: Path | None = None,
+    require_empirical: bool = False,
     target_fdr: float = 0.05,
     confidence_level: float = 0.99,
     seed: int = 20261224,
@@ -414,12 +440,22 @@ def fit_and_export_calibration(
         raise ValueError(f"target_fdr must be in (0, 0.5), got {target_fdr}")
     if not (0.5 < confidence_level < 1.0):
         raise ValueError(f"confidence_level must be in (0.5, 1.0), got {confidence_level}")
+    if require_empirical and empirical_jsonl_path is None:
+        raise ValueError(
+            "Empirical calibration is required (require_empirical=True) but empirical_jsonl_path is None"
+        )
 
+    calibration_source: CalibrationSourceLiteral
+    n_empirical_samples: int
     if empirical_jsonl_path is not None:
+        calibration_source = "empirical_holdout"
+        n_empirical_samples = _count_valid_empirical_rows(empirical_jsonl_path)
         (p_temp_fit, y_temp_fit), (p_iso_fit, y_iso_fit), (p_ltt, y_ltt), (p_test, y_test) = (
             load_empirical_calibration_splits(empirical_jsonl_path, seed=seed)
         )
     else:
+        calibration_source = "synthetic_prior"
+        n_empirical_samples = 0
         (p_temp_fit, y_temp_fit), (p_iso_fit, y_iso_fit), (p_ltt, y_ltt), (p_test, y_test) = (
             _synthesize_overconfident_extraction_splits(seed=seed)
         )
@@ -512,9 +548,13 @@ def fit_and_export_calibration(
     empirical_fdr = (
         float(np.sum(1 - y_test[auto_committed]) / n_committed) if n_committed > 0 else 0.0
     )
+    calibrated_at_utc = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     payload = {
         "version": CALIBRATION_SCHEMA_VERSION,
+        "calibration_source": calibration_source,
+        "n_empirical_samples": n_empirical_samples,
+        "calibrated_at_utc": calibrated_at_utc,
         "temperature": temperature,
         "isotonic_x": isotonic_x,
         "isotonic_y": isotonic_y,
@@ -553,6 +593,9 @@ def fit_and_export_calibration(
         held_out_calibrated_probs=cal_test,
         held_out_labels=y_test_list,
         output_path=output_path,
+        calibration_source=calibration_source,
+        n_empirical_samples=n_empirical_samples,
+        calibrated_at_utc=calibrated_at_utc,
     )
 
 
@@ -570,22 +613,39 @@ def main(argv: list[str] | None = None) -> int:
         "--empirical-jsonl",
         type=Path,
         default=None,
-        help="Optional empirical (raw_prob, label) JSONL exported from holdout evaluation",
+        help="Empirical (raw_prob, label) JSONL exported from holdout evaluation (required unless --allow-synthetic-prior)",
+    )
+    parser.add_argument(
+        "--allow-synthetic-prior",
+        action="store_true",
+        default=False,
+        help="Explicitly allow offline synthetic_prior bootstrap when no --empirical-jsonl is provided",
     )
     parser.add_argument("--target-fdr", type=float, default=0.05)
     parser.add_argument("--confidence-level", type=float, default=0.99)
     parser.add_argument("--seed", type=int, default=20261224)
     args = parser.parse_args(argv)
 
+    if args.empirical_jsonl is None and not args.allow_synthetic_prior:
+        print(
+            "[Calibration] ERROR: Refusing to silently emit synthetic_prior calibration params. "
+            "Pass --empirical-jsonl <holdout_pairs.jsonl> for production calibration, or "
+            "explicitly opt in with --allow-synthetic-prior for offline bootstrap.",
+            file=sys.stderr,
+        )
+        return 2
+
     rep = fit_and_export_calibration(
         output_path=args.output,
         empirical_jsonl_path=args.empirical_jsonl,
+        require_empirical=(args.empirical_jsonl is not None),
         target_fdr=args.target_fdr,
         confidence_level=args.confidence_level,
         seed=args.seed,
     )
     print(
         f"[Calibration] Wrote {rep.output_path} ({rep.output_path.stat().st_size} B) | "
+        f"source={rep.calibration_source} (n={rep.n_empirical_samples}) | "
         f"T={rep.temperature:.4f} | ECE {rep.ece_before:.4f} -> {rep.ece_after:.4f} | "
         f"auto_commit_thr={rep.conformal_auto_commit_threshold:.4f} | "
         f"held_out_FDR={rep.held_out_empirical_fdr:.4f}"

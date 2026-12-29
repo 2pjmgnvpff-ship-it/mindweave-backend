@@ -47,6 +47,14 @@ class AppleAuthRequest(CamelModel):
     display_email: OptionalValidatedEmailField = None
 
 
+class AuthCapabilitiesResponse(CamelModel):
+    """Public auth capabilities exposed by `GET /v1/auth/capabilities` (strictly fail-closed in prod)."""
+
+    dev_quick_login_enabled: bool = False
+    email_otp_enabled: bool = True
+    apple_sign_in_enabled: bool = False
+
+
 class AuthTokensResponse(CamelModel):
     user_id: UUID
     is_new_user: bool

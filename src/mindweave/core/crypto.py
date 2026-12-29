@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 ENVELOPE_VERSION_V1 = 0x01
 NONCE_LEN = 12
 MIN_CIPHERTEXT_LEN = 1 + NONCE_LEN + 16  # version + nonce + 16-byte GCM tag
+ALIAS_BLIND_INDEX_DOMAIN = "person_alias"
 
 
 class CryptoError(Exception):
@@ -51,19 +52,39 @@ class KekProvider(Protocol):
 
 
 class EnvKekProvider:
-    """Local/env KEK provider using AES-256-GCM key wrapping."""
+    """Local/env KEK provider using AES-256-GCM key wrapping with multi-KEK rotation keyring."""
 
-    def __init__(self, *, kek_hex: str, kek_id: str = "kek-local-v1") -> None:
+    def __init__(
+        self,
+        *,
+        kek_hex: str,
+        kek_id: str = "kek-local-v1",
+        kek_keyring: dict[str, str] | None = None,
+    ) -> None:
         raw = bytes.fromhex(kek_hex)
         if len(raw) != 32:
             raise ValueError("KEK must be 32 bytes (64 hex chars)")
         self._kek = raw
         self._aes = AESGCM(raw)
         self._kek_id = kek_id
+        self._keyring: dict[str, AESGCM] = {kek_id: self._aes}
+        if kek_keyring:
+            for ring_id, ring_hex in kek_keyring.items():
+                clean_id = str(ring_id).strip()
+                if not clean_id:
+                    continue
+                ring_bytes = bytes.fromhex(str(ring_hex).strip())
+                if len(ring_bytes) != 32:
+                    raise ValueError(f"Keyring entry {clean_id!r} must be 32 bytes (64 hex chars)")
+                self._keyring[clean_id] = AESGCM(ring_bytes)
 
     @property
     def kek_id(self) -> str:
         return self._kek_id
+
+    @property
+    def available_kek_ids(self) -> tuple[str, ...]:
+        return tuple(self._keyring.keys())
 
     def wrap_dek(self, *, user_id: UUID, dek: bytes) -> bytes:
         if len(dek) != 32:
@@ -74,15 +95,18 @@ class EnvKekProvider:
         return bytes([ENVELOPE_VERSION_V1]) + nonce + ct
 
     def unwrap_dek(self, *, user_id: UUID, wrapped_dek: bytes, kek_id: str) -> bytes:
-        if kek_id != self._kek_id:
-            raise CryptoError(f"Unknown KEK id {kek_id!r} (expected {self._kek_id!r})")
+        cipher = self._keyring.get(kek_id)
+        if cipher is None:
+            raise CryptoError(
+                f"Unknown KEK id {kek_id!r} (available: {sorted(self._keyring.keys())!r})"
+            )
         if len(wrapped_dek) < MIN_CIPHERTEXT_LEN or wrapped_dek[0] != ENVELOPE_VERSION_V1:
             raise CryptoError("Malformed wrapped DEK header")
         nonce = wrapped_dek[1 : 1 + NONCE_LEN]
         ct = wrapped_dek[1 + NONCE_LEN :]
         aad = f"user_keys:wrapped_dek:{user_id}:{kek_id}".encode()
         try:
-            dek = self._aes.decrypt(nonce, ct, aad)
+            dek = cipher.decrypt(nonce, ct, aad)
         except InvalidTag as exc:
             raise CryptoError("Wrapped DEK authentication failed") from exc
         if len(dek) != 32:

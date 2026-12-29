@@ -316,14 +316,14 @@ def _build_teacher_only_prompt(
         if candidate.extra_meta.get("expect_pure_life_record") is True:
             hints.append(
                 "本样本为纯生活共同记忆片段（expect_pure_life_record=true）：请仅提取真实共同经历与状态为 "
-                "event 或 note（无配文银盾生活照输出 facts: []），严禁无中生有硬掰出 taboo 或带日期的 promise/date 备忘！"
+                "event 或 note（无配文银箭生活照输出 facts: []），严禁无中生有硬掰出 taboo 或带日期的 promise/date 备忘！"
             )
         if candidate.extra_meta.get("is_silver_lifestyle_negative") is True or (
             candidate.task_family == "V2_lifestyle_photo"
             and candidate.scoped_person_tier is Tier.SILVER
         ):
             hints.append(
-                "当前为银盾（silver）边界人物普通生活照片：严禁脑补 preference/wish/taboo/promise；"
+                "当前为银箭（silver）边界人物普通生活照片：严禁脑补 preference/wish/taboo/promise；"
                 "无配文纯图必须输出 facts: []，且 scoped_person_locked 设为 true。"
             )
         if candidate.scoped_person_id is not None:

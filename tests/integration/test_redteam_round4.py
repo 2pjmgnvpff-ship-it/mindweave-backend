@@ -78,7 +78,14 @@ async def _signup_and_headers(
     )
     assert r2.status_code == 200, r2.text
     d2 = r2.json()
-    return {"Authorization": f"Bearer {d2['accessToken']}"}, str(d2["userId"])
+    hdrs = {"Authorization": f"Bearer {d2['accessToken']}"}
+    c_resp = await client.put(
+        "/v1/me/ai-consent",
+        headers=hdrs,
+        json={"granted": True, "policyVersion": "2026.12"},
+    )
+    assert c_resp.status_code == 200, c_resp.text
+    return hdrs, str(d2["userId"])
 
 
 async def _get_reauth_token(
@@ -623,6 +630,7 @@ async def test_r4_06_openapi_and_schemathesis_operation_fuzz_sweep(
     public_unauth_paths = {
         "/healthz",
         "/readyz",
+        "/v1/auth/capabilities",
         "/v1/auth/apple",
         "/v1/auth/email/otp:request",
         "/v1/auth/email/otp:verify",
@@ -645,22 +653,29 @@ async def test_r4_06_openapi_and_schemathesis_operation_fuzz_sweep(
                 assert req_key in prob, f"Missing RFC7807 field {req_key!r} on {label}"
             assert prob["status"] == resp.status_code
 
+    def _substitute_path(path_tmpl: str, *, uuid_val: str, slot_val: str) -> str:
+        return (
+            path_tmpl.replace("{person_id}", uuid_val)
+            .replace("{alias_id}", uuid_val)
+            .replace("{capture_id}", uuid_val)
+            .replace("{material_id}", uuid_val)
+            .replace("{fact_id}", uuid_val)
+            .replace("{item_id}", uuid_val)
+            .replace("{reminder_id}", uuid_val)
+            .replace("{device_id}", uuid_val)
+            .replace("{export_id}", uuid_val)
+            .replace("{circle_id}", uuid_val)
+            .replace("{spark_id}", uuid_val)
+            .replace("{card_id}", uuid_val)
+            .replace("{slot}", slot_val)
+        )
+
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         # 1. Unauthenticated sweep across EVERY protected OpenAPI operation -> 401 problem+json
         dummy_uuid = str(uuid4())
         for path_tmpl, methods in schema_dict["paths"].items():
-            concrete_path = (
-                path_tmpl.replace("{person_id}", dummy_uuid)
-                .replace("{alias_id}", dummy_uuid)
-                .replace("{capture_id}", dummy_uuid)
-                .replace("{material_id}", dummy_uuid)
-                .replace("{fact_id}", dummy_uuid)
-                .replace("{item_id}", dummy_uuid)
-                .replace("{reminder_id}", dummy_uuid)
-                .replace("{device_id}", dummy_uuid)
-                .replace("{export_id}", dummy_uuid)
-                .replace("{slot}", "avatar")
-            )
+            concrete_path = _substitute_path(path_tmpl, uuid_val=dummy_uuid, slot_val="avatar")
+            assert "{" not in concrete_path, f"Unsubstituted path param in {concrete_path}"
             for method_lower in methods:
                 if method_lower not in ("get", "post", "put", "patch", "delete"):
                     continue
@@ -686,17 +701,8 @@ async def test_r4_06_openapi_and_schemathesis_operation_fuzz_sweep(
         for path_tmpl, methods in schema_dict["paths"].items():
             # Case A: Malformed non-UUID path parameters (`not-a-uuid`) -> clean 422 problem+json
             if "{" in path_tmpl:
-                bad_uuid_path = (
-                    path_tmpl.replace("{person_id}", "not-a-uuid")
-                    .replace("{alias_id}", "not-a-uuid")
-                    .replace("{capture_id}", "not-a-uuid")
-                    .replace("{material_id}", "not-a-uuid")
-                    .replace("{fact_id}", "not-a-uuid")
-                    .replace("{item_id}", "not-a-uuid")
-                    .replace("{reminder_id}", "not-a-uuid")
-                    .replace("{device_id}", "not-a-uuid")
-                    .replace("{export_id}", "not-a-uuid")
-                    .replace("{slot}", "invalid_slot")
+                bad_uuid_path = _substitute_path(
+                    path_tmpl, uuid_val="not-a-uuid", slot_val="invalid_slot"
                 )
                 for method_lower in methods:
                     if method_lower not in ("get", "post", "put", "patch", "delete"):
@@ -717,17 +723,8 @@ async def test_r4_06_openapi_and_schemathesis_operation_fuzz_sweep(
                     )
 
             # Case B: Valid UUIDs (nonexistent resource or empty boundary payload) + missing/present headers
-            concrete_valid_uuid_path = (
-                path_tmpl.replace("{person_id}", dummy_uuid)
-                .replace("{alias_id}", dummy_uuid)
-                .replace("{capture_id}", dummy_uuid)
-                .replace("{material_id}", dummy_uuid)
-                .replace("{fact_id}", dummy_uuid)
-                .replace("{item_id}", dummy_uuid)
-                .replace("{reminder_id}", dummy_uuid)
-                .replace("{device_id}", dummy_uuid)
-                .replace("{export_id}", dummy_uuid)
-                .replace("{slot}", "avatar")
+            concrete_valid_uuid_path = _substitute_path(
+                path_tmpl, uuid_val=dummy_uuid, slot_val="avatar"
             )
             for method_lower in methods:
                 if method_lower not in ("get", "post", "put", "patch", "delete"):

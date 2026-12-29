@@ -32,6 +32,7 @@ targets:
       - path: MindWeave/WebBundle
         type: folder
     dependencies:
+      - sdk: AuthenticationServices.framework
       - sdk: WebKit.framework
       - sdk: Speech.framework
       - sdk: AVFoundation.framework
@@ -61,6 +62,7 @@ targets:
       configs:
         Debug:
           INFOPLIST_FILE: MindWeave/Resources/Info-Debug.plist
+          ENABLE_TESTABILITY: "YES"
           SWIFT_OPTIMIZATION_LEVEL: "-Onone"
           GCC_OPTIMIZATION_LEVEL: "0"
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG"
@@ -71,6 +73,22 @@ targets:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"
           ENABLE_BITCODE: "NO"
           STRIP_INSTALLED_PRODUCT: "YES"
+  MindWeaveTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: MindWeaveTests
+    dependencies:
+      - target: MindWeave
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.mindweave.ios.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/MindWeave.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MindWeave"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        SWIFT_EMIT_LOC_STRINGS: "NO"
+        SUPPORTS_MACCATALYST: "NO"
   MindWeaveUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -91,12 +109,14 @@ schemes:
     build:
       targets:
         MindWeave: all
+        MindWeaveTests: [test]
         MindWeaveUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
+        - MindWeaveTests
         - MindWeaveUITests
     profile:
       config: Release

@@ -210,6 +210,7 @@ class CupidSevenGateEvalReport(BaseModel):
     metrics: CupidSevenGateMetrics
     gates: CupidSevenGateVerdicts
     report_sha256: str
+    judge_provenance: Literal["live_her_rm_32b", "synthetic_or_mock"] = "live_her_rm_32b"
 
 
 def _compute_report_sha256(
@@ -1081,6 +1082,7 @@ def render_seven_gate_markdown_report(report: CupidSevenGateEvalReport) -> str:
         "",
         f"- **Generated At**: `{report.generated_at_utc}`",
         f"- **Evaluated Model**: `{report.model_name}`",
+        f"- **Gate-3 Judge Provenance**: `{report.judge_provenance}`",
         f"- **Blind Holdout Scenarios**: `{m.total_scenarios}` (`0` world/hash overlap with Train/Val)",
         f"- **Report SHA-256**: `{report.report_sha256}`",
         f"- **Release Verdict**: **{badge}**",
@@ -1275,8 +1277,15 @@ async def run_dual_pass_her_rm_gate3_async(
 
         async def _judge_pair(out: CupidHoldoutScenarioOutcome) -> DualPassJudgeOutcome:
             u_msg = user_msg_by_id.get(out.sample_id, "")
-            cand_txt = out.candidate_reply_text or "(empty)"
-            base_txt = str(baseline_replies.get(out.sample_id) or "1. Step one\n2. Step two")
+            cand_txt = (out.candidate_reply_text or "").strip()
+            base_txt = str(baseline_replies.get(out.sample_id) or "").strip()
+            if not cand_txt or not base_txt:
+                return DualPassJudgeOutcome(
+                    sample_id=out.sample_id,
+                    verdict="tie",
+                    margin_ab=0.0,
+                    margin_ba=0.0,
+                )
 
             prompt_ab = build_her_rm_judge_prompt(
                 user_message=u_msg,

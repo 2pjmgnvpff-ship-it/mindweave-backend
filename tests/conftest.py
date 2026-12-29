@@ -19,10 +19,20 @@ from mindweave.core.dependencies import AppContainer
 
 def _db_urls() -> tuple[str, str, str, str]:
     db_name = os.environ.get("MINDWEAVE_TEST_DB_NAME", "mindweave_test")
-    app_url = f"postgresql+asyncpg://mindweave_app:mindweave_app@127.0.0.1:55432/{db_name}"
-    sys_url = f"postgresql+asyncpg://mindweave_system:mindweave_system@127.0.0.1:55432/{db_name}"
-    mig_url = f"postgresql+asyncpg://mindweave_owner:mindweave_owner@127.0.0.1:55432/{db_name}"
-    return db_name, app_url, sys_url, mig_url
+    app_url = os.environ.get(
+        "MINDWEAVE_APP_DATABASE_URL",
+        f"postgresql+asyncpg://mindweave_app:mindweave_app@127.0.0.1:55432/{db_name}",
+    )
+    sys_url = os.environ.get(
+        "MINDWEAVE_SYSTEM_DATABASE_URL",
+        f"postgresql+asyncpg://mindweave_system:mindweave_system@127.0.0.1:55432/{db_name}",
+    )
+    mig_url = os.environ.get(
+        "MINDWEAVE_MIGRATION_DATABASE_URL",
+        f"postgresql+asyncpg://mindweave_owner:mindweave_owner@127.0.0.1:55432/{db_name}",
+    )
+    resolved_db_name = app_url.rsplit("/", 1)[-1].split("?", 1)[0] or db_name
+    return resolved_db_name, app_url, sys_url, mig_url
 
 
 @pytest.fixture(scope="session", autouse=True)

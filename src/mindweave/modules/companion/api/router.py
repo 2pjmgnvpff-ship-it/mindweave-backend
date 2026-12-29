@@ -9,9 +9,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from mindweave.core.dependencies import (
     AppContainer,
+    enforce_route_rate_limit,
+    extract_client_ip,
     get_container,
     get_current_user_scope,
     parse_uuid_param,
+    require_ai_processing_consent,
     require_idempotency_key,
 )
 from mindweave.modules.companion.api.dto import (
@@ -94,9 +97,19 @@ async def send_person_chat_message(
     stream: bool | None = Query(default=None),
     accept: str | None = Header(default=None, alias="Accept"),
     idem_key: str = Depends(require_idempotency_key),
-    scope: UserScope = Depends(get_current_user_scope),
+    scope: UserScope = Depends(require_ai_processing_consent),
     container: AppContainer = Depends(get_container),
 ) -> Response:
+    enforce_route_rate_limit(
+        container,
+        bucket="companion_chat",
+        user_id=scope.user_id,
+        client_ip=extract_client_ip(request),
+        prod_capacity=30,
+        dev_capacity=300,
+        window_seconds=60.0,
+        extras_override_key="companion_chat_rate_limit",
+    )
     pid = parse_uuid_param(person_id, field_name="personId")
     person_scope = scope.person(pid)
     svc = CompanionService(container)
@@ -136,9 +149,19 @@ async def stream_person_chat_v10(
     body: StreamChatRequest,
     request: Request,
     idem_key: str = Depends(require_idempotency_key),
-    scope: UserScope = Depends(get_current_user_scope),
+    scope: UserScope = Depends(require_ai_processing_consent),
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
+    enforce_route_rate_limit(
+        container,
+        bucket="companion_chat",
+        user_id=scope.user_id,
+        client_ip=extract_client_ip(request),
+        prod_capacity=30,
+        dev_capacity=300,
+        window_seconds=60.0,
+        extras_override_key="companion_chat_rate_limit",
+    )
     pid = parse_uuid_param(person_id, field_name="personId")
     svc = CompanionService(container)
     sse_iter = await svc.prepare_sse_stream(
@@ -219,9 +242,19 @@ async def send_global_chat_message(
     stream: bool | None = Query(default=None),
     accept: str | None = Header(default=None, alias="Accept"),
     idem_key: str = Depends(require_idempotency_key),
-    scope: UserScope = Depends(get_current_user_scope),
+    scope: UserScope = Depends(require_ai_processing_consent),
     container: AppContainer = Depends(get_container),
 ) -> Response:
+    enforce_route_rate_limit(
+        container,
+        bucket="companion_chat",
+        user_id=scope.user_id,
+        client_ip=extract_client_ip(request),
+        prod_capacity=30,
+        dev_capacity=300,
+        window_seconds=60.0,
+        extras_override_key="companion_chat_rate_limit",
+    )
     svc = CompanionService(container)
     # For `/companion/global/chat`, default to JSON unless caller explicitly asks for SSE stream
     default_stream = (
@@ -267,9 +300,19 @@ async def stream_global_chat(
     body: StreamChatRequest,
     request: Request,
     idem_key: str = Depends(require_idempotency_key),
-    scope: UserScope = Depends(get_current_user_scope),
+    scope: UserScope = Depends(require_ai_processing_consent),
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
+    enforce_route_rate_limit(
+        container,
+        bucket="companion_chat",
+        user_id=scope.user_id,
+        client_ip=extract_client_ip(request),
+        prod_capacity=30,
+        dev_capacity=300,
+        window_seconds=60.0,
+        extras_override_key="companion_chat_rate_limit",
+    )
     svc = CompanionService(container)
     sse_iter = await svc.prepare_global_sse_stream(
         user_scope=scope,
@@ -434,10 +477,21 @@ async def patch_friend_circle(
     summary="List gentle follow-up sparks and current interruption preference",
 )
 async def list_companion_sparks(
+    request: Request,
     status: Literal["open", "engaged", "dismissed", "snoozed", "all"] = Query(default="open"),
-    scope: UserScope = Depends(get_current_user_scope),
+    scope: UserScope = Depends(require_ai_processing_consent),
     container: AppContainer = Depends(get_container),
 ) -> SparkListResponse:
+    enforce_route_rate_limit(
+        container,
+        bucket="companion_sparks",
+        user_id=scope.user_id,
+        client_ip=extract_client_ip(request),
+        prod_capacity=60,
+        dev_capacity=600,
+        window_seconds=60.0,
+        extras_override_key="companion_sparks_rate_limit",
+    )
     svc = LivingPageService(container)
     return await svc.list_sparks(scope=scope, status_filter=status)
 
@@ -501,6 +555,16 @@ async def forget_companion_memories(
     scope: UserScope = Depends(get_current_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> ForgetReceiptDto:
+    enforce_route_rate_limit(
+        container,
+        bucket="companion_forget",
+        user_id=scope.user_id,
+        client_ip=extract_client_ip(request),
+        prod_capacity=15,
+        dev_capacity=200,
+        window_seconds=60.0,
+        extras_override_key="companion_forget_rate_limit",
+    )
     svc = CompanionForgetService(container)
     return await svc.forget(
         scope=scope,

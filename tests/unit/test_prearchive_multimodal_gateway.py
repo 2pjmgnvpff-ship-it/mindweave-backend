@@ -217,6 +217,7 @@ async def test_gateway_routes_organ1_to_lora_extract_base_url_and_forwards_image
         lora_api_key="sk-local-vllm",
         kek_hex="ab" * 32,
         jwt_secret="z" * 40,
+        allow_local_blob_storage_in_prod=True,
     )
     gw: ModelGatewayPort = ModelGateway(settings)
     assert isinstance(gw, ModelGateway)

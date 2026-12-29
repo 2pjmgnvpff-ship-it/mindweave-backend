@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -254,7 +255,6 @@ class CompanionService:
 
     async def _enqueue_job(
         self,
-        session: AsyncSession,
         *,
         scope: PersonScope,
         task_name: str,
@@ -263,13 +263,14 @@ class CompanionService:
     ) -> None:
         queue = self._resolve_job_queue()
         if queue is not None:
-            await queue.enqueue(
-                session,
-                task_name=task_name,
-                payload=payload,
-                user_id=scope.user_id,
-                idempotency_key=idempotency_key,
-            )
+            async with self._container.db.system_session() as sys_sess:
+                await queue.enqueue(
+                    sys_sess,
+                    task_name=task_name,
+                    payload=payload,
+                    user_id=scope.user_id,
+                    idempotency_key=idempotency_key,
+                )
             return
 
         now = self._container.clock.now()
@@ -519,6 +520,16 @@ class CompanionService:
                         safety_decision=None,
                     )
 
+            from mindweave.core.dependencies import has_ai_processing_consent
+            from mindweave.core.errors import ForbiddenError
+
+            if not await has_ai_processing_consent(session, resolved_user_scope):
+                raise ForbiddenError(
+                    "AI processing consent is required before using Cupid companion chat. "
+                    "Enable AI processing via PUT /v1/me/ai-consent.",
+                    error_code="ai_consent_required",
+                )
+
             dek = await self._container.load_user_dek(session, resolved_user_scope)
             now = self._container.clock.now()
             if is_global:
@@ -553,18 +564,32 @@ class CompanionService:
                 ):
                     reused_user_row = latest_msg
 
-            # 2. Update SoulPrefs BEFORE building context so explicit style feedback applies on this turn
-            await self._maybe_update_soul_prefs_in_session(
-                session,
-                user_scope=resolved_user_scope,
-                dek=dek,
-                user_message=cleaned_msg,
-                tz_name=getattr(self._container.settings, "default_timezone", "Asia/Shanghai"),
-                now=now,
+            # 2. Evaluate independent Safety channel FIRST (Invariant I5) before mutating SoulPrefs
+            safety_decision = await safety_svc.evaluate(
+                scope=effective_scope.user_scope,
+                text=cleaned_msg,
+                session=session,
             )
 
-            # 3. Build person-isolated OR global cross-friend context
+            # 3. Update SoulPrefs ONLY on NORMAL turns so explicit style feedback applies on this turn
+            if safety_decision.category is SafetyCategory.NORMAL:
+                await self._maybe_update_soul_prefs_in_session(
+                    session,
+                    user_scope=resolved_user_scope,
+                    dek=dek,
+                    user_message=cleaned_msg,
+                    tz_name=getattr(self._container.settings, "default_timezone", "Asia/Shanghai"),
+                    now=now,
+                )
+
+            # 4. Build person-isolated OR global cross-friend context
             if is_global:
+                explicit_silver_query = bool(
+                    re.search(
+                        r"(?:欠我|欠款|借款|借钱|退租|水电差额|维权|取证|留痕|证据|银箭)",
+                        cleaned_msg,
+                    )
+                )
                 context = await self._ctx_builder.build_global(
                     session,
                     user_scope=resolved_user_scope,
@@ -573,6 +598,7 @@ class CompanionService:
                     user_message=cleaned_msg,
                     referenced_material_ids=referenced_material_ids,
                     exclude_message_id=reused_user_row.id if reused_user_row is not None else None,
+                    include_silver=explicit_silver_query,
                 )
             else:
                 context = await self._ctx_builder.build(
@@ -584,7 +610,7 @@ class CompanionService:
                     exclude_message_id=reused_user_row.id if reused_user_row is not None else None,
                 )
 
-            # 3. Enforce daily chat quota BEFORE saving new user message (skip if reusing unanswered row)
+            # 5. Enforce daily chat quota BEFORE saving new user message (skip if reusing unanswered row)
             if reused_user_row is None:
                 await self._container.quotas.check_chat_quota(
                     session,
@@ -592,7 +618,7 @@ class CompanionService:
                     tz_name=context.timezone,
                 )
 
-            # 4. Update continuous session window & late-night care check on ChatThreadRow
+            # 6. Update continuous session window & late-night care check on ChatThreadRow
             thread = await self._repo.get_or_create_thread_for_update(
                 session,
                 effective_scope,
@@ -621,14 +647,7 @@ class CompanionService:
             thread.message_count = prev_msg_count + 1
             thread.updated_at = now
 
-            # 5. Evaluate independent Safety channel FIRST (Invariant I5)
-            safety_decision = await safety_svc.evaluate(
-                scope=effective_scope.user_scope,
-                text=cleaned_msg,
-                session=session,
-            )
-
-            # 6. Persist user ChatMessageRow encrypted with DEK + AAD (or reuse trailing unanswered row)
+            # 7. Persist user ChatMessageRow encrypted with DEK + AAD (or reuse trailing unanswered row)
             if reused_user_row is not None:
                 user_msg_row = reused_user_row
                 user_msg_row.safety_category = safety_decision.category.value
@@ -1250,6 +1269,11 @@ class CompanionService:
             raw_user_message=cleaned_msg,
             person_tiers=person_tiers,
         )
+        if is_global and context.contains_silver_context:
+            sentinel.record_data_read(
+                tier=Tier.SILVER,
+                has_untrusted_transcript_quote=False,
+            )
         sandbox = AgentMemorySandbox(
             mode=mode_lit,
             scoped_person_id=scoped_pid_str,
@@ -1404,6 +1428,7 @@ class CompanionService:
             return []
 
         target_pid, target_pname = matched_target
+        target_tier = ctx.global_person_tiers.get(target_pid, Tier.GOLD)
         from mindweave.ai.schemas.contracts import ExtractRecordInput, KnownPersonRef
         from mindweave.modules.memory.application.dto import FactCreateRequest
         from mindweave.modules.memory.application.service import MemoryService
@@ -1419,23 +1444,27 @@ class CompanionService:
                     current_date=local_today.isoformat(),
                     route_mode="current",
                     scoped_person_id=target_pid,
-                    scoped_person_tier=Tier.GOLD,
+                    scoped_person_tier=target_tier,
                     input_source="chat",
                     known_persons=[
                         KnownPersonRef(
                             person_id=target_pid,
                             display_name=mask_hard_pii(target_pname).masked_text,
-                            tier=Tier.GOLD,
+                            tier=target_tier,
                         )
                     ],
                 ),
                 session=None,
             )
+            from mindweave.modules.companion.domain.tier_policy import (
+                is_interrogative_writeback_text,
+            )
+
             mem_svc = MemoryService(self._container)
             global_items: list[WritebackFactItemDto] = []
             for idx, ef in enumerate(ext_out.facts[:3]):
                 clean_c = sanitize_text(ef.content, allow_empty=True).cleaned_text
-                if not clean_c:
+                if not clean_c or is_interrogative_writeback_text(clean_c):
                     continue
                 created_fact, _hit = await mem_svc.create_fact(
                     scope=ctx.scope.user_scope,
@@ -1615,34 +1644,35 @@ class CompanionService:
                     )
                 )
 
+            pending_bg_jobs: list[tuple[str, dict[str, Any], str]] = []
             # Enqueue async fact write-back on single-person turns (worker handler is idempotent!)
             if should_wb and not ctx.is_global:
-                await self._enqueue_job(
-                    session,
-                    scope=scope,
-                    task_name=TASK_WRITEBACK_CHAT_FACTS,
-                    payload={
-                        "user_id": str(scope.user_id),
-                        "person_id": str(scope.person_id),
-                        "message_id": str(prepared.user_msg_dto.id),
-                    },
-                    idempotency_key=f"chat-writeback:{prepared.user_msg_dto.id}",
+                pending_bg_jobs.append(
+                    (
+                        TASK_WRITEBACK_CHAT_FACTS,
+                        {
+                            "user_id": str(scope.user_id),
+                            "person_id": str(scope.person_id),
+                            "message_id": str(prepared.user_msg_dto.id),
+                        },
+                        f"chat-writeback:{prepared.user_msg_dto.id}",
+                    )
                 )
 
             # Enqueue rolling thread summarization every 12 messages on single-person threads
             if not ctx.is_global and (prev_total // 12) < (new_total // 12):
                 bucket = new_total // 12
-                await self._enqueue_job(
-                    session,
-                    scope=scope,
-                    task_name=TASK_SUMMARIZE_THREAD,
-                    payload={
-                        "user_id": str(scope.user_id),
-                        "person_id": str(scope.person_id),
-                        "thread_id": str(thread.id),
-                        "bucket": bucket,
-                    },
-                    idempotency_key=f"chat-summarize:{thread.id}:{bucket}",
+                pending_bg_jobs.append(
+                    (
+                        TASK_SUMMARIZE_THREAD,
+                        {
+                            "user_id": str(scope.user_id),
+                            "person_id": str(scope.person_id),
+                            "thread_id": str(thread.id),
+                            "bucket": bucket,
+                        },
+                        f"chat-summarize:{thread.id}:{bucket}",
+                    )
                 )
 
             asst_hydrated = self._repo.decrypt_message_row(
@@ -1656,6 +1686,14 @@ class CompanionService:
                     "commentary_steps": clean_commentary,
                     "proposed_cards": final_cards,
                 }
+            )
+
+        for job_task, job_payload, job_idem in pending_bg_jobs:
+            await self._enqueue_job(
+                scope=scope,
+                task_name=job_task,
+                payload=job_payload,
+                idempotency_key=job_idem,
             )
 
         writeback_items: list[WritebackFactItemDto] = []

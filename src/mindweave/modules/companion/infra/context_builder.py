@@ -255,6 +255,8 @@ class BuiltCompanionContext:
     active_reminders: list[str] = field(default_factory=list)
     is_global: bool = False
     global_person_aliases: dict[str, tuple[UUID, str]] = field(default_factory=dict)
+    global_person_tiers: dict[UUID, Tier] = field(default_factory=dict)
+    contains_silver_context: bool = False
     prompt_id: str = "ask_relationship"
     memguard_markdown: str = ""
     situational_exemplars: str = ""
@@ -907,6 +909,7 @@ class ContextBuilder:
         referenced_material_ids: Sequence[UUID] = (),
         safety_override: SafetyCategory = SafetyCategory.NORMAL,
         exclude_message_id: UUID | None = None,
+        include_silver: bool = False,
     ) -> BuiltCompanionContext:
         """Build cross-friend `CompanionChatInput` strictly scoped to `user_scope.user_id` (`UX-P0-09`)."""
         global_scope = user_scope.person(global_anchor_id)
@@ -945,6 +948,7 @@ class ContextBuilder:
         person_tiers: dict[UUID, Tier] = {}
         person_aliases: dict[str, tuple[UUID, str]] = {}
         prompt_traits: list[str] = []
+        contains_silver_context = False
 
         for prow in person_rows:
             pname = self._cipher.decrypt_str(
@@ -1002,6 +1006,14 @@ class ContextBuilder:
             if pname:
                 person_aliases[pname.lower()] = (prow.id, pname)
 
+            # P0-03 (2B): Never pre-load Tier.SILVER profiles into Round-1 global prompt context
+            # unless explicitly unlocked (`include_silver=True`); force on-demand ATEM tool reads
+            # so SentinelTaintTracker deterministically records Silver taint.
+            if ptier is Tier.SILVER and not include_silver:
+                continue
+            if ptier is Tier.SILVER:
+                contains_silver_context = True
+
             summary_bits: list[str] = []
             if prole:
                 summary_bits.append(prole)
@@ -1037,6 +1049,11 @@ class ContextBuilder:
                     person_aliases[atext.lower()] = (arow.person_id, pname)
 
         active_person_ids = list(person_by_id.keys())
+        preload_person_ids = [
+            pid
+            for pid in active_person_ids
+            if include_silver or person_tiers.get(pid) is not Tier.SILVER
+        ]
         record_catalog: dict[UUID, CitationRecordMeta] = {}
         referenced_materials: list[ContextMaterialItem] = []
         confirmed_fact_items: list[ContextFactItem] = []
@@ -1109,6 +1126,8 @@ class ContextBuilder:
                 raise NotFoundError("One or more referenced materials do not exist")
             for mid in dedup_ref_ids:
                 rec = ref_by_id[mid]
+                if person_tiers.get(rec.person_id) is Tier.SILVER:
+                    contains_silver_context = True
                 pname = person_names.get(rec.person_id, "好友")
                 cat_title, body, clean_snip = _decrypt_global_record(rec, pname)
                 happened_str = rec.happened_on.isoformat() if rec.happened_on is not None else None
@@ -1135,8 +1154,8 @@ class ContextBuilder:
                 )
                 used_material_chars += len(masked_t) + len(masked_b)
 
-        # 2. Load & rank confirmed active facts across ALL contacts (taboos, promises, dates, debts first!)
-        if active_person_ids:
+        # 2. Load & rank confirmed active facts across non-Silver contacts (unless include_silver=True)
+        if preload_person_ids:
             fact_stmt = (
                 select(FactRow, RecordRow)
                 .outerjoin(
@@ -1148,7 +1167,7 @@ class ContextBuilder:
                 )
                 .where(
                     FactRow.user_id == user_scope.user_id,
-                    FactRow.person_id.in_(active_person_ids),
+                    FactRow.person_id.in_(preload_person_ids),
                     FactRow.status == FactStatus.CONFIRMED.value,
                     FactRow.invalid_at.is_(None),
                     or_(
@@ -1254,7 +1273,7 @@ class ContextBuilder:
             )
             rec_stmt = select(RecordRow).where(
                 RecordRow.user_id == user_scope.user_id,
-                RecordRow.person_id.in_(active_person_ids),
+                RecordRow.person_id.in_(preload_person_ids),
                 RecordRow.deleted_at.is_(None),
                 RecordRow.review_state != RecordReviewState.HELD.value,
                 or_(~has_any_fact, has_active_confirmed_fact),
@@ -1319,13 +1338,13 @@ class ContextBuilder:
                 )
                 used_material_chars += item_chars
 
-            # 4. Load upcoming active reminders across ALL contacts
+            # 4. Load upcoming active reminders across non-Silver contacts (unless include_silver=True)
             rem_rows = (
                 await session.scalars(
                     select(ReminderRow)
                     .where(
                         ReminderRow.user_id == user_scope.user_id,
-                        ReminderRow.person_id.in_(active_person_ids),
+                        ReminderRow.person_id.in_(preload_person_ids),
                         ReminderRow.status == ReminderStatus.ACTIVE.value,
                     )
                     .order_by(
@@ -1479,6 +1498,8 @@ class ContextBuilder:
             active_reminders=active_reminders,
             is_global=True,
             global_person_aliases=person_aliases,
+            global_person_tiers=person_tiers,
+            contains_silver_context=contains_silver_context,
             prompt_id="ask_global_circle",
             memguard_markdown=global_memguard_md,
             situational_exemplars=global_situational_md,

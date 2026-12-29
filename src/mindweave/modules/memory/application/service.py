@@ -498,7 +498,7 @@ class MemoryService:
                 and not is_evidence
             ):
                 raise ValidationFailedError(
-                    "银盾人物遵循零照片隐私护盾，不可上传留影相片或图片附件。",
+                    "银箭人物遵循零照片隐私护盾，不可上传留影相片或图片附件。",
                     error_code="silver_tier_photo_forbidden",
                     extensions={"field": "kind"},
                 )
@@ -740,7 +740,7 @@ class MemoryService:
                     )
                     if (row.kind == RecordKind.PHOTO.value or has_non_voice_media) and not is_ev:
                         raise ValidationFailedError(
-                            "银盾人物遵循零照片隐私护盾，不可归入非客观凭证类的留影相片。",
+                            "银箭人物遵循零照片隐私护盾，不可归入非客观凭证类的留影相片。",
                             error_code="silver_tier_photo_forbidden",
                             extensions={"field": "personId"},
                         )
@@ -976,6 +976,7 @@ class MemoryService:
                 scoped_person_id=row.person_id,
                 delete_chat_messages=False,
                 dry_run=False,
+                hard_scrub_ciphertexts=False,
                 now=now,
             )
             await session.flush()
@@ -1456,6 +1457,7 @@ class MemoryService:
                 scoped_person_id=row.person_id,
                 delete_chat_messages=False,
                 dry_run=False,
+                hard_scrub_ciphertexts=False,
                 now=now,
             )
             await session.flush()
@@ -1982,10 +1984,12 @@ class MemoryService:
                         provisional_person.monogram = derive_monogram(clean_name)
                         norm = normalize_alias_for_index(clean_name)
                         if norm:
+                            from mindweave.core.crypto import ALIAS_BLIND_INDEX_DOMAIN
+
                             hmac_val = self.container.cipher.compute_blind_index(
                                 dek,
                                 user_id=scope.user_id,
-                                domain="alias",
+                                domain=ALIAS_BLIND_INDEX_DOMAIN,
                                 normalized_value=norm,
                             )
                             existing_alias = await session.scalar(

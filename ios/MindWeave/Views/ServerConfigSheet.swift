@@ -213,7 +213,7 @@ struct ServerConfigSheet: View {
         case .idle:
             return "尚未测试连接"
         case .testing:
-            return "正在检测 /healthz …"
+            return "正在检测 /readyz …"
         case let .reachable(code, latencyMs, _):
             return "连接正常 · HTTP \(code) · \(latencyMs) ms"
         case .unreachable:
@@ -226,7 +226,7 @@ struct ServerConfigSheet: View {
         case .idle:
             return "当前生效：\(config.apiBaseURLString)"
         case .testing:
-            return "正在验证后端健康检查接口"
+            return "正在验证后端就绪检查接口 (/readyz)"
         case let .reachable(_, _, note):
             return note ?? "后端服务已就绪，可以保存并重新加载手帐。"
         case let .unreachable(reason):
@@ -324,13 +324,26 @@ struct ServerConfigSheet: View {
         dismiss()
     }
 
+    private func makeProbeRequest(url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("ios-wkwebview", forHTTPHeaderField: "X-Client-Platform")
+        return request
+    }
+
     private func runHealthCheck() async {
         guard let normalized = ServerConfigStore.normalizeURLString(draftURL),
-              let baseURL = URL(string: normalized),
-              let healthURL = MindWeaveSchemeHandler.buildUpstreamURL(
-                  for: URL(string: "mindweave://app/healthz")!,
-                  baseURL: baseURL
-              ) else {
+              let baseURL = URL(string: normalized) else {
+            validationMessage = "请输入有效的 http:// 或 https:// 服务器地址"
+            testState = .unreachable("地址格式无效，请检查协议与域名。")
+            NativeHaptics.shared.trigger("warning")
+            return
+        }
+        let probeURLs = MindWeaveSchemeHandler.healthProbeURLs(for: baseURL)
+        guard let readyURL = probeURLs.first else {
             validationMessage = "请输入有效的 http:// 或 https:// 服务器地址"
             testState = .unreachable("地址格式无效，请检查协议与域名。")
             NativeHaptics.shared.trigger("warning")
@@ -341,16 +354,9 @@ struct ServerConfigSheet: View {
         draftURL = normalized
         testState = .testing
 
-        var request = URLRequest(url: healthURL)
-        request.httpMethod = "GET"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 8
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("ios-wkwebview", forHTTPHeaderField: "X-Client-Platform")
-
         let start = CFAbsoluteTimeGetCurrent()
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: makeProbeRequest(url: readyURL))
             let latencyMs = max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
             guard let http = response as? HTTPURLResponse else {
                 testState = .unreachable("收到非 HTTP 响应，请检查地址。")
@@ -362,12 +368,28 @@ struct ServerConfigSheet: View {
                 let note = parseHealthNote(from: data)
                 testState = .reachable(statusCode: http.statusCode, latencyMs: latencyMs, note: note)
                 NativeHaptics.shared.trigger("success")
-            } else {
-                testState = .unreachable("健康检查返回 HTTP \(http.statusCode)，请确认服务已启动。")
-                NativeHaptics.shared.trigger("warning")
+                return
             }
+
+            // Cloud Run GFE intercepts `/healthz` with 404; only fall back to `/healthz` on legacy/local targets.
+            if probeURLs.count > 1,
+               MindWeaveSchemeHandler.shouldFallbackToHealthz(readyzStatusCode: http.statusCode, baseURL: baseURL) {
+                let fallbackURL = probeURLs[1]
+                if let (fbData, fbResp) = try? await URLSession.shared.data(for: makeProbeRequest(url: fallbackURL)),
+                   let fbHttp = fbResp as? HTTPURLResponse,
+                   (200...299).contains(fbHttp.statusCode) {
+                    let fbLatency = max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
+                    let note = parseHealthNote(from: fbData) ?? "本地/兼容后端 /healthz 响应正常"
+                    testState = .reachable(statusCode: fbHttp.statusCode, latencyMs: fbLatency, note: note)
+                    NativeHaptics.shared.trigger("success")
+                    return
+                }
+            }
+
+            testState = .unreachable("健康检查 /readyz 返回 HTTP \(http.statusCode)，请确认服务已启动。")
+            NativeHaptics.shared.trigger("warning")
         } catch {
-            testState = .unreachable("无法访问 \(normalized)/healthz，请确认网络或局域网端口可达。")
+            testState = .unreachable("无法访问 \(normalized)/readyz，请确认网络或局域网端口可达。")
             NativeHaptics.shared.trigger("error")
         }
     }

@@ -1293,6 +1293,13 @@ async def test_export_excludes_soft_deleted_person_facts_aliases_chats_reminders
     app = create_app(container=db_container)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        consent_ok = await client.put(
+            "/v1/me/ai-consent",
+            headers=auth_headers,
+            json={"granted": True, "policyVersion": "2026.12"},
+        )
+        assert consent_ok.status_code == 200
+
         # Create an ex-partner via HTTP API with alias "阿沈"
         ex_resp = await client.post(
             "/v1/persons",
@@ -1629,6 +1636,12 @@ async def test_export_multiperson_global_capture_scrubs_deleted_person_split_and
         )
         assert verify_resp.status_code == 200
         auth_headers = {"Authorization": f"Bearer {verify_resp.json()['accessToken']}"}
+        consent_resp = await client.put(
+            "/v1/me/ai-consent",
+            headers=auth_headers,
+            json={"granted": True, "policyVersion": "2026.12"},
+        )
+        assert consent_resp.status_code == 200
 
         keep_resp = await client.post(
             "/v1/persons",

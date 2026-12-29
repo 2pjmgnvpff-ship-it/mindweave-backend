@@ -243,6 +243,7 @@ def test_lora_provider_prod_cn_compliance_validation() -> None:
         lora_api_key="sk-internal-vllm",
         kek_hex=strong_kek,
         jwt_secret=strong_jwt,
+        allow_local_blob_storage_in_prod=True,
     )
     gw = ModelGateway(prod_cn)
     assert gw._provider_chain() == ["lora", "dashscope"]
@@ -376,6 +377,7 @@ async def test_gateway_lora_sends_vllm_xgrammar_json_schema_and_strips_qwen3_thi
         lora_api_key="sk-vllm-local",
         kek_hex="ef" * 32,
         jwt_secret="w" * 40,
+        allow_local_blob_storage_in_prod=True,
     )
     gw = ModelGateway(settings, adapters={"lora": lora_adapter})
     scope = UserScope(new_id())
@@ -396,8 +398,11 @@ async def test_gateway_lora_sends_vllm_xgrammar_json_schema_and_strips_qwen3_thi
     assert captured_requests[-1]["model"] == "mw-extract-safety-lora"
     assert captured_requests[-1]["response_format"]["type"] == "json_schema"
     assert captured_requests[-1]["response_format"]["json_schema"]["strict"] is True
+    assert captured_requests[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured_requests[-1]["max_tokens"] == 2048
+    assert "stop" not in captured_requests[-1]
 
-    # 2. Organ-2 generate_companion_reply -> mw-cupid-dpo-lora + xgrammar json_schema + <think> stripped
+    # 2. Organ-2 generate_companion_reply (sandbox=None) -> mw-cupid-dpo-lora + xgrammar json_schema + <think> stripped
     chat_payload = CompanionChatInput(
         person_id=p_id,
         person_name="老周",
@@ -418,8 +423,10 @@ async def test_gateway_lora_sends_vllm_xgrammar_json_schema_and_strips_qwen3_thi
     assert "内部推理草稿" not in chat_out.reply_text
     assert "戒酒" in chat_out.reply_text
     assert captured_requests[-1]["model"] == "mw-cupid-dpo-lora"
-    assert "response_format" not in captured_requests[-1]
+    assert captured_requests[-1]["response_format"]["type"] == "json_schema"
     assert captured_requests[-1]["chat_template_kwargs"]["tools"] == []
+    assert captured_requests[-1]["chat_template_kwargs"]["force_user_channel_prefill"] is True
+    assert captured_requests[-1]["max_tokens"] == 1024
 
     # 3. Organ-2 stream_companion_reply -> strips split <think>...</think> across SSE chunks!
     stream_iter = gw.stream_companion_reply(scope=scope, payload=chat_payload)
@@ -526,6 +533,7 @@ async def test_gateway_lora_503_and_connect_error_fast_fallback_under_50ms() -> 
         lora_base_url="https://vllm-lora.internal.mindweave.cn/v1",
         kek_hex="12" * 32,
         jwt_secret="q" * 40,
+        allow_local_blob_storage_in_prod=True,
     )
     gw = ModelGateway(
         settings,

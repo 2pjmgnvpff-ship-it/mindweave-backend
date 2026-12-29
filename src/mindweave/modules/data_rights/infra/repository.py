@@ -458,6 +458,16 @@ class DataRightsRepository:
             _track_media(p.avatar_object_key)
             _track_media(p.main_photo_object_key)
             _track_media(p.sub_photo_object_key)
+            raw_vt = p.visual_tokens if isinstance(p.visual_tokens, dict) else {}
+            silver_vault_meta = raw_vt.get("_silver_vault")
+            if isinstance(silver_vault_meta, dict):
+                for slot_key in ("avatar", "main", "sub"):
+                    vpath = silver_vault_meta.get(slot_key)
+                    if isinstance(vpath, str) and vpath:
+                        _exclude_media(vpath)
+            public_visual_tokens = {
+                k: v for k, v in raw_vt.items() if not (isinstance(k, str) and k.startswith("_"))
+            }
             persons.append(
                 {
                     "id": str(p.id),
@@ -524,7 +534,7 @@ class DataRightsRepository:
                     "avatarObjectKey": p.avatar_object_key,
                     "mainPhotoObjectKey": p.main_photo_object_key,
                     "subPhotoObjectKey": p.sub_photo_object_key,
-                    "visualTokens": p.visual_tokens,
+                    "visualTokens": public_visual_tokens,
                     "version": p.version,
                     "archivedAt": _iso(p.archived_at),
                     "createdAt": p.created_at.isoformat(),
@@ -752,10 +762,19 @@ class DataRightsRepository:
             only_for_deleted_persons = (
                 c.id in deleted_person_capture_ids and c.id not in surviving_capture_ids
             )
+            is_scrubbed_empty = (
+                c.raw_text_enc is None
+                and c.transcript_enc is None
+                and c.transcript_marked_enc is None
+                and c.splits_summary_enc is None
+                and c.audio_object_key is None
+                and c.image_object_key is None
+            )
             if (
                 c.status == CaptureStatus.REVERTED.value
                 or (c.scoped_person_id is not None and c.scoped_person_id in deleted_person_ids)
                 or only_for_deleted_persons
+                or is_scrubbed_empty
             ):
                 _exclude_media(c.audio_object_key)
                 _exclude_media(c.image_object_key)
@@ -1065,7 +1084,7 @@ class DataRightsRepository:
         exported_message_ids: set[UUID] = set()
         chat_messages: list[dict[str, Any]] = []
         for m in message_rows:
-            if m.person_id in hidden_person_ids:
+            if m.person_id in hidden_person_ids or m.excluded_from_context:
                 continue
             exported_message_ids.add(m.id)
             chat_messages.append(

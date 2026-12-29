@@ -89,7 +89,20 @@ class _SseSafeGZipMiddleware(GZipMiddleware):
             req_headers = Headers(scope=scope)
             accept = req_headers.get("accept", "").lower()
             path = str(scope.get("path", ""))
-            if "text/event-stream" in accept or path.endswith("/chat/stream"):
+            method = str(scope.get("method", "GET")).upper()
+            query_str = bytes(scope.get("query_string") or b"").decode("latin-1").lower()
+            is_sse_chat_messages = (
+                method == "POST"
+                and path.endswith("/chat/messages")
+                and "stream=false" not in query_str
+                and "application/json" not in accept
+            )
+            if (
+                "text/event-stream" in accept
+                or path.endswith("/chat/stream")
+                or path.endswith("/events")
+                or is_sse_chat_messages
+            ):
                 await self.app(scope, receive, send)
                 return
         await super().__call__(scope, receive, send)
@@ -183,12 +196,21 @@ def _apply_security_headers_to_raw_headers(
     path: str,
     req_id: str = "",
     status_code: int = 200,
+    is_https: bool = False,
 ) -> list[tuple[bytes, bytes]]:
     existing = {k.lower() for k, _ in raw_headers}
     updated = list(raw_headers)
     for header_name, header_value in _SECURITY_HEADERS:
         if header_name.lower().encode("latin-1") not in existing:
             updated.append((header_name.encode("latin-1"), header_value.encode("latin-1")))
+    if is_https and b"strict-transport-security" not in existing:
+        updated.append((b"Strict-Transport-Security", b"max-age=31536000; includeSubDomains"))
+        existing.add(b"strict-transport-security")
+    if (
+        path.startswith("/v1/") or path.startswith("/api/v1/")
+    ) and b"cache-control" not in existing:
+        updated.append((b"Cache-Control", b"no-store"))
+        existing.add(b"cache-control")
     if b"content-security-policy" not in existing and not any(
         path == prefix or path.startswith(f"{prefix}/") for prefix in _CSP_EXEMPT_PREFIXES
     ):
@@ -213,8 +235,9 @@ class _RequestContextAndAccessLogMiddleware:
     `asyncpg` cleanup on client disconnect).
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, is_deployed: bool = False) -> None:
         self.app = app
+        self._is_deployed = is_deployed
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -227,6 +250,12 @@ class _RequestContextAndAccessLogMiddleware:
         state["request_id"] = req_id
         method = str(scope.get("method", "GET"))
         path = str(scope.get("path", "/"))
+        forwarded_proto = req_headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        is_https = (
+            self._is_deployed
+            or str(scope.get("scheme", "")).lower() == "https"
+            or forwarded_proto == "https"
+        )
 
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(request_id=req_id)
@@ -247,6 +276,7 @@ class _RequestContextAndAccessLogMiddleware:
                     path=path,
                     req_id=req_id,
                     status_code=status_code,
+                    is_https=is_https,
                 )
                 message = {**message, "headers": filtered_hdrs}
                 elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -402,7 +432,10 @@ def create_app(
         ],
     )
 
-    app.add_middleware(_RequestContextAndAccessLogMiddleware)
+    app.add_middleware(
+        _RequestContextAndAccessLogMiddleware,
+        is_deployed=(resolved_settings.environment in ("staging", "prod", "prod_cn")),
+    )
     app.add_middleware(_SseSafeGZipMiddleware, minimum_size=500)
 
     register_exception_handlers(app)
@@ -463,6 +496,22 @@ def create_app(
                 )
 
         webapp_index_path = webapp_dir / "index.html"
+        webapp_favicon_path = webapp_dir / "favicon.ico"
+
+        if webapp_favicon_path.is_file():
+            from fastapi.responses import FileResponse
+
+            @app.api_route(
+                "/favicon.ico",
+                methods=["GET", "HEAD"],
+                include_in_schema=False,
+            )
+            async def production_webapp_favicon() -> FileResponse:
+                return FileResponse(
+                    path=str(webapp_favicon_path),
+                    media_type="image/x-icon",
+                    headers={"Cache-Control": "public, max-age=86400"},
+                )
 
         @app.api_route(
             "/", methods=["GET", "HEAD"], response_class=HTMLResponse, include_in_schema=False

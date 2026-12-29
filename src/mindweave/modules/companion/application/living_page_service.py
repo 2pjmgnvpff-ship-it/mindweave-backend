@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import secrets
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
@@ -104,7 +105,7 @@ def _normalize_circle_slug(raw_slug: str | None, *, fallback_id: UUID) -> str:
         cleaned = _SLUG_CLEAN_RE.sub("-", raw_slug.strip().lower()).strip("-")
         if cleaned:
             return cleaned[:64]
-    return f"circle-{str(fallback_id)[:8]}"
+    return f"circle-{fallback_id.hex[-12:]}"
 
 
 def _person_page_to_dto(
@@ -454,7 +455,7 @@ class LivingPageService:
                     cid = new_id()
                     slug = _normalize_circle_slug(None, fallback_id=cid)
                     while slug in existing_slugs:
-                        slug = f"{slug}-{str(new_id())[:4]}"
+                        slug = f"circle-{secrets.token_hex(6)}"
                     existing_slugs.add(slug)
                     names = [corpus.member_names.get(pid, "好友") for pid in member_tuple[:3]]
                     auto_name = f"{'、'.join(names)}的小圈子"
@@ -530,20 +531,43 @@ class LivingPageService:
 
             dedup_members = list(dict.fromkeys(req.member_person_ids))
             for pid in dedup_members:
-                await require_person_row(session, scope, pid)
+                prow = await require_person_row(session, scope, pid)
+                if Tier.from_any(prow.tier) is Tier.SILVER:
+                    raise ValidationFailedError(
+                        "Silver Shield contacts cannot be added to shared friend circles.",
+                        error_code="silver_member_not_allowed_in_circle",
+                    )
 
             cid = new_id()
-            slug = _normalize_circle_slug(req.slug, fallback_id=cid)
-            existing_slug_row = await session.scalar(
-                select(SocialCircleRow).where(
-                    SocialCircleRow.user_id == scope.user_id,
-                    SocialCircleRow.slug == slug,
-                )
+            explicit_ascii_slug = (
+                _SLUG_CLEAN_RE.sub("-", req.slug.strip().lower()).strip("-")
+                if req.slug and req.slug.strip()
+                else ""
             )
-            if existing_slug_row is not None:
-                if existing_slug_row.deleted_at is None:
-                    raise ConflictError(f"A friend circle with slug '{slug}' already exists.")
-                slug = f"{slug[:55]}-{str(cid)[:8]}"
+            slug = _normalize_circle_slug(req.slug, fallback_id=cid)
+            for _attempt in range(8):
+                existing_slug_row = await session.scalar(
+                    select(SocialCircleRow).where(
+                        SocialCircleRow.user_id == scope.user_id,
+                        SocialCircleRow.slug == slug,
+                    )
+                )
+                if existing_slug_row is None:
+                    break
+                if explicit_ascii_slug:
+                    if existing_slug_row.deleted_at is None:
+                        raise ConflictError(
+                            f"A friend circle with slug '{slug}' already exists.",
+                            error_code="circle_slug_conflict",
+                        )
+                    slug = f"{explicit_ascii_slug[:51]}-{secrets.token_hex(6)}"
+                else:
+                    slug = f"circle-{secrets.token_hex(6)}"
+            else:
+                raise ConflictError(
+                    f"A friend circle with slug '{slug}' already exists.",
+                    error_code="circle_slug_conflict",
+                )
 
             dek = await self._container.load_user_dek(session, scope)
             now = self._container.clock.now()
@@ -729,7 +753,12 @@ class LivingPageService:
             if req.member_person_ids is not None:
                 dedup_members = list(dict.fromkeys(req.member_person_ids))
                 for pid in dedup_members:
-                    await require_person_row(session, scope, pid)
+                    prow = await require_person_row(session, scope, pid)
+                    if Tier.from_any(prow.tier) is Tier.SILVER:
+                        raise ValidationFailedError(
+                            "Silver Shield contacts cannot be added to shared friend circles.",
+                            error_code="silver_member_not_allowed_in_circle",
+                        )
                 crow.member_person_ids = dedup_members
             else:
                 dedup_members = list(crow.member_person_ids)
@@ -970,12 +999,37 @@ class LivingPageService:
                 continue
 
             _, r_title, r_body, is_diet = decrypted_rec_meta[chosen_rec.id]
-            clean_topic = (
-                strip_forbidden_dev_jargon((r_title or r_body[:24]).strip()) or "前阵子聊到的近况"
+
+            def _clean_trunc(raw_val: str, limit: int) -> str:
+                s = " ".join(raw_val.split()).strip()
+                if len(s) <= limit:
+                    return s
+                head = s[:limit]
+                for sep in ("。", "！", "？", "；", "，", "、", " "):
+                    pos = head.rfind(sep)
+                    if pos >= max(8, limit // 2):
+                        return head[:pos].rstrip("，、：:；; ") + "…"
+                return head.rstrip("，、：:；; ") + "…"
+
+            raw_topic = (
+                strip_forbidden_dev_jargon((r_title or r_body).strip()) or "前阵子聊到的近况"
             )
-            clean_excerpt = strip_forbidden_dev_jargon((r_body or r_title)[:56].strip())
-            rel_gain = 0.92 if ptier is Tier.CRYSTAL else (0.88 if ptier is Tier.GOLD else 0.80)
+            clean_topic = _clean_trunc(raw_topic, 24)
+            raw_excerpt = strip_forbidden_dev_jargon((r_body or r_title).strip())
+            clean_excerpt = _clean_trunc(raw_excerpt, 56)
+            rel_gain = 0.92 if ptier is Tier.GOLD else (0.82 if ptier is Tier.CRYSTAL else 0.78)
             rec_id_str = str(chosen_rec.id)
+            if ptier is Tier.CRYSTAL:
+                spark_title = f"{pname}相关备忘：{clean_topic}"
+                spark_body = (
+                    f"{age_days}天前记过和{pname}有关的事项「{clean_excerpt}」，"
+                    "后续如需跟进可按记录节奏自然确认。"
+                )
+            else:
+                spark_title = f"顺口问问{pname}：{clean_topic}"
+                spark_body = (
+                    f"{age_days}天前记过{pname}「{clean_excerpt}」，刚好可以顺口关心一下后续进展。"
+                )
             candidates.append(
                 SparkCandidate(
                     kind="story_followup",
@@ -986,11 +1040,8 @@ class LivingPageService:
                     relationship_gain=rel_gain,
                     story_continuity=0.88,
                     interruption_cost=0.12,
-                    title=f"顺口问问{pname}：{clean_topic[:24]}",
-                    body=(
-                        f"{age_days}天前记过{pname}「{clean_topic[:28]}」（{clean_excerpt}），"
-                        "刚好可以顺口关心一下后续进展。"
-                    ),
+                    title=spark_title,
+                    body=spark_body,
                     source_record_ids=(rec_id_str,),
                 )
             )
@@ -1212,28 +1263,42 @@ class LivingPageService:
                         select(PersonRow.id).where(
                             PersonRow.user_id == scope.user_id,
                             (PersonRow.deleted_at.is_not(None))
+                            | (PersonRow.archived_at.is_not(None))
+                            | (PersonRow.state == PersonState.ARCHIVED.value)
+                            | (PersonRow.tier == Tier.SILVER.value)
                             | (PersonRow.slug == UNASSIGNED_PERSON_SLUG),
                         )
                     )
                 ).all()
             )
-            deleted_circle_ids = set(
+            all_circle_rows = list(
                 (
                     await session.scalars(
-                        select(SocialCircleRow.id).where(
+                        select(SocialCircleRow).where(
                             SocialCircleRow.user_id == scope.user_id,
-                            SocialCircleRow.deleted_at.is_not(None),
                         )
                     )
                 ).all()
             )
+            invalid_circle_ids = {
+                crow.id
+                for crow in all_circle_rows
+                if crow.deleted_at is not None
+                or any(mpid in hidden_person_ids for mpid in (crow.member_person_ids or ()))
+            }
+            invalid_record_conds = (RecordRow.deleted_at.is_not(None)) | (
+                RecordRow.review_state == RecordReviewState.HELD.value
+            )
+            if hidden_person_ids:
+                invalid_record_conds = invalid_record_conds | (
+                    RecordRow.person_id.in_(list(hidden_person_ids))
+                )
             invalid_record_ids = set(
                 (
                     await session.scalars(
                         select(RecordRow.id).where(
                             RecordRow.user_id == scope.user_id,
-                            (RecordRow.deleted_at.is_not(None))
-                            | (RecordRow.review_state == RecordReviewState.HELD.value),
+                            invalid_record_conds,
                         )
                     )
                 ).all()
@@ -1250,9 +1315,11 @@ class LivingPageService:
 
             items: list[ProactiveSparkDto] = []
             for sp in rows:
+                if sp.expires_at is not None and sp.expires_at <= now:
+                    continue
                 if sp.person_id is not None and sp.person_id in hidden_person_ids:
                     continue
-                if sp.circle_id is not None and sp.circle_id in deleted_circle_ids:
+                if sp.circle_id is not None and sp.circle_id in invalid_circle_ids:
                     continue
                 if any(rid in invalid_record_ids for rid in (sp.source_record_ids or ())):
                     continue

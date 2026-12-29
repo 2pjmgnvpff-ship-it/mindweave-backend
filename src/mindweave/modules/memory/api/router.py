@@ -323,11 +323,13 @@ async def create_person_material(
     container: AppContainer = Depends(get_container),
 ) -> Response:
     pid = parse_uuid_param(person_id, field_name="person_id")
+    from mindweave.core.dependencies import extract_client_ip
+
     enforce_route_rate_limit(
         container,
         bucket="person_material_create",
         user_id=scope.user_id,
-        client_ip=request.client.host if request.client is not None else None,
+        client_ip=extract_client_ip(request),
         prod_capacity=30,
         dev_capacity=300,
         window_seconds=60.0,

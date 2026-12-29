@@ -78,7 +78,12 @@ class DataRightsService:
             if not file_path.is_file() or file_path.name.endswith(".ct"):
                 continue
             rel_key = file_path.relative_to(root_dir).as_posix()
-            if "/exports/" in f"/{rel_key}" or rel_key in seen or rel_key in excluded_keys:
+            if (
+                "/exports/" in f"/{rel_key}"
+                or "/vault/" in f"/{rel_key}"
+                or rel_key in seen
+                or rel_key in excluded_keys
+            ):
                 continue
             seen.add(rel_key)
             merged.append(rel_key)

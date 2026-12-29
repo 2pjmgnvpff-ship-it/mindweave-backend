@@ -328,11 +328,13 @@ async def create_person_with_primary_alias(
 
     norm = normalize_alias_for_index(cleaned_name)
     if norm and slug != UNASSIGNED_PERSON_SLUG:
+        from mindweave.core.crypto import ALIAS_BLIND_INDEX_DOMAIN
+
         alias_id = new_id()
         alias_hmac = cipher.compute_blind_index(
             dek,
             user_id=scope.user_id,
-            domain="alias",
+            domain=ALIAS_BLIND_INDEX_DOMAIN,
             normalized_value=norm,
         )
         alias_enc = cipher.encrypt_str(

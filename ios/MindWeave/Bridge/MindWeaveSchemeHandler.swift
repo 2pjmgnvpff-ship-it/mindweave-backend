@@ -11,7 +11,7 @@ fileprivate struct CachedBundleAsset: Sendable {
 
 /// Strictly `Sendable` local HTTP response payload computed off `@MainActor` and handed back
 /// to `@MainActor` where non-`Sendable` `any WKURLSchemeTask` is invoked safely.
-fileprivate struct LocalSchemePayload: Sendable {
+struct LocalSchemePayload: Sendable {
     let statusCode: Int
     let headers: [String: String]
     let body: Data
@@ -37,13 +37,21 @@ fileprivate struct SessionTaskKey: Hashable, Sendable {
 
 /// Custom `WKURLSchemeHandler` serving offline bundled `WebBundle/` assets on `mindweave://app/`,
 /// native voice `.m4a` clips on `mindweave://app/__native_audio/<id>.m4a` (with RFC 9110 `206`
-/// Range support), and transparently proxying `/v1/*` and `/healthz` (including SSE streams and
-/// HTTP `206 Partial Content` media streaming) to the configured MindWeave backend server.
+/// Range support), and transparently proxying `/v1/*`, `/readyz`, and `/healthz` (including SSE streams
+/// and HTTP `206 Partial Content` media streaming) to the configured MindWeave backend server.
 @MainActor
 final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
     nonisolated static let scheme = "mindweave"
     nonisolated static let appHost = "app"
+    nonisolated static let appOrigin = "\(scheme)://\(appHost)"
     nonisolated static let entryURL = URL(string: "mindweave://app/")!
+    /// Strict Content-Security-Policy matching FastAPI `_DEFAULT_CSP` (`src/mindweave/main.py`).
+    nonisolated static let htmlContentSecurityPolicy =
+        "default-src 'self'; script-src 'self'; script-src-attr 'none'; "
+        + "style-src 'self' 'unsafe-inline'; "
+        + "img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self' data:; "
+        + "connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; "
+        + "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
     /// Non-isolated owner of isolated ephemeral `URLSession`s (standard API + long-lived SSE) so
     /// `deinit` cleanly invalidates sockets without touching `@MainActor` properties or retain cycles.
@@ -145,7 +153,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         attributes: .concurrent
     )
     private let assetCache = OSAllocatedUnfairLock<[String: CachedBundleAsset]>(initialState: [:])
-    private nonisolated static let maxCachedAssetBytes = 256 * 1024
+    nonisolated static let maxCachedAssetBytes = 2 * 1024 * 1024
 
     // Strictly @MainActor-pinned non-Sendable WKURLSchemeTask maps (zero cross-actor capture!).
     private var pendingLocalTasks: [ObjectIdentifier: any WKURLSchemeTask] = [:]
@@ -483,7 +491,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
                 mimeType: cached.mimeType,
                 cacheControl: cached.cacheControl,
                 rangeHeader: rangeHeader,
-                allowOrigin: "*"
+                allowOrigin: Self.appOrigin
             )
             deliverLocalPayload(payload, to: urlSchemeTask, url: requestURL)
             return
@@ -583,6 +591,34 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         return .file(candidateURL)
     }
 
+    /// Applies security headers (including strict FastAPI-parity CSP on HTML documents) to local responses.
+    nonisolated private static func applyDocumentSecurityHeaders(
+        to headers: inout [String: String],
+        mimeType: String
+    ) {
+        headers["X-Content-Type-Options"] = "nosniff"
+        if mimeType.lowercased().hasPrefix("text/html") {
+            headers["Content-Security-Policy"] = Self.htmlContentSecurityPolicy
+            headers["Referrer-Policy"] = "no-referrer"
+        }
+    }
+
+    /// Testable entry point wrapping `loadBundledAssetOffMain` with an ephemeral cache lock.
+    nonisolated static func loadBundledAsset(
+        bundleRoot: URL,
+        relativePath: String,
+        rangeHeader: String? = nil
+    ) -> LocalSchemePayload {
+        let ephemeralCache = OSAllocatedUnfairLock<[String: CachedBundleAsset]>(initialState: [:])
+        return loadBundledAssetOffMain(
+            bundleRoot: bundleRoot,
+            relativePath: relativePath,
+            rangeHeader: rangeHeader,
+            cache: ephemeralCache,
+            maxCachedBytes: Self.maxCachedAssetBytes
+        )
+    }
+
     nonisolated private static func loadBundledAssetOffMain(
         bundleRoot: URL,
         relativePath: String,
@@ -609,10 +645,10 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let mime = mimeType(for: targetFileURL.pathExtension)
-        let isImmutable = relativePath.hasPrefix("scripts/")
-            || relativePath.hasPrefix("styles/")
-            || relativePath.hasPrefix("assets/")
-        let cacheControl = isImmutable ? "public, max-age=31536000, immutable" : "no-cache"
+        // Always serve bundled local assets with `no-cache` so IPA upgrades immediately load updated
+        // `native_bridge.mjs` / `app.mjs` / `app.css` without 1-year stale disk caches; in-process
+        // `assetCache` (up to 2 MB per file) still delivers hot RAM hits within the active app session.
+        let cacheControl = "no-cache"
 
         // Inspect size via stat() first so Range probes (`bytes=0-1`) NEVER load full media files into RAM (`MW-046`).
         let fileSize: Int? = (try? FileManager.default.attributesOfItem(atPath: targetFileURL.path)[.size] as? NSNumber)?.intValue
@@ -622,8 +658,9 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
                 "Content-Type": mime,
                 "Accept-Ranges": "bytes",
                 "Cache-Control": cacheControl,
-                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Origin": Self.appOrigin,
             ]
+            applyDocumentSecurityHeaders(to: &rangeHeaders, mimeType: mime)
             switch parsedRange {
             case .unsatisfiable:
                 rangeHeaders["Content-Range"] = "bytes */\(total)"
@@ -664,7 +701,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             mimeType: mime,
             cacheControl: cacheControl,
             rangeHeader: rangeHeader,
-            allowOrigin: "*"
+            allowOrigin: Self.appOrigin
         )
     }
 
@@ -746,7 +783,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     /// Slices an in-memory media buffer per RFC 9110 `Range: bytes=start-end` (`206` / `416` / `200`).
-    nonisolated fileprivate static func makeRangeAwarePayload(
+    nonisolated static func makeRangeAwarePayload(
         data: Data,
         mimeType: String,
         cacheControl: String,
@@ -758,8 +795,9 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             "Content-Type": mimeType,
             "Accept-Ranges": "bytes",
             "Cache-Control": cacheControl,
-            "Access-Control-Allow-Origin": allowOrigin ?? "\(Self.scheme)://\(Self.appHost)",
+            "Access-Control-Allow-Origin": allowOrigin ?? Self.appOrigin,
         ]
+        applyDocumentSecurityHeaders(to: &baseHeaders, mimeType: mimeType)
 
         guard let parsed = parseByteRange(rangeHeader: rangeHeader, total: total) else {
             baseHeaders["Content-Length"] = "\(total)"
@@ -1109,6 +1147,39 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             resolvingAgainstBaseURL: false
         )?.percentEncodedQuery
         return components.url
+    }
+
+    /// Ordered health probe URLs: `/readyz` FIRST (compatible with Cloud Run GFE which intercepts
+    /// `/healthz` with HTTP 404), followed by `/healthz` for guarded legacy/local fallback only.
+    nonisolated static func healthProbeURLs(for baseURL: URL) -> [URL] {
+        var urls: [URL] = []
+        if let ready = buildUpstreamURL(for: URL(string: "mindweave://app/readyz")!, baseURL: baseURL) {
+            urls.append(ready)
+        }
+        if let health = buildUpstreamURL(for: URL(string: "mindweave://app/healthz")!, baseURL: baseURL) {
+            urls.append(health)
+        }
+        return urls
+    }
+
+    /// Returns true ONLY when `/readyz` did not return 2xx on a non-Cloud-Run target (e.g. legacy/local backend).
+    /// Cloud Run (`*.run.app`) reserves `/healthz` on Google Frontend and always returns 404, so never fall back there.
+    nonisolated static func shouldFallbackToHealthz(readyzStatusCode: Int, baseURL: URL) -> Bool {
+        if (200...299).contains(readyzStatusCode) {
+            return false
+        }
+        let host = (baseURL.host ?? "").lowercased()
+        if host.hasSuffix(".run.app") {
+            return false
+        }
+        let isLocalTarget = host == "localhost"
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host.hasSuffix(".local")
+            || host.hasPrefix("10.")
+            || host.hasPrefix("192.168.")
+            || host.hasPrefix("172.")
+        return readyzStatusCode == 404 || isLocalTarget
     }
 
     private nonisolated static let maxInMemoryBodyBytes = 1 * 1024 * 1024 // 1 MB in-memory cap before spilling to disk

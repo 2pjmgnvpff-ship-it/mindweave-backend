@@ -806,14 +806,14 @@ async def test_true_cryptographic_forget_and_material_delete_scrub_recent_turns_
         )
         assert del_resp.status_code == 204
 
-        # 1. UI chat bubble rows still exist (delete_chat_messages=False on material delete),
+        # 1. Excluded chat messages are filtered out of GET /chat/messages (P0-04),
         #    while DB `excluded_from_context` is True and citations/sparks/rolling_summary are scrubbed!
         ui_msgs_after_del = await client.get(
             f"/v1/persons/{aze_id}/chat/messages",
             headers=auth_headers,
         )
         assert ui_msgs_after_del.status_code == 200
-        assert len(ui_msgs_after_del.json()["items"]) == 2
+        assert ui_msgs_after_del.json()["items"] == []
 
         async with db_container.db.user_session(UserScope(user_id)) as sess:
             msg_rows = (

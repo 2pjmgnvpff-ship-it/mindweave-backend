@@ -35,8 +35,16 @@ PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}" python3 -m ml.lora.distill_pipeline \
 cp -f "${SCRIPT_DIR}/dataset_info.json" "${CORPUS_DIR}/dataset_info.json"
 
 echo "[MindWeave Colab A100] Fitting post-hoc temperature + isotonic + MAPIE conformal thresholds..."
-PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}" python3 -m ml.lora.fit_conformal_calibration \
-  --output "${CORPUS_DIR}/calibration_params.json"
+if [[ -n "${MW_EMPIRICAL_CAL_JSONL:-}" && -f "${MW_EMPIRICAL_CAL_JSONL}" ]]; then
+  PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}" python3 -m ml.lora.fit_conformal_calibration \
+    --empirical-jsonl "${MW_EMPIRICAL_CAL_JSONL}" \
+    --output "${CORPUS_DIR}/calibration_params.json"
+else
+  echo "[MindWeave Colab A100] NOTE: No empirical holdout JSONL supplied; emitting explicit synthetic_prior bootstrap (refit with --empirical-jsonl before prod promotion)." >&2
+  PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}" python3 -m ml.lora.fit_conformal_calibration \
+    --allow-synthetic-prior \
+    --output "${CORPUS_DIR}/calibration_params.json"
+fi
 
 echo "[MindWeave Colab A100] Stage 1/2: Training Organ-1 Qwen3-14B SFT LoRA (qwen3_nothink)..."
 llamafactory-cli train "${SCRIPT_DIR}/extract_qwen3_14b_sft.yaml"

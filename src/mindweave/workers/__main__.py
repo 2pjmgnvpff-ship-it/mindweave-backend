@@ -201,6 +201,7 @@ async def _default_purge_soft_deleted(container: AppContainer) -> None:
                     PersonRow.avatar_object_key,
                     PersonRow.main_photo_object_key,
                     PersonRow.sub_photo_object_key,
+                    PersonRow.visual_tokens,
                 ).where(
                     PersonRow.deleted_at.is_not(None),
                     PersonRow.deleted_at <= cutoff,
@@ -208,11 +209,18 @@ async def _default_purge_soft_deleted(container: AppContainer) -> None:
             )
         ).all()
         if expired_persons:
-            expired_person_ids = [pid for pid, _, _, _ in expired_persons]
-            for _, avatar_key, main_key, sub_key in expired_persons:
+            expired_person_ids = [pid for pid, _, _, _, _ in expired_persons]
+            for _, avatar_key, main_key, sub_key, visual_tokens in expired_persons:
                 for pkey in (avatar_key, main_key, sub_key):
                     if pkey:
                         blob_keys_to_delete.add(pkey)
+                if isinstance(visual_tokens, dict):
+                    silver_vault = visual_tokens.get("_silver_vault")
+                    if isinstance(silver_vault, dict):
+                        for slot_name in ("avatar", "main", "sub"):
+                            vkey = silver_vault.get(slot_name)
+                            if isinstance(vkey, str) and vkey:
+                                blob_keys_to_delete.add(vkey)
             cascaded_record_keys = (
                 await sys_sess.scalars(
                     select(RecordRow.media_object_key).where(

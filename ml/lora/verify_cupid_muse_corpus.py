@@ -117,7 +117,38 @@ _EXTRA_CLINICAL_TERMS: Final[tuple[str, ...]] = (
     "煤气灯效应",
     "精神控制",
 )
-_CODING_BULLET_LINE_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^\s*(?:\d+[.)、]|[-*•])\s+\S+")
+_CODING_BULLET_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?m)^\s*(?:\d+\s*[.)、]\s*\S+|[-*•]\s+\S+)"
+)
+_INLINE_STEP_LIST_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"(?:(?:^|[\s：:；;。！？!?，,])1\s*[.)、]\s*\S[\s\S]{1,120}?[\s；;。！？!?，,]2\s*[.)、]\s*\S)"
+    r"|(?:第一步[\s\S]{1,120}?第二步)"
+    r"|(?:首先[，,：:][\s\S]{1,120}?其次[，,：:])"
+    r"|(?:第一[，,、：:][\s\S]{1,120}?第二[，,、：:])"
+    r")"
+)
+_TEMPLATED_OPENING_SLOP_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"^\s*(?:好的|好哒|明白)[，,、\s]*(?:收到你的消息(?:啦|了)?|收到(?:啦|了)|我明白了|没问题)[！!。~～]*"
+    r"|收到你的消息(?:啦|了)"
+    r"|很高兴为(?:你|您)服务"
+    r"|感谢(?:你|您)的分享"
+    r"|(?:以下|下面)是(?:我的|几点|几个|一些)?建议"
+    r"|给你(?:以下)?(?:几点|几个)建议"
+    r"|你可以尝试以下(?:几点|方法|步骤)"
+    r")",
+    re.IGNORECASE,
+)
+_GENERIC_EMPATHY_FILLER_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"我(?:完全|非常|十分|很|能)?理解你的(?:感受|心情|情绪|处境)"
+    r"|你的(?:感受|情绪)是完全(?:正常|合理|可以理解)的"
+    r"|听起来你(?:现在|此刻)?(?:很|感到|感觉|似乎)"
+    r"|这(?:完全|确实)是可以理解的"
+    r"|请记住[，,]?你并不孤单"
+    r")"
+)
 _MARKDOWN_HEADING_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^\s*#{1,6}\s+\S+")
 _ENGLISH_CORPORATE_SLOP_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\bHere\s+are\s+\d+\s+steps\b|\bStep\s+1\s*:|\bAction\s+Plan\s*:|"
@@ -506,6 +537,21 @@ def _check_anti_slop_on_field(
     if len(_CODING_BULLET_LINE_RE.findall(cleaned)) >= 2:
         reasons.append(
             f"{field_label} contains stiff coding-assistant bullet/numbered lecture list"
+        )
+
+    if is_primary_reply and _INLINE_STEP_LIST_RE.search(cleaned):
+        reasons.append(f"{field_label} contains inline numbered/step-by-step lecture list")
+
+    m_open = _TEMPLATED_OPENING_SLOP_RE.search(cleaned)
+    if m_open is not None:
+        reasons.append(
+            f"{field_label} contains repetitive templated assistant opening/filler {m_open.group(0)!r}"
+        )
+
+    m_emp = _GENERIC_EMPATHY_FILLER_RE.search(cleaned)
+    if m_emp is not None:
+        reasons.append(
+            f"{field_label} contains generic therapist empathy filler {m_emp.group(0)!r}"
         )
 
     if _ENGLISH_CORPORATE_SLOP_RE.search(cleaned):

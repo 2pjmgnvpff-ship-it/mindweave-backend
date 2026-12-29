@@ -34,6 +34,16 @@ _LORA_DEFAULT_STOP_SEQUENCES: tuple[str, ...] = (
     "<|eot|>",
 )
 _LORA_DEFAULT_MAX_TOKENS: int = 1024
+_LORA_EXTRACT_DEFAULT_MAX_TOKENS: int = 2048
+_ORGAN1_LORA_EXTRACT_TASKS: frozenset[str] = frozenset(
+    {
+        "parse_screenshot",
+        "extract_record",
+        "consolidate_memory",
+        "safety_classify",
+        "summarize_thread",
+    }
+)
 _LEADING_THINK_BLOCK_RE = re.compile(r"^\s*<think>([\s\S]*?)</think>\s*", re.IGNORECASE)
 _INLINE_EMOTION_TAG_RE = re.compile(
     r"<\|(?P<tag>HAPPY|SAD|ANGRY|NEUTRAL|FEARFUL|DISGUSTED|SURPRISED|Cry|Laughter|Breath)\|>",
@@ -213,6 +223,14 @@ class OpenAICompatibleAdapter:
     def provider_name(self) -> str:
         return self._provider_name
 
+    def _is_lora_provider(self) -> bool:
+        return self._provider_name in ("lora", "lora_extract")
+
+    def _is_organ1_extract_lora(self, request: AdapterCallRequest) -> bool:
+        return self._provider_name == "lora_extract" or (
+            self._provider_name == "lora" and request.task in _ORGAN1_LORA_EXTRACT_TASKS
+        )
+
     def _build_messages(self, request: AdapterCallRequest) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
         system_parts: list[str] = []
@@ -253,7 +271,7 @@ class OpenAICompatibleAdapter:
                     prev_had_oai_tool_calls = bool(msg_copy.get("tool_calls"))
                     messages.append(msg_copy)
                 elif (
-                    role == "tool" and self._provider_name != "lora" and not prev_had_oai_tool_calls
+                    role == "tool" and not self._is_lora_provider() and not prev_had_oai_tool_calls
                 ):
                     # Commercial OpenAI endpoints require `assistant.tool_calls` for `role: "tool"`;
                     # pass `<atem:function_results>` as a user continuation message on non-LoRA fallbacks.
@@ -307,7 +325,7 @@ class OpenAICompatibleAdapter:
         return messages
 
     def _headers(self) -> dict[str, str]:
-        if not self._api_key and self._provider_name != "lora":
+        if not self._api_key and not self._is_lora_provider():
             raise AdapterPermanentError(f"API key for provider '{self._provider_name}' is missing")
         headers = {"Content-Type": "application/json"}
         if self._api_key:
@@ -315,11 +333,18 @@ class OpenAICompatibleAdapter:
         return headers
 
     def _build_chat_template_kwargs(self, request: AdapterCallRequest) -> dict[str, Any] | None:
-        if self._provider_name != "lora" and request.chat_template_kwargs is None:
+        if not self._is_lora_provider() and request.chat_template_kwargs is None:
             return None
-        if self._provider_name != "lora":
+        if not self._is_lora_provider():
             return dict(request.chat_template_kwargs or {})
 
+        # Organ-1 Pre-Archive Qwen3-VL-8B (`lora_extract` / extraction tasks): pure non-thinking JSON!
+        if self._is_organ1_extract_lora(request):
+            merged_extract = dict(request.chat_template_kwargs or {})
+            merged_extract.setdefault("enable_thinking", False)
+            return merged_extract
+
+        # Organ-2 Cupid Muse-Glimmer-1.5-30B (`lora` `:8009`): 4-channel ATEM template kwargs
         explicit: dict[str, Any] = dict(request.chat_template_kwargs or {})
         effort_map: dict[str, str] = {
             "minimal": "minimal",
@@ -402,14 +427,16 @@ class OpenAICompatibleAdapter:
             "temperature": request.temperature,
             "stream": False,
         }
-        if request.tools and self._provider_name != "lora":
+        if request.tools and not self._is_lora_provider():
             body["tools"] = [
                 {"type": "function", "function": dict(t["function"])}
                 if "function" in t
                 else dict(t)
                 for t in request.tools
             ]
-        if self._provider_name == "lora":
+        if self._is_organ1_extract_lora(request):
+            body.setdefault("max_tokens", _LORA_EXTRACT_DEFAULT_MAX_TOKENS)
+        elif self._is_lora_provider():
             body.setdefault("stop", list(_LORA_DEFAULT_STOP_SEQUENCES))
             body.setdefault("max_tokens", _LORA_DEFAULT_MAX_TOKENS)
         tpl_kwargs = self._build_chat_template_kwargs(request)
@@ -523,14 +550,16 @@ class OpenAICompatibleAdapter:
             "temperature": request.temperature,
             "stream": True,
         }
-        if request.tools and self._provider_name != "lora":
+        if request.tools and not self._is_lora_provider():
             body["tools"] = [
                 {"type": "function", "function": dict(t["function"])}
                 if "function" in t
                 else dict(t)
                 for t in request.tools
             ]
-        if self._provider_name == "lora":
+        if self._is_organ1_extract_lora(request):
+            body.setdefault("max_tokens", _LORA_EXTRACT_DEFAULT_MAX_TOKENS)
+        elif self._is_lora_provider():
             body.setdefault("stop", list(_LORA_DEFAULT_STOP_SEQUENCES))
             body.setdefault("max_tokens", _LORA_DEFAULT_MAX_TOKENS)
         tpl_kwargs = self._build_chat_template_kwargs(request)

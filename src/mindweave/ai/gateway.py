@@ -5,6 +5,7 @@ routing, retries, circuit breaker, fallback, JSON repair, and zero-PII metering.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -70,7 +71,11 @@ from mindweave.ai.validators.json_repair import (
     parse_and_validate_json,
 )
 from mindweave.ai.validators.output_guard import enforce_companion_output_guard
-from mindweave.ai.validators.stream_guard import StreamingSentenceGuard
+from mindweave.ai.validators.stream_guard import (
+    DEFAULT_SAFE_REPLACEMENT,
+    SILVER_SAFE_REPLACEMENT,
+    StreamingSentenceGuard,
+)
 from mindweave.ai.validators.stream_reply import StreamingReplyExtractor
 from mindweave.core.clock import Clock, SystemClock
 from mindweave.core.config import Settings
@@ -246,6 +251,71 @@ class _PreparedCompanionExecution:
     system_instruction: str
     thinking_level: ThinkingLevel
     radar: SocialRadarAssessment
+    memguard_markdown: str = ""
+
+
+def _build_compact_lora_companion_prompt(
+    prep: _PreparedCompanionExecution,
+    *,
+    has_sandbox: bool,
+) -> tuple[str, str]:
+    """Build compact `(system_instruction, user_prompt)` for 8K-ctx `lora` (`:8009`) without 4.7K lorebook."""
+    payload = prep.masked_payload
+    tier = payload.tier
+    if prep.is_global:
+        tier_rule = (
+            "当前为全局友圈视图：可跨好友综合核对忌口、日程与往来，逐人标明【姓名】，"
+            "alternative_perspectives 固定返回 []。"
+        )
+    elif tier is Tier.SILVER:
+        tier_rule = (
+            "当前为【银箭 · 边界】100% 护主铁证同盟：坚定站用户立场，零劝和零换位开脱，"
+            "按时间线与客观凭证核对事实，alternative_perspectives 固定返回 []。"
+        )
+    elif tier is Tier.GOLD:
+        tier_rule = (
+            "当前为【金箭 · 挚友】深度共情模式：先温暖接住情绪，再结合一手事实反差给出自然短句建议；"
+            "有小误会时可在 alternative_perspectives 提供 1-2 条温和参考视角，纯查事则填 []。"
+        )
+    else:
+        tier_rule = (
+            "当前为【水晶箭 · 日常】清爽分寸模式：两三句直击往来要点并给体面礼貌回复，"
+            "alternative_perspectives 固定返回 []。"
+        )
+
+    tool_hint = (
+        "如需查证未展示的细节，请通过工具检索，严禁编造任何未出现过的记录编号。"
+        if has_sandbox
+        else "请仅基于下方记忆上下文直接输出合法 CompanionChatOutput JSON，严禁编造未出现的记录编号。"
+    )
+    sys_parts = [
+        "你是心络（MindWeave）的知心关系记忆死党「丘比特」。",
+        tier_rule,
+        (
+            "铁律：只引用上下文中真实存在的 record UUID 并在 cited_record_ids 中一一对应；"
+            "未记录细节须坦诚说明并设 has_unrecorded_gap=true；自然当代中文死党口语，"
+            "零模板寒暄、零分点说教、零 AI 味套话。"
+        ),
+        tool_hint,
+    ]
+    if payload.soul_prefs_hint.strip():
+        sys_parts.append(f"# User Soul Preferences\n{payload.soul_prefs_hint.strip()}")
+    compact_sys = "\n".join(sys_parts)
+
+    user_sections: list[str] = []
+    if prep.memguard_markdown.strip():
+        user_sections.append(
+            f"<memory_context>\n{prep.memguard_markdown.strip()}\n</memory_context>"
+        )
+    if payload.safety_override.value != "normal":
+        user_sections.append(f"<safety_override>{payload.safety_override.value}</safety_override>")
+    if payload.recent_turns:
+        turns_block = "\n".join(
+            f"- {turn.role}: {turn.content}" for turn in payload.recent_turns[-8:]
+        )
+        user_sections.append(f"<recent_turns>\n{turns_block}\n</recent_turns>")
+    user_sections.append(f"<user_query>{payload.user_message}</user_query>")
+    return compact_sys, "\n\n".join(user_sections)
 
 
 def load_routing_config(routing_path: Path | None = None) -> RoutingConfig:
@@ -632,12 +702,12 @@ class ModelGateway(ModelGatewayPort):
                 provider_name="lora",
                 api_key=settings.lora_api_key,
                 base_url=settings.lora_base_url,
-                default_model=settings.lora_extract_model,
+                default_model=settings.lora_cupid_model,
             ),
         }
         if settings.lora_extract_base_url.strip():
             default_adapters["lora_extract"] = OpenAICompatibleAdapter(
-                provider_name="lora",
+                provider_name="lora_extract",
                 api_key=settings.lora_api_key,
                 base_url=settings.lora_extract_base_url,
                 default_model=settings.lora_extract_model,
@@ -733,8 +803,8 @@ class ModelGateway(ModelGatewayPort):
         *,
         adapter_key: str | None = None,
     ) -> None:
-        if provider_name == "lora":
-            if adapter_key == "lora_extract":
+        if provider_name in ("lora", "lora_extract"):
+            if adapter_key == "lora_extract" or provider_name == "lora_extract":
                 if (
                     not self._has_custom_lora_extract_adapter
                     and not self._settings.lora_extract_base_url.strip()
@@ -754,6 +824,17 @@ class ModelGateway(ModelGatewayPort):
                 chain.append(route_fb)
         for provider_name in chain:
             self._assert_provider_allowed(provider_name)
+        return chain
+
+    def _provider_chain_for_task(self, task: str) -> list[str]:
+        chain = self._provider_chain()
+        if task == "transcribe":
+            # Audio ASR MUST NEVER route to text-only Organ-2 (`:8009`) or VLM Organ-1 LoRA endpoints.
+            asr_chain = [p for p in chain if p not in ("lora", "lora_extract")]
+            if not asr_chain and self._settings.dashscope_api_key.strip():
+                self._assert_provider_allowed("dashscope")
+                asr_chain = ["dashscope"]
+            return asr_chain
         return chain
 
     def _resolve_model(self, task: str, provider: str) -> str:
@@ -813,7 +894,7 @@ class ModelGateway(ModelGatewayPort):
         provider_name: str,
         schema_cls: type[BaseModel] | None,
     ) -> dict[str, Any] | None:
-        if provider_name == "lora" and schema_cls is not None:
+        if provider_name in ("lora", "lora_extract") and schema_cls is not None:
             return schema_cls.model_json_schema()
         return None
 
@@ -830,7 +911,7 @@ class ModelGateway(ModelGatewayPort):
         )
 
         # Self-hosted vLLM LoRA endpoints use 1-shot fast failover (<50ms) without sleep backoff
-        is_fast_fail_lora = adapter.provider_name == "lora"
+        is_fast_fail_lora = adapter.provider_name in ("lora", "lora_extract")
         max_attempts = 1 if is_fast_fail_lora else max(1, self._routing.retry_max_attempts)
 
         def _on_before_sleep(_retry_state: Any) -> None:
@@ -877,9 +958,14 @@ class ModelGateway(ModelGatewayPort):
     ) -> tuple[SchemaT, str, str]:
         spec = self._routing.tasks[task]
         timeout_sec = self._resolve_timeout(task)
-        last_error_code = "all_providers_failed"
+        provider_chain = self._provider_chain_for_task(task)
+        last_error_code = (
+            "no_asr_provider"
+            if (task == "transcribe" and not provider_chain)
+            else "all_providers_failed"
+        )
 
-        for provider_name in self._provider_chain():
+        for provider_name in provider_chain:
             adapter_key = self._adapter_key_for_task(task, provider_name)
             adapter = self._adapters.get(adapter_key)
             if adapter is None:
@@ -1259,6 +1345,7 @@ class ModelGateway(ModelGatewayPort):
             system_instruction=static_sys,
             thinking_level=locked_thinking,
             radar=radar,
+            memguard_markdown=memguard_md,
         )
 
     async def generate_companion_reply(
@@ -1342,12 +1429,35 @@ class ModelGateway(ModelGatewayPort):
                 breaker = self._breakers[adapter_key]
                 model_name = self._resolve_model(task_name, provider_name)
                 if not breaker.allow_request():
+                    await self._meter.record(
+                        scope=scope,
+                        task=task_name,
+                        provider=provider_name,
+                        model=model_name,
+                        prompt_id=rendered.prompt_id,
+                        prompt_version=rendered.version,
+                        prompt_hash=rendered.sha256,
+                        input_tokens=0,
+                        output_tokens=0,
+                        latency_ms=0,
+                        outcome="circuit_open",
+                        session=session,
+                    )
                     continue
+
+                if provider_name == "lora":
+                    eff_sys, eff_prompt = _build_compact_lora_companion_prompt(
+                        prep,
+                        has_sandbox=False,
+                    )
+                else:
+                    eff_sys = prep.system_instruction
+                    eff_prompt = rendered.rendered_text
 
                 req = AdapterCallRequest(
                     task=task_name,
                     model=model_name,
-                    prompt=rendered.rendered_text,
+                    prompt=eff_prompt,
                     temperature=spec.temperature,
                     timeout_seconds=timeout_sec,
                     response_schema=CompanionChatOutput,
@@ -1356,7 +1466,7 @@ class ModelGateway(ModelGatewayPort):
                         "soul_prefs_hint": masked_payload.soul_prefs_hint,
                         "payload": masked_payload.model_dump(mode="json"),
                     },
-                    system_instruction=prep.system_instruction,
+                    system_instruction=eff_sys,
                     thinking_level=prep.thinking_level,
                     fallback_models=self._fallback_models_for(task_name, provider_name),
                     json_schema=self._json_schema_for(provider_name, CompanionChatOutput),
@@ -1375,16 +1485,22 @@ class ModelGateway(ModelGatewayPort):
                         adapter.provider_name,
                         adapter_key=adapter_key,
                     )
-                    async for raw_chunk in adapter.stream(req):
-                        body_chunk = extractor.feed(raw_chunk)
-                        if body_chunk:
-                            cit_chunk = processor.feed(body_chunk)
-                            if cit_chunk:
-                                safe_chunk = sentence_guard.push(cit_chunk)
-                                if safe_chunk:
-                                    emitted_parts.append(safe_chunk)
-                                    emitted_chars += len(safe_chunk)
-                                    yield safe_chunk
+                    raw_stream = adapter.stream(req)
+                    try:
+                        async for raw_chunk in raw_stream:
+                            body_chunk = extractor.feed(raw_chunk)
+                            if body_chunk:
+                                cit_chunk = processor.feed(body_chunk)
+                                if cit_chunk:
+                                    safe_chunk = sentence_guard.push(cit_chunk)
+                                    if safe_chunk:
+                                        emitted_parts.append(safe_chunk)
+                                        emitted_chars += len(safe_chunk)
+                                        yield safe_chunk
+                    finally:
+                        aclose_fn = getattr(raw_stream, "aclose", None)
+                        if callable(aclose_fn):
+                            await aclose_fn()
                     rem_body = extractor.finalize()
                     cit_tail = (processor.feed(rem_body) if rem_body else "") + processor.flush()
                     safe_tail = (
@@ -1616,35 +1732,42 @@ class ModelGateway(ModelGatewayPort):
                 last_error_code = "circuit_open"
                 continue
 
+            if provider_name == "lora":
+                eff_sys, eff_prompt = _build_compact_lora_companion_prompt(
+                    prep,
+                    has_sandbox=sandbox is not None,
+                )
+            else:
+                eff_sys = prep.system_instruction
+                eff_prompt = rendered.rendered_text
+
             allowed_ids = set(base_allowed_ids)
             turn_vault: PiiVaultMap = dict(prep.pii_vault)
             commentary_steps: list[str] = []
             proposed_cards: list[ProposedActionCard] = []
-            conversation_messages: list[dict[str, Any]] = [
-                {"role": "user", "content": rendered.rendered_text}
-            ]
+            conversation_messages: list[dict[str, Any]] = [{"role": "user", "content": eff_prompt}]
             total_in_tok = 0
             total_out_tok = 0
             t0 = time.perf_counter()
             final_user_text = ""
             final_resp_model = model_name
             provider_failed = False
-            use_raw_atem = (sandbox is not None) or (provider_name == "lora")
-
+            use_raw_atem = (provider_name == "lora") and (sandbox is not None)
             for round_idx in range(max_tool_rounds + 1):
                 is_final_forced_round = round_idx == max_tool_rounds and round_idx > 0
+                active_tools = () if is_final_forced_round else tool_decls
                 if is_final_forced_round:
-                    conversation_messages.append(
-                        {
-                            "role": "user",
-                            "content": "已达最大工具检索轮次，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。",
-                        }
+                    forced_msg = (
+                        "已达最大工具检索轮次，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。"
+                        if provider_name == "lora"
+                        else "已达最大工具检索轮次，请直接基于现有证据输出符合 CompanionChatOutput 的合法 JSON 回复。"
                     )
+                    conversation_messages.append({"role": "user", "content": forced_msg})
 
                 req = AdapterCallRequest(
                     task=task_name,
                     model=model_name,
-                    prompt=rendered.rendered_text,
+                    prompt=eff_prompt,
                     temperature=spec.temperature,
                     timeout_seconds=timeout_sec,
                     response_schema=CompanionChatOutput,
@@ -1653,7 +1776,7 @@ class ModelGateway(ModelGatewayPort):
                         "soul_prefs_hint": masked_payload.soul_prefs_hint,
                         "payload": masked_payload.model_dump(mode="json"),
                     },
-                    system_instruction=prep.system_instruction,
+                    system_instruction=eff_sys,
                     thinking_level=prep.thinking_level,
                     fallback_models=self._fallback_models_for(task_name, provider_name),
                     json_schema=(
@@ -1662,7 +1785,7 @@ class ModelGateway(ModelGatewayPort):
                         else self._json_schema_for(provider_name, CompanionChatOutput)
                     ),
                     messages=tuple(conversation_messages),
-                    tools=() if is_final_forced_round else tool_decls,
+                    tools=active_tools,
                     raw_atem_passthrough=use_raw_atem,
                 )
 
@@ -1895,7 +2018,19 @@ class ModelGateway(ModelGatewayPort):
             else:
                 provider_chain = self._provider_chain()
 
+            # Preserve completed tool rounds across pre-user_delta provider failover
+            allowed_ids = set(base_allowed_ids)
+            turn_vault: PiiVaultMap = dict(prep.pii_vault)
+            commentary_steps: list[str] = []
+            proposed_cards: list[ProposedActionCard] = []
+            conversation_messages: list[dict[str, Any]] = [
+                {"role": "user", "content": rendered.rendered_text}
+            ]
+            commentary_step_seq = 0
+            start_round = 0
+
             last_err: Exception | None = None
+            last_error_code = "all_providers_failed"
             for provider_name in provider_chain:
                 self._assert_provider_allowed(provider_name)
                 adapter_key = self._adapter_key_for_task(task_name, provider_name)
@@ -1906,47 +2041,71 @@ class ModelGateway(ModelGatewayPort):
                 breaker = self._breakers[adapter_key]
                 model_name = self._resolve_model(task_name, provider_name)
                 if not breaker.allow_request():
+                    await self._meter.record(
+                        scope=scope,
+                        task=task_name,
+                        provider=provider_name,
+                        model=model_name,
+                        prompt_id=rendered.prompt_id,
+                        prompt_version=rendered.version,
+                        prompt_hash=rendered.sha256,
+                        input_tokens=0,
+                        output_tokens=0,
+                        latency_ms=0,
+                        outcome="circuit_open",
+                        session=session,
+                    )
+                    last_error_code = "circuit_open"
                     continue
 
-                allowed_ids = set(base_allowed_ids)
-                turn_vault: PiiVaultMap = dict(prep.pii_vault)
+                if provider_name == "lora":
+                    eff_sys, eff_prompt = _build_compact_lora_companion_prompt(
+                        prep,
+                        has_sandbox=sandbox is not None,
+                    )
+                else:
+                    eff_sys = prep.system_instruction
+                    eff_prompt = rendered.rendered_text
+
+                if start_round == 0:
+                    conversation_messages = [{"role": "user", "content": eff_prompt}]
+
                 extractor = StreamingReplyExtractor()
                 processor = StreamingCitationProcessor(allowed_record_ids=allowed_ids)
                 sentence_guard = StreamingSentenceGuard(
                     tier=masked_payload.tier,
                     pii_vault=turn_vault,
                 )
-                commentary_steps: list[str] = []
-                proposed_cards: list[ProposedActionCard] = []
-                conversation_messages: list[dict[str, Any]] = [
-                    {"role": "user", "content": rendered.rendered_text}
-                ]
                 emitted_parts: list[str] = []
                 emitted_chars = 0
-                emitted_any_sse = False
-                commentary_step_seq = 0
+                total_in_tok = estimate_token_count(eff_prompt)
+                total_out_tok = 0
                 t0 = time.perf_counter()
-                use_raw_atem = (sandbox is not None) or (provider_name == "lora")
+                use_raw_atem = (provider_name == "lora") and (sandbox is not None)
 
                 try:
                     self._assert_provider_configured(
                         adapter.provider_name,
                         adapter_key=adapter_key,
                     )
-                    for round_idx in range(max_tool_rounds + 1):
+                    for round_idx in range(start_round, max_tool_rounds + 1):
                         is_final_forced_round = round_idx == max_tool_rounds and round_idx > 0
+                        active_tools = () if is_final_forced_round else tool_decls
+
+                        round_messages = list(conversation_messages)
                         if is_final_forced_round:
-                            conversation_messages.append(
-                                {
-                                    "role": "user",
-                                    "content": "已达最大工具检索轮次，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。",
-                                }
+                            forced_msg = (
+                                "已达最大工具检索轮次，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。"
+                                if provider_name == "lora"
+                                else "已达最大工具检索轮次，请直接基于现有证据输出符合 CompanionChatOutput 的合法 JSON 回复。"
                             )
+                            round_messages.append({"role": "user", "content": forced_msg})
+                            total_in_tok += estimate_token_count(forced_msg)
 
                         req = AdapterCallRequest(
                             task=task_name,
                             model=model_name,
-                            prompt=rendered.rendered_text,
+                            prompt=eff_prompt,
                             temperature=spec.temperature,
                             timeout_seconds=timeout_sec,
                             response_schema=CompanionChatOutput,
@@ -1955,7 +2114,7 @@ class ModelGateway(ModelGatewayPort):
                                 "soul_prefs_hint": masked_payload.soul_prefs_hint,
                                 "payload": masked_payload.model_dump(mode="json"),
                             },
-                            system_instruction=prep.system_instruction,
+                            system_instruction=eff_sys,
                             thinking_level=prep.thinking_level,
                             fallback_models=self._fallback_models_for(task_name, provider_name),
                             json_schema=(
@@ -1963,8 +2122,8 @@ class ModelGateway(ModelGatewayPort):
                                 if use_raw_atem
                                 else self._json_schema_for(provider_name, CompanionChatOutput)
                             ),
-                            messages=tuple(conversation_messages),
-                            tools=() if is_final_forced_round else tool_decls,
+                            messages=tuple(round_messages),
+                            tools=active_tools,
                             raw_atem_passthrough=use_raw_atem,
                         )
 
@@ -1974,46 +2133,51 @@ class ModelGateway(ModelGatewayPort):
                         round_comm_emitted = False
                         streamed_user_raw_len = 0
 
-                        async for raw_chunk in adapter.stream(req):
-                            if not raw_chunk:
-                                continue
-                            raw_round_chunks.append(raw_chunk)
-                            step_delta = atem_parser.feed(raw_chunk)
-                            if step_delta.commentary_delta:
-                                round_comm_parts.append(step_delta.commentary_delta)
-                            if step_delta.user_delta:
-                                if round_comm_parts and not round_comm_emitted:
-                                    round_comm_emitted = True
-                                    clean_comm = self._clean_and_rehydrate_commentary(
-                                        "".join(round_comm_parts),
-                                        turn_vault,
-                                    )
-                                    if clean_comm:
-                                        commentary_step_seq += 1
-                                        commentary_steps.append(clean_comm)
-                                        emitted_any_sse = True
-                                        yield CompanionAgentStreamEvent(
-                                            kind="commentary",
-                                            step=commentary_step_seq,
-                                            text=clean_comm,
-                                            tool_names=(),
+                        raw_stream = adapter.stream(req)
+                        try:
+                            async for raw_chunk in raw_stream:
+                                if not raw_chunk:
+                                    continue
+                                raw_round_chunks.append(raw_chunk)
+                                step_delta = atem_parser.feed(raw_chunk)
+                                if step_delta.commentary_delta:
+                                    round_comm_parts.append(step_delta.commentary_delta)
+                                if step_delta.user_delta:
+                                    if round_comm_parts and not round_comm_emitted:
+                                        round_comm_emitted = True
+                                        clean_comm = self._clean_and_rehydrate_commentary(
+                                            "".join(round_comm_parts),
+                                            turn_vault,
                                         )
-
-                                streamed_user_raw_len += len(step_delta.user_delta)
-                                body_chunk = extractor.feed(step_delta.user_delta)
-                                if body_chunk:
-                                    cit_chunk = processor.feed(body_chunk)
-                                    if cit_chunk:
-                                        safe_chunk = sentence_guard.push(cit_chunk)
-                                        if safe_chunk:
-                                            emitted_parts.append(safe_chunk)
-                                            emitted_chars += len(safe_chunk)
-                                            emitted_any_sse = True
+                                        if clean_comm:
+                                            commentary_step_seq += 1
+                                            commentary_steps.append(clean_comm)
                                             yield CompanionAgentStreamEvent(
-                                                kind="user_delta",
-                                                text=safe_chunk,
+                                                kind="commentary",
+                                                step=commentary_step_seq,
+                                                text=clean_comm,
+                                                tool_names=(),
                                             )
 
+                                    streamed_user_raw_len += len(step_delta.user_delta)
+                                    body_chunk = extractor.feed(step_delta.user_delta)
+                                    if body_chunk:
+                                        cit_chunk = processor.feed(body_chunk)
+                                        if cit_chunk:
+                                            safe_chunk = sentence_guard.push(cit_chunk)
+                                            if safe_chunk:
+                                                emitted_parts.append(safe_chunk)
+                                                emitted_chars += len(safe_chunk)
+                                                yield CompanionAgentStreamEvent(
+                                                    kind="user_delta",
+                                                    text=safe_chunk,
+                                                )
+                        finally:
+                            aclose_fn = getattr(raw_stream, "aclose", None)
+                            if callable(aclose_fn):
+                                await aclose_fn()
+
+                        total_out_tok += estimate_token_count("".join(raw_round_chunks))
                         parsed_round = atem_parser.finalize()
                         if len(parsed_round.user_text) > streamed_user_raw_len:
                             unflushed_user = parsed_round.user_text[streamed_user_raw_len:]
@@ -2025,7 +2189,6 @@ class ModelGateway(ModelGatewayPort):
                                     if safe_chunk:
                                         emitted_parts.append(safe_chunk)
                                         emitted_chars += len(safe_chunk)
-                                        emitted_any_sse = True
                                         yield CompanionAgentStreamEvent(
                                             kind="user_delta",
                                             text=safe_chunk,
@@ -2041,7 +2204,6 @@ class ModelGateway(ModelGatewayPort):
                             if clean_comm:
                                 commentary_step_seq += 1
                                 commentary_steps.append(clean_comm)
-                                emitted_any_sse = True
                                 yield CompanionAgentStreamEvent(
                                     kind="commentary",
                                     step=commentary_step_seq,
@@ -2071,7 +2233,6 @@ class ModelGateway(ModelGatewayPort):
                             for raw_card in sandbox.proposed_cards[prev_card_count:]:
                                 clean_card = self._rehydrate_proposed_card(raw_card, turn_vault)
                                 proposed_cards.append(clean_card)
-                                emitted_any_sse = True
                                 yield CompanionAgentStreamEvent(
                                     kind="action_card",
                                     card=clean_card,
@@ -2083,12 +2244,15 @@ class ModelGateway(ModelGatewayPort):
                                     raw_results_xml,
                                     turn_vault,
                                 )
+                                sentence_guard.update_pii_vault(turn_vault)
+                                total_in_tok += estimate_token_count(masked_results_xml)
                                 conversation_messages.append(
                                     {"role": "assistant", "content": "".join(raw_round_chunks)}
                                 )
                                 conversation_messages.append(
                                     {"role": "tool", "content": masked_results_xml}
                                 )
+                                start_round = round_idx + 1
                                 continue
 
                         break
@@ -2101,7 +2265,6 @@ class ModelGateway(ModelGatewayPort):
                     if safe_tail:
                         emitted_parts.append(safe_tail)
                         emitted_chars += len(safe_tail)
-                        emitted_any_sse = True
                         yield CompanionAgentStreamEvent(
                             kind="user_delta",
                             text=safe_tail,
@@ -2112,6 +2275,44 @@ class ModelGateway(ModelGatewayPort):
                         default_safety=masked_payload.safety_override,
                         fallback_reply=assembled_reply,
                     )
+                    if emitted_chars == 0:
+                        recovered_text = (
+                            parsed_out.reply_text.strip()
+                            if parsed_out is not None and parsed_out.reply_text.strip()
+                            else ""
+                        )
+                        if recovered_text:
+                            rec_proc = StreamingCitationProcessor(allowed_record_ids=allowed_ids)
+                            rec_guard = StreamingSentenceGuard(
+                                tier=masked_payload.tier,
+                                pii_vault=turn_vault,
+                                fallback_on_empty=True,
+                            )
+                            rec_cit = rec_proc.feed(recovered_text) + rec_proc.flush()
+                            rec_safe = (rec_guard.push(rec_cit) + rec_guard.flush()).strip()
+                            if rec_safe:
+                                emitted_parts.append(rec_safe)
+                                emitted_chars += len(rec_safe)
+                                assembled_reply = rec_safe
+                                yield CompanionAgentStreamEvent(
+                                    kind="user_delta",
+                                    text=rec_safe,
+                                )
+
+                    if emitted_chars == 0:
+                        fallback_reply = (
+                            SILVER_SAFE_REPLACEMENT
+                            if masked_payload.tier is Tier.SILVER
+                            else DEFAULT_SAFE_REPLACEMENT
+                        )
+                        emitted_parts.append(fallback_reply)
+                        emitted_chars = len(fallback_reply)
+                        assembled_reply = fallback_reply
+                        yield CompanionAgentStreamEvent(
+                            kind="user_delta",
+                            text=fallback_reply,
+                        )
+
                     if parsed_out is None:
                         parsed_out = CompanionChatOutput(
                             safety_flag=masked_payload.safety_override,
@@ -2146,18 +2347,30 @@ class ModelGateway(ModelGatewayPort):
                         prompt_id=rendered.prompt_id,
                         prompt_version=rendered.version,
                         prompt_hash=rendered.sha256,
-                        input_tokens=estimate_token_count(rendered.rendered_text),
-                        output_tokens=max(1, (emitted_chars + 1) // 2),
+                        input_tokens=total_in_tok,
+                        output_tokens=max(1, total_out_tok or ((emitted_chars + 1) // 2)),
                         latency_ms=lat_ms,
                         outcome="stream_ok",
                         session=session,
                     )
                     return
+                except asyncio.CancelledError:
+                    lat_ms = int((time.perf_counter() - t0) * 1000)
+                    logger.info(
+                        "ai_agent_stream_cancelled",
+                        user_id=str(scope.user_id),
+                        task=task_name,
+                        provider=provider_name,
+                        latency_ms=lat_ms,
+                    )
+                    raise
                 except UpstreamAIError:
                     raise
                 except Exception as exc:
                     last_err = exc
                     breaker.record_failure()
+                    outcome = "timeout" if isinstance(exc, TimeoutError) else "stream_error"
+                    last_error_code = outcome
                     lat_ms = int((time.perf_counter() - t0) * 1000)
                     await self._meter.record(
                         scope=scope,
@@ -2167,17 +2380,18 @@ class ModelGateway(ModelGatewayPort):
                         prompt_id=rendered.prompt_id,
                         prompt_version=rendered.version,
                         prompt_hash=rendered.sha256,
-                        input_tokens=estimate_token_count(rendered.rendered_text),
-                        output_tokens=max(0, emitted_chars // 2),
+                        input_tokens=total_in_tok,
+                        output_tokens=max(0, total_out_tok or (emitted_chars // 2)),
                         latency_ms=lat_ms,
-                        outcome="stream_error",
+                        outcome=outcome,
                         session=session,
                     )
-                    if emitted_any_sse:
+                    if emitted_chars > 0:
                         break
 
             raise UpstreamAIError(
-                "Streaming companion agent turn failed across configured providers"
+                f"Streaming companion agent turn failed across configured providers ({last_error_code})",
+                extensions={"reason": last_error_code, "task": task_name},
             ) from last_err
 
         wrapper = CompanionAgentStreamIterator(_gen())

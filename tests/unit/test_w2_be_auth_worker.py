@@ -455,6 +455,7 @@ async def test_mw033_per_ip_and_per_ip_email_rate_limits_prevent_victim_lockout(
         kek_hex="bb" * 32,
         jwt_secret="p" * 40,
         blob_storage_dir=tmp_path / "blobs-prod",
+        allow_local_blob_storage_in_prod=True,
         cors_origins=["https://mindweave.app"],
     )
     container, db = await _build_sqlite_container(

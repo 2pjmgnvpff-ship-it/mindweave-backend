@@ -10,6 +10,7 @@ from uuid import UUID
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mindweave.core.crypto import ALIAS_BLIND_INDEX_DOMAIN as ALIAS_BLIND_INDEX_DOMAIN
 from mindweave.core.crypto import EnvelopeCipher, normalize_alias_for_index
 from mindweave.core.errors import ConflictError, NotFoundError
 from mindweave.core.ids import new_id
@@ -39,8 +40,6 @@ from mindweave.shared.enums import (
     Tier,
 )
 from mindweave.shared.scopes import UserScope
-
-ALIAS_BLIND_INDEX_DOMAIN = "person_alias"
 
 
 class PeopleRepository:

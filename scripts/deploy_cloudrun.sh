@@ -85,6 +85,10 @@ fi
 [[ -n "${MINDWEAVE_ARK_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_ARK_API_KEY" "$MINDWEAVE_ARK_API_KEY_SECRET"
 [[ -n "${MINDWEAVE_DEEPSEEK_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_DEEPSEEK_API_KEY" "$MINDWEAVE_DEEPSEEK_API_KEY_SECRET"
 [[ -n "${MINDWEAVE_SMTP_PASSWORD_SECRET:-}" ]] && add_secret "MINDWEAVE_SMTP_PASSWORD" "$MINDWEAVE_SMTP_PASSWORD_SECRET"
+[[ -n "${MINDWEAVE_S3_ACCESS_KEY_ID_SECRET:-}" ]] && add_secret "MINDWEAVE_S3_ACCESS_KEY_ID" "$MINDWEAVE_S3_ACCESS_KEY_ID_SECRET"
+[[ -n "${MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_S3_SECRET_ACCESS_KEY" "$MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET"
+[[ -n "${MINDWEAVE_APNS_PRIVATE_KEY_PEM_SECRET:-}" ]] && add_secret "MINDWEAVE_APNS_PRIVATE_KEY_PEM" "$MINDWEAVE_APNS_PRIVATE_KEY_PEM_SECRET"
+[[ -n "${MINDWEAVE_WEB_PUSH_VAPID_PRIVATE_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_WEB_PUSH_VAPID_PRIVATE_KEY" "$MINDWEAVE_WEB_PUSH_VAPID_PRIVATE_KEY_SECRET"
 
 CORS_ORIGINS_VALUE="${MINDWEAVE_CORS_ORIGINS:-${CORS_ORIGINS:-}}"
 
@@ -165,6 +169,28 @@ if [[ "$DEPLOY_MODE" == "prod" ]]; then
       ;;
   esac
 
+  BLOB_BACKEND="${MINDWEAVE_BLOB_STORAGE_BACKEND:-local}"
+  if [[ "$BLOB_BACKEND" == "s3" ]]; then
+    [[ -n "${MINDWEAVE_S3_BUCKET:-}" ]] || die "DEPLOY_MODE=prod with MINDWEAVE_BLOB_STORAGE_BACKEND=s3 requires MINDWEAVE_S3_BUCKET."
+    [[ -n "${MINDWEAVE_S3_ENDPOINT_URL:-}" ]] || die "DEPLOY_MODE=prod with MINDWEAVE_BLOB_STORAGE_BACKEND=s3 requires MINDWEAVE_S3_ENDPOINT_URL."
+    if ! has_secret_binding "MINDWEAVE_S3_ACCESS_KEY_ID" && [[ -z "${MINDWEAVE_S3_ACCESS_KEY_ID:-}" ]]; then
+      die "DEPLOY_MODE=prod with MINDWEAVE_BLOB_STORAGE_BACKEND=s3 requires MINDWEAVE_S3_ACCESS_KEY_ID_SECRET (or MINDWEAVE_S3_ACCESS_KEY_ID)."
+    fi
+    if ! has_secret_binding "MINDWEAVE_S3_SECRET_ACCESS_KEY" && [[ -z "${MINDWEAVE_S3_SECRET_ACCESS_KEY:-}" ]]; then
+      die "DEPLOY_MODE=prod with MINDWEAVE_BLOB_STORAGE_BACKEND=s3 requires MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET (or MINDWEAVE_S3_SECRET_ACCESS_KEY)."
+    fi
+    add_env "MINDWEAVE_BLOB_STORAGE_BACKEND" "s3"
+    add_env "MINDWEAVE_S3_BUCKET" "$MINDWEAVE_S3_BUCKET"
+    add_env "MINDWEAVE_S3_ENDPOINT_URL" "$MINDWEAVE_S3_ENDPOINT_URL"
+    [[ -n "${MINDWEAVE_S3_REGION:-}" ]] && add_env "MINDWEAVE_S3_REGION" "$MINDWEAVE_S3_REGION"
+  elif is_truthy "${ALLOW_SINGLE_NODE_LOCAL_BLOBS:-false}"; then
+    MAX_INSTANCES="1"
+    add_env "MINDWEAVE_BLOB_STORAGE_BACKEND" "local"
+    add_env "MINDWEAVE_ALLOW_LOCAL_BLOB_STORAGE_IN_PROD" "true"
+  else
+    die "DEPLOY_MODE=prod forbids ephemeral local blob storage across Cloud Run instances. Configure MINDWEAVE_BLOB_STORAGE_BACKEND=s3 (with S3/OSS/R2 bucket & Secret Manager keys) or explicitly set ALLOW_SINGLE_NODE_LOCAL_BLOBS=true (forces MAX_INSTANCES=1)."
+  fi
+
   add_env "MINDWEAVE_ENVIRONMENT" "$TARGET_ENV"
   add_env "MINDWEAVE_ALLOW_EPHEMERAL_DEMO" "false"
   add_env "MINDWEAVE_EXPOSE_DEV_OTP_IN_RESPONSE" "false"
@@ -189,6 +215,10 @@ if [[ "$DEPLOY_MODE" == "prod" ]]; then
   fi
   if [[ -n "${MINDWEAVE_SMTP_FROM:-}" ]]; then
     add_env "MINDWEAVE_SMTP_FROM" "$MINDWEAVE_SMTP_FROM"
+  fi
+
+  if [[ -n "${MINDWEAVE_APP_DATABASE_URL:-}" ]] && [[ -n "${MINDWEAVE_SYSTEM_DATABASE_URL:-}" ]] && [[ "${MINDWEAVE_APP_DATABASE_URL}" == "${MINDWEAVE_SYSTEM_DATABASE_URL}" ]]; then
+    die "DEPLOY_MODE=prod forbids reusing the same DB credentials for MINDWEAVE_APP_DATABASE_URL (NOBYPASSRLS) and MINDWEAVE_SYSTEM_DATABASE_URL (BYPASSRLS)."
   fi
 
   MEMORY="${MEMORY:-2Gi}"
@@ -284,6 +314,7 @@ DEPLOY_ARGS=(
   --cpu "$CPU"
   --min-instances "$MIN_INSTANCES"
   --max-instances "$MAX_INSTANCES"
+  --timeout 300
   --port 8000
   --update-env-vars "$ENV_VARS_ARG"
   --quiet
@@ -300,6 +331,36 @@ fi
 
 echo "📦 正在构建容器并部署至 Google Cloud Run..."
 gcloud "${DEPLOY_ARGS[@]}"
+
+if [[ "$DEPLOY_MODE" == "prod" ]] && ! is_truthy "${MINDWEAVE_EMBED_WORKER_IN_API:-false}" && [[ "${DEPLOY_WORKER:-true}" != "false" ]]; then
+  WORKER_SERVICE_NAME="${WORKER_SERVICE_NAME:-${SERVICE_NAME}-worker}"
+  WORKER_DEPLOY_ARGS=(
+    run deploy "$WORKER_SERVICE_NAME"
+    --source .
+    --project "$PROJECT_ID"
+    --region "$REGION"
+    --platform managed
+    --execution-environment gen2
+    --no-allow-unauthenticated
+    --no-cpu-throttling
+    --memory "${WORKER_MEMORY:-1Gi}"
+    --cpu "${WORKER_CPU:-1}"
+    --min-instances 1
+    --max-instances "${WORKER_MAX_INSTANCES:-1}"
+    --command python
+    --args "-m,mindweave.workers"
+    --update-env-vars "$ENV_VARS_ARG"
+    --quiet
+  )
+  if [[ "${#SECRET_ITEMS[@]}" -gt 0 ]]; then
+    WORKER_DEPLOY_ARGS+=(--set-secrets "$SECRETS_ARG")
+  fi
+  if [[ -n "${CLOUD_SQL_INSTANCES:-}" ]]; then
+    WORKER_DEPLOY_ARGS+=(--add-cloudsql-instances "$CLOUD_SQL_INSTANCES")
+  fi
+  echo "⚙️  正在部署后台异步任务 Worker 服务 (${WORKER_SERVICE_NAME})..."
+  gcloud "${WORKER_DEPLOY_ARGS[@]}"
+fi
 
 SERVICE_URL="$(gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" --format="value(status.url)")"
 if [[ -z "$SERVICE_URL" ]]; then

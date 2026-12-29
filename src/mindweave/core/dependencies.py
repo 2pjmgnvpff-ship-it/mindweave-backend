@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -21,15 +22,17 @@ from mindweave.core.crypto import EnvelopeCipher, EnvKekProvider
 from mindweave.core.db import DatabaseManager
 from mindweave.core.errors import (
     BadRequestError,
+    ForbiddenError,
     ReauthRequiredError,
     UnauthorizedError,
     ValidationFailedError,
 )
 from mindweave.core.idempotency import IdempotencyService
-from mindweave.core.orm import ConsumedReauthJtiRow, UserKeyRow, UserRow
+from mindweave.core.orm import ConsentRow, ConsumedReauthJtiRow, UserKeyRow, UserRow
 from mindweave.core.ratelimit import QuotaService, TokenBucketRateLimiter
 from mindweave.core.security import TokenClaims, TokenService
 from mindweave.core.storage import LocalEncryptedBlobStore, ObjectStoragePort
+from mindweave.shared.enums import ConsentKind
 from mindweave.shared.events import EventBus
 from mindweave.shared.scopes import UserScope
 
@@ -134,7 +137,11 @@ class AppContainer:
             system_url=settings.system_database_url,
             echo=settings.debug,
         )
-        kek = EnvKekProvider(kek_hex=settings.kek_hex, kek_id=settings.kek_id)
+        kek = EnvKekProvider(
+            kek_hex=settings.kek_hex,
+            kek_id=settings.kek_id,
+            kek_keyring=settings.kek_keyring,
+        )
         cipher = EnvelopeCipher(
             kek,
             cache_ttl_seconds=settings.dek_cache_ttl_seconds,
@@ -146,7 +153,21 @@ class AppContainer:
             access_ttl_seconds=settings.access_token_ttl_seconds,
             reauth_ttl_seconds=settings.reauth_token_ttl_seconds,
         )
-        storage = LocalEncryptedBlobStore(settings.blob_storage_dir, cipher)
+        storage: ObjectStoragePort
+        if settings.blob_storage_backend == "s3":
+            from mindweave.core.storage import S3EncryptedBlobStore
+
+            storage = S3EncryptedBlobStore(
+                bucket=settings.s3_bucket,
+                endpoint_url=settings.s3_endpoint_url,
+                region=settings.s3_region,
+                access_key_id=settings.s3_access_key_id,
+                secret_access_key=settings.s3_secret_access_key,
+                cipher=cipher,
+                key_prefix=settings.s3_key_prefix,
+            )
+        else:
+            storage = LocalEncryptedBlobStore(settings.blob_storage_dir, cipher)
         idempotency = IdempotencyService(clk, cipher=cipher)
         rate_limiter = TokenBucketRateLimiter()
         quotas = QuotaService(
@@ -320,6 +341,65 @@ def parse_uuid_param(value: str, *, field_name: str = "id") -> UUID:
         raise ValidationFailedError(f"Invalid UUID for {field_name}") from exc
 
 
+def extract_client_ip(request: Request, *, trusted_proxy_hops: int = 1) -> str | None:
+    """Extract real client IP safely behind reverse proxies (Cloud Run GFE / ALB / Nginx).
+
+    Parses the rightmost trusted-proxy hop from `X-Forwarded-For` and validates it as a real
+    IPv4/IPv6 address so forged client headers cannot spoof or bypass rate-limit buckets.
+    """
+    raw_xff = request.headers.get("x-forwarded-for", "").strip()
+    if raw_xff:
+        parts = [p.strip() for p in raw_xff.split(",") if p.strip()]
+        if parts:
+            hops = max(1, int(trusted_proxy_hops))
+            idx = max(0, len(parts) - hops)
+            candidate = parts[idx]
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                pass
+    raw_xri = request.headers.get("x-real-ip", "").strip()
+    if raw_xri:
+        try:
+            return str(ipaddress.ip_address(raw_xri))
+        except ValueError:
+            pass
+    return request.client.host if request.client is not None else None
+
+
+async def has_ai_processing_consent(
+    session: AsyncSession,
+    scope: UserScope,
+) -> bool:
+    """Return True iff the user's latest `ai_processing` consent is actively granted (PIPL Art. 14/15)."""
+    latest = await session.scalar(
+        select(ConsentRow)
+        .where(
+            ConsentRow.user_id == scope.user_id,
+            ConsentRow.consent_kind == ConsentKind.AI_PROCESSING.value,
+        )
+        .order_by(ConsentRow.granted_at.desc(), ConsentRow.id.desc())
+        .limit(1)
+    )
+    return bool(latest is not None and latest.granted and latest.revoked_at is None)
+
+
+async def require_ai_processing_consent(
+    scope: UserScope = Depends(get_current_user_scope),
+    container: AppContainer = Depends(get_container),
+) -> UserScope:
+    """FastAPI dependency blocking AI-invoking routes with 403 `ai_consent_required` unless consented."""
+    async with container.db.user_session(scope) as session:
+        allowed = await has_ai_processing_consent(session, scope)
+    if not allowed:
+        raise ForbiddenError(
+            "AI processing consent is required before using Cupid or AI extraction. "
+            "Enable AI processing via PUT /v1/me/ai-consent.",
+            error_code="ai_consent_required",
+        )
+    return scope
+
+
 def enforce_route_rate_limit(
     container: AppContainer,
     *,
@@ -349,4 +429,29 @@ def enforce_route_rate_limit(
         f"rl:{bucket}:ip:{ip_key}",
         capacity=ip_cap,
         refill_per_second=ip_cap / window,
+    )
+
+
+def enforce_ip_rate_limit(
+    container: AppContainer,
+    *,
+    bucket: str,
+    client_ip: str | None,
+    prod_capacity: int,
+    dev_capacity: int,
+    window_seconds: float,
+    extras_override_key: str | None = None,
+) -> None:
+    """Enforce per-IP token-bucket rate limits on public/unauthenticated routes."""
+    is_deployed = container.settings.environment not in ("dev", "test")
+    capacity = prod_capacity if is_deployed else dev_capacity
+    if extras_override_key and extras_override_key in container.extras:
+        capacity = int(container.extras[extras_override_key])
+    effective_cap = max(1, capacity)
+    window = max(1.0, float(window_seconds))
+    ip_key = (client_ip or "").strip() or "unknown"
+    container.rate_limiter.check(
+        f"rl:{bucket}:ip:{ip_key}",
+        capacity=effective_cap,
+        refill_per_second=effective_cap / window,
     )

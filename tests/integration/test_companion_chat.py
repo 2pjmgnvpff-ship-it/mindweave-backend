@@ -315,7 +315,19 @@ async def _provision_user(
 
     scope = UserScope(user_id)
     async with container.db.user_session(scope) as sess:
+        from mindweave.core.orm import ConsentRow
+
         sess.add(UserKeyRow(user_id=user_id, wrapped_dek=wrapped_dek, kek_id=kek_id))
+        sess.add(
+            ConsentRow(
+                id=new_id(),
+                user_id=user_id,
+                consent_kind="ai_processing",
+                policy_version="2026.12",
+                granted=True,
+                granted_at=container.clock.now(),
+            )
+        )
         sess.add(
             UserPreferenceRow(
                 user_id=user_id,

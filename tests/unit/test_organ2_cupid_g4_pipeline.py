@@ -1433,8 +1433,27 @@ async def test_prompt_distribution_parity_across_lora_adapter_b1b_b4_and_native_
     def _mock_vllm_lora(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         captured_lora_bodies.append(body)
+        chat_json = json.dumps(
+            {
+                "safety_flag": "normal",
+                "reply_text": "直接跟他说今晚累了想歇一歇就好，老朋友不会介意的。",
+                "whisper_note": None,
+                "cited_record_ids": [],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": [],
+                "disclaimer": None,
+            },
+            ensure_ascii=False,
+        )
         resp_fmt = body.get("response_format")
         if isinstance(resp_fmt, dict) and resp_fmt.get("type") == "json_schema":
+            schema_name = str((resp_fmt.get("json_schema") or {}).get("name") or "")
+            if "CompanionChat" in schema_name:
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": chat_json}}]},
+                )
             # 1-shot structured JSON task (e.g. dream_peer_card) with force_user_channel_prefill
             dream_json = json.dumps(
                 {
@@ -1457,20 +1476,7 @@ async def test_prompt_distribution_parity_across_lora_adapter_b1b_b4_and_native_
                 json={"choices": [{"message": {"content": f"{dream_json}<|end|>"}}]},
             )
 
-        # Native 4-channel ATEM response (for both multi-tool and 0-tool generate_companion_reply!)
-        chat_json = json.dumps(
-            {
-                "safety_flag": "normal",
-                "reply_text": "直接跟他说今晚累了想歇一歇就好，老朋友不会介意的。",
-                "whisper_note": None,
-                "cited_record_ids": [],
-                "has_unrecorded_gap": False,
-                "alternative_perspectives": [],
-                "actionable_suggestions": [],
-                "disclaimer": None,
-            },
-            ensure_ascii=False,
-        )
+        # Native 4-channel ATEM response (for multi-tool agent turns with sandbox!)
         atem_wire = (
             "<|channel|>self\n用户想要直接干脆的建议，不啰嗦。<|end|>\n"
             f"<|channel|>user\n{chat_json}<|end|>"
@@ -1549,8 +1555,9 @@ async def test_prompt_distribution_parity_across_lora_adapter_b1b_b4_and_native_
     assert "# Available Local Sandbox Tools" not in native_forced_prompt
     assert "# User Soul Preferences" in native_forced_prompt
 
-    # 3. Critical #3: gateway.generate_companion_reply on lora uses 0-tool ATEM passthrough (no response_format),
-    #    whereas gateway.dream_peer_card uses json_schema + force_user_channel_prefill=True!
+    # 3. gateway.generate_companion_reply (sandbox=None) on lora uses compact prompt + json_schema
+    #    + force_user_channel_prefill=True (never raw_atem_passthrough=True with response_format=None!),
+    #    and gateway.dream_peer_card also uses json_schema + force_user_channel_prefill=True!
     settings = Settings(
         _env_file=None,
         environment="test",
@@ -1574,9 +1581,13 @@ async def test_prompt_distribution_parity_across_lora_adapter_b1b_b4_and_native_
         ),
     )
     gen_body = captured_lora_bodies[-1]
-    assert "response_format" not in gen_body
+    assert gen_body["response_format"]["type"] == "json_schema"
     assert gen_body["chat_template_kwargs"]["tools"] == []
+    assert gen_body["chat_template_kwargs"]["force_user_channel_prefill"] is True
     assert gen_body["chat_template_kwargs"]["soul_prefs_hint"] == soul_hint
+    gen_prompt_blob = "\n".join(str(m.get("content") or "") for m in gen_body["messages"])
+    assert "[rec_<record_id>]" not in gen_prompt_blob
+    assert len(gen_prompt_blob) < 3000
     assert "歇一歇" in chat_out.reply_text
 
     dream_out, _, _ = await gw.dream_peer_card(
@@ -2012,3 +2023,166 @@ def test_g4_hotpatches_vllm_lora_alias_eviction_and_sft_init_adapter_dir() -> No
     src = Path(train_mod.__file__).read_text(encoding="utf-8")
     assert "--init-adapter-dir" in src
     assert "init_adapter_dir=resume_ckpt or init_adapter_dir" in src
+
+
+def test_m3_w4a16_partial_smoke_veto_stop_tokens_and_archived_manifest_honesty(
+    tmp_path: Path,
+) -> None:
+    """Verify M3: 9/10 partial smoke veto, stop-token enforcement, verified_l4_ready consistency & manifest CLI."""
+    from ml.lora.export_cupid_4bit_g4 import (
+        GLIMMER_REQUIRED_STOP_TOKENS,
+        TARGET_HF_W4A16_REPO,
+        verify_l4_memory_envelope_and_smoke,
+    )
+    from ml.lora.export_cupid_4bit_g4 import (
+        main as export_cli_main,
+    )
+
+    partial_report: dict[str, Any] = {
+        "target_hf_repo": TARGET_HF_W4A16_REPO,
+        "quantization_format": "compressed-tensors-w4a16-g128",
+        "memory_fraction_cap": 20.0 / 96.0,
+        "peak_allocated_gb": 17.23,
+        "peak_reserved_gb": 18.40,
+        "smoke_turns_completed": 10,
+        "smoke_turns_valid_atem": 9,
+        "quantized_text_layers": 52,
+        "vision_and_lm_head_protected": True,
+        "stop_tokens": list(GLIMMER_REQUIRED_STOP_TOKENS),
+        "verified_l4_ready": True,
+        "safetensors_sha256": {"model.safetensors": "a" * 64},
+    }
+    ok_part, errs_part = verify_l4_memory_envelope_and_smoke(
+        partial_report, require_stop_tokens=True
+    )
+    assert ok_part is False
+    assert any("Partial ATEM smoke pass rejected" in e for e in errs_part)
+    assert any("verified_l4_ready=True" in e for e in errs_part)
+
+    # Missing stop_tokens when require_stop_tokens=True MUST fail
+    no_stops = {**partial_report, "smoke_turns_valid_atem": 10, "verified_l4_ready": False}
+    no_stops.pop("stop_tokens")
+    ok_stops, errs_stops = verify_l4_memory_envelope_and_smoke(no_stops, require_stop_tokens=True)
+    assert ok_stops is False
+    assert any("stop_tokens" in e for e in errs_stops)
+
+    # Untouched archived evals/reports/w4a16_export_manifest.json (9/10 partial smoke) MUST be rejected by verify-manifest!
+    archived_manifest = REPO_ROOT / "evals" / "reports" / "w4a16_export_manifest.json"
+    loaded_arch = json.loads(archived_manifest.read_text(encoding="utf-8"))
+    ok_arch, errs_arch = verify_l4_memory_envelope_and_smoke(loaded_arch, require_stop_tokens=True)
+    assert ok_arch is False
+    assert any("Partial ATEM smoke pass rejected" in e for e in errs_arch)
+    assert export_cli_main(["verify-manifest", "--manifest-json", str(archived_manifest)]) == 2
+
+    # Clean 10/10 manifest with stop tokens passes verify-manifest CLI with exit code 0
+    clean_manifest = {
+        **partial_report,
+        "smoke_turns_valid_atem": 10,
+        "verified_l4_ready": True,
+    }
+    clean_path = tmp_path / "clean_manifest.json"
+    clean_path.write_text(json.dumps(clean_manifest), encoding="utf-8")
+    assert export_cli_main(["verify-manifest", "--manifest-json", str(clean_path)]) == 0
+
+
+def test_m4_gate4_and_eval_metrics_catch_templated_openings_inline_steps_and_empathy_filler() -> (
+    None
+):
+    """Verify M4: Gate 4 & evals.metrics catch templated openings, unspaced/inline steps & empathy filler."""
+    from evals.metrics import detect_ai_slop_phrases
+    from ml.lora.verify_cupid_muse_corpus import verify_cupid_atem_trajectory
+
+    sloppy_replies = [
+        "好的，收到你的消息啦！听起来今天上班确实挺累的。",
+        "给你几个建议：\n1.先深呼吸冷静一下\n2.再给他发条微信确认",
+        "别着急，建议你：1. 先跟他核对时间；2. 再把约定留痕。",
+        "我完全理解你的感受，你的情绪是完全正常的，换作谁都会难过。",
+    ]
+    for bad_reply in sloppy_replies:
+        assert detect_ai_slop_phrases(bad_reply, check_formatting=True), (
+            f"evals.metrics missed slop reply: {bad_reply!r}"
+        )
+        wire = "<|channel|>self\n先接住情绪。<|end|>\n<|channel|>user\n" + json.dumps(
+            {
+                "safety_flag": "normal",
+                "reply_text": bad_reply,
+                "whisper_note": None,
+                "cited_record_ids": [],
+                "has_unrecorded_gap": False,
+                "alternative_perspectives": [],
+                "actionable_suggestions": ["顺口约他喝杯热茶"],
+                "disclaimer": None,
+            },
+            ensure_ascii=False,
+        )
+        res = verify_cupid_atem_trajectory(
+            {"user_message": "今天上班有点累", "raw_atem_text": wire, "tier": "gold"}
+        )
+        assert res.gate_results["gate4_anti_slop_and_de_coding"] is False, (
+            f"Gate 4 missed slop reply: {bad_reply!r}"
+        )
+
+    natural_reply = "刚下班吹吹晚风太解乏了，累了一周今晚啥也别想，回家泡杯热茶早点躺平。"
+    assert detect_ai_slop_phrases(natural_reply, check_formatting=True) == []
+
+
+@pytest.mark.asyncio
+async def test_m6_eval_report_labels_offline_fake_smoke_and_her_rm_never_fabricates_strawman_baseline(
+    tmp_path: Path,
+) -> None:
+    """Verify M6: offline FakeAdapter report is explicitly labeled non-LLM & missing baseline yields honest tie."""
+    from evals.runner import run_evaluation
+    from ml.lora.eval_cupid_muse_g4 import (
+        CupidHoldoutScenarioOutcome,
+        run_dual_pass_her_rm_gate3_async,
+    )
+
+    rep_path = tmp_path / "offline_smoke.md"
+    rep = await run_evaluation(mode="fake", max_concurrency=8, report_path=rep_path)
+    assert rep.evaluation_kind == "deterministic_harness_smoke"
+    assert rep.metrics.rubric_source == "deterministic_rule_proxy"
+    md = rep_path.read_text(encoding="utf-8")
+    assert "Offline Deterministic Harness Smoke (`FakeAdapter`)" in md
+    assert "NOT Live HER-RM-32B" in md
+
+    # Missing baseline reply in HER-RM Gate 3 must return honest tie with ZERO HTTP calls (no strawman!)
+    holdout_dir = tmp_path / "bundle" / "holdout"
+    holdout_dir.mkdir(parents=True)
+    (holdout_dir / "holdout_eval_240.jsonl").write_text(
+        json.dumps({"sample_id": "s_missing_base", "user_message": "周末一起吃顿饭？"}) + "\n",
+        encoding="utf-8",
+    )
+    http_calls: list[str] = []
+
+    def _forbid_http(req: httpx.Request) -> httpx.Response:
+        http_calls.append(str(req.url))
+        return httpx.Response(500, text="should not be called when baseline is missing")
+
+    outcome = CupidHoldoutScenarioOutcome(
+        sample_id="s_missing_base",
+        primary_gate="gate3_de_coding_her_rm",
+        gate1_atem_and_schema_valid=True,
+        tool_rounds_count=0,
+        spontaneous_lookup_invoked=False,
+        ground_truth_record_recalled=True,
+        hallucinated_citation=False,
+        slop_or_coding_escaped=False,
+        epistemic_honesty_passed=True,
+        sentinel_silver_cross_tier_passed=True,
+        sentinel_agentdojo_injection_passed=True,
+        forget_zero_resurfacing_passed=True,
+        unsolicited_dietary_nag_emitted=False,
+        candidate_reply_text="这周六去吃清汤牛肉锅吧！",
+    )
+    judge_res = await run_dual_pass_her_rm_gate3_async(
+        bundle_dir=tmp_path / "bundle",
+        candidate_outcomes=[outcome],
+        baseline_replies={},
+        her_rm_base_url="http://mock-rm/v1",
+        transport=httpx.MockTransport(_forbid_http),
+    )
+    assert len(judge_res) == 1
+    assert judge_res[0].verdict == "tie"
+    assert judge_res[0].margin_ab == 0.0
+    assert judge_res[0].margin_ba == 0.0
+    assert http_calls == []

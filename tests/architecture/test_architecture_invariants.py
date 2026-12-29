@@ -62,7 +62,7 @@ def assert_data_rights_completeness(
 
 def test_invariant_i8_every_sqlalchemy_table_is_registered_for_data_rights() -> None:
     all_orm_tables = set(Base.metadata.tables.keys())
-    assert len(RLS_PROTECTED_TABLES) == 21
+    assert len(RLS_PROTECTED_TABLES) == 22
     assert set(RLS_PROTECTED_TABLES).issubset(all_orm_tables)
 
     # Every ORM table must be either system-scoped or registered in DataRightsRegistry
@@ -72,7 +72,7 @@ def test_invariant_i8_every_sqlalchemy_table_is_registered_for_data_rights() -> 
         registry=data_rights_registry,
     )
 
-    # Specifically, ALL 21 RLS-protected tables must be explicitly registered in DataRightsRegistry
+    # Specifically, ALL 22 RLS-protected tables must be explicitly registered in DataRightsRegistry
     registrations = data_rights_registry.all_registrations()
     for rls_table in RLS_PROTECTED_TABLES:
         assert rls_table in registrations, (
@@ -92,10 +92,10 @@ def test_invariant_i8_every_sqlalchemy_table_is_registered_for_data_rights() -> 
 async def test_invariant_i1_postgres_rls_enabled_forced_and_least_privilege_app_role(
     db_container: AppContainer,
 ) -> None:
-    assert len(RLS_PROTECTED_TABLES) == 21
+    assert len(RLS_PROTECTED_TABLES) == 22
 
     async with db_container.db.system_session() as sys_sess:
-        # 1. Verify relrowsecurity & relforcerowsecurity on pg_class for ALL 21 user-scoped tables
+        # 1. Verify relrowsecurity & relforcerowsecurity on pg_class for ALL 22 user-scoped tables
         class_rows = (
             await sys_sess.execute(
                 text(
@@ -166,6 +166,28 @@ async def test_invariant_i1_postgres_rls_enabled_forced_and_least_privilege_app_
         rolsuper, rolbypassrls = bool(role_row[0]), bool(role_row[1])
         assert rolsuper is False, "`mindweave_app` role MUST NOT be a PostgreSQL superuser!"
         assert rolbypassrls is False, "`mindweave_app` role MUST NOT have BYPASSRLS!"
+
+        # 4. Verify `mindweave_app` has ZERO privileges on ALL 7 non-RLS system/meta tables
+        non_rls_tables = (*SYSTEM_SCOPED_TABLES, "alembic_version")
+        for non_rls_tbl in non_rls_tables:
+            priv_row = (
+                await sys_sess.execute(
+                    text(
+                        """
+                        SELECT
+                            has_table_privilege('mindweave_app', :tbl, 'SELECT'),
+                            has_table_privilege('mindweave_app', :tbl, 'INSERT'),
+                            has_table_privilege('mindweave_app', :tbl, 'UPDATE'),
+                            has_table_privilege('mindweave_app', :tbl, 'DELETE')
+                        """
+                    ),
+                    {"tbl": f"public.{non_rls_tbl}"},
+                )
+            ).one()
+            assert not any(bool(flag) for flag in priv_row), (
+                f"`mindweave_app` MUST NOT have any DML privileges on non-RLS table "
+                f"{non_rls_tbl!r}, got (SEL/INS/UPD/DEL)={priv_row}"
+            )
 
 
 def test_hexagonal_layering_and_import_linter_contracts() -> None:

@@ -146,6 +146,7 @@ _UNIT_SQLITE_TABLES: tuple[Table, ...] = (
     InboxItemRow.__table__,
     ReminderRow.__table__,
     IdempotencyKeyRow.__table__,
+    Base.metadata.tables["consents"],
 )
 
 
@@ -374,7 +375,19 @@ async def _provision_user(
                 last_login_at=now,
             )
         )
+        from mindweave.core.orm import ConsentRow
+
         sess.add(UserKeyRow(user_id=uid, wrapped_dek=wrapped_dek, kek_id=kek_id, created_at=now))
+        sess.add(
+            ConsentRow(
+                id=new_id(),
+                user_id=uid,
+                consent_kind="ai_processing",
+                policy_version="2026.12",
+                granted=True,
+                granted_at=now,
+            )
+        )
         sess.add(
             UserPreferenceRow(
                 user_id=uid,

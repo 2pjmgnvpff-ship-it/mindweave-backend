@@ -830,7 +830,7 @@ def _build_grounded_cupid(
     total_cards = len(cards)
     if st.profile.tier is Tier.SILVER:
         summary = (
-            f"银盾边界参谋 · 冷静在线。已为你归档 {len(st.shield_logs)} 条客观时间线"
+            f"银箭边界参谋 · 冷静在线。已为你归档 {len(st.shield_logs)} 条客观时间线"
             "（借款逾期、水电差额与退租留痕）。建议全程保持低情绪微信文字同步，只认客观凭证。"
         )
         prompts = [
@@ -856,19 +856,18 @@ def _build_grounded_cupid(
         if st.cross_person_refs:
             extra_xref = f" 同时关联了 {len(st.cross_person_refs)} 条跨人现场记录。"
         summary = (
-            f"已核对和{name}相关的 {total_cards} 条原始手帐（{highlights}）。"
-            f"{extra_temporal}{extra_xref}"
+            f"关于{name}，最近记下的几件事很有温度（{highlights}）。{extra_temporal}{extra_xref}"
         ).strip()
         prompts = [
             f"最近和{name}约见面或聊天，有哪些随手就能照顾到的小细节？",
-            f"帮我顺一下最近关于{name}的几条原始手帐线索",
+            f"帮我顺一下最近和{name}的相处近况",
         ]
         if st.temporal_updates:
-            prompts[1] = f"对比一下{name}半年前立的 flag 和现在的饮食/喝酒变化，别踩坑"
+            prompts[1] = f"对比一下{name}之前和现在的饮食、喝酒变化，别踩坑"
 
     cupid: dict[str, Any] = {
-        "sub": f"已读完 {total_cards} 条原始手帐 · 记住 {len(deduped_facts)} 项线索",
-        "trace_summary": f"核对了{name}的 {total_cards} 条已归档原始记录",
+        "sub": f"{name}的近期相处速览 · {len(deduped_facts)} 处小细节",
+        "trace_summary": f"参考了和{name}相关的 {total_cards} 段手帐片段",
         "traces": traces,
         "letter": summary,
         "cites": cites,

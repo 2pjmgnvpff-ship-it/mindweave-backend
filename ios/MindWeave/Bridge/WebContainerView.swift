@@ -13,6 +13,7 @@ private enum BridgeChannel: String, CaseIterable {
     case speech = "mwSpeech"
     case biometrics = "mwBiometrics"
     case nativeUI = "mwNativeUI"
+    case auth = "mwAuth"
     #if DEBUG
     case config = "mwConfig"
     #endif
@@ -124,10 +125,11 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 
 /// Full-screen `WKWebView` container hosting the bundled MindWeave web experience
 /// with native iOS speech recognition (`mwSpeech`), Face ID lock (`mwBiometrics`),
-/// unified native UIKit/Apple SDK components (`mwNativeUI`), CoreHaptics, audio session,
-/// binary Share Sheet + `LPLinkMetadata`, clipboard, 1pt status-bar tap-to-top proxy,
-/// frame-locked keyboard spring curve sync, live `UIAccessibility` trait sync,
-/// public-API zoom lock, `NWPathMonitor` wake hooks, and same-origin proxying.
+/// unified native UIKit/Apple SDK components (`mwNativeUI`), Sign in with Apple (`mwAuth`),
+/// CoreHaptics, audio session, binary Share Sheet + `LPLinkMetadata`, clipboard,
+/// 1pt status-bar tap-to-top proxy, frame-locked keyboard spring curve sync,
+/// live `UIAccessibility` trait sync, public-API zoom lock, `NWPathMonitor` wake hooks,
+/// and same-origin proxying.
 @MainActor
 struct WebContainerView: UIViewRepresentable {
     @ObservedObject var config: ServerConfigStore
@@ -161,7 +163,7 @@ struct WebContainerView: UIViewRepresentable {
     }
 
     /// Document-start bootstrap script keeping all API requests same-origin on `mindweave://app/v1/*`,
-    /// declaring native speech & native UI readiness, injecting the per-launch native audio token,
+    /// declaring native speech, Sign in with Apple & native UI readiness, injecting the per-launch native audio token,
     /// and gating debug surfaces strictly via `#if DEBUG`.
     static func bootstrapScriptSource(serverURL: String) -> String {
         let escapedAudioToken = jsonStringLiteral(NativeAudioStore.shared.sessionToken)
@@ -173,6 +175,7 @@ struct WebContainerView: UIViewRepresentable {
         window.__MW_IOS_NATIVE__ = true;
         window.__MW_SPEECH_NATIVE__ = true;
         window.__MW_NATIVE_UI__ = true;
+        window.__MW_APPLE_AUTH_NATIVE__ = true;
         window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
         window.__MW_DEBUG_BUILD__ = true;
         window.__MW_API_BASE__ = "";
@@ -186,6 +189,7 @@ struct WebContainerView: UIViewRepresentable {
         window.__MW_IOS_NATIVE__ = true;
         window.__MW_SPEECH_NATIVE__ = true;
         window.__MW_NATIVE_UI__ = true;
+        window.__MW_APPLE_AUTH_NATIVE__ = true;
         window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
         window.__MW_DEBUG_BUILD__ = false;
         window.__MW_API_BASE__ = "";
@@ -324,6 +328,7 @@ struct WebContainerView: UIViewRepresentable {
         let schemeHandler: MindWeaveSchemeHandler
         private var speechEngine: NativeSpeechEngine?
         private var nativeUI: NativeUICoordinator?
+        private var nativeAuth: NativeAuthCoordinator?
         private var statusBarTapProxy: UIScrollView?
         private let pathMonitor = NWPathMonitor()
         private let pathMonitorQueue = DispatchQueue(label: "app.mindweave.netpath", qos: .utility)
@@ -332,6 +337,7 @@ struct WebContainerView: UIViewRepresentable {
         private var recentTerminateUptimes: [TimeInterval] = []
         private var isWebAppReady: Bool = false
         private var pendingShortcutQueue: [String] = []
+        private var pendingPasscodeFallbackLift: (@MainActor () -> Void)?
         var lastReloadToken: UUID
         var lastServerURL: String
         weak var webView: WKWebView?
@@ -356,14 +362,9 @@ struct WebContainerView: UIViewRepresentable {
             self.biometricLock.isVoiceRecordingActive = { [weak engine] in
                 engine?.isActivelyRecording ?? false
             }
-            self.biometricLock.onPasscodeDisabledFallback = { [weak self] notice in
-                self?.emitNativeEventDict([
-                    "type": "biometrics.passcodeFallback",
-                    "reason": "passcode_not_set",
-                    "requireReauth": true,
-                    "enabled": false,
-                    "notice": notice,
-                ])
+            self.biometricLock.onPasscodeDisabledFallback = { [weak self] notice, liftCurtain in
+                guard let self else { return }
+                self.handlePasscodeDisabledFallback(notice: notice, liftCurtain: liftCurtain)
             }
 
             self.nativeUI = NativeUICoordinator(
@@ -374,6 +375,10 @@ struct WebContainerView: UIViewRepresentable {
                     self?.handleWebAppReady()
                 }
             ) { [weak self] dict in
+                self?.emitNativeEventDict(dict)
+            }
+
+            self.nativeAuth = NativeAuthCoordinator(biometricLock: biometricLock) { [weak self] dict in
                 self?.emitNativeEventDict(dict)
             }
         }
@@ -388,6 +393,7 @@ struct WebContainerView: UIViewRepresentable {
         func teardown(webView: WKWebView) {
             isWebAppReady = false
             pendingShortcutQueue.removeAll()
+            pendingPasscodeFallbackLift = nil
             for observer in notificationObservers {
                 NotificationCenter.default.removeObserver(observer)
             }
@@ -403,6 +409,9 @@ struct WebContainerView: UIViewRepresentable {
 
             nativeUI?.teardown()
             nativeUI = nil
+
+            nativeAuth?.teardown()
+            nativeAuth = nil
 
             speechEngine?.shutdown()
             speechEngine = nil
@@ -426,6 +435,85 @@ struct WebContainerView: UIViewRepresentable {
         private func handleWebAppReady() {
             isWebAppReady = true
             flushPendingShortcutIfNeeded()
+        }
+
+        /// Fail-closed passcode-off fallback (`P0-12`): purges native audio/temp caches, proxy tasks,
+        /// cookies, WebKit disk/memory caches, and `localStorage` session tokens BEFORE dispatching
+        /// `biometrics.passcodeFallback` to JS, and lifts the privacy curtain ONLY after verifying
+        /// `#authGateOverlay` is open (or reloading cleanly onto the Auth Gate if JS wasn't mounted).
+        private func handlePasscodeDisabledFallback(
+            notice: String,
+            liftCurtain: @escaping @MainActor () -> Void
+        ) {
+            speechEngine?.cancel(sessionId: nil)
+            _ = NativeAudioStore.shared.purgeAllLocalAudio()
+            nativeUI?.purgeTransientCaches()
+            schemeHandler.cancelAllTasks()
+            schemeHandler.clearSessionCookies()
+
+            let eventDict: [String: Any] = [
+                "type": "biometrics.passcodeFallback",
+                "reason": "passcode_not_set",
+                "requireReauth": true,
+                "enabled": false,
+                "notice": notice,
+            ]
+            let eventJSON: String
+            if let data = try? JSONSerialization.data(withJSONObject: eventDict, options: []),
+               let encoded = String(data: data, encoding: .utf8) {
+                eventJSON = encoded
+            } else {
+                eventJSON = #"{"type":"biometrics.passcodeFallback","reason":"passcode_not_set","requireReauth":true,"enabled":false}"#
+            }
+
+            let dataTypes: Set<String> = [
+                WKWebsiteDataTypeCookies,
+                WKWebsiteDataTypeDiskCache,
+                WKWebsiteDataTypeMemoryCache,
+            ]
+            WKWebsiteDataStore.default().removeData(ofTypes: dataTypes, modifiedSince: .distantPast) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard let activeWebView = self.webView else {
+                        liftCurtain()
+                        return
+                    }
+                    let reauthJS = """
+                    (function(){
+                      try {
+                        window.localStorage.removeItem('mw_v16_session');
+                        window.localStorage.removeItem('mw.session');
+                        window.localStorage.removeItem('mw_v17_silver_pin');
+                      } catch (e) {}
+                      if (window.__mwNativeEvent) {
+                        window.__mwNativeEvent(\(eventJSON));
+                      }
+                      var gate = document.getElementById('authGateOverlay');
+                      return Boolean(gate && gate.classList.contains('is-open'));
+                    })();
+                    """
+                    activeWebView.evaluateJavaScript(reauthJS) { [weak self] result, error in
+                        if let error {
+                            let nsErr = error as NSError
+                            Self.logger.error(
+                                "evaluateJavaScript(passcodeFallback) failed: domain=\(nsErr.domain, privacy: .public) code=\(nsErr.code, privacy: .public) desc=\(nsErr.localizedDescription, privacy: .public)"
+                            )
+                        }
+                        let authGateOpen = (result as? Bool) == true
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if authGateOpen {
+                                liftCurtain()
+                            } else {
+                                // Fail-closed: reload cleanly onto Auth Gate (localStorage already wiped) before lifting curtain!
+                                self.pendingPasscodeFallbackLift = liftCurtain
+                                self.isWebAppReady = false
+                                activeWebView.load(URLRequest(url: MindWeaveSchemeHandler.entryURL))
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         private func enqueueOrEmitShortcut(_ shortcutType: String) {
@@ -515,6 +603,7 @@ struct WebContainerView: UIViewRepresentable {
             window.__MW_IOS_NATIVE__ = true;
             window.__MW_SPEECH_NATIVE__ = true;
             window.__MW_NATIVE_UI__ = true;
+            window.__MW_APPLE_AUTH_NATIVE__ = true;
             window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
             window.__MW_DEBUG_BUILD__ = true;
             window.__MW_API_BASE__ = "";
@@ -527,6 +616,7 @@ struct WebContainerView: UIViewRepresentable {
             window.__MW_IOS_NATIVE__ = true;
             window.__MW_SPEECH_NATIVE__ = true;
             window.__MW_NATIVE_UI__ = true;
+            window.__MW_APPLE_AUTH_NATIVE__ = true;
             window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
             window.__MW_DEBUG_BUILD__ = false;
             window.__MW_API_BASE__ = "";
@@ -796,10 +886,6 @@ struct WebContainerView: UIViewRepresentable {
                             "type": "network.ready",
                             "interface": iface,
                         ])
-                        self.evaluateJS(
-                            "window.__mwOnNetworkPathReady && window.__mwOnNetworkPathReady();",
-                            context: "networkPathReady"
-                        )
                     }
                 }
             }
@@ -902,6 +988,8 @@ struct WebContainerView: UIViewRepresentable {
                 handleBiometricsMessage(message.body)
             case .nativeUI:
                 nativeUI?.handleBridgeMessage(message.body, webView: webView)
+            case .auth:
+                nativeAuth?.handleBridgeMessage(message.body)
             #if DEBUG
             case .config:
                 handleConfigMessage(message.body)
@@ -1363,6 +1451,10 @@ struct WebContainerView: UIViewRepresentable {
             syncAccessibilityTraits()
             if let mwWebView = webView as? MindWeaveWKWebView {
                 mwWebView.enforceUniqueStatusBarScrollProxy()
+            }
+            if let liftCurtain = pendingPasscodeFallbackLift {
+                pendingPasscodeFallbackLift = nil
+                liftCurtain()
             }
             // Only flush queued cold-start Home Screen Quick Actions once JS has signaled
             // `mwNativeUI({ action: "ready" })` so ES module listeners are guaranteed mounted (`MW-095`).

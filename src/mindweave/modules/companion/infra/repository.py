@@ -444,6 +444,7 @@ class CompanionRepository:
         stmt = select(ChatMessageRow).where(
             ChatMessageRow.user_id == scope.user_id,
             ChatMessageRow.person_id == scope.person_id,
+            ChatMessageRow.excluded_from_context.is_(False),
         )
 
         if cursor is not None:

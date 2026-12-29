@@ -1241,7 +1241,7 @@ def test_people_and_circles_get_page_register_discovered_record_ids_respecting_s
                 SharedMilestone(
                     record_id=rec_silver,
                     happened_on="2026-12-18",
-                    summary="绝不应通过圈子发现的银盾记录",
+                    summary="绝不应通过圈子发现的银箭记录",
                 ),
             ),
             updated_at=now,

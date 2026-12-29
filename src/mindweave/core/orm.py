@@ -786,11 +786,12 @@ class ProactiveSparkRow(Base):
     )
 
 
-# Canonical list of RLS-protected user-scoped tables
+# Canonical list of RLS-protected user-scoped tables (22 FORCE-RLS tables)
 RLS_PROTECTED_TABLES: tuple[str, ...] = (
     "user_keys",
     "user_preferences",
     "consents",
+    "consumed_reauth_jtis",
     "devices",
     "persons",
     "person_aliases",
@@ -816,7 +817,6 @@ SYSTEM_SCOPED_TABLES: tuple[str, ...] = (
     "auth_identities",
     "email_otp_challenges",
     "refresh_tokens",
-    "consumed_reauth_jtis",
     "background_jobs",
     "audit_log",
 )

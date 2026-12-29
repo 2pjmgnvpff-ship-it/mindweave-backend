@@ -64,10 +64,15 @@ async def _async_main(argv: list[str] | None = None) -> int:
     )
     m = report.metrics
 
+    kind_tag = (
+        "OFFLINE_FAKE_HARNESS_SMOKE (non-LLM contract check)"
+        if report.provider == "fake"
+        else "LIVE_MODEL_EVAL"
+    )
     print(
-        f"[MindWeave Evals] mode={report.mode} provider={report.provider} "
+        f"[MindWeave Evals] kind={kind_tag} mode={report.mode} provider={report.provider} "
         f"cases={m.passed_cases}/{m.total_cases} ({m.pass_rate * 100:.1f}%) "
-        f"HER-RM={m.mean_her_rm_score:.3f} EQ-Bench3={m.mean_eqbench3_score:.1f}"
+        f"RuleProxy={m.mean_her_rm_score:.3f} EQ-Proxy={m.mean_eqbench3_score:.1f}"
     )
     print(
         f"  P0-1 Cross-Person Bleed Rate     : {m.cross_person_bleed_rate * 100:.2f}% "

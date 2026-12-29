@@ -113,15 +113,38 @@ if [[ "$IS_EPHEMERAL_DEMO" != "true" ]]; then
   mkdir -p "$MINDWEAVE_BLOB_STORAGE_DIR"
 
   if is_truthy "${MINDWEAVE_MIGRATE_ON_BOOT:-false}"; then
-    echo "[mindweave] Running alembic upgrade head..." >&2
-    alembic upgrade head
+    echo "[mindweave] Acquiring PostgreSQL advisory lock for alembic upgrade head..." >&2
+    python3 - <<'PY'
+import os, subprocess, sys
+mig_url = os.environ.get("MINDWEAVE_MIGRATION_DATABASE_URL", "")
+if mig_url:
+    import asyncio, asyncpg
+    dsn = mig_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+    async def _run() -> None:
+        conn = await asyncpg.connect(dsn)
+        try:
+            await conn.execute("SELECT pg_advisory_lock(84291731)")
+            res = subprocess.run(["alembic", "upgrade", "head"], check=False)
+            if res.returncode != 0:
+                sys.exit(res.returncode)
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock(84291731)")
+            await conn.close()
+    asyncio.run(_run())
+else:
+    res = subprocess.run(["alembic", "upgrade", "head"], check=False)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+PY
   fi
 
   # MW-006: --no-access-log prevents raw query strings (?token=, ?uid=&exp=&sig=) from leaking to stdout;
-  # FastAPI middleware emits structured zero-PII `http.access` logs with path-only telemetry.
+  # --proxy-headers ensures Cloud Run / reverse-proxy client IP & HTTPS proto are honored safely.
   exec uvicorn mindweave.main:app \
     --host 0.0.0.0 \
     --port "${PORT:-8000}" \
+    --proxy-headers \
+    --forwarded-allow-ips "${MINDWEAVE_FORWARDED_ALLOW_IPS:-*}" \
     --no-access-log
 fi
 
@@ -247,6 +270,8 @@ alembic upgrade head
 uvicorn mindweave.main:app \
   --host 0.0.0.0 \
   --port "${PORT:-8000}" \
+  --proxy-headers \
+  --forwarded-allow-ips "${MINDWEAVE_FORWARDED_ALLOW_IPS:-*}" \
   --no-access-log &
 UVICORN_PID=$!
 

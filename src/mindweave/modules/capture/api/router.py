@@ -14,9 +14,12 @@ from starlette.datastructures import FormData, UploadFile
 
 from mindweave.core.dependencies import (
     AppContainer,
+    enforce_route_rate_limit,
+    extract_client_ip,
     get_container,
     get_current_user_scope,
     parse_uuid_param,
+    require_ai_processing_consent,
     require_idempotency_key,
 )
 from mindweave.core.errors import ValidationFailedError
@@ -338,9 +341,19 @@ async def create_capture(
     request: Request,
     sync: bool | None = Query(default=None),
     idem_key: str = Depends(require_idempotency_key),
-    scope: UserScope = Depends(get_current_user_scope),
+    scope: UserScope = Depends(require_ai_processing_consent),
     container: AppContainer = Depends(get_container),
 ) -> Response:
+    enforce_route_rate_limit(
+        container,
+        bucket="captures_ingest",
+        user_id=scope.user_id,
+        client_ip=extract_client_ip(request),
+        prod_capacity=30,
+        dev_capacity=300,
+        window_seconds=60.0,
+        extras_override_key="captures_rate_limit",
+    )
     prefer_async_q = _extract_prefer_async_query(request)
     cmd = await _parse_capture_ingest_request(
         request,
@@ -367,9 +380,19 @@ async def create_capture(
 async def ingest_voice(
     request: Request,
     idem_key: str | None = Depends(_optional_idempotency_key),
-    scope: UserScope = Depends(get_current_user_scope),
+    scope: UserScope = Depends(require_ai_processing_consent),
     container: AppContainer = Depends(get_container),
 ) -> Response:
+    enforce_route_rate_limit(
+        container,
+        bucket="voice_ingest",
+        user_id=scope.user_id,
+        client_ip=extract_client_ip(request),
+        prod_capacity=20,
+        dev_capacity=200,
+        window_seconds=60.0,
+        extras_override_key="voice_ingest_rate_limit",
+    )
     prefer_async_q = _extract_prefer_async_query(request)
     cmd = await _parse_capture_ingest_request(
         request,

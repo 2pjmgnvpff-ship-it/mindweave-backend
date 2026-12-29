@@ -22,14 +22,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from mindweave.core.crypto import EnvelopeCipher
 from mindweave.core.orm import (
+    CaptureRow,
     ChatCitationRow,
     ChatMessageRow,
     ChatThreadRow,
+    ExportJobRow,
     FactRow,
+    InboxItemRow,
     PersonAliasRow,
     PersonRow,
     ProactiveSparkRow,
     RecordRow,
+    ReminderRow,
     SocialCircleRow,
 )
 from mindweave.modules.memory.domain.ephemeral_retriever import (
@@ -65,15 +69,17 @@ from mindweave.modules.memory.infra.repository import (
 from mindweave.shared.enums import (
     UNASSIGNED_PERSON_SLUG,
     ChatRole,
+    ExportStatus,
     FactStatus,
     FactType,
     PersonState,
     RecordReviewState,
+    ReminderStatus,
     Tier,
 )
 from mindweave.shared.scopes import UserScope
 
-_PEER_CARD_VISUAL_FIELD = "peer_card_enc"
+_PEER_CARD_VISUAL_FIELD = "_peer_card_enc"
 _TOPIC_BM25_PRECISION_THRESHOLD = 3.5
 
 _PURE_NUMERIC_OR_DATE_RE = re.compile(r"^[\d\-/:._年月日号时分秒]+$")
@@ -618,6 +624,7 @@ class ForgetProvenanceStats:
     matched_record_ids: tuple[UUID, ...] = ()
     matched_fact_ids: tuple[UUID, ...] = ()
     matched_snippets: tuple[str, ...] = ()
+    deleted_blob_keys: tuple[str, ...] = ()
 
 
 _PERSON_PAGE_FACT_REV_KEY = "_fact_rev_sig"
@@ -810,10 +817,18 @@ def encrypt_circle_page(
 
 
 def _format_episode_summary(title: str, body: str) -> str:
-    clean_t = " ".join(title.split()).strip()
-    clean_b = " ".join(body.split()).strip()
-    if clean_t and clean_b and clean_t not in clean_b:
-        combined = f"{clean_t}：{clean_b}"
+    clean_t = re.sub(
+        r"^(?:日常事件记录|日常随手记|随手记录)[：:]\s*", "", " ".join(title.split()).strip()
+    ).strip()
+    clean_b = re.sub(
+        r"^(?:日常事件记录|日常随手记|随手记录)[：:]\s*", "", " ".join(body.split()).strip()
+    ).strip()
+    stem_t = clean_t.rstrip("….·。，,：: ").strip()
+    if clean_t and clean_b:
+        if clean_t in clean_b or (stem_t and (clean_b.startswith(stem_t) or stem_t in clean_b)):
+            combined = clean_b
+        else:
+            combined = f"{clean_t}：{clean_b}"
     else:
         combined = clean_b or clean_t
     return combined[:140]
@@ -871,6 +886,7 @@ async def _prune_or_load_peer_card_for_person(
     surviving_record_ids: AbstractSet[str],
     now: datetime,
     allow_mutate: bool,
+    scrub_matcher: ForgetScrubMatcher | None = None,
 ) -> PeerRepresentationCard | None:
     b64_ct = (person_row.visual_tokens or {}).get(_PEER_CARD_VISUAL_FIELD)
     if not isinstance(b64_ct, str) or not b64_ct:
@@ -889,6 +905,8 @@ async def _prune_or_load_peer_card_for_person(
         return None
 
     canonical_allowed = {_canonical_rec_tag(rid) for rid in surviving_record_ids if rid}
+    has_matcher = scrub_matcher is not None and not scrub_matcher.is_empty
+
     contrasts = _prune_claims_to_allowed_records(
         loaded.behavioral_contrasts,
         allowed_canonical_ids=canonical_allowed,
@@ -901,6 +919,17 @@ async def _prune_or_load_peer_card_for_person(
         loaded.landmines,
         allowed_canonical_ids=canonical_allowed,
     )
+    if has_matcher and scrub_matcher is not None:
+        if scrub_matcher.matches_text(loaded.surface_persona):
+            if allow_mutate:
+                updated_tokens = dict(person_row.visual_tokens or {})
+                updated_tokens.pop(_PEER_CARD_VISUAL_FIELD, None)
+                person_row.visual_tokens = updated_tokens
+            return None
+        contrasts = tuple(c for c in contrasts if not scrub_matcher.matches_text(c.claim))
+        needs = tuple(c for c in needs if not scrub_matcher.matches_text(c.claim))
+        mines = tuple(c for c in mines if not scrub_matcher.matches_text(c.claim))
+
     pruned = loaded.model_copy(
         update={
             "behavioral_contrasts": contrasts,
@@ -1091,6 +1120,7 @@ async def synthesize_current_person_page_in_session(
         surviving_record_ids=surviving_rec_id_strs,
         now=now,
         allow_mutate=allow_mutate_peer_card,
+        scrub_matcher=effective_matcher,
     )
 
     resolved_cursor = (
@@ -1224,19 +1254,31 @@ async def load_circle_corpus_snapshot_in_session(
         )
 
     active_pids = [p.id for p in person_rows]
-    active_pid_set = frozenset(active_pids)
+    non_silver_pids = [p.id for p in person_rows if Tier.from_any(p.tier) is not Tier.SILVER]
+    silver_pid_strs = {str(p.id) for p in person_rows if Tier.from_any(p.tier) is Tier.SILVER}
+    active_pid_set = frozenset(non_silver_pids)
     member_tiers: dict[str, Tier] = {}
     member_names: dict[str, str] = {}
     alias_map: dict[str, tuple[str, ...]] = {}
 
     for prow in person_rows:
         pid_str = str(prow.id)
-        member_tiers[pid_str] = Tier.from_any(prow.tier)
+        ptier = Tier.from_any(prow.tier)
+        member_tiers[pid_str] = ptier
         pname = decrypt_person_display_name(cipher, dek, prow).strip()
         member_names[pid_str] = pname or "好友"
         if len(pname) >= 2:
             existing = alias_map.get(pname, ())
             alias_map[pname] = tuple(dict.fromkeys([*existing, pid_str]))
+
+    if not non_silver_pids:
+        return CircleCorpusSnapshot(
+            member_tiers=member_tiers,
+            member_names=member_names,
+            active_person_ids=frozenset(),
+            shared_episodes=(),
+            total_record_count=0,
+        )
 
     alias_rows = (
         await session.scalars(
@@ -1276,13 +1318,14 @@ async def load_circle_corpus_snapshot_in_session(
             FactRow.invalid_at.is_(None),
         )
     )
+    # Hard Silver Shield boundary: NEVER load Tier.SILVER records into circle aggregation
     rec_rows = list(
         (
             await session.scalars(
                 select(RecordRow)
                 .where(
                     RecordRow.user_id == scope.user_id,
-                    RecordRow.person_id.in_(active_pids),
+                    RecordRow.person_id.in_(non_silver_pids),
                     RecordRow.deleted_at.is_(None),
                     RecordRow.review_state != RecordReviewState.HELD.value,
                     or_(~has_any_fact, has_active_confirmed_fact),
@@ -1303,11 +1346,14 @@ async def load_circle_corpus_snapshot_in_session(
 
     episodes: list[tuple[RawEpisodeBullet, frozenset[str]]] = []
     for rec in rec_rows:
+        owner_pid_str = str(rec.person_id)
+        if owner_pid_str in silver_pid_strs:
+            continue
         title, body, _snip = decrypt_record_fields(cipher, dek, rec)
         summary = _format_episode_summary(title, body)
         if not summary:
             continue
-        participants: set[str] = {str(rec.person_id)}
+        participants: set[str] = {owner_pid_str}
         if rec.capture_id is not None:
             participants.update(capture_participants.get(rec.capture_id, set()))
         if automaton is not None and patterns:
@@ -1316,6 +1362,8 @@ async def load_circle_corpus_snapshot_in_session(
                 matched_alias = patterns[pat_idx]
                 for target_pid in alias_to_pids.get(matched_alias, ()):
                     participants.add(target_pid)
+        if participants & silver_pid_strs:
+            continue
         happened = rec.happened_on.isoformat() if rec.happened_on is not None else ""
         episodes.append(
             (
@@ -1631,6 +1679,7 @@ async def scrub_forgotten_provenance_in_session(
     scoped_person_id: UUID | None = None,
     delete_chat_messages: bool = False,
     dry_run: bool = False,
+    hard_scrub_ciphertexts: bool = True,
     now: datetime,
 ) -> ForgetProvenanceStats:
     """Atomically scrub forgotten records/facts/topics across records, facts, chat, summaries, pages & sparks."""
@@ -1758,7 +1807,9 @@ async def scrub_forgotten_provenance_in_session(
 
         if rec_slices and uniq_q_toks:
             bm25_query = " ".join(uniq_q_toks)
-            ranked_hits = retriever.rank_across_circle(bm25_query, rec_slices, top_k=12)
+            ranked_hits = retriever.rank_across_circle(
+                bm25_query, rec_slices, top_k=max(len(rec_slices), 1)
+            )
             req_overlap = len(uniq_q_toks) if len(uniq_q_toks) <= 2 else (len(uniq_q_toks) + 1) // 2
             for hit in ranked_hits:
                 if hit.bm25_rollup_score < _TOPIC_BM25_PRECISION_THRESHOLD:
@@ -1983,7 +2034,44 @@ async def scrub_forgotten_provenance_in_session(
             column="content_enc",
             row_id=mrow.id,
         )
-        card_blob_parts: list[str] = []
+        extra_msg_parts: list[str] = []
+        if mrow.whisper_enc is not None:
+            w_txt = cipher.decrypt_str(
+                dek,
+                mrow.whisper_enc,
+                user_id=uid,
+                table="chat_messages",
+                column="whisper_enc",
+                row_id=mrow.id,
+            ).strip()
+            if w_txt:
+                extra_msg_parts.append(w_txt)
+        if mrow.perspectives_enc is not None:
+            raw_persp = cipher.decrypt_json(
+                dek,
+                mrow.perspectives_enc,
+                user_id=uid,
+                table="chat_messages",
+                column="perspectives_enc",
+                row_id=mrow.id,
+            )
+            if isinstance(raw_persp, list):
+                extra_msg_parts.extend(str(p).strip() for p in raw_persp if str(p).strip())
+            elif raw_persp:
+                extra_msg_parts.append(str(raw_persp))
+        if mrow.suggestions_enc is not None:
+            raw_sugg = cipher.decrypt_json(
+                dek,
+                mrow.suggestions_enc,
+                user_id=uid,
+                table="chat_messages",
+                column="suggestions_enc",
+                row_id=mrow.id,
+            )
+            if isinstance(raw_sugg, list):
+                extra_msg_parts.extend(str(s).strip() for s in raw_sugg if str(s).strip())
+            elif raw_sugg:
+                extra_msg_parts.append(str(raw_sugg))
         if mrow.proposed_cards_enc is not None:
             raw_cards = cipher.decrypt_json(
                 dek,
@@ -1997,12 +2085,12 @@ async def scrub_forgotten_provenance_in_session(
                 dict_cards = [dict(c) for c in raw_cards if isinstance(c, Mapping)]
                 decrypted_msg_cards[mrow.id] = dict_cards
                 for cdict in dict_cards:
-                    card_blob_parts.append(
+                    extra_msg_parts.append(
                         f"{cdict.get('title', '')} {cdict.get('previewBody', '')} {cdict.get('preview_body', '')}"
                     )
 
         combined_msg_and_cards = (
-            f"{m_text}\n{' '.join(card_blob_parts)}".strip() if card_blob_parts else m_text
+            f"{m_text}\n{' '.join(extra_msg_parts)}".strip() if extra_msg_parts else m_text
         )
         decrypted_msg_text[mrow.id] = m_text
         low_m = combined_msg_and_cards.lower()
@@ -2195,24 +2283,77 @@ async def scrub_forgotten_provenance_in_session(
         )
 
     # =========================================================================
-    # Execute Atomic 5-Target Mutation
+    # Execute Atomic Multi-Target Cryptographic Forget Mutation
     # =========================================================================
+    deleted_blob_keys: list[str] = []
 
-    # Target 1: Tombstone RecordRows & invalidate FactRows + cancel reminders
+    def _matches_forgotten_content(text: str) -> bool:
+        if not text:
+            return False
+        if scrub_matcher.matches_text(text):
+            return True
+        return bool(
+            clean_topic
+            and _matches_topic_query(
+                clean_topic=clean_topic,
+                topic_tokens=topic_tokens,
+                text=text,
+                topic_date_spans=topic_date_spans,
+                retriever=retriever,
+            )
+        )
+
+    # Target 1: Tombstone + physically scrub RecordRows & FactRows + cancel reminders
+    matched_capture_ids: set[UUID] = set()
     for rec in matched_record_rows.values():
+        if rec.capture_id is not None:
+            matched_capture_ids.add(rec.capture_id)
         if rec.deleted_at is None:
             rec.deleted_at = now
             rec.updated_at = now
             rec.version += 1
+        if hard_scrub_ciphertexts:
+            if rec.media_object_key:
+                deleted_blob_keys.append(rec.media_object_key)
+                rec.media_object_key = None
+            rec.title_enc = cipher.encrypt_str(
+                dek,
+                "",
+                user_id=uid,
+                table="records",
+                column="title_enc",
+                row_id=rec.id,
+            )
+            rec.body_enc = cipher.encrypt_str(
+                dek,
+                "",
+                user_id=uid,
+                table="records",
+                column="body_enc",
+                row_id=rec.id,
+            )
+            rec.snippet_enc = None
+            rec.card_meta_enc = None
 
     fact_ids_to_cancel: list[UUID] = []
     for frow in matched_fact_rows.values():
         fact_ids_to_cancel.append(frow.id)
+        if frow.capture_id is not None:
+            matched_capture_ids.add(frow.capture_id)
         if frow.status != FactStatus.REJECTED.value or frow.invalid_at is None:
             frow.status = FactStatus.REJECTED.value
             frow.invalid_at = now
             frow.updated_at = now
             frow.version += 1
+        if hard_scrub_ciphertexts:
+            frow.content_enc = cipher.encrypt_str(
+                dek,
+                "",
+                user_id=uid,
+                table="facts",
+                column="content_enc",
+                row_id=frow.id,
+            )
 
     if fact_ids_to_cancel:
         await cancel_reminders_for_facts(
@@ -2221,6 +2362,269 @@ async def scrub_forgotten_provenance_in_session(
             fact_ids=fact_ids_to_cancel,
             now=now,
         )
+
+    if hard_scrub_ciphertexts:
+        # Target 1b: Scrub matching CaptureRows (`raw_text_enc`, transcripts, splits, audio/image blobs)
+        cap_stmt = select(CaptureRow).where(CaptureRow.user_id == uid)
+        if scoped_person_id is not None:
+            cap_stmt = cap_stmt.where(
+                or_(
+                    CaptureRow.scoped_person_id == scoped_person_id,
+                    CaptureRow.scoped_person_id.is_(None),
+                    CaptureRow.id.in_(list(matched_capture_ids))
+                    if matched_capture_ids
+                    else CaptureRow.id.is_(None),
+                )
+            )
+        candidate_captures = list((await session.scalars(cap_stmt)).all())
+        scrubbed_capture_ids: set[UUID] = set()
+        for cap in candidate_captures:
+            cap_hit = cap.id in matched_capture_ids
+            if not cap_hit and (clean_topic or not scrub_matcher.is_empty):
+                cap_parts: list[str] = []
+                for col_name, raw_val in (
+                    ("raw_text_enc", cap.raw_text_enc),
+                    ("transcript_enc", cap.transcript_enc),
+                    ("transcript_marked_enc", cap.transcript_marked_enc),
+                ):
+                    if raw_val is not None:
+                        cap_parts.append(
+                            cipher.decrypt_str(
+                                dek,
+                                raw_val,
+                                user_id=uid,
+                                table="captures",
+                                column=col_name,
+                                row_id=cap.id,
+                            )
+                        )
+                if cap.splits_summary_enc is not None:
+                    cap_parts.append(
+                        str(
+                            cipher.decrypt_json(
+                                dek,
+                                cap.splits_summary_enc,
+                                user_id=uid,
+                                table="captures",
+                                column="splits_summary_enc",
+                                row_id=cap.id,
+                            )
+                        )
+                    )
+                if _matches_forgotten_content(" ".join(cap_parts)):
+                    cap_hit = True
+            if not cap_hit:
+                continue
+
+            scrubbed_capture_ids.add(cap.id)
+            surviving_on_cap = await session.scalar(
+                select(RecordRow.id)
+                .where(
+                    RecordRow.user_id == uid,
+                    RecordRow.capture_id == cap.id,
+                    RecordRow.deleted_at.is_(None),
+                    RecordRow.id.not_in(list(matched_record_id_set))
+                    if matched_record_id_set
+                    else RecordRow.id.is_not(None),
+                )
+                .limit(1)
+            )
+            if surviving_on_cap is None:
+                if cap.audio_object_key:
+                    deleted_blob_keys.append(cap.audio_object_key)
+                    cap.audio_object_key = None
+                if cap.image_object_key:
+                    deleted_blob_keys.append(cap.image_object_key)
+                    cap.image_object_key = None
+                cap.raw_text_enc = None
+                cap.transcript_enc = None
+                cap.transcript_marked_enc = None
+                cap.splits_summary_enc = None
+            else:
+                cap.raw_text_enc = None
+                cap.transcript_enc = None
+                cap.transcript_marked_enc = None
+                if cap.splits_summary_enc is not None:
+                    dec_splits = cipher.decrypt_json(
+                        dek,
+                        cap.splits_summary_enc,
+                        user_id=uid,
+                        table="captures",
+                        column="splits_summary_enc",
+                        row_id=cap.id,
+                    )
+                    if isinstance(dec_splits, dict) and isinstance(dec_splits.get("splits"), list):
+                        kept_splits = [
+                            s
+                            for s in dec_splits["splits"]
+                            if not (
+                                isinstance(s, Mapping)
+                                and (
+                                    str(s.get("materialId") or "").lower() in matched_id_strings
+                                    or _matches_forgotten_content(str(s))
+                                )
+                            )
+                        ]
+                        cap.splits_summary_enc = (
+                            cipher.encrypt_json(
+                                dek,
+                                {**dec_splits, "splits": kept_splits},
+                                user_id=uid,
+                                table="captures",
+                                column="splits_summary_enc",
+                                row_id=cap.id,
+                            )
+                            if kept_splits
+                            else None
+                        )
+                    else:
+                        cap.splits_summary_enc = None
+
+        # Target 1c: Delete matching InboxItemRows (`payload_enc`, `record_id`, `capture_id`)
+        inbox_stmt = select(InboxItemRow).where(InboxItemRow.user_id == uid)
+        if scoped_person_id is not None:
+            inbox_stmt = inbox_stmt.where(
+                or_(
+                    InboxItemRow.person_id == scoped_person_id,
+                    InboxItemRow.person_id.is_(None),
+                )
+            )
+        inbox_ids_to_delete: list[UUID] = []
+        for irow in (await session.scalars(inbox_stmt)).all():
+            inb_hit = (irow.record_id is not None and irow.record_id in matched_record_id_set) or (
+                irow.capture_id is not None and irow.capture_id in scrubbed_capture_ids
+            )
+            if not inb_hit and (clean_topic or not scrub_matcher.is_empty):
+                raw_payload = cipher.decrypt_json(
+                    dek,
+                    irow.payload_enc,
+                    user_id=uid,
+                    table="inbox_items",
+                    column="payload_enc",
+                    row_id=irow.id,
+                )
+                if _matches_forgotten_content(str(raw_payload)):
+                    inb_hit = True
+            if inb_hit:
+                inbox_ids_to_delete.append(irow.id)
+        if inbox_ids_to_delete:
+            await session.execute(
+                delete(InboxItemRow).where(
+                    InboxItemRow.user_id == uid,
+                    InboxItemRow.id.in_(inbox_ids_to_delete),
+                )
+            )
+
+        # Target 1d: Scrub matching PersonRow.short_memo_enc, context_sub_enc, traits_enc
+        target_profile_persons = (
+            [person_by_id[scoped_person_id]]
+            if scoped_person_id is not None and scoped_person_id in person_by_id
+            else list(person_by_id.values())
+        )
+        for prow in target_profile_persons:
+            profile_changed = False
+            if prow.short_memo_enc is not None:
+                dec_memo = cipher.decrypt_str(
+                    dek,
+                    prow.short_memo_enc,
+                    user_id=uid,
+                    table="persons",
+                    column="short_memo_enc",
+                    row_id=prow.id,
+                )
+                if _matches_forgotten_content(dec_memo):
+                    prow.short_memo_enc = None
+                    profile_changed = True
+            if prow.context_sub_enc is not None:
+                dec_sub = cipher.decrypt_str(
+                    dek,
+                    prow.context_sub_enc,
+                    user_id=uid,
+                    table="persons",
+                    column="context_sub_enc",
+                    row_id=prow.id,
+                )
+                if _matches_forgotten_content(dec_sub):
+                    prow.context_sub_enc = None
+                    profile_changed = True
+            if prow.traits_enc is not None:
+                raw_traits = cipher.decrypt_json(
+                    dek,
+                    prow.traits_enc,
+                    user_id=uid,
+                    table="persons",
+                    column="traits_enc",
+                    row_id=prow.id,
+                )
+                if isinstance(raw_traits, list):
+                    kept_traits = [t for t in raw_traits if not _matches_forgotten_content(str(t))]
+                    if len(kept_traits) != len(raw_traits):
+                        prow.traits_enc = (
+                            cipher.encrypt_json(
+                                dek,
+                                kept_traits,
+                                user_id=uid,
+                                table="persons",
+                                column="traits_enc",
+                                row_id=prow.id,
+                            )
+                            if kept_traits
+                            else None
+                        )
+                        profile_changed = True
+            if profile_changed:
+                affected_person_ids.add(prow.id)
+                prow.version += 1
+                prow.updated_at = now
+
+        # Target 1e: Cancel & overwrite matching manual ReminderRows (`title_enc`)
+        rem_stmt = select(ReminderRow).where(ReminderRow.user_id == uid)
+        if scoped_person_id is not None:
+            rem_stmt = rem_stmt.where(ReminderRow.person_id == scoped_person_id)
+        for rem in (await session.scalars(rem_stmt)).all():
+            rem_hit = rem.fact_id is not None and rem.fact_id in matched_fact_id_set
+            if not rem_hit and (clean_topic or not scrub_matcher.is_empty):
+                rem_title = cipher.decrypt_str(
+                    dek,
+                    rem.title_enc,
+                    user_id=uid,
+                    table="reminders",
+                    column="title_enc",
+                    row_id=rem.id,
+                )
+                if _matches_forgotten_content(rem_title):
+                    rem_hit = True
+            if rem_hit:
+                rem.status = ReminderStatus.CANCELLED.value
+                rem.next_fire_at = None
+                rem.title_enc = cipher.encrypt_str(
+                    dek,
+                    "",
+                    user_id=uid,
+                    table="reminders",
+                    column="title_enc",
+                    row_id=rem.id,
+                )
+                rem.version += 1
+                rem.updated_at = now
+
+        # Target 1f: Expire active ExportJobRows so pre-existing 24h ZIPs cannot leak forgotten data
+        active_exports = list(
+            (
+                await session.scalars(
+                    select(ExportJobRow).where(
+                        ExportJobRow.user_id == uid,
+                        ExportJobRow.status != ExportStatus.EXPIRED.value,
+                    )
+                )
+            ).all()
+        )
+        for exp in active_exports:
+            if exp.archive_object_key:
+                deleted_blob_keys.append(exp.archive_object_key)
+                exp.archive_object_key = None
+            exp.download_token_hash = None
+            exp.status = ExportStatus.EXPIRED.value
 
     # Target 2: Delete ChatCitationRows & exclude/delete matched ChatMessageRows
     if matched_record_id_set:
@@ -2255,6 +2659,18 @@ async def scrub_forgotten_provenance_in_session(
                 m.referenced_record_ids = [
                     rid for rid in m.referenced_record_ids if rid not in matched_record_id_set
                 ]
+            if hard_scrub_ciphertexts:
+                m.content_enc = cipher.encrypt_str(
+                    dek,
+                    "",
+                    user_id=uid,
+                    table="chat_messages",
+                    column="content_enc",
+                    row_id=m.id,
+                )
+                m.whisper_enc = None
+                m.perspectives_enc = None
+                m.suggestions_enc = None
             if m.proposed_cards_enc is not None:
                 existing_cards = decrypted_msg_cards.get(m.id, [])
                 kept_applied_cards = [
@@ -2360,4 +2776,5 @@ async def scrub_forgotten_provenance_in_session(
         matched_record_ids=tuple(matched_record_rows.keys()),
         matched_fact_ids=tuple(matched_fact_rows.keys()),
         matched_snippets=tuple(matched_snippets),
+        deleted_blob_keys=tuple(dict.fromkeys(deleted_blob_keys)),
     )

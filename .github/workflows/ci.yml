@@ -54,19 +54,25 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --extra dev --extra eval --extra ml
 
-      - name: Install CJK fonts & Playwright Chromium for pre-archive renderer tests
+      - name: Install CJK fonts & Playwright Chromium/WebKit for renderer & Organ-2 E2E tests
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk fontconfig
           fc-cache -f
           fc-list :lang=zh family | head -n 5
-          uv run playwright install chromium --with-deps
+          uv run playwright install chromium webkit --with-deps
 
-      - name: Ruff lint, format & audit script compile check
+      - name: Ruff lint, format & E2E audit script compile check
         run: |
           uv run ruff check .
           uv run ruff format --check .
-          uv run python -m py_compile scripts/audit_webkit_e2e.py
+          uv run python -m py_compile scripts/audit_webkit_e2e.py tests/e2e/verify_organ2_webkit_e2e.py
+
+      - name: Frontend ESM syntax check & Node.js unit tests
+        run: |
+          set -euo pipefail
+          node --check src/mindweave/webapp/scripts/*.mjs
+          node --test tests/js/*.test.mjs
 
       - name: Verify iOS WebBundle atomic sync & Docker/deploy script hygiene
         run: |
@@ -118,7 +124,30 @@ jobs:
       - name: Architecture invariant & live PostgreSQL integration tests
         run: uv run pytest tests/architecture tests/integration tests/contract -q
 
-      - name: Offline evaluation harness smoke gate (non-dirtying)
+      - name: Live Organ-2 WebKit E2E verification (PG16 FORCE RLS)
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/mw-ci-blobs" "${RUNNER_TEMP}/mw-ci-organ2"
+          export MINDWEAVE_ENVIRONMENT="dev"
+          export MINDWEAVE_EXPOSE_DEV_OTP_IN_RESPONSE="true"
+          export MINDWEAVE_AI_PRIMARY_PROVIDER="fake"
+          export MINDWEAVE_AI_FALLBACK_PROVIDER="none"
+          export MINDWEAVE_EMBED_WORKER_IN_API="true"
+          export MINDWEAVE_BLOB_STORAGE_DIR="${RUNNER_TEMP}/mw-ci-blobs"
+          export MINDWEAVE_CORS_ORIGINS='["mindweave://app","http://127.0.0.1:18105"]'
+          nohup uv run uvicorn mindweave.main:app --host 127.0.0.1 --port 18105 --log-level warning > "${RUNNER_TEMP}/mw-ci-organ2/backend.log" 2>&1 &
+          UVICORN_PID=$!
+          trap 'kill "${UVICORN_PID}" 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:18105/readyz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18105/readyz
+          uv run python tests/e2e/verify_organ2_webkit_e2e.py --base-url http://127.0.0.1:18105 --out-dir "${RUNNER_TEMP}/mw-ci-organ2"
+
+      - name: Offline FakeAdapter heuristic smoke gate (non-dirtying; not real LLM accuracy)
         run: |
           set -euo pipefail
           uv run python -m evals --mode offline

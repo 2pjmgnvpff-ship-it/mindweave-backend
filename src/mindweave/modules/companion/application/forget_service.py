@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from sqlalchemy import delete
+
 from mindweave.core.dependencies import AppContainer
 from mindweave.core.errors import ValidationFailedError
 from mindweave.core.idempotency import hash_request_payload
+from mindweave.core.orm import BackgroundJobRow, IdempotencyKeyRow
 from mindweave.modules.companion.application.dto import (
     CompanionForgetRequest,
     ForgetReceiptDto,
@@ -14,10 +17,23 @@ from mindweave.modules.memory.infra.forget_provenance import (
 )
 from mindweave.modules.memory.infra.repository import require_person_row
 from mindweave.shared.scopes import UserScope
+from mindweave.workers.ports import (
+    TASK_BUILD_EXPORT_ARCHIVE,
+    TASK_SUMMARIZE_THREAD,
+    TASK_WRITEBACK_CHAT_FACTS,
+)
+
+_FORGET_CANCEL_TASK_NAMES: tuple[str, ...] = (
+    TASK_SUMMARIZE_THREAD,
+    TASK_WRITEBACK_CHAT_FACTS,
+    TASK_BUILD_EXPORT_ARCHIVE,
+)
 
 
 class CompanionForgetService:
-    """Executes idempotent True Cryptographic Forget across records, facts, chat, summaries, pages & sparks."""
+    """Executes idempotent True Cryptographic Forget across records, facts, captures, inbox,
+    chat, summaries, pages, sparks, profiles, reminders, media blobs, exports & idempotency cache.
+    """
 
     def __init__(self, container: AppContainer) -> None:
         self._container = container
@@ -42,6 +58,7 @@ class CompanionForgetService:
                 "payload": req.model_dump(mode="json", by_alias=True),
             }
         )
+        blobs_to_delete: tuple[str, ...] = ()
         async with self._container.db.user_session(scope) as session:
             idem_row, hit = await self._container.idempotency.claim_or_replay(
                 session,
@@ -70,8 +87,10 @@ class CompanionForgetService:
                 scoped_person_id=req.person_id,
                 delete_chat_messages=req.delete_chat_messages,
                 dry_run=req.dry_run,
+                hard_scrub_ciphertexts=True,
                 now=now,
             )
+            blobs_to_delete = stats.deleted_blob_keys
             receipt = ForgetReceiptDto(
                 dry_run=stats.dry_run,
                 scrubbed_record_count=stats.scrubbed_record_count,
@@ -87,10 +106,41 @@ class CompanionForgetService:
                 matched_snippets=list(stats.matched_snippets),
             )
             assert idem_row is not None
+
+            # P0-04: NEVER store raw `matchedSnippets` plaintext inside `idempotency_keys.response_body`!
+            # Also purge all prior 24h idempotency cache rows for this user on real forget so
+            # forgotten captures/materials/facts/chat messages cannot be replayed from cache.
+            if not req.dry_run:
+                await session.execute(
+                    delete(IdempotencyKeyRow).where(
+                        IdempotencyKeyRow.user_id == scope.user_id,
+                        IdempotencyKeyRow.id != idem_row.id,
+                    )
+                )
+
+            sanitized_cached_body = receipt.model_copy(update={"matched_snippets": []}).model_dump(
+                mode="json", by_alias=True
+            )
             await self._container.idempotency.complete(
                 session,
                 idem_row,
                 status_code=200,
-                response_body=receipt.model_dump(mode="json", by_alias=True),
+                response_body=sanitized_cached_body,
             )
-            return receipt
+
+        if not req.dry_run:
+            # Physically remove forgotten media & expired export blobs from object storage
+            for object_key in dict.fromkeys(blobs_to_delete):
+                await self._container.storage.delete_object(object_key=object_key)
+
+            # Cancel queued background summarize/writeback/export jobs via system_session
+            async with self._container.db.system_session() as sys_sess:
+                await sys_sess.execute(
+                    delete(BackgroundJobRow).where(
+                        BackgroundJobRow.user_id == scope.user_id,
+                        BackgroundJobRow.status == "queued",
+                        BackgroundJobRow.task_name.in_(_FORGET_CANCEL_TASK_NAMES),
+                    )
+                )
+
+        return receipt

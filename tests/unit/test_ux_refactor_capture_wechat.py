@@ -152,6 +152,7 @@ _SQLITE_TABLES: tuple[Table, ...] = (
     InboxItemRow.__table__,
     ReminderRow.__table__,
     IdempotencyKeyRow.__table__,
+    Base.metadata.tables["consents"],
 )
 
 
@@ -230,7 +231,19 @@ async def _build_real_fake_stack(
     async with db.system_session() as sess:
         sess.add(UserRow(id=uid, status="active", created_at=now, updated_at=now))
         await sess.flush()
+        from mindweave.core.orm import ConsentRow
+
         sess.add(UserKeyRow(user_id=uid, wrapped_dek=wrapped_dek, kek_id=kek_id, created_at=now))
+        sess.add(
+            ConsentRow(
+                id=new_id(),
+                user_id=uid,
+                consent_kind="ai_processing",
+                policy_version="2026.12",
+                granted=True,
+                granted_at=now,
+            )
+        )
         sess.add(UserPreferenceRow(user_id=uid, timezone="Asia/Shanghai", updated_at=now))
 
     token, _ = tokens.create_access_token(uid, now=now)
@@ -715,9 +728,11 @@ def test_ux_p1_01_and_p2_01_zero_qa_leaks_monograms_three_bullet_and_global_cupi
     )
     assert "。。" not in ak_out.reply_text
     assert "不必强行编造深交总结" not in ak_out.reply_text
-    assert "🎯 速览：" in ak_out.reply_text
-    assert "💡 建议：" in ak_out.reply_text
-    assert "📌 依据：" in ak_out.reply_text
+    assert "🎯 速览：" not in ak_out.reply_text
+    assert "💡 建议：" not in ak_out.reply_text
+    assert "📌 依据：" not in ak_out.reply_text
+    assert ak_out.reply_text.strip()
+    assert any("阿K" in s for s in ak_out.actionable_suggestions)
 
     # 2. Global Cross-Friend Cupid (`全局友圈`): answers allergy/drinking & debt/moving queries!
     rec_aning = new_id()
@@ -767,7 +782,7 @@ def test_ux_p1_01_and_p2_01_zero_qa_leaks_monograms_three_bullet_and_global_cupi
     assert "老周" in g1.reply_text and "戒酒" in g1.reply_text
     assert rec_aning in g1.cited_record_ids
     assert rec_laozhou in g1.cited_record_ids
-    assert "🎯 速览：" in g1.reply_text
+    assert "🎯 速览：" not in g1.reply_text
 
     g2 = fake._handle_companion_reply(
         {

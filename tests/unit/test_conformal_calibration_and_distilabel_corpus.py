@@ -216,19 +216,31 @@ def test_empirical_jsonl_conformal_calibration_preserves_unresampled_holdout_and
         encoding="utf-8",
     )
 
-    (p_temp, _), (p_iso, _), (p_ltt, _), (p_test, y_test) = load_empirical_calibration_splits(
-        emp_jsonl,
-        seed=20261224,
+    (p_temp, y_temp), (p_iso, y_iso), (p_ltt, y_ltt), (p_test, y_test) = (
+        load_empirical_calibration_splits(
+            emp_jsonl,
+            seed=20261224,
+        )
     )
-    assert len(p_temp) + len(p_iso) + len(p_ltt) == 2400
+    assert len(p_temp) + len(p_iso) + len(p_ltt) == 1050
     assert len(p_test) == 350
-    # Held-out test rows must be 100% un-bootstrapped, un-jittered real empirical rows!
+    # Held-out test rows AND fit splits MUST be 100% un-duplicated, un-jittered real empirical rows!
+    assert len(p_temp) + len(p_iso) + len(p_ltt) + len(p_test) == len(emp_raw)
     original_multiset = list(zip(emp_raw, emp_labels, strict=True))
     remaining = list(original_multiset)
-    for rp, lbl in zip(p_test.tolist(), y_test.tolist(), strict=True):
-        pair = (round(float(rp), 6), int(lbl))
-        assert pair in remaining, f"Held-out test row {pair} was jittered or resampled!"
-        remaining.remove(pair)
+    for split_p, split_y in (
+        (p_temp, y_temp),
+        (p_iso, y_iso),
+        (p_ltt, y_ltt),
+        (p_test, y_test),
+    ):
+        for rp, lbl in zip(split_p.tolist(), split_y.tolist(), strict=True):
+            pair = (round(float(rp), 6), int(lbl))
+            assert pair in remaining, (
+                f"Empirical calibration row {pair} was duplicated or jittered!"
+            )
+            remaining.remove(pair)
+    assert remaining == []
 
     out_cal = tmp_path / "emp_calibration_params.json"
     rep = fit_and_export_calibration(
@@ -266,6 +278,47 @@ def test_empirical_jsonl_conformal_calibration_preserves_unresampled_holdout_and
     assert hi_cal.should_auto_commit(0.20, target_fdr=0.05) is False
     assert hi_cal.should_auto_commit(0.55, target_fdr=0.05) is False
     assert hi_cal.calibrate(0.55) < hi_cal.hold_threshold()
+
+
+def test_m2_conformal_calibration_provenance_metadata_and_cli_synthetic_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify M2: provenance metadata in <2 KB JSON and CLI refusal of silent synthetic fallback."""
+    from ml.lora.fit_conformal_calibration import fit_and_export_calibration
+    from ml.lora.fit_conformal_calibration import main as fit_cli_main
+
+    # 1. CLI without --empirical-jsonl or --allow-synthetic-prior MUST refuse (exit code 2)
+    refused_out = tmp_path / "refused_calibration.json"
+    assert fit_cli_main(["--output", str(refused_out)]) == 2
+    assert not refused_out.exists()
+
+    # 2. Programmatic require_empirical=True without empirical_jsonl_path MUST raise ValueError
+    with pytest.raises(ValueError, match="require_empirical"):
+        fit_and_export_calibration(output_path=refused_out, require_empirical=True)
+
+    # 3. Explicit --allow-synthetic-prior emits honest synthetic_prior provenance & stays < 2 KB
+    syn_out = tmp_path / "synthetic_prior_cal.json"
+    assert fit_cli_main(["--allow-synthetic-prior", "--output", str(syn_out)]) == 0
+    assert syn_out.is_file() and len(syn_out.read_bytes()) < 2048
+    syn_payload = json.loads(syn_out.read_text(encoding="utf-8"))
+    assert syn_payload["calibration_source"] == "synthetic_prior"
+    assert syn_payload["n_empirical_samples"] == 0
+    assert syn_payload["calibrated_at_utc"].endswith("Z")
+
+    # 4. Empirical mode emits honest empirical_holdout provenance with exact valid sample count
+    emp_jsonl = tmp_path / "emp_50.jsonl"
+    rows = [
+        {"raw_prob": round(0.45 + (i % 50) * 0.01, 4), "label": 1 if i % 5 != 0 else 0}
+        for i in range(50)
+    ]
+    emp_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    emp_out = tmp_path / "emp_50_cal.json"
+    assert fit_cli_main(["--empirical-jsonl", str(emp_jsonl), "--output", str(emp_out)]) == 0
+    assert emp_out.is_file() and len(emp_out.read_bytes()) < 2048
+    emp_payload = json.loads(emp_out.read_text(encoding="utf-8"))
+    assert emp_payload["calibration_source"] == "empirical_holdout"
+    assert emp_payload["n_empirical_samples"] == 50
+    assert emp_payload["calibrated_at_utc"].endswith("Z")
 
 
 # ============================================================================

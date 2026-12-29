@@ -14,6 +14,7 @@ const CHANNEL_NAMES = Object.freeze([
   'mwClipboard',
   'mwHaptic',
   'mwNativeUI',
+  'mwAuth',
 ]);
 
 let reqSeq = 0;
@@ -469,15 +470,31 @@ export function setNativeIdleTimer(disabled) {
   });
 }
 
-export function pickNativePhoto({ tier = 'gold', maxCount = 1, maxPixelSize = 1600 } = {}) {
-  return invokeNativeChannel('mwNativeUI', {
+export function pickNativePhoto({
+  tier = 'gold',
+  purpose = '',
+  maxCount = 1,
+  maxPixelSize = 1600,
+} = {}) {
+  const payload = {
     action: 'pickPhoto',
     tier,
     maxCount,
     maxPixelSize,
-  }, {
+  };
+  if (purpose) payload.purpose = String(purpose);
+  return invokeNativeChannel('mwNativeUI', payload, {
     timeoutMs: 180000,
     fallback: { type: 'nativeUI.photoResult', cancelled: true, images: [] },
+  });
+}
+
+export function signInWithApple({ nonce = '' } = {}) {
+  const payload = { action: 'signInWithApple' };
+  if (nonce) payload.nonce = String(nonce);
+  return invokeNativeChannel('mwAuth', payload, {
+    timeoutMs: 60000,
+    fallback: { type: 'auth.appleResult', ok: false, cancelled: true },
   });
 }
 

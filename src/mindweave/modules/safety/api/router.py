@@ -13,6 +13,8 @@ from pydantic import Field
 
 from mindweave.core.dependencies import (
     AppContainer,
+    enforce_route_rate_limit,
+    extract_client_ip,
     get_container,
     get_current_user_scope,
 )
@@ -89,7 +91,7 @@ class AiFeedbackReceiptResponse(CamelModel):
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client is not None else None
+    return extract_client_ip(request)
 
 
 def _attach_governance_headers(response: Response, *, content_id: str, model_id: str) -> None:
@@ -212,6 +214,16 @@ async def submit_ai_feedback(
     scope: UserScope = Depends(get_current_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> AiFeedbackReceiptResponse:
+    enforce_route_rate_limit(
+        container,
+        bucket="ai_feedback",
+        user_id=scope.user_id,
+        client_ip=_client_ip(request),
+        prod_capacity=20,
+        dev_capacity=200,
+        window_seconds=60.0,
+        extras_override_key="ai_feedback_rate_limit",
+    )
     masked_reason, vault = mask_pii_with_vault(payload.reason)
     has_reason = bool(payload.reason.strip())
     reason_sha256 = (

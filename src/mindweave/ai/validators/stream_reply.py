@@ -20,6 +20,11 @@ from mindweave.ai.validators.json_repair import repair_json_object
 from mindweave.shared.enums import SafetyCategory
 
 _REPLY_JSON_KEYS: tuple[str, ...] = ("reply_text", "reply", "replyText")
+_FALLBACK_REPLY_JSON_KEYS: tuple[str, ...] = ("text", "content", "message", "response", "answer")
+_PARTIAL_REPLY_STRING_RE = re.compile(
+    r'"(?:reply_text|reply|replyText)"\s*:\s*"((?:[^"\\]|\\.)*)',
+    re.DOTALL,
+)
 
 _TAGGED_WHISPER_RE = re.compile(r"<whisper>(.*?)</whisper>", re.DOTALL | re.IGNORECASE)
 _TAGGED_PERSPECTIVES_RE = re.compile(
@@ -176,6 +181,12 @@ def parse_companion_json_output(
         if key in data and isinstance(data[key], str):
             reply_raw = data[key]
             break
+    if reply_raw is None:
+        for key in _FALLBACK_REPLY_JSON_KEYS:
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                reply_raw = val
+                break
     reply_text = reply_raw if isinstance(reply_raw, str) else (fallback_reply or "")
     if not reply_text and fallback_reply:
         reply_text = fallback_reply
@@ -419,12 +430,12 @@ class StreamingReplyExtractor:
                     return self._enter_json_mode(json_bytes)
                 return self._switch_to_plain()
 
-            # 3. Direct JSON object (`{"...` or `{}` with optional whitespace)
+            # 3. Direct JSON object (`{"...`, `{'...`, or `{}` with optional whitespace)
             if lstripped[0] == "{":
                 after_brace = lstripped[1:].lstrip()
                 if not after_brace:
                     return ""
-                if after_brace[0] in ('"', "}"):
+                if after_brace[0] in ('"', "'", "}"):
                     return self._enter_json_mode(bytes(self._detect_utf8_buf).lstrip())
                 return self._switch_to_plain()
 
@@ -459,18 +470,52 @@ class StreamingReplyExtractor:
             if delta:
                 self._emitted_reply.append(delta)
                 return delta
+            already = "".join(self._emitted_reply)
             repaired = repair_json_object(self.raw_text)
             if repaired is not None:
-                for k in _REPLY_JSON_KEYS:
+                recovered_val: str | None = None
+                for k in (*_REPLY_JSON_KEYS, *_FALLBACK_REPLY_JSON_KEYS):
                     val = repaired.get(k)
-                    if isinstance(val, str):
-                        already = "".join(self._emitted_reply)
-                        if len(val) > len(already) and val.startswith(already):
-                            tail_delta = val[len(already) :]
-                            self._emitted_chars = len(val)
-                            self._emitted_reply.append(tail_delta)
-                            return tail_delta
+                    if isinstance(val, str) and val.strip():
+                        recovered_val = val
                         break
+                if recovered_val is not None:
+                    if not already:
+                        self._emitted_chars = len(recovered_val)
+                        self._emitted_reply.append(recovered_val)
+                        return recovered_val
+                    if len(recovered_val) > len(already) and recovered_val.startswith(already):
+                        tail_delta = recovered_val[len(already) :]
+                        self._emitted_chars = len(recovered_val)
+                        self._emitted_reply.append(tail_delta)
+                        return tail_delta
+                    # Handle minor escape normalization by json-repair via longest common prefix
+                    prefix_len = 0
+                    limit = min(len(already), len(recovered_val))
+                    while prefix_len < limit and already[prefix_len] == recovered_val[prefix_len]:
+                        prefix_len += 1
+                    if prefix_len >= max(4, len(already) - 4) and len(recovered_val) > len(already):
+                        tail_delta = recovered_val[len(already) :]
+                        self._emitted_chars = len(recovered_val)
+                        self._emitted_reply.append(tail_delta)
+                        return tail_delta
+            if not already:
+                m_partial = _PARTIAL_REPLY_STRING_RE.search(self.raw_text)
+                if m_partial is not None:
+                    raw_escaped = m_partial.group(1)
+                    try:
+                        salvaged = pydantic_core.from_json(f'"{raw_escaped}"')
+                    except ValueError:
+                        salvaged = (
+                            raw_escaped.replace('\\"', '"')
+                            .replace("\\n", "\n")
+                            .replace("\\t", "\t")
+                            .replace("\\\\", "\\")
+                        )
+                    if isinstance(salvaged, str) and salvaged.strip():
+                        self._emitted_chars = len(salvaged)
+                        self._emitted_reply.append(salvaged)
+                        return salvaged
             return ""
 
         if self._state == "tagged_body":

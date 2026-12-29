@@ -244,6 +244,29 @@
         "title": "ApplyActionCardRequest",
         "type": "object"
       },
+      "AuthCapabilitiesResponse": {
+        "additionalProperties": false,
+        "description": "Public auth capabilities exposed by `GET /v1/auth/capabilities` (strictly fail-closed in prod).",
+        "properties": {
+          "appleSignInEnabled": {
+            "default": false,
+            "title": "Applesigninenabled",
+            "type": "boolean"
+          },
+          "devQuickLoginEnabled": {
+            "default": false,
+            "title": "Devquickloginenabled",
+            "type": "boolean"
+          },
+          "emailOtpEnabled": {
+            "default": true,
+            "title": "Emailotpenabled",
+            "type": "boolean"
+          }
+        },
+        "title": "AuthCapabilitiesResponse",
+        "type": "object"
+      },
       "AuthTokensResponse": {
         "additionalProperties": false,
         "properties": {
@@ -6606,6 +6629,28 @@
           }
         },
         "summary": "Auth Apple",
+        "tags": [
+          "identity"
+        ]
+      }
+    },
+    "/v1/auth/capabilities": {
+      "get": {
+        "description": "Report which authentication methods are active on this server (never exposes dev shortcuts in prod).",
+        "operationId": "get_auth_capabilities_v1_auth_capabilities_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthCapabilitiesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Auth Capabilities",
         "tags": [
           "identity"
         ]

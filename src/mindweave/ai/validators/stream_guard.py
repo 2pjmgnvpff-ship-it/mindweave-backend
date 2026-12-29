@@ -405,6 +405,11 @@ class StreamingSentenceGuard:
     def interception_count(self) -> int:
         return self._interception_count
 
+    def update_pii_vault(self, extra_vault: Mapping[str, str]) -> None:
+        """Merge newly discovered mid-turn PII vault entries for streaming rehydration."""
+        if extra_vault:
+            self._pii_vault.update(extra_vault)
+
     def _update_lookback(self, text_piece: str) -> None:
         if not text_piece:
             return

@@ -696,11 +696,6 @@ class AgentMemorySandbox:
             or _has_practical_query_cues(self.sentinel.raw_user_message)
         )
         tier = self._person_tiers.get(resolved_pid, self.sentinel.scoped_tier)
-        self.sentinel.record_data_read(
-            tier=tier,
-            has_untrusted_transcript_quote=False,
-            person_id=resolved_pid,
-        )
 
         candidate_rids: list[str] = [ms.record_id for ms in page.shared_milestones]
         if page.peer_card is not None:
@@ -710,6 +705,29 @@ class AgentMemorySandbox:
                 *page.peer_card.landmines,
             ):
                 candidate_rids.extend(claim.evidence_record_ids)
+
+        untrusted_quote_texts: list[str] = []
+        sanitized_milestones = []
+        for ms in page.shared_milestones:
+            entry = self._lookup_record(str(ms.record_id))
+            is_untrusted_ms = (
+                entry is None
+                or entry.has_untrusted_quote
+                or entry.kind in ("chat", "voice")
+                or entry.source_speaker in ("other", "mixed")
+            )
+            if is_untrusted_ms:
+                untrusted_quote_texts.append(ms.summary)
+                if entry is not None and entry.body:
+                    untrusted_quote_texts.append(entry.body)
+                sanitized_milestones.append(
+                    ms.model_copy(
+                        update={"summary": self.sentinel.wrap_untrusted_quote(ms.summary)}
+                    )
+                )
+            else:
+                sanitized_milestones.append(ms)
+
         for raw_rid in candidate_rids:
             entry = self._lookup_record(str(raw_rid))
             if entry is None:
@@ -727,24 +745,46 @@ class AgentMemorySandbox:
             )
             if is_silver_entry and entry.person_id != resolved_pid:
                 continue
+            if entry.has_untrusted_quote or entry.kind in ("chat", "voice"):
+                if entry.body:
+                    untrusted_quote_texts.append(entry.body)
             self._discovered_record_ids.add(entry.record_id)
 
+        if untrusted_quote_texts:
+            if page.relationship_arc:
+                untrusted_quote_texts.append(page.relationship_arc)
+            for note in page.practical_notes:
+                if note:
+                    untrusted_quote_texts.append(note)
+
+        self.sentinel.record_data_read(
+            tier=tier,
+            has_untrusted_transcript_quote=bool(untrusted_quote_texts),
+            raw_quote_text="\n".join(untrusted_quote_texts),
+            person_id=resolved_pid,
+        )
+
+        safe_page = (
+            page.model_copy(update={"shared_milestones": tuple(sanitized_milestones)})
+            if untrusted_quote_texts
+            else page
+        )
         markdown = format_person_page_markdown(
-            page,
+            safe_page,
             include_practical_notes=include_practical,
         )
         result: dict[str, Any] = {
             "ok": True,
             "found": True,
-            "person_id": page.person_id,
-            "person_name": self._person_names.get(page.person_id, page.person_id),
+            "person_id": safe_page.person_id,
+            "person_name": self._person_names.get(safe_page.person_id, safe_page.person_id),
             "tier": tier.value,
-            "relationship_arc": page.relationship_arc,
-            "epistemic_gaps": list(page.epistemic_gaps),
+            "relationship_arc": safe_page.relationship_arc,
+            "epistemic_gaps": list(safe_page.epistemic_gaps),
             "markdown": markdown,
         }
         if include_practical:
-            result["practical_notes"] = list(page.practical_notes)
+            result["practical_notes"] = list(safe_page.practical_notes)
         return result
 
     def _exec_circles_get_page(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -797,6 +837,10 @@ class AgentMemorySandbox:
         allowed_circles: list[dict[str, Any]] = []
         last_block_reason: str | None = None
         for cpage in candidates:
+            # Physically exclude any circle that contains a Tier.SILVER member
+            if any(self._person_tiers.get(mpid) is Tier.SILVER for mpid in cpage.member_person_ids):
+                continue
+
             decision = self.sentinel.check_tool_access(
                 "circles.get_page",
                 set(cpage.member_person_ids),
@@ -805,7 +849,36 @@ class AgentMemorySandbox:
                 last_block_reason = decision.reason_code
                 continue
 
-            circle_rids: list[str] = [ep.record_id for ep in cpage.shared_episodes]
+            safe_episodes = []
+            circle_untrusted_texts: list[str] = []
+            for ep in cpage.shared_episodes:
+                entry = self._lookup_record(str(ep.record_id))
+                is_silver_entry = entry is not None and (
+                    entry.tier is Tier.SILVER
+                    or entry.record_id in self._silver_record_ids
+                    or self._person_tiers.get(entry.person_id) is Tier.SILVER
+                )
+                if is_silver_entry:
+                    continue
+                is_untrusted_ep = (
+                    entry is None
+                    or entry.has_untrusted_quote
+                    or entry.kind in ("chat", "voice")
+                    or entry.source_speaker in ("other", "mixed")
+                )
+                if is_untrusted_ep:
+                    circle_untrusted_texts.append(ep.summary)
+                    if entry is not None and entry.body:
+                        circle_untrusted_texts.append(entry.body)
+                    safe_episodes.append(
+                        ep.model_copy(
+                            update={"summary": self.sentinel.wrap_untrusted_quote(ep.summary)}
+                        )
+                    )
+                else:
+                    safe_episodes.append(ep)
+
+            circle_rids: list[str] = [ep.record_id for ep in safe_episodes]
             for dyn in cpage.group_dynamics:
                 circle_rids.extend(dyn.evidence_record_ids)
             for raw_rid in circle_rids:
@@ -827,15 +900,22 @@ class AgentMemorySandbox:
                     continue
                 self._discovered_record_ids.add(entry.record_id)
 
+            self.sentinel.record_data_read(
+                tier=Tier.GOLD,
+                has_untrusted_transcript_quote=bool(circle_untrusted_texts),
+                raw_quote_text="\n".join(circle_untrusted_texts),
+            )
+
+            safe_cpage = cpage.model_copy(update={"shared_episodes": tuple(safe_episodes)})
             allowed_circles.append(
                 {
-                    "circle_id": cpage.circle_id,
-                    "slug": cpage.slug,
-                    "display_name": cpage.display_name,
-                    "member_person_ids": list(cpage.member_person_ids),
-                    "circle_vibe": cpage.circle_vibe,
+                    "circle_id": safe_cpage.circle_id,
+                    "slug": safe_cpage.slug,
+                    "display_name": safe_cpage.display_name,
+                    "member_person_ids": list(safe_cpage.member_person_ids),
+                    "circle_vibe": safe_cpage.circle_vibe,
                     "markdown": format_circle_page_markdown(
-                        cpage,
+                        safe_cpage,
                         member_names=self._person_names,
                     ),
                 }

@@ -50,6 +50,12 @@ L4_VRAM_ENVELOPE_MAX_GB: Final[float] = 20.0
 G4_VRAM_TOTAL_GB: Final[float] = 96.0
 L4_MEMORY_FRACTION_ON_G4: Final[float] = L4_VRAM_ENVELOPE_MAX_GB / G4_VRAM_TOTAL_GB
 EXPECTED_TEXT_LAYERS: Final[int] = 52
+GLIMMER_REQUIRED_STOP_TOKENS: Final[tuple[str, ...]] = (
+    "<|im_end|>",
+    "<|im_start|>",
+    "<|end_of_text|>",
+    "<|eot|>",
+)
 
 ALLOWED_UNIVERSAL_4BIT_FORMATS: Final[frozenset[str]] = frozenset(
     {
@@ -270,8 +276,9 @@ def verify_l4_memory_envelope_and_smoke(
     max_vram_gb: float = L4_VRAM_ENVELOPE_MAX_GB,
     required_turns: int = 10,
     expected_layers: int = EXPECTED_TEXT_LAYERS,
+    require_stop_tokens: bool = False,
 ) -> tuple[bool, list[str]]:
-    """Verify exported 4-bit checkpoint meets universal `24 GB L4` `< 20 GB` VRAM & `ATEM` gates."""
+    """Verify exported 4-bit checkpoint meets universal `24 GB L4` `< 20 GB` VRAM, stop-token & `ATEM` gates."""
     errors: list[str] = []
 
     q_fmt = str(report.get("quantization_format") or "").strip().lower()
@@ -301,9 +308,15 @@ def verify_l4_memory_envelope_and_smoke(
     done_turns = int(report.get("smoke_turns_completed") or 0)
     valid_turns = int(report.get("smoke_turns_valid_atem") or 0)
     if done_turns < required_turns or valid_turns != done_turns:
-        errors.append(
-            f"10-turn ATEM smoke gate failed: valid={valid_turns}/{done_turns} (required {required_turns})"
-        )
+        if 0 < valid_turns < done_turns:
+            errors.append(
+                f"Partial ATEM smoke pass rejected: valid={valid_turns}/{done_turns} "
+                f"(strict {required_turns}/{required_turns} required for verified_l4_ready)"
+            )
+        else:
+            errors.append(
+                f"10-turn ATEM smoke gate failed: valid={valid_turns}/{done_turns} (required {required_turns})"
+            )
 
     q_layers = int(report.get("quantized_text_layers") or 0)
     if q_layers != expected_layers:
@@ -314,6 +327,17 @@ def verify_l4_memory_envelope_and_smoke(
     if report.get("vision_and_lm_head_protected") is not True:
         errors.append("vision_and_lm_head_protected must be True")
 
+    if require_stop_tokens or ("stop_tokens" in report):
+        raw_stops = report.get("stop_tokens")
+        stop_set = (
+            {str(tok) for tok in raw_stops}
+            if isinstance(raw_stops, Sequence) and not isinstance(raw_stops, str)
+            else set()
+        )
+        missing_stops = [tok for tok in GLIMMER_REQUIRED_STOP_TOKENS if tok not in stop_set]
+        if missing_stops:
+            errors.append(f"Missing required Glimmer stop_tokens: {missing_stops}")
+
     shas = report.get("safetensors_sha256")
     if not isinstance(shas, Mapping) or not shas:
         errors.append("safetensors_sha256 manifest is empty")
@@ -322,6 +346,11 @@ def verify_l4_memory_envelope_and_smoke(
             if not str(fname).endswith(".safetensors") or not _SHA256_HEX_RE.fullmatch(str(digest)):
                 errors.append(f"Invalid safetensors_sha256 entry for {fname!r}")
                 break
+
+    if report.get("verified_l4_ready") is True and errors:
+        errors.append(
+            "Manifest claims verified_l4_ready=True despite failed L4/ATEM verification gate(s)"
+        )
 
     return (len(errors) == 0), errors
 
@@ -399,15 +428,23 @@ def run_isolated_20gb_l4_smoke_check(
         )
         inputs = tokenizer(rendered, return_tensors="pt").to("cuda")
         with torch.inference_mode():
-            gen_ids = model.generate(
-                **inputs,
-                max_new_tokens=512,
-                do_sample=False,
-                pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-            )
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": 512,
+                "do_sample": False,
+                "pad_token_id": tokenizer.pad_token_id or tokenizer.eos_token_id,
+            }
+            try:
+                gen_ids = model.generate(
+                    **inputs,
+                    **gen_kwargs,
+                    stop_strings=list(GLIMMER_REQUIRED_STOP_TOKENS),
+                    tokenizer=tokenizer,
+                )
+            except TypeError:
+                gen_ids = model.generate(**inputs, **gen_kwargs)
         new_toks = gen_ids[0][inputs["input_ids"].shape[1] :]
         raw_out = tokenizer.decode(new_toks, skip_special_tokens=False)
-        for stop_tok in ("<|im_end|>", "<|endoftext|>"):
+        for stop_tok in (*GLIMMER_REQUIRED_STOP_TOKENS, "<|endoftext|>"):
             if stop_tok in raw_out:
                 raw_out = raw_out.split(stop_tok, 1)[0]
 
@@ -430,23 +467,36 @@ def run_isolated_20gb_l4_smoke_check(
     peak_alloc_gb = round(torch.cuda.max_memory_allocated(0) / float(1024**3), 4)
     peak_res_gb = round(torch.cuda.max_memory_reserved(0) / float(1024**3), 4)
     shas = _compute_safetensors_sha256(export_dir)
+    total_smoke = len(_SMOKE_PROMPTS_10)
+    smoke_pass_status = (
+        "full_pass"
+        if valid_atem == total_smoke
+        else ("partial_pass" if valid_atem > 0 else "failed")
+    )
 
-    report = {
+    report: dict[str, Any] = {
         "generated_at_utc": dt.datetime.now(dt.UTC).isoformat(),
         "target_hf_repo": TARGET_HF_W4A16_REPO,
         "quantization_format": quantization_format,
         "memory_fraction_cap": L4_MEMORY_FRACTION_ON_G4,
         "peak_allocated_gb": peak_alloc_gb,
         "peak_reserved_gb": peak_res_gb,
-        "smoke_turns_completed": len(_SMOKE_PROMPTS_10),
+        "smoke_turns_completed": total_smoke,
         "smoke_turns_valid_atem": valid_atem,
+        "smoke_pass_status": smoke_pass_status,
         "expected_text_layers": expected_layers,
         "quantized_text_layers": dyn_q_layers,
         "vision_and_lm_head_protected": dyn_protected,
+        "stop_tokens": list(GLIMMER_REQUIRED_STOP_TOKENS),
         "safetensors_sha256": shas,
     }
-    ok, errs = verify_l4_memory_envelope_and_smoke(report, expected_layers=expected_layers)
+    ok, errs = verify_l4_memory_envelope_and_smoke(
+        report,
+        expected_layers=expected_layers,
+        require_stop_tokens=True,
+    )
     report["verified"] = ok
+    report["verified_l4_ready"] = ok
     report["errors"] = errs
     out_smoke_json.parent.mkdir(parents=True, exist_ok=True)
     out_smoke_json.write_text(
@@ -643,11 +693,16 @@ def run_step_b5_export_4bit(
         check=True,
     )
     smoke_report = json.loads(smoke_json.read_text(encoding="utf-8"))
-    ok, errs = verify_l4_memory_envelope_and_smoke(smoke_report, expected_layers=expected_layers)
+    ok, errs = verify_l4_memory_envelope_and_smoke(
+        smoke_report,
+        expected_layers=expected_layers,
+        require_stop_tokens=True,
+    )
     if not ok:
         raise RuntimeError(f"Step B5 20 GB L4-envelope smoke gate failed: {errs}")
 
     smoke_report["target_coverage_audit"] = target_audit
+    smoke_report["verified_l4_ready"] = True
     smoke_report["hf_repo_id"] = hf_repo_id
     smoke_report["hf_pushed"] = bool(push_to_hf)
     smoke_report["hf_commit_sha"] = None
@@ -727,6 +782,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_smk.add_argument("--out-json", type=Path, required=True)
 
+    p_ver = sub.add_parser(
+        "verify-manifest",
+        help="Verify an export manifest JSON against strict L4 VRAM, stop-token & 10/10 ATEM gates.",
+    )
+    p_ver.add_argument("--manifest-json", type=Path, required=True)
+
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.subcommand == "smoke-check-20gb":
         return run_isolated_20gb_l4_smoke_check(
@@ -734,6 +795,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             quantization_format=args.quantization_format,
             out_smoke_json=args.out_json,
         )
+
+    if args.subcommand == "verify-manifest":
+        loaded = json.loads(args.manifest_json.read_text(encoding="utf-8"))
+        ok, errs = verify_l4_memory_envelope_and_smoke(
+            loaded,
+            require_stop_tokens=True,
+        )
+        print(
+            json.dumps(
+                {"verified_l4_ready": ok, "errors": errs},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0 if ok else 2
 
     if args.subcommand == "export":
         res = run_step_b5_export_4bit(

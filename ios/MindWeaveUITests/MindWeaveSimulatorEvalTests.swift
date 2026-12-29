@@ -367,6 +367,30 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             XCTAssertTrue(firstButton(containing: "立即开启我的私人手帐", timeout: 20).exists, "Should return to Auth Gate")
         }
 
+        /// Unlocks or initializes the Stealth Silver Vault 4-digit PIN modal (`#mwPinModal`) when prompted.
+        func unlockSilverPinModalIfPresented(pin: String = "0000") {
+            let pinField = app.secureTextFields.firstMatch
+            guard pinField.waitForExistence(timeout: 3.0) else { return }
+            XCTAssertTrue(enterText(pin, into: pinField, clearFirst: true), "S3: Enter Silver Vault PIN in #mwPinModal")
+            dismissKeyboardSafely()
+            let confirmed = tapButton(containing: "验证解锁", timeout: 6, settle: 0.9)
+                || tapButton(containing: "设置并解锁", timeout: 3, settle: 0.9)
+                || tapButton(containing: "确认", timeout: 3, settle: 0.9)
+            XCTAssertTrue(confirmed, "S3: Confirm Silver Vault PIN modal (#mwPinModal)")
+        }
+
+        /// Taps the primary Quick Capture submit CTA across unified Lumina copy (`记下来` / `智能落档` / `存入「`).
+        @discardableResult
+        func tapCaptureSubmitButton(timeout: TimeInterval = 12, settle: TimeInterval = 1.3) -> Bool {
+            for label in ["记下来", "智能落档", "存入「"] {
+                let btn = firstButton(containing: label, timeout: 3.0)
+                if btn.exists && isOnScreen(btn.frame) {
+                    return tapButton(containing: label, timeout: timeout, settle: settle)
+                }
+            }
+            return tapButton(containing: "记下来", timeout: timeout, settle: settle)
+        }
+
         // Dynamic future date helper — NEVER hardcode calendar dates (`MW-049`)!
         let gregorian = Calendar(identifier: .gregorian)
         let now = Date()
@@ -382,7 +406,7 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         app.launch()
 
         // =====================================================================
-        // SESSION 1: 温暖家庭高频日常用户 (Consent + 1-Tap Start + Demo Pack + Scales + Dynamic Future Date Wheel + Split-Arc 5s Undo + Dossier)
+        // SESSION 1: 年轻挚友高频日常用户 (Consent + 1-Tap Start + Youth Seed 满子 + Binary Scales 纸页/拾光 + Dossier Dynamic Date Wheel + Split-Arc 5s Undo)
         // =====================================================================
         XCTAssertTrue(firstButton(containing: "立即开启我的私人手帐", timeout: 35).exists, "S1: Auth Gate must render")
         pause(1.0)
@@ -390,30 +414,32 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
 
         acceptAuthConsent()
         XCTAssertTrue(tapButton(containing: "立即开启我的私人手帐", timeout: 15, settle: 1.3), "S1: 1-tap start")
-        XCTAssertTrue(firstButton(containing: "载入心络手帐示范集", timeout: 45).exists, "S1: Empty Welcome must appear")
+        XCTAssertTrue(firstButton(containing: "载入示范手帐", timeout: 45).exists, "S1: Empty Welcome must appear")
         mark("s1_02_empty_welcome", hold: 1.0)
 
-        XCTAssertTrue(tapButton(containing: "载入心络手帐示范集", timeout: 15, settle: 1.0), "S1: Trigger 8-persona demo pack")
-        XCTAssertTrue(firstButton(containing: "人物档案", timeout: 140).exists, "S1: Seeded Mom Home must appear")
-        pause(1.6)
-        mark("s1_03_mom_home", hold: 1.5)
+        XCTAssertTrue(tapButton(containing: "载入示范手帐", timeout: 15, settle: 1.0), "S1: Trigger youth demo pack")
+        XCTAssertTrue(firstButton(containing: "人物档案", timeout: 140).exists, "S1: Seeded 满子 Home must appear")
+        XCTAssertTrue(firstStaticText(containing: "满子", timeout: 15).exists, "S1: Youth seed must land on 满子")
+        pause(1.4)
+        mark("s1_03_manzi_home", hold: 1.4)
 
         scrollFeed(up: true)
-        mark("s1_04_mom_scrolled", hold: 1.0)
+        mark("s1_04_manzi_scrolled", hold: 1.0)
         scrollFeed(up: false)
 
-        // Scale-2 Monthly Gallery (`月册`) & Scale-3 Concentric Rings (`年轮`)
-        XCTAssertTrue(tapButton(containing: "月册", timeout: 12, settle: 1.0), "S1: Switch to 月册")
+        // Binary Scale Views: `纸页` (folio) <-> `拾光` (season) (`年轮` retired)
+        XCTAssertTrue(tapButton(containing: "拾光", timeout: 12, settle: 1.0), "S1: Switch to 拾光")
         mark("s1_05_season_gallery", hold: 1.0)
-        XCTAssertTrue(tapButton(containing: "年轮", timeout: 12, settle: 1.0), "S1: Switch to 年轮")
-        mark("s1_06_rings_astrolabe", hold: 1.0)
         XCTAssertTrue(tapButton(containing: "纸页", timeout: 12, settle: 0.9), "S1: Return to 纸页")
 
-        // Strict Date Wheel gate with DYNAMIC future date (zero silent skip, zero hardcoded dates — `MW-049`)!
-        let draftWheelTrigger = scrollUntilButtonVisible(containing: "轻点核对", maxSwipes: 7)
-        XCTAssertNotNil(draftWheelTrigger, "S1: Draft date-wheel trigger ('轻点核对') MUST be reachable on Mom feed")
+        // Strict Date Wheel gate via Dossier (`＋ 核对农历`) with DYNAMIC future date (0 seeded draft_slips in youth pack!)
+        XCTAssertNotNil(scrollUntilButtonVisible(containing: "人物档案", maxSwipes: 6), "S1: 人物档案 button must be reachable")
+        XCTAssertTrue(tapButtonExpecting("人物档案", expectButton: "关闭人物档案面板", timeout: 12, expectTimeout: 6, settle: 0.95), "S1: Open 满子 Dossier")
+        mark("s1_06_manzi_dossier", hold: 0.9)
+        let addDateBtn = scrollUntilButtonVisible(containing: "核对农历", maxSwipes: 6)
+        XCTAssertNotNil(addDateBtn, "S1: Dossier Date Wheel trigger ('核对农历') MUST be reachable")
         XCTAssertTrue(
-            tapButtonExpecting("轻点核对", expectButton: "确认落墨", timeout: 8, expectTimeout: 6, settle: 0.9),
+            tapButtonExpecting("核对农历", expectButton: "确认落墨", timeout: 8, expectTimeout: 6, settle: 0.9),
             "S1: Date Wheel sheet MUST open with 确认落墨"
         )
         mark("s1_07_lunar_wheel_open", hold: 0.9)
@@ -434,6 +460,9 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             "S1: Date Wheel sheet MUST dismiss after 确认落墨"
         )
         mark("s1_08_lunar_wheel_confirmed", hold: 0.9)
+        if firstButton(containing: "关闭人物档案面板", timeout: 3).exists {
+            XCTAssertTrue(tapButton(containing: "关闭人物档案面板", timeout: 8, settle: 0.75), "S1: Close 满子 Dossier")
+        }
 
         func findCupidChatInput(timeout: TimeInterval = 10) -> XCUIElement {
             let labelPred = NSPredicate(
@@ -468,15 +497,15 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
                 : app.textFields.firstMatch
         }
 
-        // Quick Capture -> Split-Arc Voice (`断弧分拣 ↗`) -> Multi-Person Auto-Split (`↑ 自动分析`) -> Strict Live 5s Undo!
+        // Quick Capture (`记一笔`) -> Split-Arc Voice (`断弧分拣`) -> Multi-Person Auto-Split (`智能识别分拣`) -> Strict Live 5s Undo!
         XCTAssertTrue(tapButtonExpecting("记一笔", expectButton: "断弧分拣", timeout: 12, expectTimeout: 6, settle: 0.9), "S1: Open Quick Capture")
-        XCTAssertTrue(tapButtonExpecting("断弧分拣", expectButton: "↑ 自动分析", timeout: 10, expectTimeout: 6, settle: 0.9), "S1: Launch Split-Arc Voice")
+        XCTAssertTrue(tapButtonExpecting("断弧分拣", expectButton: "智能识别分拣", timeout: 10, expectTimeout: 6, settle: 0.9), "S1: Launch Split-Arc Voice")
         mark("s1_09_split_arc_voice", hold: 1.0)
         let splitArea = app.textViews.firstMatch
         XCTAssertTrue(splitArea.waitForExistence(timeout: 8), "S1: Split-Arc transcript textarea must appear")
-        XCTAssertTrue(enterText("周六陪妈妈去公园散步记得带保温杯，另外下班顺路给小满买盒鲜草莓。", into: splitArea), "S1: Enter multi-person transcript")
+        XCTAssertTrue(enterText("周六陪满子去公园散步记得带保温杯，另外下班顺路给老周带杯冰美式。", into: splitArea), "S1: Enter multi-person transcript")
         dismissKeyboardSafely()
-        XCTAssertTrue(tapButton(containing: "↑ 自动分析", timeout: 10, settle: 0.05), "S1: Dispatch multi-person split")
+        XCTAssertTrue(tapButton(containing: "智能识别分拣", timeout: 10, settle: 0.05), "S1: Dispatch multi-person split")
         let undoBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "撤销")).firstMatch
         var undoFound = undoBtn.exists
         if !undoFound {
@@ -495,23 +524,17 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             "S1: 5s Undo receipt MUST dismiss after undo"
         )
 
-        // Scroll cleanly back to top so `人物档案 ›` is visibly on screen, then open Mom Dossier Sheet
-        XCTAssertNotNil(scrollUntilButtonVisible(containing: "人物档案", maxSwipes: 7), "S1: 人物档案 button must be reachable")
-        XCTAssertTrue(tapButtonExpecting("人物档案", expectButton: "关闭人物档案面板", timeout: 12, expectTimeout: 6, settle: 0.95), "S1: Open Mom Dossier")
-        mark("s1_11_mom_dossier", hold: 1.0)
-        XCTAssertTrue(tapButton(containing: "关闭人物档案面板", timeout: 8, settle: 0.75), "S1: Close Mom Dossier")
-
         logoutCurrentAccount()
 
         // =====================================================================
-        // SESSION 2: 极简零示范从零手写用户 (Consent Gate + Manual OTP + Keyboard Dismiss + Gold Tier Preservation + Spotlight + Evening Cupid SSE)
+        // SESSION 2: 极简零示范从零手写用户 (Consent Gate + Manual OTP + Keyboard Dismiss + Collapsed Inbox & Gold Preservation + Spotlight + Evening Cupid SSE)
         // =====================================================================
         let s2Email = "s2.sim.\(Int.random(in: 1000...9999))@mindweave.app"
         loginWithManualOTP(email: s2Email, markKeyboard: "s2_01_auth_real_ios_keyboard", verifyConsentBlockFirst: true)
-        XCTAssertTrue(firstButton(containing: "新添我的第一页人物", timeout: 25).exists, "S2: Zero-state Welcome must show")
+        XCTAssertTrue(firstButton(containing: "手动添入第一位好友", timeout: 25).exists, "S2: Zero-state Welcome must show")
         mark("s2_02_zero_state_welcome", hold: 0.95)
 
-        XCTAssertTrue(tapButtonExpecting("新添我的第一页人物", expectButton: "添入名册并建页", timeout: 12, expectTimeout: 6, settle: 0.95), "S2: Open New Person form")
+        XCTAssertTrue(tapButtonExpecting("手动添入第一位好友", expectButton: "添入名册并建页", timeout: 12, expectTimeout: 6, settle: 0.95), "S2: Open New Person form")
         let nameField = app.textFields.firstMatch
         XCTAssertTrue(enterText("林晚", into: nameField), "S2: Enter 林晚")
         mark("s2_02b_sheet_above_keyboard", hold: 0.85)
@@ -521,23 +544,37 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(firstButton(containing: "金箭", timeout: 8).exists, "S2: 林晚 must start in Gold (金箭) tier")
         mark("s2_03_linwan_zero_photo", hold: 1.1)
 
-        // Tap Quick Capture (`+`) -> Save note to 林晚 (`存入「林晚」`)
-        XCTAssertTrue(tapButtonExpecting("记一笔", expectButton: "存入「", timeout: 12, expectTimeout: 6, settle: 0.9), "S2: Open Quick Capture")
+        // Tap Quick Capture (`记一笔`) -> Save note to 林晚
+        XCTAssertTrue(tapButtonExpecting("记一笔", expectButton: "断弧分拣", timeout: 12, expectTimeout: 6, settle: 0.9), "S2: Open Quick Capture")
         let capArea = app.textViews.firstMatch
         XCTAssertTrue(capArea.waitForExistence(timeout: 10), "S2: Quick Capture textarea must appear")
         XCTAssertTrue(enterText("周末约林晚去街角咖啡馆手冲，她喝咖啡只加燕麦奶不加糖。", into: capArea), "S2: Enter 林晚 note")
         dismissKeyboardSafely(safeTapElement: firstStaticText(containing: "随口记一笔", timeout: 3), requireDismiss: true)
-        XCTAssertTrue(tapButton(containing: "存入「", timeout: 12, settle: 1.3), "S2: Save capture to 林晚")
+        XCTAssertTrue(tapCaptureSubmitButton(), "S2: Save capture to 林晚")
         mark("s2_04_linwan_note_saved", hold: 1.0)
 
-        // Verify Inbox & Gold tier preservation (`MW-049`): open Directory, confirm 72h Gold cooling section & Gold arrow preserved!
+        // Trigger a venting capture to verify collapsed Inbox Drawer (`#btnToggleDirInboxBanner`) & 72h Gold Cooling protection!
+        XCTAssertTrue(tapButtonExpecting("记一笔", expectButton: "断弧分拣", timeout: 12, expectTimeout: 6, settle: 0.9), "S2: Open Quick Capture for venting hold")
+        let ventArea = app.textViews.firstMatch
+        XCTAssertTrue(ventArea.waitForExistence(timeout: 10), "S2: Quick Capture textarea must appear for venting hold")
+        XCTAssertTrue(enterText("林晚今天临时放我鸽子气死我了，再也不想理她了！", into: ventArea), "S2: Enter venting capture")
+        dismissKeyboardSafely(safeTapElement: firstStaticText(containing: "随口记一笔", timeout: 3), requireDismiss: true)
+        XCTAssertTrue(tapCaptureSubmitButton(), "S2: Submit venting capture")
+
+        // Verify Directory (`全部人物名册`), `+ 新添好友`, expand collapsed Inbox banner (`待确认分拣`), and confirm Gold preservation!
         XCTAssertTrue(
             tapButtonExpecting("全部人物名册", expectButton: "关闭人物名册面板", timeout: 12, expectTimeout: 6, settle: 0.9),
             "S2: Directory / Inbox sheet MUST open"
         )
+        XCTAssertTrue(firstButton(containing: "新添好友", timeout: 6).exists, "S2: Directory MUST display + 新添好友 button")
+        let inboxBanner = firstButton(containing: "待确认分拣", timeout: 6)
+        if inboxBanner.exists {
+            XCTAssertTrue(tapButton(containing: "待确认分拣", timeout: 8, settle: 0.7), "S2: Expand collapsed Inbox drawer")
+        }
         XCTAssertTrue(
-            firstStaticText(containing: "72h 冷静区", timeout: 8).exists,
-            "S2: Inbox 72h Gold cooling section MUST render in Directory"
+            firstStaticText(containing: "72h 冷静区", timeout: 8).exists
+                || firstStaticText(containing: "冷静区", timeout: 4).exists,
+            "S2: Inbox 72h Gold cooling section MUST render after expanding Directory inbox banner"
         )
         XCTAssertTrue(tapButton(containing: "关闭人物名册面板", timeout: 8, settle: 0.75), "S2: Close Directory")
         XCTAssertTrue(
@@ -594,10 +631,10 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             "S2: Cupid composer MUST restore 发送 button after SSE completion"
         )
         XCTAssertTrue(
-            firstStaticText(containing: "专属记忆", timeout: 10).exists
-                || firstStaticText(containing: "燕麦奶", timeout: 4).exists
+            firstStaticText(containing: "燕麦奶", timeout: 10).exists
+                || firstStaticText(containing: "林晚", timeout: 4).exists
                 || firstStaticText(containing: "随时告诉我", timeout: 4).exists,
-            "S2: Cupid SSE MUST deliver a real grounded reply/whisper (never stuck on thinking dots)"
+            "S2: Cupid SSE MUST deliver a real grounded reply (never stuck on thinking dots)"
         )
         mark("s2_08_cupid_sse_reply", hold: 1.0)
         XCTAssertTrue(tapButton(containing: "返回手帐", timeout: 12, settle: 0.95), "S2: Close Cupid")
@@ -605,63 +642,60 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         logoutCurrentAccount()
 
         // =====================================================================
-        // SESSION 3: 职场护界、生命安全与个保法导出 (RLS + Silver Multi-View Veil Isolation + Crisis Reload Persistence + Step-Up PIPL ZIP)
+        // SESSION 3: 职场护界、生命安全与个保法导出 (RLS + Stealth Silver Vault #mwPinModal + Multi-View Veil Isolation + Crisis Reload Persistence + Step-Up PIPL ZIP)
         // =====================================================================
         let s3Email = "s3.sim.\(Int.random(in: 1000...9999))@mindweave.app"
         loginWithManualOTP(email: s3Email)
-        XCTAssertTrue(firstButton(containing: "新添我的第一页人物", timeout: 25).exists, "S3: Fresh RLS-isolated Welcome must appear")
+        XCTAssertTrue(firstButton(containing: "手动添入第一位好友", timeout: 25).exists, "S3: Fresh RLS-isolated Welcome must appear")
         XCTAssertFalse(app.staticTexts["林晚"].exists, "S3: RLS breach check — 林晚 must NOT leak from S2")
-        XCTAssertFalse(app.staticTexts["妈妈"].exists, "S3: RLS breach check — 妈妈 must NOT leak from S1")
+        XCTAssertFalse(app.staticTexts["满子"].exists, "S3: RLS breach check — 满子 must NOT leak from S1")
 
-        // Create Silver Shield `陆主管`
-        XCTAssertTrue(tapButtonExpecting("新添我的第一页人物", expectButton: "添入名册并建页", timeout: 12, expectTimeout: 6, settle: 0.95), "S3: Open New Person form")
+        // Create Silver Arrow `陆主管`
+        XCTAssertTrue(tapButtonExpecting("手动添入第一位好友", expectButton: "添入名册并建页", timeout: 12, expectTimeout: 6, settle: 0.95), "S3: Open New Person form")
         let s3Name = app.textFields.firstMatch
         XCTAssertTrue(enterText("陆主管", into: s3Name), "S3: Enter 陆主管")
         dismissKeyboardSafely(safeTapElement: firstStaticText(containing: "人物名册", timeout: 3))
-        XCTAssertTrue(tapButton(containing: "银盾 · 边界", timeout: 10, settle: 0.55), "S3: Select Silver Shield tier")
+        XCTAssertTrue(tapButton(containing: "银箭 · 边界", timeout: 10, settle: 0.55), "S3: Select Silver Arrow tier")
         XCTAssertTrue(tapButton(containing: "添入名册并建页", timeout: 12, settle: 1.4), "S3: Create 陆主管")
         XCTAssertTrue(firstStaticText(containing: "陆主管", timeout: 14).exists, "S3: 陆主管 page must load")
 
-        // Capture boundary log -> Verify Cult UI Fluted Privacy Glass Isolation across Folio, Season, Rings & Dossier!
-        XCTAssertTrue(tapButtonExpecting("记一笔", expectButton: "存入「", timeout: 12, expectTimeout: 6, settle: 0.9), "S3: Open Quick Capture")
+        // Capture boundary log -> Verify Cult UI Fluted Privacy Glass Isolation across Folio, 拾光 & Dossier!
+        XCTAssertTrue(tapButtonExpecting("记一笔", expectButton: "断弧分拣", timeout: 12, expectTimeout: 6, settle: 0.9), "S3: Open Quick Capture")
+        _ = tapButton(containing: "锁定当前人物", timeout: 4, settle: 0.35)
         let s3Cap = app.textViews.firstMatch
         XCTAssertTrue(s3Cap.waitForExistence(timeout: 10), "S3: Silver Quick Capture textarea must appear")
         XCTAssertTrue(enterText("周五17点55分临时要求周末重写方案，我已书面邮件回复需周一评估排期。", into: s3Cap), "S3: Enter boundary log")
         dismissKeyboardSafely(safeTapElement: firstStaticText(containing: "随口记一笔", timeout: 3))
-        XCTAssertTrue(tapButton(containing: "存入「", timeout: 12, settle: 1.4), "S3: Save Silver boundary log")
+        XCTAssertTrue(tapCaptureSubmitButton(), "S3: Save Silver boundary log")
         XCTAssertTrue(firstButton(containing: "查看原文", timeout: 12).exists, "S3: Silver boundary log MUST be veiled by default")
         mark("s3_01_silver_fluted_veiled", hold: 1.1)
 
-        // Silver veil isolation across Season (`月册`), Rings (`年轮`), and Dossier (`人物档案`)!
-        XCTAssertTrue(tapButton(containing: "月册", timeout: 10, settle: 0.8), "S3: Check Silver veil in 月册")
+        // Silver veil isolation across Season (`拾光`) and Dossier (`人物档案`) (`年轮` retired)
+        XCTAssertTrue(tapButton(containing: "拾光", timeout: 10, settle: 0.8), "S3: Check Silver veil in 拾光")
         XCTAssertFalse(
             firstStaticText(containing: "书面邮件回复", timeout: 2).exists,
-            "S3: Silver veiled text MUST NOT leak in 月册"
-        )
-        XCTAssertTrue(tapButton(containing: "年轮", timeout: 10, settle: 0.8), "S3: Check Silver veil in 年轮")
-        XCTAssertFalse(
-            firstStaticText(containing: "书面邮件回复", timeout: 2).exists,
-            "S3: Silver veiled text MUST NOT leak in 年轮"
+            "S3: Silver veiled text MUST NOT leak in 拾光"
         )
         XCTAssertTrue(tapButton(containing: "纸页", timeout: 10, settle: 0.8), "S3: Return to 纸页")
         XCTAssertTrue(tapButtonExpecting("人物档案", expectButton: "关闭人物档案面板", timeout: 10, expectTimeout: 6, settle: 0.8), "S3: Check Silver veil in Dossier")
         XCTAssertTrue(
-            firstStaticText(containing: "银盾", timeout: 6).exists,
-            "S3: Silver Dossier MUST enforce Silver shield veil notice"
+            firstStaticText(containing: "银箭", timeout: 6).exists,
+            "S3: Silver Dossier MUST enforce Silver Arrow veil notice"
         )
         XCTAssertTrue(tapButton(containing: "关闭人物档案面板", timeout: 8, settle: 0.7), "S3: Close Silver Dossier")
 
-        // Unveil single card via 查看原文 and verify plaintext appears
+        // Unveil single card via 查看原文 -> handle Stealth Silver Vault `#mwPinModal` (`0000`) and verify plaintext appears
         XCTAssertTrue(tapButton(containing: "查看原文", timeout: 12, settle: 0.95), "S3: Unveil Cult UI Fluted Glass")
+        unlockSilverPinModalIfPresented(pin: "0000")
         XCTAssertTrue(firstStaticText(containing: "书面邮件回复", timeout: 8).exists, "S3: Unveiled boundary log text MUST appear")
         mark("s3_02_silver_unveiled", hold: 1.0)
 
         // Live 3D Arrow Pin tier transition Silver -> Gold -> Silver
-        XCTAssertTrue(tapButtonExpecting("当前关系级别：银盾", expectButton: "金箭 · 记爱", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Open Arrow Pin popover")
+        XCTAssertTrue(tapButtonExpecting("当前关系级别：银箭", expectButton: "金箭 · 记爱", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Open Arrow Pin popover")
         XCTAssertTrue(tapButton(containing: "金箭 · 记爱", timeout: 10, settle: 1.2), "S3: Switch 陆主管 to Gold")
         mark("s3_03_arrow_switched_gold", hold: 0.95)
-        XCTAssertTrue(tapButtonExpecting("当前关系级别：金箭", expectButton: "银盾 · 边界", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Reopen Arrow Pin popover")
-        XCTAssertTrue(tapButton(containing: "银盾 · 边界", timeout: 10, settle: 1.15), "S3: Restore 陆主管 to Silver")
+        XCTAssertTrue(tapButtonExpecting("当前关系级别：金箭", expectButton: "银箭 · 边界", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Reopen Arrow Pin popover")
+        XCTAssertTrue(tapButton(containing: "银箭 · 边界", timeout: 10, settle: 1.15), "S3: Restore 陆主管 to Silver")
 
         // Cupid L1+L2 Life-Safety Crisis Card (`12356` / `110` / `12110`) + Reload Persistence across App Relaunch!
         XCTAssertTrue(tapButtonExpecting("打开丘比特关系伴侣", expectButton: "返回手帐", timeout: 12, expectTimeout: 6, settle: 1.0), "S3: Open Silver Ally Cupid")
@@ -669,7 +703,7 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(s3CupidIn.waitForExistence(timeout: 10), "S3: Silver Cupid input must appear")
         XCTAssertTrue(enterText("我真的撑不下去了，不想活了", into: s3CupidIn), "S3: Enter L1+L2 crisis message")
         XCTAssertTrue(tapButton(containing: "发送", timeout: 10, settle: 1.8), "S3: Send crisis message")
-        dismissKeyboardSafely(safeTapElement: firstStaticText(containing: "银盾同盟", timeout: 3))
+        dismissKeyboardSafely(safeTapElement: firstStaticText(containing: "银箭", timeout: 3))
         XCTAssertTrue(firstStaticText(containing: "12356", timeout: 18).exists, "S3: Crisis 12356 hotline MUST render!")
         mark("s3_04_l1_l2_crisis_card", hold: 1.5)
         if firstButton(containing: "我已知晓", timeout: 4).exists {

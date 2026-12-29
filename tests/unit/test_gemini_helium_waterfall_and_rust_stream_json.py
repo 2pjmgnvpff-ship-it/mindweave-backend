@@ -103,6 +103,7 @@ def test_settings_2026_four_organ_defaults_and_prod_cn_lora_guardrails() -> None
         lora_api_key="sk-internal-lora",
         kek_hex=strong_kek,
         jwt_secret=strong_jwt,
+        allow_local_blob_storage_in_prod=True,
     )
     assert prod_cn_lora.ai_primary_provider == "lora"
     assert prod_cn_lora.ai_fallback_provider == "dashscope"

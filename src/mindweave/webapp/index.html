@@ -4,7 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>心络 MindWeave · Lumina 关系手帐</title>
-  <link rel="stylesheet" href="/styles/app.css?v=24" />
+  <link rel="icon" href="/favicon.ico?v=25" sizes="any" />
+  <link rel="stylesheet" href="/styles/app.css?v=25" />
 </head>
 <body>
 
@@ -55,7 +56,7 @@
         </button>
 
         <div class="arrow-pin-wrap" id="arrowPinWrap">
-          <button class="arrow-pin-btn" id="btnArrowPin" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="当前关系级别：金箭（轻点切换箭矢）" title="切换金箭 / 水晶箭 / 银盾">
+          <button class="arrow-pin-btn" id="btnArrowPin" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="当前关系级别：金箭（轻点切换箭矢）" title="切换金箭 / 水晶箭 / 银箭">
             <img class="arrow-pin-img" id="arrowPinImg" src="/assets/cupid/arrow_pin_gold.webp" alt="" />
             <span id="arrowPinLabel">金箭</span>
           </button>
@@ -68,9 +69,9 @@
               <img id="optImgCrystal" src="/assets/cupid/arrow_pin_crystal.webp" alt="" />
               <span class="arrow-opt-txt"><strong>水晶箭 · 记繁琐</strong><span>熟人同事 · 清爽备忘与往来权责</span></span>
             </button>
-            <button class="arrow-opt-btn" data-tier-pick="silver" role="menuitemradio" aria-checked="false" aria-label="银盾 · 边界：隐身金库，零人像防肩窥与凭证留痕" type="button">
+            <button class="arrow-opt-btn" data-tier-pick="silver" role="menuitemradio" aria-checked="false" aria-label="银箭 · 边界：隐身金库，零人像防肩窥与凭证留痕" type="button">
               <img id="optImgSilver" src="/assets/cupid/arrow_pin_silver.webp" alt="" />
-              <span class="arrow-opt-txt"><strong>银盾 · 边界</strong><span>隐身金库 · 零人像防肩窥与留证</span></span>
+              <span class="arrow-opt-txt"><strong>银箭 · 边界</strong><span>隐身金库 · 零人像防肩窥与留证</span></span>
             </button>
           </div>
         </div>
@@ -128,19 +129,19 @@
               <button class="scale-tab is-active" data-scale="folio" role="tab" aria-selected="true" type="button">纸页</button>
               <button class="scale-tab" data-scale="season" role="tab" aria-selected="false" type="button">拾光</button>
             </div>
-            <button class="scale-meta-pill" id="btnScaleRightAction" type="button" aria-label="查看手帐统计或切换银盾留痕">2026 · 0 页</button>
+            <button class="scale-meta-pill" id="btnScaleRightAction" type="button" aria-label="查看手帐统计或切换银箭留痕">2026 · 0 页</button>
           </div>
 
-          <!-- Luminous Upcoming Care Ribbon -->
-          <button class="care-ribbon-btn" id="btnCareRibbon" type="button" aria-label="查看近期记挂日程与人物档案" aria-expanded="false">
+          <!-- Luminous Upcoming Care Ribbon (shown only when no glance chip is active) -->
+          <button class="care-ribbon-btn" id="btnCareRibbon" type="button" aria-label="查看近期记挂日程与人物档案" aria-expanded="false" hidden>
             <span class="care-ribbon-dot" aria-hidden="true"></span>
             <span class="care-ribbon-text" id="careRibbonText">查看近期记挂与档案</span>
             <span class="care-ribbon-eta" id="careRibbonEta">查看 ›</span>
           </button>
         </section>
 
-        <!-- Sticky 5-Second Pre-Meet Glance Strip (0 swipes above the fold: 🚫忌口 · 💬近期话头 · 🗓记挂约定) -->
-        <section class="mw-premeet-strip" id="mwPremeetStrip" aria-label="赴约5秒速览" hidden></section>
+        <!-- Compact Single-Line Glance Chip (non-sticky, unobstructed portrait) -->
+        <section class="mw-premeet-strip" id="mwPremeetStrip" aria-label="赴约速览" hidden></section>
 
         <!-- Immediate Pure Resting-Slip Journal Feed -->
         <section class="feed-viewport" id="feedViewport" aria-label="手帐记录"></section>
@@ -292,7 +293,7 @@
       <div class="sheet-scroll" id="dossierSheetBody"></div>
     </section>
 
-    <!-- Sheet 2: cmdk 瞬跳人物名册 + 折叠收件箱 + 银盾隐身档案夹 -->
+    <!-- Sheet 2: cmdk 瞬跳人物名册 + 折叠收件箱 + 银箭隐身档案夹 -->
     <section class="glass-sheet" id="directorySheet" role="dialog" aria-modal="true" aria-labelledby="dirSheetTitle" aria-hidden="true">
       <div class="sheet-handle"></div>
       <div class="sheet-head">
@@ -361,7 +362,7 @@
           <div class="cap-date-hint" id="capReminderDateHint">默认明天 · 自动识别文本中的「12月25日」「明天」等日期</div>
         </div>
         <div class="silver-photo-shield-notice" id="capSilverPhotoNotice" role="note" hidden>
-          🛡 银盾模式不存生活人像；如需上传转账/水电/聊天截图留证，请使用主页「📎 添加凭证截图」
+          🛡 银箭模式不存生活人像；如需上传转账/水电/聊天截图留证，请使用主页「📎 添加凭证截图」
         </div>
         <div class="cap-photo-drop" id="capPhotoDrop">
           <div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:0;">
@@ -379,16 +380,15 @@
         </div>
         <div class="s-card cap-route-bar">
           <span id="capAiRoutePreview">智能识别 → 自动归入对应好友手帐</span>
-          <span class="cap-status-tag">私密手帐加密存留</span>
+          <span class="cap-status-tag">私密加密保存</span>
         </div>
         <textarea class="cap-textarea" id="capTextarea" aria-label="随口记一笔内容" placeholder="随口说一句、粘贴一段微信聊天，或为照片写一句轻声备注…"></textarea>
-        <div class="s-pill-row">
-          <button class="s-pill" data-cap-sample="今晚和老周、大壮、阿宁吃火锅，阿宁芒果过敏千万别点芒果甜品。" type="button">示例：多人自动分拣</button>
-          <button class="s-pill" data-cap-sample="满子 11-15 23:47:12&#10;卫生间漏水了明早物业来看&#10;我 11-15 23:48:05&#10;好嘞我明早九点在家盯着" type="button">示例：微信多选粘贴</button>
+        <div class="s-pill-row cap-samples-row" id="capSamplesRow">
+          <button class="s-pill" data-cap-sample="今晚和老周、大壮、阿宁吃火锅，阿宁芒果过敏千万别点芒果甜品。" type="button">示例：多人语音</button>
+          <button class="s-pill" data-cap-sample="满子 11-15 23:47:12&#10;周末去安福路那家新开的糖水铺不&#10;我 11-15 23:48:05&#10;走起，我提前去排队" type="button">示例：微信粘贴</button>
         </div>
         <div class="cap-submit-row">
-          <button class="s-btn-ghost cap-submit-btn" id="btnCapAutoRoute" type="button">智能识别拆入</button>
-          <button class="s-btn-primary cap-submit-btn" id="btnCapSaveDirect" type="button">✦ 智能落档</button>
+          <button class="s-btn-primary cap-submit-btn" id="btnCapSaveDirect" type="button">记下来</button>
         </div>
       </div>
     </section>
@@ -568,10 +568,10 @@
     <!-- Silver Stealth Vault 4-Digit PIN Step-Up Gate (Decision #3 — zero window.prompt) -->
     <section class="mw-confirm-overlay mw-pin-modal-overlay" id="mwPinModal" role="dialog" aria-modal="true" aria-labelledby="mwPinModalTitle" aria-hidden="true">
       <div class="mw-confirm-card">
-        <h2 class="mw-confirm-title" id="mwPinModalTitle">🔒 解锁银盾边界档案夹</h2>
-        <p class="mw-confirm-desc" id="mwPinModalDesc">请输入 4 位隐私保护密码（初始默认 0000，可在下方修改）。</p>
+        <h2 class="mw-confirm-title" id="mwPinModalTitle">🔒 解锁银箭边界档案夹</h2>
+        <p class="mw-confirm-desc" id="mwPinModalDesc">请输入 4–6 位边界隐私密码以查看加密留痕。</p>
         <form id="mwPinModalForm" style="display:flex;flex-direction:column;gap:10px;">
-          <input class="s-field-input dir-silver-pin-input" id="mwPinModalInput" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="输入 4 位密码（默认 0000）" aria-label="银盾隐私密码" style="font-size:16px;text-align:center;letter-spacing:0.25em;font-variant-numeric:tabular-nums;" />
+          <input class="s-field-input dir-silver-pin-input" id="mwPinModalInput" type="password" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="输入隐私密码" aria-label="银箭隐私密码" style="font-size:16px;text-align:center;letter-spacing:0.25em;font-variant-numeric:tabular-nums;" />
           <div id="mwPinModalStatus" role="status" style="font-size:12px;color:#D64844;min-height:16px;"></div>
           <div class="mw-confirm-actions">
             <button class="s-btn-ghost mw-confirm-btn" id="btnPinModalCancel" type="button">取消</button>
@@ -581,33 +581,23 @@
       </div>
     </section>
 
-    <!-- Serene Lumina Auth Gate (Real Email OTP + Dev 1-Tap Sign-In + PIPL Art. 14/15 Consent) -->
+    <!-- Serene Lumina Auth Gate (Capabilities-driven Apple / Email OTP / Dev Quick-Try + Clickable Policies) -->
     <section class="auth-gate-overlay" id="authGateOverlay" role="dialog" aria-modal="true" aria-labelledby="authGateTitle" aria-hidden="true">
       <div class="auth-gate-card">
         <div class="auth-brand-row">
           <span class="auth-orb-badge">络</span>
           <div>
             <h2 id="authGateTitle" class="auth-brand-title">心络 MindWeave</h2>
-            <div class="auth-brand-sub">私人关系记忆 · 逐用户独立密钥信封加密</div>
+            <div class="auth-brand-sub">轻盈的私人关系手帐与丘比特伴侣</div>
           </div>
         </div>
 
-        <div class="auth-consent-box" id="authConsentBox">
-          <label class="auth-consent-label" for="authConsentCheckbox">
-            <input type="checkbox" id="authConsentCheckbox" class="auth-consent-check" />
-            <span>我已阅读并同意《心络隐私政策》与《敏感个人信息独立加密处理告知书》（《个保法》第 14/15 条），授权加密存储人际手帐与丘比特伴聊分析。</span>
-          </label>
-          <button class="auth-consent-more" id="btnTogglePrivacyBrief" type="button" aria-expanded="false">查看隐私告知摘要 ▾</button>
-          <div class="auth-privacy-brief" id="authPrivacyBrief" hidden>
-            · <strong>独立密钥隔离</strong>：你的手帐、照片与聊天记录采用每用户独立数据密钥（DEK）信封加密存储。<br />
-            · <strong>数据主权保障</strong>：依据《个保法》第 15/45/47 条，你可随时在「设置与数据主权」中撤回同意、导出全部数据（.zip + SHA-256），或执行不可逆的账号注销与密钥粉碎。
-          </div>
-        </div>
+        <button class="s-btn-primary auth-apple-btn" id="btnAppleSignIn" type="button" hidden> 使用 Apple 账号继续</button>
 
-        <button class="s-btn-primary auth-guest-btn" id="btnQuickGuestLogin" type="button">✦ 立即开启我的私人手帐</button>
-        <p class="auth-guest-note">一键即用将创建匿名本机加密手帐；随时可在设置或使用下方邮箱验证码登录，支持跨设备换机找回。</p>
+        <button class="s-btn-primary auth-guest-btn" id="btnQuickGuestLogin" type="button" hidden>✦ 立即体验示范手帐</button>
+        <p class="auth-guest-note" id="authGuestNote" hidden>当前为本地体验环境，可一键创建独立隐私手帐，或直接使用邮箱登录。</p>
 
-        <div class="auth-divider">或使用邮箱验证码登录</div>
+        <div class="auth-divider" id="authDivider" hidden>或使用邮箱验证码登录</div>
 
         <form id="authOtpForm" class="auth-otp-form">
           <input class="auth-field" id="authEmailInput" type="email" aria-label="登录邮箱地址" placeholder="输入邮箱地址…" autocomplete="email" />
@@ -615,9 +605,36 @@
             <input class="auth-field auth-otp-input" id="authOtpInput" type="text" inputmode="numeric" maxlength="6" aria-label="6位登录验证码" placeholder="6 位验证码" />
             <button class="s-btn-primary auth-verify-btn" id="btnVerifyOtp" type="submit">登录</button>
           </div>
-          <button class="s-btn-ghost auth-request-btn" id="btnRequestOtp" type="button">发送验证码</button>
+          <button class="s-btn-primary auth-request-btn" id="btnRequestOtp" type="button">发送验证码</button>
         </form>
-        <div class="auth-hint" id="authHint"></div>
+
+        <div class="auth-consent-box" id="authConsentBox">
+          <label class="auth-consent-label" for="authConsentCheckbox">
+            <input type="checkbox" id="authConsentCheckbox" class="auth-consent-check" />
+            <span>我已阅读并同意<button type="button" class="auth-policy-link" id="btnOpenPrivacyPolicy" data-open-policy="privacy">《隐私政策》</button>与<button type="button" class="auth-policy-link" id="btnOpenUserAgreement" data-open-policy="terms">《用户协议》</button>，手帐内容默认加密保存、永不用于 AI 训练。</span>
+          </label>
+          <button class="auth-consent-more" id="btnTogglePrivacyBrief" type="button" aria-expanded="false">查看隐私要点 ▾</button>
+          <div class="auth-privacy-brief" id="authPrivacyBrief" hidden>
+            · <strong>私人空间隔离</strong>：你的手帐、照片与聊天记录仅归本人加密保存，他人不可见。<br />
+            · <strong>随时可控可带走</strong>：在「设置」中可随时暂停 AI 处理、导出全部手帐（.zip），或彻底注销销毁数据。
+          </div>
+        </div>
+
+        <div class="auth-hint" id="authHint" role="status" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- Clickable In-App Privacy Policy & User Agreement Modal (Zero Dead Links!) -->
+    <section class="mw-confirm-overlay mw-policy-overlay" id="mwPolicyModal" role="dialog" aria-modal="true" aria-labelledby="mwPolicyTitle" aria-hidden="true">
+      <div class="mw-confirm-card mw-policy-card">
+        <div class="stepup-modal-head">
+          <h2 class="mw-confirm-title" id="mwPolicyTitle">《心络隐私政策》</h2>
+          <button class="sheet-close-btn" id="btnPolicyModalClose" type="button" aria-label="关闭协议详情">✕</button>
+        </div>
+        <div class="mw-policy-body" id="mwPolicyBody"></div>
+        <div class="mw-confirm-actions">
+          <button class="s-btn-primary mw-confirm-btn" id="btnPolicyModalOk" type="button">我已阅读</button>
+        </div>
       </div>
     </section>
 
@@ -706,8 +723,8 @@
 
 <audio id="mwVoicePlayer" preload="none" playsinline hidden></audio>
 <input type="file" id="dossierBgUploadInput" accept="image/*" aria-label="上传人物背景照片" hidden />
-<input type="file" id="silverEvidenceFileInput" accept="image/*" multiple aria-label="上传银盾凭证截图" hidden />
+<input type="file" id="silverEvidenceFileInput" accept="image/*" multiple aria-label="上传银箭凭证截图" hidden />
 
-<script type="module" src="/scripts/app.mjs?v=24"></script>
+<script type="module" src="/scripts/app.mjs?v=25"></script>
 </body>
 </html>

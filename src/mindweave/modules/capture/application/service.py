@@ -533,21 +533,16 @@ class CapturePipelineService:
             session.add(capture_row)
             await session.flush()
 
+            pending_capture_job_payload: dict[str, Any] | None = None
             if not run_inline:
                 if job_queue is not None:
-                    await job_queue.enqueue(
-                        session,
-                        task_name=TASK_PROCESS_CAPTURE,
-                        payload={
-                            "capture_id": str(capture_id),
-                            "user_id": str(cmd.scope.user_id),
-                            "ephemeral_image_key": ephemeral_image_key,
-                            "evidence_meta": evidence_meta_dict,
-                            "user_edited_transcript": cmd.user_edited_transcript,
-                        },
-                        user_id=cmd.scope.user_id,
-                        idempotency_key=f"capture:{capture_id}",
-                    )
+                    pending_capture_job_payload = {
+                        "capture_id": str(capture_id),
+                        "user_id": str(cmd.scope.user_id),
+                        "ephemeral_image_key": ephemeral_image_key,
+                        "evidence_meta": evidence_meta_dict,
+                        "user_edited_transcript": cmd.user_edited_transcript,
+                    }
                 else:
                     spawn_detached_task = True
                     _ACTIVE_DETACHED_CAPTURES.add(capture_id)
@@ -577,6 +572,15 @@ class CapturePipelineService:
 
         if not run_inline:
             assert queued_dto is not None
+            if pending_capture_job_payload is not None and job_queue is not None:
+                async with self.container.db.system_session() as sys_sess:
+                    await job_queue.enqueue(
+                        sys_sess,
+                        task_name=TASK_PROCESS_CAPTURE,
+                        payload=pending_capture_job_payload,
+                        user_id=cmd.scope.user_id,
+                        idempotency_key=f"capture:{capture_id}",
+                    )
             if spawn_detached_task:
                 self._launch_detached_capture_worker(
                     scope=cmd.scope,

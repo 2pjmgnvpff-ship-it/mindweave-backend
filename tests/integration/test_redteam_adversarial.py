@@ -64,7 +64,14 @@ async def _signup_and_user(
     )
     assert verify.status_code == 200
     vjson = verify.json()
-    return {"Authorization": f"Bearer {vjson['accessToken']}"}, UUID(vjson["userId"])
+    hdrs = {"Authorization": f"Bearer {vjson['accessToken']}"}
+    c_resp = await client.put(
+        "/v1/me/ai-consent",
+        headers=hdrs,
+        json={"granted": True, "policyVersion": "2026.12"},
+    )
+    assert c_resp.status_code == 200, c_resp.text
+    return hdrs, UUID(vjson["userId"])
 
 
 async def _signup_and_headers(

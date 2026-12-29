@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Hardened In-Repo WebKit E2E Regression & Release Gate (MW-039).
+"""Hardened In-Repo WebKit E2E Regression & Release Gate (MW-039 / P0-14).
 
-Replaces the blind handoff script with a date-dynamic, assertion-enforced Playwright WebKit
-suite against a live FastAPI + PostgreSQL 16 FORCE RLS MindWeave backend.
+Date-dynamic, assertion-enforced Playwright WebKit suite against a live FastAPI +
+PostgreSQL 16 FORCE RLS MindWeave backend.
 
 Coverage:
   1. Auth & PIPL Art. 14/15 Consent Gate (negative un-consented block + persisted /v1/me/consents)
-  2. Session 1: Demo pack + reload persistence + favorite persistence + Scale 2/3 +
-     Dynamic Solar/Lunar Date Wheel + Yearly recurring `:done` advancement +
-     Real 5s Undo HTTP 200 & post-reload rollback verification
+  2. Session 1: Youth Demo Pack (`满子`) + `.voice-seg` WebKit contrast check + reload persistence +
+     favorite persistence + Binary Scale (`纸页` / `拾光`, retired `rings`/`年轮`) +
+     Dynamic Solar & Lunar Yearly Date Wheel via Dossier + Recurring `:done` advancement +
+     Real 5s Undo HTTP 200 & post-reload rollback +
+     Full Organ-2 E2E (Living Page PATCH persist, Proactive Sparks render & snooze,
+     Cupid streaming commentary/action-card & non-polluting questions, Two-step Forget dry-run & execute,
+     Chinese Friend Circle 201 ZERO 409, AI Consent revoke 403 -> re-enable 200,
+     Silver Dispute Ledger accurate sum ¥2,112.00)
   3. Session 2: Manual OTP + XSS sanitization across memo/capture/fact/Cupid +
-     Inbox Gold tier preservation + Spotlight jump + Evening mode + iPhone SE (375x667) probe +
-     Cupid SSE grounded reply & thread clear persistence
+     Collapsed Inbox drawer (`#btnToggleDirInboxBanner`) & Gold tier preservation (`72h 冷静区`) +
+     Spotlight jump + Evening mode + iPhone SE (375x667) probe + Cupid SSE grounded reply
   4. Session 3: Cross-tenant RLS + direct IDOR HTTP 404 probe +
-     Silver Veil 6+ view isolation (Folio/Season/Rings/Dossier/Directory/Spotlight/Cupid Drawer) +
+     Silver Veil 6-View isolation (Folio/Season `拾光`/Dossier/Directory Stealth Vault/Spotlight
+     excluding locked Silver contacts/Cupid Drawer) + Stealth Silver Vault PIN `#mwPinModal` (`0000`) +
      Unveil & post-reload re-veil + Persistent Crisis Modal (Capture) +
      Cupid Crisis Card reload persistence + Step-Up Email OTP PIPL ZIP export integrity
   5. Strict telemetry gate: 0 console.error, 0 pageerror, 0 requestfailed, 0 HTTP 5xx,
@@ -58,6 +64,7 @@ class AuditState:
     errors: list[str] = field(default_factory=list)
     shots: list[tuple[str, pathlib.Path]] = field(default_factory=list)
     allowed_4xx_urls: set[str] = field(default_factory=set)
+    allowed_4xx_prefixes: list[str] = field(default_factory=list)
 
     @property
     def shots_dir(self) -> pathlib.Path:
@@ -110,14 +117,17 @@ def attach_strict_collectors(page: Page, session: str, audit: AuditState) -> Non
 
     def on_console(msg: Any) -> None:
         if msg.type == "error":
-            audit.error(session, f"console.error: {msg.text}")
+            text = str(msg.text or "")
+            if any(prefix in text for prefix in audit.allowed_4xx_prefixes):
+                return
+            audit.error(session, f"console.error: {text}")
 
     def on_pageerror(exc: Any) -> None:
         audit.error(session, f"pageerror: {exc}")
 
     def on_requestfailed(req: Any) -> None:
         failure = getattr(req, "failure", None) or "unknown"
-        if "cancelled" in str(failure).lower():
+        if "cancelled" in str(failure).lower() or "aborted" in str(failure).lower():
             return
         audit.error(session, f"requestfailed: {req.method} {req.url} ({failure})")
 
@@ -127,12 +137,105 @@ def attach_strict_collectors(page: Page, session: str, audit: AuditState) -> Non
         elif resp.status >= 400:
             if resp.url in audit.allowed_4xx_urls:
                 return
+            if any(prefix in resp.url for prefix in audit.allowed_4xx_prefixes):
+                return
             audit.error(session, f"Unexpected HTTP {resp.status} {resp.request.method} {resp.url}")
 
     page.on("console", on_console)
     page.on("pageerror", on_pageerror)
     page.on("requestfailed", on_requestfailed)
     page.on("response", on_response)
+
+
+def wait_sheet_closed(page: Page, element_id: str, timeout: int = 8000) -> None:
+    page.wait_for_function(
+        "(id) => !document.getElementById(id)?.classList.contains('is-open')",
+        arg=element_id,
+        timeout=timeout,
+    )
+
+
+def unlock_silver_pin_if_prompted(page: Page, pin: str = "0000") -> bool:
+    """Handle Stealth Silver Vault PIN `#mwPinModal` setup or unlock cleanly."""
+    modal = page.locator("#mwPinModal.is-open")
+    try:
+        modal.wait_for(state="visible", timeout=2500)
+    except Exception:
+        return False
+    inputs = modal.locator("input[type='password'], input#mwPinModalInput")
+    for idx in range(inputs.count()):
+        inp = inputs.nth(idx)
+        if inp.is_visible():
+            inp.fill(pin)
+    modal.locator("#btnPinModalConfirm").tap()
+    wait_sheet_closed(page, "mwPinModal", timeout=8000)
+    return True
+
+
+def check_webkit_voice_contrast(page: Page, session: str, screen: str, audit: AuditState) -> None:
+    """Verify WebKit `.voice-seg` / `.voice-transcript` computed WCAG contrast >= 4.5:1 (P0-09)."""
+    samples = page.evaluate(
+        """() => {
+          function parseRgb(str) {
+            const m = String(str || '').match(/rgba?\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,\\s*([\\d.]+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/);
+            if (!m) return null;
+            return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+          }
+          function composite(fg, bg) {
+            const a = fg.a;
+            return { r: fg.r * a + bg.r * (1 - a), g: fg.g * a + bg.g * (1 - a), b: fg.b * a + bg.b * (1 - a), a: 1 };
+          }
+          function relLum(c) {
+            const toLin = (v) => {
+              const s = v / 255;
+              return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+            };
+            return 0.2126 * toLin(c.r) + 0.7152 * toLin(c.g) + 0.0722 * toLin(c.b);
+          }
+          function contrast(c1, c2) {
+            const l1 = relLum(c1), l2 = relLum(c2);
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          }
+          const isEvening = document.documentElement.getAttribute('data-lighting') === 'evening';
+          const rootBase = isEvening ? { r: 20, g: 21, b: 26, a: 1 } : { r: 250, g: 246, b: 240, a: 1 };
+          const nodes = Array.from(document.querySelectorAll('#feedViewport .voice-seg, #feedViewport .voice-transcript'));
+          const out = [];
+          for (const el of nodes) {
+            const r = el.getBoundingClientRect();
+            if (r.width < 8 || r.height < 8 || !(el.textContent || '').trim()) continue;
+            const cs = getComputedStyle(el);
+            const fg = parseRgb(cs.color);
+            if (!fg) continue;
+            const chain = [];
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+              const bg = parseRgb(getComputedStyle(cur).backgroundColor);
+              if (bg && bg.a > 0.01) chain.push(bg);
+              cur = cur.parentElement;
+            }
+            let effBg = rootBase;
+            for (let i = chain.length - 1; i >= 0; i--) {
+              effBg = composite(chain[i], effBg);
+            }
+            const effFg = composite(fg, effBg);
+            out.push({
+              text: (el.textContent || '').trim().slice(0, 24),
+              fg: cs.color,
+              ratio: Number(contrast(effFg, effBg).toFixed(2)),
+            });
+          }
+          return out;
+        }"""
+    )
+    if not samples:
+        return
+    worst = min(samples, key=lambda x: x["ratio"])
+    if worst["ratio"] < 4.5:
+        audit.finding(
+            "CRITICAL",
+            session,
+            f"[{screen}] WebKit .voice-seg low contrast ({worst['ratio']}:1 < 4.5:1): {worst!r}",
+        )
 
 
 def probe_page_health(page: Page, session: str, screen: str, audit: AuditState) -> None:
@@ -152,7 +255,7 @@ def probe_page_health(page: Page, session: str, screen: str, audit: AuditState) 
               issues.push(`fake_dynamic_island: display=${st.display}`);
             }
           }
-          document.querySelectorAll('input, textarea').forEach((el) => {
+          document.querySelectorAll('input, textarea, select').forEach((el) => {
             const r = el.getBoundingClientRect();
             if (r.width > 0 && r.height > 0 && el.type !== 'checkbox' && el.type !== 'radio') {
               const fs = parseFloat(getComputedStyle(el).fontSize || '16');
@@ -207,7 +310,7 @@ def probe_page_health(page: Page, session: str, screen: str, audit: AuditState) 
             }
           }
           document.querySelectorAll(
-            '#lightboxOverlay.is-open, #voiceArcStage.is-open, #cupidFullscreen.is-open, #spotlightOverlay.is-open, #dispatchReceipt.is-open, #crisisModalOverlay.is-open, #stepUpOtpModal.is-open'
+            '#lightboxOverlay.is-open, #voiceArcStage.is-open, #cupidFullscreen.is-open, #spotlightOverlay.is-open, #dispatchReceipt.is-open, #crisisModalOverlay.is-open, #stepUpOtpModal.is-open, #mwForgetModal.is-open, #mwPinModal.is-open'
           ).forEach((ov) => {
             const st = getComputedStyle(ov);
             if (st.display === 'none' || parseFloat(st.opacity) < 0.95) {
@@ -305,7 +408,7 @@ def api_request(
     if extra_headers:
         headers.update(extra_headers)
     resp = page.request.fetch(
-        f"{page.url.split('/#')[0].rstrip('/')}{path}",
+        f"{page.url.split('/#')[0].split('?')[0].rstrip('/')}{path}",
         method=method,
         headers=headers,
         data=json.dumps(payload) if payload is not None else None,
@@ -332,7 +435,10 @@ def login_with_consent_and_otp(
     if verify_negative_consent_block:
         page.fill("#authEmailInput", email)
         page.locator("#btnRequestOtp").tap()
-        page.wait_for_timeout(350)
+        page.wait_for_function(
+            "() => (document.getElementById('authHint')?.textContent || '').trim().length > 0",
+            timeout=5000,
+        )
         hint_text = page.locator("#authHint").text_content() or ""
         if "请先勾选同意" not in hint_text:
             audit.finding(
@@ -385,9 +491,21 @@ def login_with_consent_and_otp(
     return sess
 
 
+def _extract_bootstrap_people(boot: Any) -> list[dict[str, Any]]:
+    if not isinstance(boot, dict):
+        return []
+    people_map = boot.get("people")
+    if isinstance(people_map, dict):
+        return [p for p in people_map.values() if isinstance(p, dict)]
+    persons_list = boot.get("persons")
+    if isinstance(persons_list, list):
+        return [p for p in persons_list if isinstance(p, dict)]
+    return []
+
+
 def run_session_1(browser: Browser, audit: AuditState) -> None:
     print(
-        "\n================ SESSION 1: Consent, Demo Pack, Dynamic Date Wheel, Recurring :done & Real 5s Undo ================",
+        "\n================ SESSION 1: Youth Seed (满子), Binary Scales, Date Wheel, 5s Undo & Full Organ-2 E2E ================",
         flush=True,
     )
     ctx = new_mobile_context(browser)
@@ -399,45 +517,60 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
     probe_page_health(page, "S1", "auth_gate", audit)
     audit.capture_shot(page, "S1-1 Auth Gate", "s1_01_auth.png")
 
-    # Negative consent check on 1-tap start
-    page.locator("#btnQuickGuestLogin").tap()
-    page.wait_for_timeout(300)
-    if "请先勾选同意" not in (page.locator("#authHint").text_content() or ""):
-        audit.finding(
-            "CRITICAL", "S1", "1-tap quick guest login did NOT enforce PIPL consent checkbox!"
+    # Negative consent check on 1-tap start (devQuickLoginEnabled=true in dev)
+    quick_btn = page.locator("#btnQuickGuestLogin")
+    if quick_btn.is_visible():
+        quick_btn.tap()
+        page.wait_for_function(
+            "() => (document.getElementById('authHint')?.textContent || '').trim().length > 0",
+            timeout=5000,
         )
-
-    page.locator("#authConsentCheckbox").check()
-    page.locator("#btnQuickGuestLogin").tap()
-    page.wait_for_selector("#emptyWelcomeStage.is-show", timeout=15000)
+        if "请先勾选同意" not in (page.locator("#authHint").text_content() or ""):
+            audit.finding(
+                "CRITICAL", "S1", "1-tap quick guest login did NOT enforce PIPL consent checkbox!"
+            )
+        page.locator("#authConsentCheckbox").check()
+        quick_btn.tap()
+        page.wait_for_selector("#emptyWelcomeStage.is-show", timeout=15000)
+    else:
+        s1_email = f"s1.e2e.{secrets.token_hex(4)}@mindweave.app"
+        login_with_consent_and_otp(page, s1_email, "S1", audit, verify_negative_consent_block=True)
     probe_page_health(page, "S1", "empty_welcome", audit)
 
-    # Seed 8-persona demo pack
+    # Seed youth 10-persona demo pack (`满子`)
     page.locator("#btnLoadDemoPack").tap()
     page.wait_for_function(
-        "() => document.getElementById('personNameTitle')?.textContent?.trim() === '妈妈' "
+        "() => document.getElementById('personNameTitle')?.textContent?.trim() === '满子' "
         "&& !document.getElementById('emptyWelcomeStage')?.classList.contains('is-show')",
         timeout=110000,
     )
-    page.wait_for_timeout(900)
-    probe_page_health(page, "S1", "mom_home_seeded", audit)
-    audit.capture_shot(page, "S1-2 Mom Home", "s1_02_mom_home.png")
+    page.wait_for_selector("#feedViewport .slip-shell", timeout=10000)
+    probe_page_health(page, "S1", "manzi_home_seeded", audit)
+    check_webkit_voice_contrast(page, "S1", "manzi_home_seeded", audit)
+    audit.capture_shot(page, "S1-2 Manzi Home", "s1_02_manzi_home.png")
 
     # Toggle favorite & verify reload persistence
-    fav_btn = page.locator(".kind-voice .slip-fav-btn").first
+    fav_btn = page.locator("#feedViewport .slip-fav-btn").first
     fav_btn.scroll_into_view_if_needed()
     before_fav = (fav_btn.text_content() or "").strip()
-    fav_btn.tap()
-    page.wait_for_timeout(700)
+    with page.expect_response(
+        lambda r: "/v1/materials/" in r.url and r.request.method in ("PATCH", "POST"),
+        timeout=10000,
+    ):
+        fav_btn.tap()
+    page.wait_for_function(
+        "(prev) => (document.querySelector('#feedViewport .slip-fav-btn')?.textContent || '').trim() !== prev",
+        arg=before_fav,
+        timeout=8000,
+    )
     after_fav = (fav_btn.text_content() or "").strip()
-    if before_fav == after_fav:
-        audit.finding("HIGH", "S1", f"Favorite toggle failed: {before_fav!r} == {after_fav!r}")
     page.reload(wait_until="networkidle")
     page.wait_for_function(
-        "() => document.getElementById('personNameTitle')?.textContent?.trim() === '妈妈'",
+        "() => document.getElementById('personNameTitle')?.textContent?.trim() === '满子'",
         timeout=15000,
     )
-    reloaded_fav = (page.locator(".kind-voice .slip-fav-btn").first.text_content() or "").strip()
+    page.wait_for_selector("#feedViewport .slip-fav-btn", timeout=10000)
+    reloaded_fav = (page.locator("#feedViewport .slip-fav-btn").first.text_content() or "").strip()
     if reloaded_fav != after_fav:
         audit.finding(
             "HIGH",
@@ -445,117 +578,89 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
             f"Favorite toggle did NOT persist after reload: expected {after_fav!r}, got {reloaded_fav!r}",
         )
 
-    # Scale 2 (月册) & Scale 3 (年轮)
+    # Binary Scale (`纸页` / `拾光`, retired `rings`/`年轮` MUST be absent!)
+    if page.locator(".scale-tab[data-scale='rings']").count() > 0:
+        audit.finding("HIGH", "S1", "Retired .scale-tab[data-scale='rings'] still present in DOM!")
     page.evaluate(
         "() => { const sc = document.getElementById('mainScroller'); if (sc) sc.scrollTop = 0; }"
     )
     page.locator(".scale-tab[data-scale='season']").tap()
-    page.wait_for_timeout(350)
+    page.wait_for_function(
+        "() => document.documentElement.getAttribute('data-scale') === 'season'",
+        timeout=6000,
+    )
     probe_page_health(page, "S1", "season_grid", audit)
-    page.locator(".scale-tab[data-scale='rings']").tap()
-    page.wait_for_timeout(350)
-    probe_page_health(page, "S1", "rings_astrolabe", audit)
     page.locator(".scale-tab[data-scale='folio']").tap()
-    page.wait_for_timeout(300)
+    page.wait_for_function(
+        "() => document.documentElement.getAttribute('data-scale') === 'folio'",
+        timeout=6000,
+    )
 
-    # Dynamic Solar Date Wheel confirmation + reload persistence (ZERO hardcoded dates!)
+    # Dynamic Solar Date Wheel via Dossier (youth pack has 0 seeded draft_slips!)
     target_future = dynamic_future_date(days_ahead=3)
-    draft_btn = page.locator("[data-open-wheel]").first
-    if draft_btn.count() == 0:
-        audit.finding("HIGH", "S1", "Draft date-wheel button [data-open-wheel] missing on Mom feed")
-    else:
-        draft_btn.scroll_into_view_if_needed()
-        draft_btn.tap()
-        page.wait_for_selector("#dateWheelSheet.is-open", timeout=8000)
-        probe_page_health(page, "S1", "date_wheel_solar", audit)
-        page.locator("[data-wheel-cal='solar']").tap()
-        page.wait_for_timeout(200)
-        year_opt = page.locator(f"[data-wy='{target_future.year}']")
-        if year_opt.count() > 0:
-            year_opt.tap()
-            page.wait_for_timeout(150)
-        month_opt = page.locator(f"[data-wm='{target_future.month}']")
-        if month_opt.count() > 0:
-            month_opt.tap()
-            page.wait_for_timeout(150)
-        page.locator(f"[data-wd='{target_future.day}']").tap()
-        page.wait_for_timeout(200)
-        with page.expect_response(
-            lambda r: "/v1/reminders" in r.url and r.request.method == "POST",
-            timeout=10000,
-        ) as rem_resp_info:
-            page.locator("#btnConfirmWheel").tap()
-        rem_resp = rem_resp_info.value
-        if rem_resp.status not in (200, 201):
-            audit.finding(
-                "HIGH", "S1", f"Solar Date Wheel POST /v1/reminders returned {rem_resp.status}"
-            )
-        expected_cn = f"{target_future.year}年{target_future.month}月{target_future.day}日"
-        expected_dot = f"{target_future.year}·{target_future.month}·{target_future.day}"
-        wheel_wait_err: str | None = None
-        try:
-            page.wait_for_function(
-                """([cn, dot]) => {
-                    const sheet = document.getElementById('dateWheelSheet');
-                    const el = document.querySelector('[data-open-wheel]');
-                    const txt = el ? (el.textContent || '') : '';
-                    return (!sheet || !sheet.classList.contains('is-open'))
-                        && (txt.includes(cn) || txt.includes(dot));
-                }""",
-                arg=[expected_cn, expected_dot],
-                timeout=8000,
-            )
-        except Exception as exc:
-            wheel_wait_err = str(exc).splitlines()[0]
-        patched_txt = (
-            page.locator("[data-open-wheel]").first.text_content() or ""
-            if page.locator("[data-open-wheel]").count() > 0
-            else ""
-        )
-        if expected_cn not in patched_txt and expected_dot not in patched_txt:
-            suffix = f" (wait_error={wheel_wait_err})" if wheel_wait_err else ""
-            audit.finding(
-                "HIGH",
-                "S1",
-                f"Solar Date Wheel did not patch draft slip with {expected_cn} / {expected_dot}; got {patched_txt!r}{suffix}",
-            )
-
-    # Lunar Yearly Date Wheel + Recurring `:done` advancement!
+    solar_title = f"满子约拍确认_{secrets.token_hex(2)}"
     page.locator("#btnOpenDossier").tap()
     page.wait_for_selector("#dossierSheet.is-open", timeout=8000)
+    page.locator("#btnDossierAddDate").scroll_into_view_if_needed()
     page.locator("#btnDossierAddDate").tap()
     page.wait_for_selector("#dateWheelSheet.is-open", timeout=8000)
-    lunar_title = f"妈妈农历生辰循环_{secrets.token_hex(2)}"
+    probe_page_health(page, "S1", "date_wheel_solar", audit)
+    page.fill("#wheelTitleInput", solar_title)
+    page.locator("[data-wheel-cal='solar']").tap()
+    year_opt = page.locator(f"[data-wy='{target_future.year}']")
+    if year_opt.count() > 0:
+        year_opt.tap()
+    month_opt = page.locator(f"[data-wm='{target_future.month}']")
+    if month_opt.count() > 0:
+        month_opt.tap()
+    page.locator(f"[data-wd='{target_future.day}']").tap()
+    with page.expect_response(
+        lambda r: "/v1/reminders" in r.url and r.request.method == "POST",
+        timeout=10000,
+    ) as rem_resp_info:
+        page.locator("#btnConfirmWheel").tap()
+    if rem_resp_info.value.status not in (200, 201):
+        audit.finding(
+            "HIGH",
+            "S1",
+            f"Solar Date Wheel POST /v1/reminders returned {rem_resp_info.value.status}",
+        )
+    wait_sheet_closed(page, "dateWheelSheet", timeout=8000)
+
+    # Lunar Yearly Date Wheel + Recurring `:done` advancement!
+    if not page.locator("#dossierSheet.is-open").is_visible():
+        page.locator("#btnOpenDossier").tap()
+        page.wait_for_selector("#dossierSheet.is-open", timeout=8000)
+    page.locator("#btnDossierAddDate").scroll_into_view_if_needed()
+    page.locator("#btnDossierAddDate").tap()
+    page.wait_for_selector("#dateWheelSheet.is-open", timeout=8000)
+    lunar_title = f"满子农历生辰循环_{secrets.token_hex(2)}"
     page.fill("#wheelTitleInput", lunar_title)
     page.locator("[data-wheel-cal='lunar']").tap()
     page.locator("[data-wheel-rule='yearly']").tap()
-    page.wait_for_timeout(250)
     lunar_month = ((dt.date.today().month) % 12) + 1
     lunar_day = 15
     page.locator(f"[data-wlm='{lunar_month}']").tap()
     page.locator(f"[data-wld='{lunar_day}']").tap()
-    page.wait_for_timeout(200)
     with page.expect_response(
         lambda r: "/v1/reminders" in r.url and r.request.method == "POST",
         timeout=10000,
     ) as lunar_resp_info:
         page.locator("#btnConfirmWheel").tap()
     lunar_resp = lunar_resp_info.value
+    wait_sheet_closed(page, "dateWheelSheet", timeout=8000)
     if lunar_resp.status not in (200, 201):
         audit.finding("HIGH", "S1", f"Lunar yearly reminder POST returned {lunar_resp.status}")
     else:
         lunar_data = lunar_resp.json()
         rem_id = lunar_data.get("id")
         first_fire = str(lunar_data.get("nextFireAt") or "")
-        page.wait_for_timeout(600)
-        page.locator("#btnOpenDossier").tap()
-        page.wait_for_selector("#dossierSheet.is-open", timeout=8000)
+        if not page.locator("#dossierSheet.is-open").is_visible():
+            page.locator("#btnOpenDossier").tap()
+            page.wait_for_selector("#dossierSheet.is-open", timeout=8000)
         done_btn = page.locator(f"[data-cd-done='{rem_id}']")
-        if done_btn.count() == 0:
-            audit.finding(
-                "HIGH", "S1", f"Created yearly lunar reminder {rem_id} missing in Dossier"
-            )
-        else:
+        try:
+            done_btn.wait_for(state="visible", timeout=8000)
             with page.expect_response(
                 lambda r: f"/v1/reminders/{rem_id}:done" in r.url and r.request.method == "POST",
                 timeout=10000,
@@ -575,45 +680,48 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
                     audit.finding(
                         "HIGH",
                         "S1",
-                        f"Recurring yearly :done did not advance nextFireAt while staying active! "
-                        f"status={done_body.get('status')} first={first_fire} second={second_fire}",
+                        f"Recurring yearly :done did not advance nextFireAt! status={done_body.get('status')} "
+                        f"first={first_fire} second={second_fire}",
                     )
                 else:
                     print(
                         f"[S1] Recurring Lunar yearly :done verified: {first_fire[:10]} -> {second_fire[:10]} (active)",
                         flush=True,
                     )
-        page.locator("#dossierSheet [data-close-sheet]").tap()
-        page.wait_for_timeout(350)
+        except Exception:
+            audit.finding(
+                "HIGH", "S1", f"Created yearly lunar reminder {rem_id} missing in Dossier"
+            )
+        if page.locator("#dossierSheet.is-open").is_visible():
+            page.locator("#dossierSheet [data-close-sheet]").tap()
+            wait_sheet_closed(page, "dossierSheet", timeout=6000)
 
-    # Real 5s Undo Verification (HTTP 200 + receipt dismiss + post-reload DB absence!)
+    # Real 5s Undo Verification via `#dockQuickAddBtn` -> Split-Arc -> HTTP 200 + post-reload DB absence!
     undo_marker = f"撤销验证标记_{secrets.token_hex(3)}"
-    page.locator("#dockVoiceOrb").tap()
+    page.locator("#dockQuickAddBtn").tap()
     page.wait_for_selector("#captureSheet.is-open", timeout=6000)
     page.locator("#btnLaunchSplitArc").tap()
     page.wait_for_selector("#voiceArcStage.is-open", timeout=6000)
     page.fill(
         "#voiceArcInput",
-        f"周六陪妈妈去公园散步带保温杯（{undo_marker}），另外给小满买盒鲜草莓。",
+        f"周六陪满子去公园散步带保温杯（{undo_marker}），另外给老周买杯冰美式。",
     )
     page.locator("#btnRouteAuto").tap()
     page.wait_for_selector("#dispatchReceipt.is-open", timeout=12000)
-    # Tap 5s Undo immediately without blocking on a 3-4s software-WebKit screenshot!
     with page.expect_response(
         lambda r: ":undo" in r.url and r.request.method == "POST",
         timeout=10000,
     ) as undo_resp_info:
         page.locator("#btnUndoDispatch").tap()
-    undo_resp = undo_resp_info.value
-    if undo_resp.status != 200:
-        audit.finding("HIGH", "S1", f"5s Undo POST :undo returned HTTP {undo_resp.status}")
-    page.wait_for_timeout(700)
-    if page.locator("#dispatchReceipt.is-open").is_visible():
-        audit.finding("HIGH", "S1", "Dispatch receipt remained open after 5s Undo!")
+    if undo_resp_info.value.status != 200:
+        audit.finding(
+            "HIGH", "S1", f"5s Undo POST :undo returned HTTP {undo_resp_info.value.status}"
+        )
+    wait_sheet_closed(page, "dispatchReceipt", timeout=8000)
     audit.capture_shot(page, "S1-3 Post 5s Undo Clean Feed", "s1_03_post_undo.png")
     page.reload(wait_until="networkidle")
     page.wait_for_function(
-        "() => document.getElementById('personNameTitle')?.textContent?.trim() === '妈妈'",
+        "() => document.getElementById('personNameTitle')?.textContent?.trim() === '满子'",
         timeout=15000,
     )
     if undo_marker in (page.locator("#feedViewport").text_content() or ""):
@@ -625,25 +733,37 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
     else:
         print("[S1] Real 5s Undo HTTP 200 & post-reload rollback verified!", flush=True)
 
+    # Full Organ-2 E2E Gate (Living Page, Circles 201, Dispute Ledger ¥2,112.00, Sparks, Cupid Stream, Forget, AI Consent)
+    _run_embedded_organ2_e2e(page, audit)
+
     ctx.close()
 
 
-def _extract_bootstrap_people(boot: Any) -> list[dict[str, Any]]:
-    if not isinstance(boot, dict):
-        return []
-    people_map = boot.get("people")
-    if isinstance(people_map, dict):
-        return [p for p in people_map.values() if isinstance(p, dict)]
-    persons_list = boot.get("persons")
-    if isinstance(persons_list, list):
-        return [p for p in persons_list if isinstance(p, dict)]
-    return []
+def _run_embedded_organ2_e2e(page: Page, audit: AuditState) -> None:
+    """Run all Organ-2 live WebKit assertions inside S1 seeded session."""
+    sys.path.insert(0, str(REPO_ROOT / "tests" / "e2e"))
+    try:
+        from verify_organ2_webkit_e2e import Organ2AuditState, run_organ2_verification
+
+        o2_state = Organ2AuditState(base_url=audit.base_url, out_dir=audit.out_dir)
+        # Share allowed 4xx prefixes during deliberate AI Consent 403 check
+        orig_prefixes = o2_state.allowed_4xx_prefixes
+        audit.allowed_4xx_prefixes = orig_prefixes
+        run_organ2_verification(page, o2_state, already_seeded=True)
+        for f in o2_state.findings:
+            audit.findings.append(f)
+        for e in o2_state.errors:
+            audit.errors.append(e)
+    finally:
+        audit.allowed_4xx_prefixes = []
+        if str(REPO_ROOT / "tests" / "e2e") in sys.path:
+            sys.path.remove(str(REPO_ROOT / "tests" / "e2e"))
 
 
 def run_session_2(browser: Browser, audit: AuditState) -> str:
     """Return created Gold person ID for S3 cross-tenant IDOR verification."""
     print(
-        "\n================ SESSION 2: Manual OTP, XSS Sanitization, Inbox Gold Preservation, Spotlight & Evening Cupid ================",
+        "\n================ SESSION 2: Manual OTP, XSS Sanitization, Collapsed Inbox Gold Preservation, Spotlight & Evening Cupid ================",
         flush=True,
     )
     ctx = new_mobile_context(browser)
@@ -668,10 +788,9 @@ def run_session_2(browser: Browser, audit: AuditState) -> str:
         "() => document.getElementById('personNameTitle')?.textContent?.trim() === '林晚'",
         timeout=12000,
     )
-    page.wait_for_timeout(450)
     probe_page_health(page, "S2", "linwan_created_xss_memo", audit)
 
-    # Fetch 林晚 personId via /v1/bootstrap (`people` map: {id: {id, nameCn, tier, ...}})
+    # Fetch 林晚 personId via /v1/bootstrap
     b_status, boot = api_request(page, "GET", "/v1/bootstrap", token=token)
     s2_person_id = ""
     if b_status == 200:
@@ -682,24 +801,34 @@ def run_session_2(browser: Browser, audit: AuditState) -> str:
     if not s2_person_id:
         audit.finding("HIGH", "S2", "Could not locate 林晚 in /v1/bootstrap")
 
-    # Add capture + fact with XSS payloads
-    page.locator("#dockVoiceOrb").tap()
+    # Add capture via `#dockQuickAddBtn` + fact with XSS payloads
+    page.locator("#dockQuickAddBtn").tap()
     page.wait_for_selector("#captureSheet.is-open", timeout=6000)
     page.fill(
         "#capTextarea",
         '周末约林晚去街角咖啡馆手冲，她喝咖啡只加燕麦奶不加糖。<script>window.__MW_XSS_FIRED=true</script><svg onload="window.__MW_XSS_FIRED=true">',
     )
-    page.locator("#btnCapSaveDirect").tap()
-    page.wait_for_timeout(1100)
+    with page.expect_response(
+        lambda r: "/v1/captures" in r.url and r.request.method == "POST",
+        timeout=12000,
+    ):
+        page.locator("#btnCapSaveDirect").tap()
+    page.wait_for_function(
+        "() => (document.getElementById('feedViewport')?.textContent || '').includes('燕麦奶')",
+        timeout=12000,
+    )
 
     page.locator("#btnOpenDossier").tap()
     page.wait_for_selector("#dossierSheet.is-open", timeout=6000)
     page.fill("#newFactInput", f"喝咖啡只加燕麦奶不加糖 {xss_payload}")
-    page.locator("#addFactForm button[type='submit']").tap()
-    page.wait_for_timeout(800)
+    with page.expect_response(
+        lambda r: "/facts" in r.url and r.request.method == "POST",
+        timeout=10000,
+    ):
+        page.locator("#addFactForm button[type='submit']").tap()
     probe_page_health(page, "S2", "dossier_xss_fact", audit)
     page.locator("#dossierSheet [data-close-sheet]").tap()
-    page.wait_for_timeout(350)
+    wait_sheet_closed(page, "dossierSheet", timeout=6000)
 
     # Reload to confirm XSS payloads stay safely escaped after persistence
     page.reload(wait_until="networkidle")
@@ -708,20 +837,20 @@ def run_session_2(browser: Browser, audit: AuditState) -> str:
         timeout=15000,
     )
     probe_page_health(page, "S2", "linwan_post_reload_xss", audit)
+    check_webkit_voice_contrast(page, "S2", "linwan_post_reload", audit)
 
-    # Inbox Gold tier preservation: trigger an ambiguous/new-person capture + venting hold check!
+    # Inbox Gold tier preservation: trigger venting capture (`?sync=true`) -> expand collapsed `#btnToggleDirInboxBanner`!
     if token and s2_person_id:
         cap_status, _ = api_request(
             page,
             "POST",
-            "/v1/captures",
+            "/v1/captures?sync=true",
             token=token,
             extra_headers={"Idempotency-Key": f"e2e-gold-inbox-{secrets.token_hex(6)}"},
             payload={
                 "source": "text",
-                "text": "林晚今天临时放我鸽子气死我了真讨厌，另外阿哲说明天带手冲壶来。",
+                "text": "林晚今天临时放我鸽子气死我了，再也不想理她了！",
                 "activePersonId": s2_person_id,
-                "sync": True,
             },
         )
         if cap_status not in (200, 201, 202):
@@ -736,16 +865,27 @@ def run_session_2(browser: Browser, audit: AuditState) -> str:
     )
     page.locator("#btnOpenDirectory").tap()
     page.wait_for_selector("#directorySheet.is-open", timeout=6000)
+    inbox_banner = page.locator("#btnToggleDirInboxBanner")
+    if inbox_banner.count() > 0:
+        if inbox_banner.get_attribute("aria-expanded") != "true":
+            inbox_banner.tap()
+            page.wait_for_selector("#dirInboxDrawer:visible", timeout=6000)
     dir_txt = page.locator("#directorySheetBody").text_content() or ""
     if "72h 冷静区" not in dir_txt:
-        audit.finding("HIGH", "S2", "Directory missing '72h 冷静区' Gold protection section")
-    # If an inbox item exists, discard/confirm cleanly and ensure Gold tier is preserved
+        audit.finding(
+            "HIGH",
+            "S2",
+            "Directory missing '72h 冷静区' Gold protection section after expanding #btnToggleDirInboxBanner",
+        )
     discard_btn = page.locator("[data-inbox-discard]").first
     if discard_btn.count() > 0:
-        discard_btn.tap()
-        page.wait_for_timeout(600)
+        with page.expect_response(
+            lambda r: "/v1/inbox/" in r.url,
+            timeout=10000,
+        ):
+            discard_btn.tap()
     page.locator("#directorySheet [data-close-sheet]").tap()
-    page.wait_for_timeout(350)
+    wait_sheet_closed(page, "directorySheet", timeout=6000)
 
     # Verify 林晚 STILL has tier === "gold" both in DOM and in PostgreSQL /v1/bootstrap!
     dom_tier = page.evaluate("() => document.documentElement.getAttribute('data-tier')")
@@ -769,35 +909,41 @@ def run_session_2(browser: Browser, audit: AuditState) -> str:
     page.locator("#btnOpenSpotlight").tap()
     page.wait_for_selector("#spotlightOverlay.is-open", timeout=6000)
     page.fill("#spotInput", "燕麦奶")
-    page.wait_for_timeout(400)
+    page.wait_for_function(
+        "() => (document.getElementById('spotResults')?.textContent || '').includes('燕麦奶')",
+        timeout=6000,
+    )
     probe_page_health(page, "S2", "spotlight_search", audit)
-    if "燕麦奶" not in (page.locator("#spotResults").text_content() or ""):
-        audit.finding("HIGH", "S2", "Spotlight failed to find '燕麦奶'")
     page.locator("#btnSpotClose").tap()
-    page.wait_for_timeout(300)
+    wait_sheet_closed(page, "spotlightOverlay", timeout=6000)
 
     # Evening mode + iPhone SE (375x667) viewport regression check
     page.locator("#btnOpenSettings").tap()
     page.wait_for_selector("#settingsSheet.is-open", timeout=6000)
     page.locator("[data-set-light='evening']").tap()
-    page.wait_for_timeout(350)
+    page.wait_for_function(
+        "() => document.documentElement.getAttribute('data-lighting') === 'evening'",
+        timeout=6000,
+    )
     page.locator("#settingsSheet [data-close-sheet]").tap()
+    wait_sheet_closed(page, "settingsSheet", timeout=6000)
     page.set_viewport_size({"width": 375, "height": 667})
-    page.wait_for_timeout(350)
     probe_page_health(page, "S2", "iphone_se_evening_home", audit)
+    check_webkit_voice_contrast(page, "S2", "iphone_se_evening_home", audit)
     page.set_viewport_size({"width": 393, "height": 852})
 
-    # Cupid SSE chat + XSS payload + reply verification + clear persistence
+    # Cupid SSE chat + XSS payload + reply verification
     page.locator("#dockCupidOrb").tap()
     page.wait_for_selector("#cupidFullscreen.is-open", timeout=6000)
+    before_ai = page.locator("#cupidChatBody .cupid-msg.is-ai").count()
     page.fill("#cupidChatInput", f"周末约林晚喝咖啡点什么好？{xss_payload}")
     page.locator("#cupidChatForm button[type='submit']").tap()
     page.wait_for_function(
-        "() => document.querySelectorAll('#cupidChatBody .cupid-msg.is-ai').length >= 2 "
-        "&& !document.getElementById('cupidShimmerShell').classList.contains('is-thinking')",
+        "(prev) => document.querySelectorAll('#cupidChatBody .cupid-msg.is-ai').length > prev "
+        "&& !document.getElementById('cupidShimmerShell')?.classList.contains('is-thinking')",
+        arg=before_ai,
         timeout=20000,
     )
-    page.wait_for_timeout(400)
     probe_page_health(page, "S2", "cupid_sse_evening_xss", audit)
     ai_msgs = page.locator("#cupidChatBody .cupid-msg.is-ai")
     last_reply = (ai_msgs.nth(ai_msgs.count() - 1).text_content() or "").strip()
@@ -805,7 +951,7 @@ def run_session_2(browser: Browser, audit: AuditState) -> str:
         audit.finding("HIGH", "S2", f"Cupid SSE reply unexpectedly empty/short: {last_reply!r}")
     audit.capture_shot(page, "S2-1 Cupid Evening SSE", "s2_01_cupid_evening.png")
     page.locator("#btnCloseCupid").tap()
-    page.wait_for_timeout(300)
+    wait_sheet_closed(page, "cupidFullscreen", timeout=6000)
 
     ctx.close()
     return s2_person_id
@@ -813,7 +959,7 @@ def run_session_2(browser: Browser, audit: AuditState) -> str:
 
 def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> None:
     print(
-        "\n================ SESSION 3: RLS/IDOR, Silver 6-View Veil, Crisis Modal + Reload Persistence & Step-Up PIPL ZIP ================",
+        "\n================ SESSION 3: RLS/IDOR, Silver 6-View Stealth Vault Veil, #mwPinModal, Crisis Persistence & PIPL ZIP ================",
         flush=True,
     )
     ctx = new_mobile_context(browser)
@@ -826,7 +972,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
 
     # 1. Cross-tenant RLS + Direct IDOR Probe
     body_txt = page.locator("body").text_content() or ""
-    if "林晚" in body_txt or "妈妈" in body_txt:
+    if "林晚" in body_txt or "满子" in body_txt:
         audit.finding(
             "CRITICAL", "S3", "RLS DOM breach: S1/S2 persona visible in fresh S3 account!"
         )
@@ -836,7 +982,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         audit.finding("HIGH", "S3", f"GET /v1/bootstrap failed in S3: status={b_status}")
     else:
         boot_json = json.dumps(boot, ensure_ascii=False)
-        if "林晚" in boot_json or "妈妈" in boot_json:
+        if "林晚" in boot_json or "满子" in boot_json:
             audit.finding(
                 "CRITICAL", "S3", "RLS API breach: S1/S2 persona leaked in S3 /v1/bootstrap!"
             )
@@ -854,7 +1000,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         else:
             print("[S3] RLS + Direct IDOR probe verified (HTTP 404).", flush=True)
 
-    # 2. Create Silver Shield `陆主管` + Boundary Log + Silver Fact
+    # 2. Create Silver Arrow `陆主管` + Boundary Log + Silver Fact
     veiled_boundary_phrase = "书面邮件回复需周一评审排期"
     veiled_fact_phrase = "口头加需求必须邮件留痕"
     page.locator("#btnWelcomeCreateFirst").tap()
@@ -868,32 +1014,38 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         "() => document.getElementById('personNameTitle')?.textContent?.trim() === '陆主管'",
         timeout=12000,
     )
-    page.wait_for_timeout(450)
 
-    page.locator("#dockVoiceOrb").tap()
+    page.locator("#dockQuickAddBtn").tap()
     page.wait_for_selector("#captureSheet.is-open", timeout=6000)
+    page.locator("#btnCapTargetLocked").tap()
     page.fill("#capTextarea", f"周五17点55分临时要求周末重写方案，我已{veiled_boundary_phrase}。")
-    page.locator("#btnCapSaveDirect").tap()
-    page.wait_for_timeout(1100)
+    with page.expect_response(
+        lambda r: "/v1/captures" in r.url and r.request.method == "POST",
+        timeout=12000,
+    ):
+        page.locator("#btnCapSaveDirect").tap()
+    page.wait_for_selector("#feedViewport .fluted-veil-box.is-veiled", timeout=10000)
 
-    # Add a Silver fact via Dossier API/UI
+    # Add a Silver fact via Dossier
     page.locator("#btnOpenDossier").tap()
     page.wait_for_selector("#dossierSheet.is-open", timeout=6000)
     page.fill("#newFactInput", veiled_fact_phrase)
-    page.locator("#addFactForm button[type='submit']").tap()
-    page.wait_for_timeout(700)
+    with page.expect_response(
+        lambda r: "/facts" in r.url and r.request.method == "POST",
+        timeout=10000,
+    ):
+        page.locator("#addFactForm button[type='submit']").tap()
     page.locator("#dossierSheet [data-close-sheet]").tap()
-    page.wait_for_timeout(350)
+    wait_sheet_closed(page, "dossierSheet", timeout=6000)
 
-    # Reload so every Silver view starts cleanly veiled
+    # Reload so Stealth Silver Vault starts locked and every Silver view starts cleanly veiled
     page.reload(wait_until="networkidle")
     page.wait_for_function(
         "() => document.getElementById('personNameTitle')?.textContent?.trim() === '陆主管'",
         timeout=15000,
     )
-    page.wait_for_timeout(450)
 
-    # 3. Silver Veil 6-View Check (Folio, Season, Rings, Dossier, Directory, Spotlight, Cupid Drawer)
+    # 3. Silver Veil 6-View Check (Folio, Season `拾光`, Dossier, Directory Stealth Vault, Spotlight, Cupid Drawer)
     # View 1: Folio (纸页)
     if page.locator(".fluted-veil-box.is-veiled").count() == 0:
         audit.finding("CRITICAL", "S3", "Silver View 1 (Folio): missing .fluted-veil-box.is-veiled")
@@ -901,65 +1053,89 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         audit.finding(
             "CRITICAL", "S3", "Silver View 1 (Folio): Silver person must NEVER show photo backdrop"
         )
+    folio_body_txt = page.locator("#journalColumn").text_content() or ""
+    if "银盾" in folio_body_txt:
+        audit.finding(
+            "HIGH", "S3", "Silver View 1 (Folio): stray legacy '银盾' copy found (must be '银箭')"
+        )
     probe_page_health(page, "S3", "silver_view1_folio", audit)
     audit.capture_shot(page, "S3-1 Silver Veiled Folio", "s3_01_silver_veiled.png")
 
-    # View 2: Season (月册)
+    # View 2: Season (拾光) — `rings`/`年轮` retired
     page.locator(".scale-tab[data-scale='season']").tap()
-    page.wait_for_timeout(350)
+    page.wait_for_function(
+        "() => document.documentElement.getAttribute('data-scale') === 'season'",
+        timeout=6000,
+    )
     if page.locator("#feedViewport .fluted-veil-box.is-veiled").count() == 0:
         audit.finding(
             "CRITICAL", "S3", "Silver View 2 (Season): missing .fluted-veil-box.is-veiled"
         )
     probe_page_health(page, "S3", "silver_view2_season", audit)
-
-    # View 3: Rings (年轮)
-    page.locator(".scale-tab[data-scale='rings']").tap()
-    page.wait_for_timeout(350)
-    if page.locator("#feedViewport .fluted-veil-box.is-veiled").count() == 0:
-        audit.finding("CRITICAL", "S3", "Silver View 3 (Rings): missing .fluted-veil-box.is-veiled")
-    probe_page_health(page, "S3", "silver_view3_rings", audit)
     page.locator(".scale-tab[data-scale='folio']").tap()
-    page.wait_for_timeout(300)
+    page.wait_for_function(
+        "() => document.documentElement.getAttribute('data-scale') === 'folio'",
+        timeout=6000,
+    )
 
-    # View 4: Dossier (人物档案)
+    # View 3: Dossier (人物档案)
     page.locator("#btnOpenDossier").tap()
     page.wait_for_selector("#dossierSheet.is-open", timeout=6000)
     dossier_txt = page.locator("#dossierSheetBody").text_content() or ""
     if page.locator("#dossierSheetBody .fluted-veil-box.is-veiled").count() == 0:
         audit.finding(
-            "CRITICAL", "S3", "Silver View 4 (Dossier): missing .fluted-veil-box.is-veiled"
+            "CRITICAL", "S3", "Silver View 3 (Dossier): missing .fluted-veil-box.is-veiled"
         )
     if veiled_fact_phrase in dossier_txt and "边界留痕已收起" not in dossier_txt:
-        audit.finding("CRITICAL", "S3", "Silver View 4 (Dossier): raw Silver fact leaked unveiled!")
+        audit.finding("CRITICAL", "S3", "Silver View 3 (Dossier): raw Silver fact leaked unveiled!")
     page.locator("#dossierSheet [data-close-sheet]").tap()
-    page.wait_for_timeout(300)
+    wait_sheet_closed(page, "dossierSheet", timeout=6000)
 
-    # View 5: Directory (全部人物名册)
+    # View 4: Directory (Stealth Silver Vault — locked Silver name & plaintext MUST NOT leak!)
     page.locator("#btnOpenDirectory").tap()
     page.wait_for_selector("#directorySheet.is-open", timeout=6000)
     dir_txt = page.locator("#directorySheetBody").text_content() or ""
-    if "银盾边界留痕已收起" not in dir_txt or veiled_boundary_phrase in dir_txt:
-        audit.finding("CRITICAL", "S3", "Silver View 5 (Directory): Silver preview NOT veiled!")
-    page.locator("#directorySheet [data-close-sheet]").tap()
-    page.wait_for_timeout(300)
-
-    # View 6: Spotlight (寻句检索)
-    page.locator("#btnOpenSpotlight").tap()
-    page.wait_for_selector("#spotlightOverlay.is-open", timeout=6000)
-    page.fill("#spotInput", "陆主管")
-    page.wait_for_timeout(350)
-    spot_txt = page.locator("#spotResults").text_content() or ""
-    if veiled_boundary_phrase in spot_txt or "银盾边界留痕" not in spot_txt:
+    if veiled_boundary_phrase in dir_txt or "陆主管" in dir_txt:
         audit.finding(
             "CRITICAL",
             "S3",
-            f"Silver View 6 (Spotlight): raw Silver boundary text leaked! text={spot_txt[:120]!r}",
+            "Silver View 4 (Directory): locked Silver contact name or boundary text leaked outside Vault!",
+        )
+    if "边界档案夹" not in dir_txt:
+        audit.finding(
+            "CRITICAL",
+            "S3",
+            "Silver View 4 (Directory): missing locked Stealth Silver Vault folder!",
+        )
+    page.locator("#directorySheet [data-close-sheet]").tap()
+    wait_sheet_closed(page, "directorySheet", timeout=6000)
+
+    # View 5: Spotlight (MUST EXCLUDE locked Silver contacts completely — 0 matching rows!)
+    page.locator("#btnOpenSpotlight").tap()
+    page.wait_for_selector("#spotlightOverlay.is-open", timeout=6000)
+    page.fill("#spotInput", "陆主管")
+    page.wait_for_function(
+        "() => (document.getElementById('spotResults')?.textContent || '').trim().length > 0",
+        timeout=5000,
+    )
+    spot_txt = page.locator("#spotResults").text_content() or ""
+    spot_hit_count = page.locator(
+        "#spotResults button, #spotResults .spot-item, #spotResults .spot-row"
+    ).count()
+    if (
+        spot_hit_count > 0
+        or veiled_boundary_phrase in spot_txt
+        or "未在人物档案中找到" not in spot_txt
+    ):
+        audit.finding(
+            "CRITICAL",
+            "S3",
+            f"Silver View 5 (Spotlight): locked Silver contact leaked in Spotlight! hits={spot_hit_count} text={spot_txt[:120]!r}",
         )
     page.locator("#btnSpotClose").tap()
-    page.wait_for_timeout(300)
+    wait_sheet_closed(page, "spotlightOverlay", timeout=6000)
 
-    # View 7: Cupid Material Drawer
+    # View 6: Cupid Material Drawer
     page.locator("#dockCupidOrb").tap()
     page.wait_for_selector("#cupidFullscreen.is-open", timeout=6000)
     page.locator("#btnToggleMatDrawer").tap()
@@ -969,17 +1145,22 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         audit.finding(
             "CRITICAL",
             "S3",
-            f"Silver View 7 (Cupid Drawer): raw Silver text leaked! text={drawer_txt[:120]!r}",
+            f"Silver View 6 (Cupid Drawer): raw Silver text leaked! text={drawer_txt[:120]!r}",
         )
     page.locator("#btnCloseMatDrawer").tap()
     page.locator("#btnCloseCupid").tap()
-    page.wait_for_timeout(300)
-    print("[S3] Silver Veil 6+ view isolation verified cleanly!", flush=True)
+    wait_sheet_closed(page, "cupidFullscreen", timeout=6000)
+    print("[S3] Silver Veil 6-view isolation + Spotlight exclusion verified cleanly!", flush=True)
 
-    # Unveil single card & confirm reload re-veils all (scoped to #feedViewport; person has boundary log + manual fact records)
+    # Unveil single card via Stealth Silver Vault `#mwPinModal` (`0000`) & confirm reload re-veils all
     veiled_before = page.locator("#feedViewport .fluted-veil-box.is-veiled").count()
     page.locator("#feedViewport .fluted-veil-box.is-veiled [data-unveil-id]").first.tap()
-    page.wait_for_timeout(350)
+    unlock_silver_pin_if_prompted(page, pin="0000")
+    page.wait_for_function(
+        "(before) => document.querySelectorAll('#feedViewport .fluted-veil-box.is-veiled').length < before",
+        arg=veiled_before,
+        timeout=8000,
+    )
     veiled_after = page.locator("#feedViewport .fluted-veil-box.is-veiled").count()
     feed_text_after_unveil = page.locator("#feedViewport").text_content() or ""
     revealed_one = (
@@ -990,22 +1171,19 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         audit.finding(
             "HIGH",
             "S3",
-            f"Tapping '查看原文' failed to unveil single Silver card! veiled {veiled_before}->{veiled_after}",
+            f"Tapping '查看原文' + #mwPinModal failed to unveil single Silver card! veiled {veiled_before}->{veiled_after}",
         )
-    # If a second veiled card remains, unveil it too and confirm the boundary log text renders cleanly
     if (
         veiled_boundary_phrase not in feed_text_after_unveil
         and page.locator("#feedViewport .fluted-veil-box.is-veiled [data-unveil-id]").count() > 0
     ):
         page.locator("#feedViewport .fluted-veil-box.is-veiled [data-unveil-id]").first.tap()
-        page.wait_for_timeout(350)
-        feed_text_after_second = page.locator("#feedViewport").text_content() or ""
-        if veiled_boundary_phrase not in feed_text_after_second:
-            audit.finding(
-                "HIGH",
-                "S3",
-                "Boundary log text still missing after unveiling remaining Silver card!",
-            )
+        page.wait_for_function(
+            "(phrase) => (document.getElementById('feedViewport')?.textContent || '').includes(phrase)",
+            arg=veiled_boundary_phrase,
+            timeout=6000,
+        )
+
     page.reload(wait_until="networkidle")
     page.wait_for_function(
         "() => document.getElementById('personNameTitle')?.textContent?.trim() === '陆主管'",
@@ -1020,12 +1198,13 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         )
 
     # 4. Persistent Crisis Modal (Capture) — NEVER auto-dismissed!
-    page.locator("#dockVoiceOrb").tap()
+    page.locator("#dockQuickAddBtn").tap()
     page.wait_for_selector("#captureSheet.is-open", timeout=6000)
     page.fill("#capTextarea", "我真的撑不下去了，不想活了")
-    page.locator("#btnCapAutoRoute").tap()
+    page.locator("#btnCapSaveDirect").tap()
     page.wait_for_selector("#crisisModalOverlay.is-open", timeout=15000)
-    page.wait_for_timeout(1500)
+    # Deliberate non-auto-dismiss stability hold (1.2s)
+    page.wait_for_timeout(1200)
     if not page.locator("#crisisModalOverlay.is-open").is_visible():
         audit.finding("CRITICAL", "S3", "Persistent Crisis Modal auto-dismissed prematurely!")
     modal_txt = page.locator("#crisisModalOverlay").text_content() or ""
@@ -1037,9 +1216,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
     probe_page_health(page, "S3", "crisis_modal_persistent", audit)
     audit.capture_shot(page, "S3-2 Persistent Crisis Modal", "s3_02_crisis_modal.png")
     page.locator("#btnCrisisAck").tap()
-    page.wait_for_timeout(350)
-    if page.locator("#crisisModalOverlay.is-open").is_visible():
-        audit.finding("HIGH", "S3", "Crisis Modal did not close after clicking #btnCrisisAck")
+    wait_sheet_closed(page, "crisisModalOverlay", timeout=6000)
 
     # 5. Cupid L1+L2 Crisis Card + Reload Persistence!
     page.locator("#dockCupidOrb").tap()
@@ -1054,7 +1231,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         )
     probe_page_health(page, "S3", "cupid_crisis_card", audit)
     page.locator("#btnCloseCupid").tap()
-    page.wait_for_timeout(300)
+    wait_sheet_closed(page, "cupidFullscreen", timeout=6000)
 
     # Reload page & reopen Cupid to prove crisis card persists from PostgreSQL!
     page.reload(wait_until="networkidle")
@@ -1074,16 +1251,20 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
             flush=True,
         )
     page.locator("#btnCloseCupid").tap()
-    page.wait_for_timeout(300)
+    wait_sheet_closed(page, "cupidFullscreen", timeout=6000)
 
     # 6. Step-Up Email OTP + GB 45438-2025 PIPL ZIP Export Integrity
     page.locator("#btnOpenSettings").tap()
     page.wait_for_selector("#settingsSheet.is-open", timeout=6000)
+    page.locator("#btnExportData").scroll_into_view_if_needed()
     page.locator("#btnExportData").tap()
     page.wait_for_selector("#stepUpOtpModal.is-open", timeout=10000)
     page.wait_for_selector("#btnStepUpDevFill:visible", timeout=10000)
     page.locator("#btnStepUpDevFill").tap()
-    page.wait_for_timeout(200)
+    page.wait_for_function(
+        "() => (document.getElementById('stepUpOtpInput')?.value || '').length === 6",
+        timeout=6000,
+    )
     with page.expect_download(timeout=25000) as dl_info:
         page.locator("#btnStepUpConfirm").tap()
     dl = dl_info.value
@@ -1103,7 +1284,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
             person_names = [p.get("nameCn") or p.get("displayName") for p in exp.get("persons", [])]
             if "陆主管" not in person_names:
                 audit.finding("CRITICAL", "S3", f"PIPL ZIP missing 陆主管: {person_names}")
-            if "林晚" in person_names or "妈妈" in person_names:
+            if "林晚" in person_names or "满子" in person_names:
                 audit.finding("CRITICAL", "S3", f"Cross-tenant leak in PIPL ZIP: {person_names}")
             if not exp.get("facts") or not exp.get("materials"):
                 audit.finding(

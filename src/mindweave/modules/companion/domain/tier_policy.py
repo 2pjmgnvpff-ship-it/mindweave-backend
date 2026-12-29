@@ -527,15 +527,20 @@ _DECLARATIVE_FACT_CUE_RE = re.compile(
 )
 
 _PURE_QUESTION_WORD_RE = re.compile(
-    r"(?:什么|怎么|如何|哪天|哪个|哪里|在哪|多少|几号|几点|几码|为什么|为何|"
+    r"(?:什么|啥|有啥|有什么|是什么|怎么|咋办|咋回|如何|哪天|哪个|哪些|哪位|哪几|哪里|在哪|"
+    r"谁|多少|几号|几点|几码|几个|几项|为什么|为何|"
     r"是不是|有没有|能不能|可以吗|行不行|好不好|可不可以|要不要|该不该|适合吗|合适吗|"
-    r"吗(?=[。！？!?\s]|$)|呢(?=[。！？!?\s]|$)|请问|想知道)"
+    r"注意什么|需要注意|要注意啥|注意啥|有什么忌口|有哪些忌口|"
+    r"吗(?=[。！？!?\s]|$)|呢(?=[。！？!?\s]|$)|请问|想知道|问一下|问问)"
 )
 
 _QUESTION_OR_DRAFT_CMD_RE = re.compile(
-    r"(?:什么|怎么|如何|哪天|哪个|哪里|在哪|多少|几号|几点|几码|为什么|为何|"
+    r"(?:什么|啥|有啥|有什么|是什么|怎么|咋办|咋回|如何|哪天|哪个|哪些|哪位|哪几|哪里|在哪|"
+    r"谁|多少|几号|几点|几码|几个|几项|为什么|为何|"
     r"是不是|有没有|能不能|可以吗|行不行|好不好|可不可以|要不要|该不该|适合吗|合适吗|"
-    r"吗(?=[。！？!?\s]|$)|呢(?=[。！？!?\s]|$)|请问|想知道|"
+    r"注意什么|需要注意|要注意啥|注意啥|"
+    r"吗(?=[。！？!?\s]|$)|呢(?=[。！？!?\s]|$)|请问|想知道|问一下|问问|"
+    r"帮我查|帮我看|帮我翻|查查|翻翻|"
     r"帮我|替我|请帮|帮忙|给我(?:写|拟|起草|出个?|建议|推荐|看看?|查|翻|理一?下|整理|总结|复盘|分析|改|润色)|"
     r"建议|推荐一下|出个主意|支个招|"
     r"核对一下|确认一下|查一下|翻一下|看看|整理一下|总结一下|复盘一下|分析一下|"
@@ -561,6 +566,18 @@ _UI_TEST_NOISE_RE = re.compile(
     r"(?:shift|enter|ctrl|cmd)\s*(?:加|\+)\s*(?:回车|换行))",
     re.IGNORECASE,
 )
+
+
+def is_interrogative_writeback_text(text: str) -> bool:
+    """Return True if a candidate chat message or extracted fact text is an interrogative question."""
+    cleaned = text.strip()
+    if not cleaned:
+        return True
+    if cleaned.endswith(("?", "？")):
+        return True
+    if _PURE_QUESTION_WORD_RE.search(cleaned):
+        return True
+    return False
 
 
 def should_writeback_chat_message(
@@ -600,7 +617,9 @@ def should_writeback_chat_message(
     for clause in raw_clauses:
         if clause.endswith(("?", "？")):
             continue
-        if _EXPLICIT_NOTE_REPORT_RE.search(clause) and not _PURE_QUESTION_WORD_RE.search(clause):
+        if _PURE_QUESTION_WORD_RE.search(clause):
+            continue
+        if _EXPLICIT_NOTE_REPORT_RE.search(clause):
             return True
         if _QUESTION_OR_DRAFT_CMD_RE.search(clause):
             continue

@@ -9,6 +9,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from mindweave.core.dependencies import (
     AppContainer,
+    enforce_ip_rate_limit,
+    extract_client_ip,
     get_container,
     get_current_user_scope,
     require_idempotency_key,
@@ -16,6 +18,7 @@ from mindweave.core.dependencies import (
 from mindweave.modules.identity.api.schemas import (
     AppleAuthRequest,
     AppleReauthRequest,
+    AuthCapabilitiesResponse,
     AuthTokensResponse,
     ConsentItemResponse,
     ConsentsListResponse,
@@ -41,7 +44,7 @@ _optional_bearer = HTTPBearer(auto_error=False)
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client is not None else None
+    return extract_client_ip(request)
 
 
 def _extract_optional_bearer(request: Request) -> HTTPAuthorizationCredentials | None:
@@ -55,18 +58,42 @@ def _extract_optional_bearer(request: Request) -> HTTPAuthorizationCredentials |
     return HTTPAuthorizationCredentials(scheme=scheme, credentials=token)
 
 
+@router.get("/auth/capabilities", response_model=AuthCapabilitiesResponse)
+async def get_auth_capabilities(
+    container: AppContainer = Depends(get_container),
+) -> AuthCapabilitiesResponse:
+    """Report which authentication methods are active on this server (never exposes dev shortcuts in prod)."""
+    settings = container.settings
+    is_local_dev = settings.environment in ("dev", "test")
+    return AuthCapabilitiesResponse(
+        dev_quick_login_enabled=bool(is_local_dev and settings.expose_dev_otp_in_response),
+        email_otp_enabled=True,
+        apple_sign_in_enabled=bool(settings.apple_allowed_audiences),
+    )
+
+
 @router.post("/auth/apple", response_model=AuthTokensResponse)
 async def auth_apple(
     payload: AppleAuthRequest,
     request: Request,
     container: AppContainer = Depends(get_container),
 ) -> AuthTokensResponse:
+    client_ip = _client_ip(request)
+    enforce_ip_rate_limit(
+        container,
+        bucket="auth_apple",
+        client_ip=client_ip,
+        prod_capacity=20,
+        dev_capacity=200,
+        window_seconds=60.0,
+        extras_override_key="auth_apple_rate_limit",
+    )
     service = IdentityService(container)
     result = await service.authenticate_apple(
         identity_token=payload.identity_token,
         authorization_code=payload.authorization_code,
         display_email=payload.display_email,
-        client_ip=_client_ip(request),
+        client_ip=client_ip,
     )
     return AuthTokensResponse(
         user_id=result.user_id,
@@ -168,10 +195,20 @@ async def refresh_tokens(
     request: Request,
     container: AppContainer = Depends(get_container),
 ) -> RefreshTokensResponse:
+    client_ip = _client_ip(request)
+    enforce_ip_rate_limit(
+        container,
+        bucket="auth_refresh",
+        client_ip=client_ip,
+        prod_capacity=30,
+        dev_capacity=300,
+        window_seconds=60.0,
+        extras_override_key="auth_refresh_rate_limit",
+    )
     service = IdentityService(container)
     result = await service.refresh_session(
         refresh_token=payload.refresh_token,
-        client_ip=_client_ip(request),
+        client_ip=client_ip,
     )
     return RefreshTokensResponse(
         access_token=result.access_token,

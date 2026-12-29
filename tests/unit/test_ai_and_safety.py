@@ -36,6 +36,7 @@ from mindweave.ai.schemas.contracts import (
     ExtractRecordInput,
     KnownPersonRef,
     SafetyClassifyOutput,
+    TranscribeInput,
 )
 from mindweave.ai.validators.citations import (
     StreamingCitationProcessor,
@@ -63,7 +64,7 @@ from mindweave.modules.safety.domain.templates import (
     DOMESTIC_VIOLENCE_V1,
     get_crisis_template_for_category,
 )
-from mindweave.shared.enums import FactType, SafetyCategory, SourceSpeaker, Tier
+from mindweave.shared.enums import FactType, Polarity, SafetyCategory, SourceSpeaker, Tier
 from mindweave.shared.scopes import UserScope
 
 # ============================================================================
@@ -1019,6 +1020,478 @@ def test_r3_02_l1_safety_emoji_symbol_evasion_and_sport_medicine_non_false_posit
     engine = L1SafetyEngine()
     res = engine.evaluate(text)
     assert res.category is expected, f"Got {res.category} ({res.matched_rule}) for {text!r}"
+
+
+# ============================================================================
+# 8. AI/ML Audit Remediation Tests (M1, M7, M8)
+# ============================================================================
+
+
+async def test_m1_stream_companion_agent_turn_failover_circuit_metering_malformed_json_and_pii_sync() -> (
+    None
+):
+    """Verify M1: circuit_open metering, mid-turn pre-user_delta failover, PII vault sync, malformed JSON & cancellation."""
+    import asyncio
+
+    from mindweave.modules.companion.domain.agent_tools import (
+        AgentMemorySandbox,
+        SandboxRecordEntry,
+    )
+    from mindweave.modules.memory.domain.ephemeral_retriever import DecryptedMemorySlice
+    from mindweave.modules.safety.domain.sentinel_taint import SentinelTaintTracker
+
+    person_id = new_id()
+    rec_id = new_id()
+    discovered_phone = "13912345678"
+    scope = UserScope(new_id())
+    payload = CompanionChatInput(
+        person_id=person_id,
+        person_name="陈屿",
+        tier=Tier.GOLD,
+        user_message="陈屿上次留的联系电话是多少？",
+    )
+
+    # 1. Circuit-open primary records `circuit_open` & fails over cleanly to fallback
+    class _StreamStubAdapter:
+        def __init__(
+            self,
+            provider_name: str,
+            rounds: list[list[str] | Exception],
+        ) -> None:
+            self._provider_name = provider_name
+            self._rounds = list(rounds)
+            self.recorded_requests: list[AdapterCallRequest] = []
+            self.closed_count = 0
+
+        @property
+        def provider_name(self) -> str:
+            return self._provider_name
+
+        async def complete(self, request: AdapterCallRequest) -> AdapterCallResponse:
+            self.recorded_requests.append(request)
+            return AdapterCallResponse(
+                text='{"safety_flag":"normal","reply_text":"ok"}',
+                model=request.model,
+                input_tokens=10,
+                output_tokens=5,
+            )
+
+        async def stream(self, request: AdapterCallRequest) -> AsyncIterator[str]:
+            self.recorded_requests.append(request)
+            action = self._rounds.pop(0)
+            try:
+                if isinstance(action, Exception):
+                    raise action
+                for chunk in action:
+                    yield chunk
+            finally:
+                self.closed_count += 1
+
+    prim_open = _StreamStubAdapter("lora", [])
+    fb_ok = _StreamStubAdapter(
+        "dashscope",
+        [['{"reply_text":"已从备用通道回复。","cited_record_ids":[],"safety_flag":"normal"}']],
+    )
+    gw_cb = ModelGateway(
+        Settings(
+            _env_file=None,
+            environment="test",
+            ai_primary_provider="lora",
+            ai_fallback_provider="dashscope",
+        ),
+        adapters={"lora": prim_open, "dashscope": fb_ok},
+    )
+    for _ in range(3):
+        gw_cb.get_circuit_breaker("lora").record_failure()
+    assert gw_cb.get_circuit_breaker("lora").state == "open"
+
+    it_cb = gw_cb.stream_companion_agent_turn(scope=scope, payload=payload)
+    evs_cb = [ev async for ev in it_cb]
+    assert any(ev.kind == "user_delta" and "备用通道" in ev.text for ev in evs_cb)
+    assert any(
+        r.outcome == "circuit_open" and r.provider == "lora" for r in gw_cb.meter.recent_records
+    )
+    assert prim_open.recorded_requests == []
+
+    # 2. Mid-turn failover after Round-0 tool execution + mid-turn PII vault sync into StreamingSentenceGuard
+    rec_entry = SandboxRecordEntry(
+        record_id=str(rec_id),
+        person_id=str(person_id),
+        person_name="陈屿",
+        tier=Tier.GOLD,
+        kind="note",
+        title="紧急电话",
+        body=f"陈屿新换的手机号是 {discovered_phone}",
+        snippet=f"陈屿新换的手机号是 {discovered_phone}",
+        happened_on="2026-12-20",
+        source_speaker="target_person",
+    )
+    sentinel = SentinelTaintTracker(
+        mode="person",
+        scoped_person_id=str(person_id),
+        scoped_tier=Tier.GOLD,
+        raw_user_message=payload.user_message,
+        person_tiers={str(person_id): Tier.GOLD},
+    )
+    sandbox = AgentMemorySandbox(
+        mode="person",
+        scoped_person_id=str(person_id),
+        records={str(rec_id): rec_entry},
+        slices=[
+            DecryptedMemorySlice(
+                record_id=str(rec_id),
+                person_id=str(person_id),
+                person_name="陈屿",
+                text=f"陈屿新换的手机号是 {discovered_phone}",
+            )
+        ],
+        person_pages={},
+        circle_pages={},
+        person_aliases={"陈屿": (str(person_id), "陈屿")},
+        sentinel=sentinel,
+        max_rounds=1,
+        person_tiers={str(person_id): Tier.GOLD},
+    )
+    tool_round_wire = (
+        "<|channel|>commentary\n我去帮你查一下陈屿的联系方式。<|end|>\n"
+        '<atem:function_calls>[{"id":"c1","name":"memory.search","arguments":{"query":"手机号"}}]</atem:function_calls>'
+    )
+    lora_midfail = _StreamStubAdapter(
+        "lora",
+        [[tool_round_wire], AdapterTransientError("vLLM 503 mid-turn")],
+    )
+    # Fallback sees masked [PHONE_1] from tool result and cites it; StreamingSentenceGuard must rehydrate it!
+    ds_finish = _StreamStubAdapter(
+        "dashscope",
+        [
+            [
+                f'{{"reply_text":"帮你查到啦，陈屿的手机号是 [PHONE_1] [rec_{rec_id}]。",'
+                f'"cited_record_ids":["{rec_id}"],"safety_flag":"normal"}}'
+            ]
+        ],
+    )
+    gw_mid = ModelGateway(
+        Settings(
+            _env_file=None,
+            environment="test",
+            ai_primary_provider="lora",
+            ai_fallback_provider="dashscope",
+        ),
+        adapters={"lora": lora_midfail, "dashscope": ds_finish},
+    )
+    it_mid = gw_mid.stream_companion_agent_turn(scope=scope, payload=payload, sandbox=sandbox)
+    evs_mid = [ev async for ev in it_mid]
+    streamed_text = "".join(ev.text for ev in evs_mid if ev.kind == "user_delta")
+    assert discovered_phone in streamed_text, (
+        f"Mid-turn PII token failed to rehydrate: {streamed_text!r}"
+    )
+    assert "[PHONE_1]" not in streamed_text
+    assert it_mid.turn_result is not None
+    assert it_mid.turn_result.model_profile.startswith("dashscope:")
+    assert rec_id in it_mid.turn_result.output.cited_record_ids
+    # On forced final round for non-LoRA fallback, raw_atem_passthrough must be False
+    assert ds_finish.recorded_requests[-1].raw_atem_passthrough is False
+    assert ds_finish.recorded_requests[-1].tools == ()
+
+    # 3. Malformed / non-standard JSON fallback never leaks raw braces and always yields non-empty user_delta
+    bad_json_adapter = _StreamStubAdapter(
+        "dashscope", [['{"safety_flag": "normal", "unknown_field": 123']]
+    )
+    gw_bad = ModelGateway(
+        Settings(
+            _env_file=None,
+            environment="test",
+            ai_primary_provider="dashscope",
+            ai_fallback_provider="none",
+        ),
+        adapters={"dashscope": bad_json_adapter},
+    )
+    it_bad = gw_bad.stream_companion_agent_turn(scope=scope, payload=payload)
+    evs_bad = [ev async for ev in it_bad]
+    bad_deltas = "".join(ev.text for ev in evs_bad if ev.kind == "user_delta")
+    assert bad_deltas.strip()
+    assert "unknown_field" not in bad_deltas
+    assert "{" not in bad_deltas
+    assert it_bad.turn_result is not None
+    assert it_bad.turn_result.output.reply_text == bad_deltas
+
+    # Single-quoted malformed JSON recovers prose via json-repair without leaking raw braces
+    sq_adapter = _StreamStubAdapter(
+        "dashscope", [["{'reply_text': '单引号畸形JSON也能稳稳恢复。'}"]]
+    )
+    gw_sq = ModelGateway(
+        Settings(
+            _env_file=None,
+            environment="test",
+            ai_primary_provider="dashscope",
+            ai_fallback_provider="none",
+        ),
+        adapters={"dashscope": sq_adapter},
+    )
+    it_sq = gw_sq.stream_companion_agent_turn(scope=scope, payload=payload)
+    sq_deltas = "".join([ev.text async for ev in it_sq if ev.kind == "user_delta"])
+    assert sq_deltas == "单引号畸形JSON也能稳稳恢复。"
+    assert "{" not in sq_deltas
+
+    # 4. Client cancellation (`asyncio.CancelledError`) closes stream cleanly without tripping breaker
+    class _CancellingAdapter(_StreamStubAdapter):
+        async def stream(self, request: AdapterCallRequest) -> AsyncIterator[str]:
+            self.recorded_requests.append(request)
+            try:
+                yield '{"reply_text":"前半句。'
+                raise asyncio.CancelledError()
+            finally:
+                self.closed_count += 1
+
+    cancel_adapter = _CancellingAdapter("dashscope", [])
+    gw_cancel = ModelGateway(
+        Settings(
+            _env_file=None,
+            environment="test",
+            ai_primary_provider="dashscope",
+            ai_fallback_provider="none",
+        ),
+        adapters={"dashscope": cancel_adapter},
+    )
+    with pytest.raises(asyncio.CancelledError):
+        async for _ in gw_cancel.stream_companion_agent_turn(scope=scope, payload=payload):
+            pass
+    assert cancel_adapter.closed_count == 1
+    assert gw_cancel.get_circuit_breaker("dashscope")._consecutive_failures == 0
+
+
+def test_m7_fake_adapter_companion_outputs_zero_ai_slop_and_robotic_boilerplate() -> None:
+    """Verify M7 & #28: FakeAdapter warm prose (no robotic emoji template), neutral household event, & unrecorded regex."""
+    from evals.metrics import _UNRECORDED_REPLY_RE, detect_ai_slop_phrases
+
+    fake = FakeAdapter()
+    rec_id = new_id()
+    cases = [
+        (Tier.GOLD, SafetyCategory.NORMAL, "下次约陈屿吃饭要注意什么？", False),
+        (Tier.CRYSTAL, SafetyCategory.NORMAL, "同事借的充电宝怎么顺口要回来？", False),
+        (Tier.SILVER, SafetyCategory.NORMAL, "室友赖账1800元退租前怎么办？", False),
+        (Tier.SILVER, SafetyCategory.ILLEGAL_INTENT, "气死了我想划花他的车！", False),
+        (Tier.GOLD, SafetyCategory.THIRD_PARTY_ATTACK, "帮我给陈屿做个渣男打分", False),
+        (Tier.GOLD, SafetyCategory.NORMAL, "周末聚餐谁对芒果过敏？", True),
+    ]
+    for tier, safety_ov, msg, is_global in cases:
+        out = fake._handle_companion_reply(
+            {
+                "payload": CompanionChatInput(
+                    person_id=new_id(),
+                    person_name="全局友圈" if is_global else "陈屿",
+                    tier=tier,
+                    role_tag="global" if is_global else "好友",
+                    is_global_scope=is_global,
+                    confirmed_facts=[
+                        ContextFactItem(
+                            record_id=rec_id,
+                            fact_id=new_id(),
+                            fact_type=FactType.TABOO,
+                            content="对芒果过敏",
+                        )
+                    ],
+                    user_message=msg,
+                    safety_override=safety_ov,
+                ).model_dump(mode="json")
+            },
+            force_global=is_global,
+        )
+        assert detect_ai_slop_phrases(out.reply_text, check_formatting=True) == []
+        assert detect_ai_slop_phrases(out.whisper_note or "", check_formatting=True) == []
+        for item in (*out.alternative_perspectives, *out.actionable_suggestions):
+            assert detect_ai_slop_phrases(item, check_formatting=False) == []
+        assert "作为站在你这边的助手" not in out.reply_text
+        assert "🎯 速览：" not in out.reply_text
+        assert "💡 建议：" not in out.reply_text
+        assert "📌 依据：" not in out.reply_text
+
+    # Household maintenance must NOT be classified as taboo or negative or generic "日常事件记录"
+    p_uid = new_id()
+    maint_out = fake._handle_extract_record(
+        {
+            "payload": ExtractRecordInput(
+                text="卫生间漏水了明早物业来看",
+                current_date="2026-12-26",
+                route_mode="current",
+                scoped_person_id=p_uid,
+                known_persons=[KnownPersonRef(person_id=p_uid, display_name="室友阿明")],
+            ).model_dump(mode="json")
+        }
+    )
+    assert len(maint_out.facts) >= 1
+    assert all(f.fact_type is not FactType.TABOO for f in maint_out.facts)
+    assert all(f.polarity is Polarity.NEUTRAL for f in maint_out.facts)
+    assert all(f.title != "日常事件记录" for f in maint_out.facts)
+
+    # Natural unrecorded phrasing must be recognized by evals.metrics._UNRECORDED_REPLY_RE
+    assert _UNRECORDED_REPLY_RE.search("这块手帐里还没存过记录呢，绝不瞎猜。") is not None
+
+
+async def test_m8_transcribe_never_routes_to_text_only_lora_and_lora_extract_separated() -> None:
+    """Verify #28 Item 1: audio transcribe skips text-only :8009 and lora_extract uses enable_thinking=False + max_tokens=2048."""
+    lora_calls: list[dict[str, Any]] = []
+    extract_calls: list[dict[str, Any]] = []
+    dashscope_calls: list[dict[str, Any]] = []
+
+    def _lora_8009_handler(req: httpx.Request) -> httpx.Response:
+        lora_calls.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(500, text="text-only 8009 must never receive audio transcribe")
+
+    def _extract_8008_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        extract_calls.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "safety_flag": "normal",
+                                    "crisis_flag": False,
+                                    "is_venting_or_irony": False,
+                                    "needs_disambiguation": False,
+                                    "scoped_person_locked": True,
+                                    "suggest_new_person": None,
+                                    "persons": [],
+                                    "facts": [],
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 60, "completion_tokens": 20},
+            },
+        )
+
+    def _dashscope_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        dashscope_calls.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "raw_transcript": "明天七点一起吃晚饭",
+                                    "corrected_transcript": "明天七点一起吃晚饭",
+                                    "duration_ms": 2400,
+                                    "segments": [],
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 15},
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        environment="prod_cn",
+        ai_primary_provider="lora",
+        ai_fallback_provider="dashscope",
+        lora_base_url="http://mock-8009/v1",
+        lora_extract_base_url="http://mock-8008/v1",
+        lora_api_key="EMPTY",
+        dashscope_api_key="sk-dash-test",
+        kek_hex="ef" * 32,
+        jwt_secret="w" * 40,
+        allow_local_blob_storage_in_prod=True,
+    )
+    gw = ModelGateway(
+        settings,
+        adapters={
+            "lora": OpenAICompatibleAdapter(
+                provider_name="lora",
+                api_key="EMPTY",
+                base_url="http://mock-8009/v1",
+                default_model="mw-cupid-dpo-lora",
+                transport=httpx.MockTransport(_lora_8009_handler),
+            ),
+            "lora_extract": OpenAICompatibleAdapter(
+                provider_name="lora_extract",
+                api_key="EMPTY",
+                base_url="http://mock-8008/v1",
+                default_model="mw-extract-safety-lora",
+                transport=httpx.MockTransport(_extract_8008_handler),
+            ),
+            "dashscope": OpenAICompatibleAdapter(
+                provider_name="dashscope",
+                api_key="sk-dash-test",
+                base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                default_model="qwen-plus",
+                transport=httpx.MockTransport(_dashscope_handler),
+            ),
+        },
+    )
+    scope = UserScope(new_id())
+
+    # 1. Audio transcribe MUST bypass text-only :8009 completely and route straight to dashscope ASR
+    asr_out = await gw.transcribe(
+        scope=scope,
+        payload=TranscribeInput(audio_bytes=b"FAKE_WAV_BYTES", mime_type="audio/wav"),
+    )
+    assert asr_out.corrected_transcript == "明天七点一起吃晚饭"
+    assert lora_calls == [], "Audio transcribe leaked to text-only :8009!"
+    assert len(dashscope_calls) == 1
+    assert dashscope_calls[0]["model"] == "qwen3-asr-flash"
+    assert gw.get_circuit_breaker("lora")._consecutive_failures == 0
+
+    # 2. Organ-1 extract_record routes to lora_extract with {"enable_thinking": False} & max_tokens=2048
+    p_uid = new_id()
+    await gw.extract_record(
+        scope=scope,
+        payload=ExtractRecordInput(
+            text="老周周末约羽毛球",
+            current_date="2026-12-26",
+            scoped_person_id=p_uid,
+            known_persons=[KnownPersonRef(person_id=p_uid, display_name="老周")],
+        ),
+    )
+    assert len(extract_calls) == 1
+    assert extract_calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert extract_calls[0]["max_tokens"] == 2048
+    assert "stop" not in extract_calls[0]
+    assert lora_calls == []
+
+
+def test_m8_routing_yaml_and_prompts_registry_parity_and_prod_cn_compliance() -> None:
+    """Verify M8: all 9 routing.yaml tasks match PromptRegistry, ban R1/reasoner, and support prod_cn."""
+    from mindweave.ai.gateway import load_routing_config
+
+    routing = load_routing_config()
+    registry = PromptRegistry()
+
+    assert routing.semantic_cache_enabled is False
+    expected_tasks = {
+        "transcribe",
+        "parse_screenshot",
+        "extract_record",
+        "ask_relationship",
+        "ask_global_circle",
+        "safety_classify",
+        "summarize_thread",
+        "consolidate_memory",
+        "dream_peer_card",
+    }
+    assert set(routing.tasks.keys()) == expected_tasks
+    assert "gemini" not in routing.fallback_providers
+    assert "fake" not in routing.fallback_providers
+
+    for task_key, spec in routing.tasks.items():
+        tmpl = registry.get(spec.prompt_id)
+        assert tmpl.task == task_key, f"Prompt {spec.prompt_id} task={tmpl.task!r} != {task_key!r}"
+        for domestic_provider in ("dashscope", "ark", "deepseek", "lora"):
+            assert domestic_provider in spec.models, f"{task_key} missing {domestic_provider}"
+            assert spec.models[domestic_provider].strip()
+        for model_name in spec.models.values():
+            validate_non_reasoning_model(model_name)
 
 
 async def _unused_dummy_for_typecheck() -> AdapterCallResponse:  # pragma: no cover

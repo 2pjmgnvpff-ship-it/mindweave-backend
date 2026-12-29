@@ -630,6 +630,11 @@ def test_deploy_cloudrun_prod_uses_secrets_update_env_and_smoke_gate(tmp_path: P
                 "MINDWEAVE_SYSTEM_DATABASE_URL_SECRET": "mw-sys-db:latest",
                 "MINDWEAVE_KEK_HEX_SECRET": "mw-kek:latest",
                 "MINDWEAVE_JWT_SECRET_SECRET": "mw-jwt:latest",
+                "MINDWEAVE_BLOB_STORAGE_BACKEND": "s3",
+                "MINDWEAVE_S3_BUCKET": "mw-prod-blobs",
+                "MINDWEAVE_S3_ENDPOINT_URL": "https://oss-cn-shanghai.aliyuncs.com",
+                "MINDWEAVE_S3_ACCESS_KEY_ID_SECRET": "mw-s3-ak:latest",
+                "MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET": "mw-s3-sk:latest",
                 "CORS_ORIGINS": cors,
             }
         )
@@ -643,10 +648,14 @@ def test_deploy_cloudrun_prod_uses_secrets_update_env_and_smoke_gate(tmp_path: P
         assert res.returncode == 0, f"Prod deploy failed:\nstdout={res.stdout}\nstderr={res.stderr}"
 
     calls = [json.loads(line) for line in gcloud_log.read_text(encoding="utf-8").splitlines()]
-    deploy_call = next(c for c in calls if c[:2] == ["run", "deploy"])
+    deploy_calls = [c for c in calls if c[:2] == ["run", "deploy"]]
+    assert len(deploy_calls) == 2, f"Expected API + dedicated worker deploy, got {deploy_calls}"
+    deploy_call = deploy_calls[0]
+    worker_call = deploy_calls[1]
     assert "--update-env-vars" in deploy_call
     assert "--set-env-vars" not in deploy_call
     assert "--set-secrets" in deploy_call
+    assert "--timeout" in deploy_call
 
     env_arg = deploy_call[deploy_call.index("--update-env-vars") + 1]
     assert env_arg.startswith("^|^")
@@ -654,12 +663,22 @@ def test_deploy_cloudrun_prod_uses_secrets_update_env_and_smoke_gate(tmp_path: P
     assert "MINDWEAVE_ALLOW_EPHEMERAL_DEMO=false" in env_arg
     assert "MINDWEAVE_EXPOSE_DEV_OTP_IN_RESPONSE=false" in env_arg
     assert "MINDWEAVE_ALLOW_DEV_MOCK_APPLE_AUTH=false" in env_arg
+    assert "MINDWEAVE_BLOB_STORAGE_BACKEND=s3" in env_arg
+    assert "MINDWEAVE_S3_BUCKET=mw-prod-blobs" in env_arg
     assert "MINDWEAVE_BLOB_STORAGE_DIR=/var/lib/mindweave/blobs" in env_arg
     assert f"MINDWEAVE_CORS_ORIGINS={cors}" in env_arg
 
     secrets_arg = deploy_call[deploy_call.index("--set-secrets") + 1]
     assert "MINDWEAVE_KEK_HEX=mw-kek:latest" in secrets_arg
     assert "MINDWEAVE_JWT_SECRET=mw-jwt:latest" in secrets_arg
+    assert "MINDWEAVE_S3_ACCESS_KEY_ID=mw-s3-ak:latest" in secrets_arg
+    assert "MINDWEAVE_S3_SECRET_ACCESS_KEY=mw-s3-sk:latest" in secrets_arg
+
+    # Dedicated prod background worker runs python -m mindweave.workers with --no-allow-unauthenticated
+    assert worker_call[2].endswith("-worker")
+    assert "--no-allow-unauthenticated" in worker_call
+    assert "--no-cpu-throttling" in worker_call
+    assert "-m,mindweave.workers" in worker_call
     assert "All live alignment checks PASSED" in res.stdout
 
 

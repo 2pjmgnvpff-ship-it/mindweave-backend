@@ -479,6 +479,14 @@ cal = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 ece_after = float(cal["ece_after"])
 if ece_after >= 0.05:
     raise SystemExit(f"Calibration ECE {ece_after:.5f} >= 0.05 gate!")
+if cal.get("calibration_source") != "empirical_holdout":
+    raise SystemExit(
+        f"Production calibration requires calibration_source='empirical_holdout', got {cal.get('calibration_source')!r}"
+    )
+if int(cal.get("n_empirical_samples", 0)) < 40:
+    raise SystemExit(
+        f"Production calibration requires >= 40 empirical samples, got {cal.get('n_empirical_samples')!r}"
+    )
 PY
 
 # ---------------------------------------------------------------------------

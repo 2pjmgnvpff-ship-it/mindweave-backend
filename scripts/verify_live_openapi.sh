@@ -136,9 +136,16 @@ missing_schemas = sorted(set(repo_schemas) - set(live_schemas))
 if missing_schemas:
     errors.append(f"Missing OpenAPI schemas on live target ({len(missing_schemas)}): {missing_schemas[:10]}")
 
-# Explicit MW-001 v16 contract invariants
-if ("/v1/persons/{person_id}/background:from-material", "post") not in live_ops:
-    errors.append("Missing required v16 route: POST /v1/persons/{person_id}/background:from-material")
+# Explicit MW-001 v16 + compliance contract invariants
+for required_op in (
+    ("/v1/persons/{person_id}/background:from-material", "post"),
+    ("/v1/companion/forget", "post"),
+    ("/v1/auth/capabilities", "get"),
+    ("/v1/me/ai-consent", "get"),
+    ("/v1/me/ai-consent", "put"),
+):
+    if required_op not in live_ops:
+        errors.append(f"Missing required route: {required_op[1].upper()} {required_op[0]}")
 
 def check_props(schema_name: str, required_props: list[str]) -> None:
     schema = live_schemas.get(schema_name)

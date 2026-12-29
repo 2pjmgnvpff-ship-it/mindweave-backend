@@ -438,6 +438,9 @@ def synthesize_deterministic_person_page(
         if not rec_id_str or rec_id_str in seen_rec_ids:
             continue
         clean_summary = _scrub_forbidden_terms(ep.summary)
+        clean_summary = re.sub(
+            r"^(?:日常事件记录|日常随手记|随手记录)[：:]\s*", "", clean_summary
+        ).strip()
         if not clean_summary:
             continue
         seen_rec_ids.add(rec_id_str)
@@ -597,15 +600,18 @@ def synthesize_deterministic_circle_page(
         if not in_circle:
             continue
 
-        # Hard Sentinel/Privacy Rule: physically exclude any episode whose only in-circle
-        # participant is Tier.SILVER (both 1v1 SILVER confessions and SILVER + outsider).
-        if len(in_circle) == 1 and all(member_tiers.get(pid) is Tier.SILVER for pid in in_circle):
+        # Hard Sentinel/Privacy Rule: physically exclude ANY episode involving a Tier.SILVER
+        # participant (even if a Silver record mentions a Gold circle member!).
+        if any(member_tiers.get(pid) is Tier.SILVER for pid in participants):
             continue
 
         rec_id_str = str(ep.record_id).strip()
         if not rec_id_str or rec_id_str in seen_rec_ids:
             continue
         clean_summary = _scrub_forbidden_terms(ep.summary)
+        clean_summary = re.sub(
+            r"^(?:日常事件记录|日常随手记|随手记录)[：:]\s*", "", clean_summary
+        ).strip()
         if not clean_summary:
             continue
         seen_rec_ids.add(rec_id_str)

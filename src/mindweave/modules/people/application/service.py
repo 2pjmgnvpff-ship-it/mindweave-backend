@@ -413,10 +413,14 @@ class PeopleService:
                     )
 
                 if "visual_tokens" in patch_fields and patch_fields["visual_tokens"] is not None:
-                    existing_vault = (row.visual_tokens or {}).get("_silver_vault")
+                    existing_internal = {
+                        k: v
+                        for k, v in (row.visual_tokens or {}).items()
+                        if isinstance(k, str) and k.startswith("_")
+                    }
                     validated_tokens = validate_visual_tokens(patch_fields["visual_tokens"])
-                    if isinstance(existing_vault, dict):
-                        validated_tokens = {**validated_tokens, "_silver_vault": existing_vault}
+                    if existing_internal:
+                        validated_tokens = {**validated_tokens, **existing_internal}
                     row.visual_tokens = validated_tokens
             except CopyPolicyViolationError as exc:
                 raise _translate_domain_error(exc) from exc
@@ -721,6 +725,52 @@ class PeopleService:
                     if pid != person_id and pid in row_map:
                         row_map[pid].rank = updated_rank
                         row_map[pid].updated_at = now
+
+                # P0-03 (2C): Demoting to Tier.SILVER MUST purge proactive sparks for this person
+                # AND strip them from shared social circles so no Silver content leaks!
+                if plan.new_tier is Tier.SILVER:
+                    from sqlalchemy import delete as sa_delete
+                    from sqlalchemy import select as sa_select
+
+                    from mindweave.core.orm import ProactiveSparkRow, SocialCircleRow
+
+                    await session.execute(
+                        sa_delete(ProactiveSparkRow).where(
+                            ProactiveSparkRow.user_id == scope.user_id,
+                            ProactiveSparkRow.person_id == person_id,
+                        )
+                    )
+                    active_circles = list(
+                        (
+                            await session.scalars(
+                                sa_select(SocialCircleRow).where(
+                                    SocialCircleRow.user_id == scope.user_id,
+                                    SocialCircleRow.deleted_at.is_(None),
+                                )
+                            )
+                        ).all()
+                    )
+                    affected_circle_ids: list[UUID] = []
+                    for crow in active_circles:
+                        members = list(crow.member_person_ids or [])
+                        if person_id not in members:
+                            continue
+                        affected_circle_ids.append(crow.id)
+                        remaining = [mid for mid in members if mid != person_id]
+                        crow.member_person_ids = remaining
+                        crow.circle_page_enc = None
+                        crow.source_cursor_seq = max(1, crow.source_cursor_seq + 1)
+                        crow.version += 1
+                        crow.updated_at = now
+                        if len(remaining) < 2:
+                            crow.deleted_at = now
+                    if affected_circle_ids:
+                        await session.execute(
+                            sa_delete(ProactiveSparkRow).where(
+                                ProactiveSparkRow.user_id == scope.user_id,
+                                ProactiveSparkRow.circle_id.in_(affected_circle_ids),
+                            )
+                        )
                 await session.flush()
 
             outcome = TierTransitionOutcome(plan=plan, version=target_row.version)
@@ -926,7 +976,7 @@ class PeopleService:
             person_row = await self._repo.get_person_row(session, scope, person_id, for_update=True)
             if Tier.from_any(person_row.tier) is Tier.SILVER:
                 raise ValidationFailedError(
-                    "银盾人物遵循零照片隐私护盾，不可上传照片或人像。",
+                    "银箭人物遵循零照片隐私护盾，不可上传照片或人像。",
                     error_code="silver_tier_photo_forbidden",
                     extensions={"field": "tier", "slot": slot.value},
                 )
@@ -1037,7 +1087,7 @@ class PeopleService:
             person_row = await self._repo.get_person_row(session, scope, person_id, for_update=True)
             if Tier.from_any(person_row.tier) is Tier.SILVER:
                 raise ValidationFailedError(
-                    "银盾人物遵循零照片隐私护盾，不可设置背景摄影。",
+                    "银箭人物遵循零照片隐私护盾，不可设置背景摄影。",
                     error_code="silver_tier_photo_forbidden",
                     extensions={"field": "tier"},
                 )
@@ -1246,6 +1296,10 @@ class PeopleService:
                 ev_sha_raw = card_meta.get("evidenceSha256")
                 ev_ts_raw = card_meta.get("evidenceIngestedAt")
 
+                from mindweave.modules.people.domain.dispute_ledger import (
+                    compute_entry_amount_total,
+                )
+
                 entries.append(
                     DisputeLedgerEntry(
                         id=rec.id,
@@ -1256,7 +1310,9 @@ class PeopleService:
                         title=clean_title,
                         summary=summary,
                         amounts=amounts,
-                        amount_total=round(sum(amounts), 2),
+                        amount_total=compute_entry_amount_total(
+                            f"{clean_title} {summary}", amounts
+                        ),
                         countermeasure=countermeasure,
                         is_evidence=is_ev,
                         evidence_kind=str(ev_kind_raw) if ev_kind_raw else None,
@@ -1265,6 +1321,8 @@ class PeopleService:
                         media_url=media_url,
                     )
                 )
+
+            from mindweave.modules.people.domain.dispute_ledger import compute_entry_amount_total
 
             for frow, f_text in standalone_facts:
                 if any(f_text in prev or prev in f_text for prev in covered_summaries):
@@ -1285,7 +1343,7 @@ class PeopleService:
                         title="客观事项留痕",
                         summary=f_text,
                         amounts=amounts,
-                        amount_total=round(sum(amounts), 2),
+                        amount_total=compute_entry_amount_total(f_text, amounts),
                         countermeasure=extract_countermeasure(f_text),
                         is_evidence=False,
                         evidence_kind=None,

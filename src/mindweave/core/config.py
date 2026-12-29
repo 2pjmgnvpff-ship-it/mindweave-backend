@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     # Cryptography & Auth
     kek_id: str = "kek-local-v1"
     kek_hex: str = Field(default=DEFAULT_DEV_KEK_HEX, min_length=64, max_length=64)
+    kek_keyring: dict[str, str] = Field(default_factory=dict)
     dek_cache_ttl_seconds: int = 300
     dek_cache_max_entries: int = 2048
 
@@ -88,14 +89,32 @@ class Settings(BaseSettings):
     smtp_use_ssl: bool = False
     smtp_timeout_seconds: float = Field(default=10.0, gt=0.0)
 
-    # Storage
+    # Storage (Local Encrypted Blob Store OR S3/OSS/R2-compatible Encrypted Blob Store)
+    blob_storage_backend: Literal["local", "s3"] = "local"
+    allow_local_blob_storage_in_prod: bool = False
     blob_storage_dir: Path = Field(
         default_factory=lambda: Path(__file__).resolve().parents[3] / ".data" / "blobs"
     )
+    s3_bucket: str = ""
+    s3_endpoint_url: str = ""
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = Field(default="", repr=False)
+    s3_key_prefix: str = "mindweave"
     ephemeral_screenshot_by_default: bool = True
     max_audio_bytes: int = 10 * 1024 * 1024  # 10 MB
     max_audio_duration_sec: int = 120
     max_image_bytes: int = 10 * 1024 * 1024  # 10 MB
+
+    # Push Notification Providers (APNs HTTP/2 & Web Push VAPID)
+    apns_key_id: str = ""
+    apns_team_id: str = ""
+    apns_bundle_id: str = "app.mindweave.ios"
+    apns_private_key_pem: str = Field(default="", repr=False)
+    apns_use_sandbox: bool = True
+    web_push_vapid_public_key: str = ""
+    web_push_vapid_private_key: str = Field(default="", repr=False)
+    web_push_vapid_subject: str = "mailto:ops@mindweave.app"
 
     # AI Model Gateway (2026 4-Organ Matrix + 3-Bucket Waterfall + Self-Hosted LoRA)
     ai_primary_provider: Literal["fake", "gemini", "dashscope", "ark", "deepseek", "lora"] = "fake"
@@ -172,6 +191,16 @@ class Settings(BaseSettings):
                 "ADR-001 forbids reasoning models (DeepSeek-R1/reasoner) due to first-token latency"
             )
 
+        if self.blob_storage_backend == "s3":
+            if not self.s3_bucket.strip() or not self.s3_endpoint_url.strip():
+                raise ValueError(
+                    "blob_storage_backend='s3' requires non-empty s3_bucket and s3_endpoint_url"
+                )
+            if not self.s3_access_key_id.strip() or not self.s3_secret_access_key.strip():
+                raise ValueError(
+                    "blob_storage_backend='s3' requires s3_access_key_id and s3_secret_access_key"
+                )
+
         has_wildcard_cors = any(origin.strip() == "*" for origin in self.cors_origins)
         is_deployed = self.environment in ("staging", "prod", "prod_cn")
 
@@ -194,6 +223,13 @@ class Settings(BaseSettings):
                     "switch to a domestic filed model (dashscope / ark / deepseek / lora)."
                 )
         if is_deployed:
+            if (
+                self.ai_primary_provider == "gemini" or self.ai_fallback_provider == "gemini"
+            ) and not self.gemini_paid_tier_acknowledged:
+                raise ValueError(
+                    f"Compliance Gate: Gemini provider in {self.environment} requires "
+                    "MINDWEAVE_GEMINI_PAID_TIER_ACKNOWLEDGED=true (zero-training paid tier SLA)."
+                )
             if self.ai_primary_provider == "fake" or self.ai_fallback_provider == "fake":
                 raise ValueError(f"{self.environment} must not use fake AI provider")
             if (
@@ -209,6 +245,17 @@ class Settings(BaseSettings):
             if not self.apple_allowed_audiences:
                 raise ValueError(
                     f"{self.environment} requires non-empty apple_allowed_audiences for Apple Sign-In"
+                )
+            if (
+                self.environment in ("prod", "prod_cn")
+                and self.blob_storage_backend == "local"
+                and not self.allow_local_blob_storage_in_prod
+            ):
+                raise ValueError(
+                    f"{self.environment} forbids ephemeral local blob_storage_backend='local' "
+                    "(multi-instance containers lose local blobs on redeploy/scale). Configure "
+                    "MINDWEAVE_BLOB_STORAGE_BACKEND=s3 (S3/OSS/R2) or explicitly opt into "
+                    "MINDWEAVE_ALLOW_LOCAL_BLOB_STORAGE_IN_PROD=true on a single-node persistent volume."
                 )
         return self
 

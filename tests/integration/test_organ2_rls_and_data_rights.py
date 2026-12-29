@@ -34,7 +34,7 @@ async def test_social_circles_and_proactive_sparks_enforce_rls_and_export_cleanl
 ) -> None:
     assert "social_circles" in RLS_PROTECTED_TABLES
     assert "proactive_sparks" in RLS_PROTECTED_TABLES
-    assert len(RLS_PROTECTED_TABLES) == 21
+    assert len(RLS_PROTECTED_TABLES) == 22
 
     registrations = data_rights_registry.all_registrations()
     assert registrations["social_circles"].export_section == "socialCircles"
@@ -306,34 +306,56 @@ async def test_social_circles_and_proactive_sparks_enforce_rls_and_export_cleanl
         )
         await sess_a.flush()
 
-        sess_a.add(
-            ChatMessageRow(
-                id=msg_a,
-                user_id=user_a,
-                thread_id=thread_a,
-                person_id=person_a_active,
-                role="assistant",
-                content_enc=db_container.cipher.encrypt_str(
-                    dek_a,
-                    "要不要周五约阿泽去育音堂听演出？",
+        msg_a_forgotten = new_id()
+        sess_a.add_all(
+            [
+                ChatMessageRow(
+                    id=msg_a,
                     user_id=user_a,
-                    table="chat_messages",
-                    column="content_enc",
-                    row_id=msg_a,
+                    thread_id=thread_a,
+                    person_id=person_a_active,
+                    role="assistant",
+                    content_enc=db_container.cipher.encrypt_str(
+                        dek_a,
+                        "要不要周五约阿泽去育音堂听演出？",
+                        user_id=user_a,
+                        table="chat_messages",
+                        column="content_enc",
+                        row_id=msg_a,
+                    ),
+                    excluded_from_context=False,
+                    proposed_cards_enc=db_container.cipher.encrypt_json(
+                        dek_a,
+                        proposed_cards_payload,
+                        user_id=user_a,
+                        table="chat_messages",
+                        column="proposed_cards_enc",
+                        row_id=msg_a,
+                    ),
+                    referenced_record_ids=[record_a_active],
+                    tier_snapshot="gold",
+                    created_at=now,
                 ),
-                excluded_from_context=True,
-                proposed_cards_enc=db_container.cipher.encrypt_json(
-                    dek_a,
-                    proposed_cards_payload,
+                ChatMessageRow(
+                    id=msg_a_forgotten,
                     user_id=user_a,
-                    table="chat_messages",
-                    column="proposed_cards_enc",
-                    row_id=msg_a,
+                    thread_id=thread_a,
+                    person_id=person_a_active,
+                    role="user",
+                    content_enc=db_container.cipher.encrypt_str(
+                        dek_a,
+                        "这段已遗忘的私密对话绝不能出现在数据导出里",
+                        user_id=user_a,
+                        table="chat_messages",
+                        column="content_enc",
+                        row_id=msg_a_forgotten,
+                    ),
+                    excluded_from_context=True,
+                    referenced_record_ids=[],
+                    tier_snapshot="gold",
+                    created_at=now,
                 ),
-                referenced_record_ids=[record_a_active],
-                tier_snapshot="gold",
-                created_at=now,
-            )
+            ]
         )
         sess_a.add_all(
             [
@@ -610,7 +632,7 @@ async def test_social_circles_and_proactive_sparks_enforce_rls_and_export_cleanl
     assert len(sections["chatMessages"]) == 1
     exported_msg = sections["chatMessages"][0]
     assert exported_msg["id"] == str(msg_a)
-    assert exported_msg["excludedFromContext"] is True
+    assert exported_msg["excludedFromContext"] is False
     assert exported_msg["proposedCards"] == [proposed_cards_payload[0]]
 
     assert len(sections["socialCircles"]) == 1

@@ -11,6 +11,7 @@ from mindweave.core.dependencies import (
     AppContainer,
     consume_step_up_reauth_token,
     enforce_route_rate_limit,
+    extract_client_ip,
     get_container,
     get_current_user_scope,
     parse_uuid_param,
@@ -33,7 +34,7 @@ router = APIRouter(tags=["data-rights"])
 
 
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client is not None else None
+    return extract_client_ip(request)
 
 
 def _row_to_response(

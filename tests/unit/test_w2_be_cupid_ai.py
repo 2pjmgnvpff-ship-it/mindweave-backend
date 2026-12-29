@@ -165,6 +165,19 @@ class _InMemoryCompanionSession:
                     return p
             return None
 
+        if "FROM consents" in sql:
+            from mindweave.core.orm import ConsentRow
+
+            uid = next((v for k, v in params.items() if "user_id" in k), self._active_user_id)
+            return ConsentRow(
+                id=new_id(),
+                user_id=uid,
+                consent_kind="ai_processing",
+                policy_version="2026.12",
+                granted=True,
+                granted_at=datetime(2026, 12, 1, tzinfo=UTC),
+            )
+
         if "FROM user_preferences" in sql:
             uid = next((v for k, v in params.items() if "user_id" in k), None)
             for pref in self._store.prefs:

@@ -82,6 +82,22 @@ def test_init_supabase_roles_sql_least_privilege_grants_mw094() -> None:
     assert "0003_p0_auth_revocation" in sql
     assert "consumed_reauth_jtis" in sql
 
+    # P0-02 least-privilege hardening: revoke mindweave_app DML on all 7 non-RLS tables
+    assert "REVOKE ALL ON TABLES FROM mindweave_app" in normalized
+    assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM mindweave_app" in sql
+    for non_rls_table in (
+        "users",
+        "auth_identities",
+        "refresh_tokens",
+        "email_otp_challenges",
+        "background_jobs",
+        "audit_log",
+        "alembic_version",
+    ):
+        assert f"'{non_rls_table}'" in sql, (
+            f"init_supabase_roles.sql missing REVOKE for {non_rls_table}"
+        )
+
 
 # =============================================================================
 # 2. MW-096: Atomic `scripts/sync_ios_web_bundle.sh` + `--release` Mode
@@ -111,6 +127,13 @@ def test_sync_ios_web_bundle_syntax_and_atomic_structure_mw096() -> None:
     assert "assets/gleb/" in src
     assert "assets/photos/" in src
     assert 'node --check "${js_file}"' in src
+    # Stale legacy asset pin removed; new youth seed, ESM modules & favicon pinned
+    assert "pt_mom_garden.webp" not in src
+    assert "assets/v16/yf_manzi_hero.webp" in src
+    assert "scripts/dom_safe.mjs" in src
+    assert "scripts/state_epoch.mjs" in src
+    assert "scripts/native_bridge.mjs" in src
+    assert "favicon.ico" in src
 
 
 def test_sync_ios_web_bundle_atomic_preserves_existing_on_js_syntax_error_mw096(
@@ -156,8 +179,13 @@ def test_sync_ios_web_bundle_standard_vs_release_mode_mw096(tmp_path: Path) -> N
     )
     assert std_res.returncode == 0, f"Standard sync failed:\n{std_res.stderr}"
     assert (std_dest / "index.html").is_file()
+    assert (std_dest / "favicon.ico").is_file()
     assert (std_dest / "scripts" / "app.mjs").is_file()
+    assert (std_dest / "scripts" / "native_bridge.mjs").is_file()
+    assert (std_dest / "scripts" / "dom_safe.mjs").is_file()
+    assert (std_dest / "scripts" / "state_epoch.mjs").is_file()
     assert (std_dest / "assets" / "v16" / "seed_bundle.json").is_file()
+    assert (std_dest / "assets" / "v16" / "yf_manzi_hero.webp").is_file()
 
     rel_res = subprocess.run(
         [str(SYNC_SCRIPT), "--release", "--dest", str(rel_dest)],
@@ -167,7 +195,10 @@ def test_sync_ios_web_bundle_standard_vs_release_mode_mw096(tmp_path: Path) -> N
     )
     assert rel_res.returncode == 0, f"Release sync failed:\n{rel_res.stderr}"
     assert (rel_dest / "index.html").is_file()
+    assert (rel_dest / "favicon.ico").is_file()
     assert (rel_dest / "scripts" / "app.mjs").is_file()
+    assert (rel_dest / "scripts" / "dom_safe.mjs").is_file()
+    assert (rel_dest / "scripts" / "state_epoch.mjs").is_file()
     assert (rel_dest / "assets" / "v16" / "seed_bundle.json").is_file()
     assert not (rel_dest / "assets" / "gleb").exists()
     assert not (rel_dest / "assets" / "photos").exists()
@@ -392,7 +423,7 @@ def test_simulator_xcuitest_semantic_labels_and_deprecated_selector_guard() -> N
     xcui_path = REPO_ROOT / "ios" / "MindWeaveUITests" / "MindWeaveSimulatorEvalTests.swift"
     src = _read(xcui_path)
 
-    # All current Wave 2 / Wave 3B semantic accessibility labels must be used
+    # All current canonical 金箭 / 银箭 semantic accessibility labels must be used
     required_labels = (
         '"记一笔"',
         '"打开丘比特关系伴侣"',
@@ -406,8 +437,8 @@ def test_simulator_xcuitest_semantic_labels_and_deprecated_selector_guard() -> N
         '"打开手帐抽屉"',
         '"关闭手帐抽屉"',
         '"返回手帐"',
-        '"银盾 · 边界"',
-        '"银盾"',
+        '"银箭 · 边界"',
+        '"银箭"',
         '"人物名册"',
     )
     for token in required_labels:
@@ -419,7 +450,7 @@ def test_simulator_xcuitest_semantic_labels_and_deprecated_selector_guard() -> N
     assert "app.textFields.matching(" in src
     assert "findCupidChatInput(timeout: 10)" in src
 
-    # Zero deprecated / drifted selectors may re-enter XCUITest
+    # Zero deprecated / drifted selectors (including retired 银盾) may re-enter XCUITest
     deprecated_tokens = (
         "按住断弧语音或轻点随记",
         "进入丘比特全屏对话",
@@ -427,7 +458,7 @@ def test_simulator_xcuitest_semantic_labels_and_deprecated_selector_guard() -> N
         "人物名册与记繁琐",
         "全部人物与记繁琐名册",
         "银箭 · 记恨",
-        '"银箭"',
+        "银盾",
     )
     for bad in deprecated_tokens:
         assert bad not in src, (
@@ -439,6 +470,8 @@ def test_webkit_e2e_audit_script_zero_deprecated_labels() -> None:
     src = _read(SCRIPTS_DIR / "audit_webkit_e2e.py")
     for bad in (
         "银箭 · 记恨",
+        "银盾 · 边界",
+        "银盾边界",
         "人物名册与记繁琐",
         "全部人物与记繁琐名册",
         "进入丘比特全屏对话",
@@ -473,7 +506,7 @@ def test_xcuitest_labels_cross_checked_against_live_webapp_sources() -> None:
         "关闭人物名册面板",
         "关闭设置面板",
         "全部人物名册",
-        "银盾 · 边界",
+        "银箭 · 边界",
         "金箭 · 记爱",
         "寻句检索",
         "设置与数据主权",
@@ -592,7 +625,7 @@ def test_capture_sheet_keyboard_open_compacts_chrome_and_scrolls_focused_input()
 
     xcui_src = _read(REPO_ROOT / "ios" / "MindWeaveUITests" / "MindWeaveSimulatorEvalTests.swift")
     assert "CGVector(dx: 0.28, dy: 0.32)" in xcui_src
-    assert 'firstStaticText(containing: "银盾同盟", timeout: 3)' in xcui_src
+    assert 'firstStaticText(containing: "银箭", timeout: 3)' in xcui_src
 
 
 def test_voice_arc_and_undo_receipt_prevent_ios_ax_flood() -> None:

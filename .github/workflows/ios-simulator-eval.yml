@@ -8,18 +8,34 @@ on:
       - "src/mindweave/webapp/**"
       - "src/mindweave/modules/**"
       - "src/mindweave/core/**"
+      - "src/mindweave/ai/**"
+      - "src/mindweave/shared/**"
+      - "src/mindweave/main.py"
+      - "migrations/**"
+      - "prompts/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - "ios/**"
       - "scripts/sync_ios_web_bundle.sh"
       - "scripts/audit_webkit_e2e.py"
+      - "tests/e2e/verify_organ2_webkit_e2e.py"
       - ".github/workflows/ios-simulator-eval.yml"
   pull_request:
     paths:
       - "src/mindweave/webapp/**"
       - "src/mindweave/modules/**"
       - "src/mindweave/core/**"
+      - "src/mindweave/ai/**"
+      - "src/mindweave/shared/**"
+      - "src/mindweave/main.py"
+      - "migrations/**"
+      - "prompts/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - "ios/**"
       - "scripts/sync_ios_web_bundle.sh"
       - "scripts/audit_webkit_e2e.py"
+      - "tests/e2e/verify_organ2_webkit_e2e.py"
       - ".github/workflows/ios-simulator-eval.yml"
 
 permissions:
@@ -60,15 +76,14 @@ jobs:
           python-version: "3.12"
           enable-cache: false
 
-      - name: Install locked backend dependencies
+      - name: Install locked backend & Playwright dependencies
         run: |
           set -euo pipefail
-          uv sync --frozen --no-dev
+          uv sync --frozen --extra ml
 
       - name: Install Playwright WebKit runtime
         run: |
           set -euo pipefail
-          uv pip install --python .venv/bin/python playwright
           uv run playwright install --with-deps webkit
 
       - name: Bootstrap PostgreSQL 16 FORCE RLS roles & run migrations
@@ -76,13 +91,17 @@ jobs:
           PGPASSWORD: postgres_ci_password
         run: |
           set -euo pipefail
-          psql -h 127.0.0.1 -p 55432 -U postgres -d mindweave <<'SQL'
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55432 -U postgres -d mindweave <<'SQL'
           CREATE ROLE mindweave_owner LOGIN PASSWORD 'mindweave_owner' CREATEDB;
           CREATE ROLE mindweave_app LOGIN PASSWORD 'mindweave_app' NOSUPERUSER NOBYPASSRLS;
           CREATE ROLE mindweave_system LOGIN PASSWORD 'mindweave_system' NOSUPERUSER BYPASSRLS;
           ALTER DATABASE mindweave OWNER TO mindweave_owner;
           ALTER SCHEMA public OWNER TO mindweave_owner;
           GRANT USAGE ON SCHEMA public TO mindweave_app, mindweave_system;
+          ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mindweave_app, mindweave_system;
+          ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+            GRANT USAGE, SELECT ON SEQUENCES TO mindweave_app, mindweave_system;
           SQL
           export MINDWEAVE_APP_DATABASE_URL="postgresql+asyncpg://mindweave_app:mindweave_app@127.0.0.1:55432/mindweave"
           export MINDWEAVE_SYSTEM_DATABASE_URL="postgresql+asyncpg://mindweave_system:mindweave_system@127.0.0.1:55432/mindweave"
@@ -107,16 +126,18 @@ jobs:
           UVICORN_PID=$!
 
           for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:8767/healthz >/dev/null 2>&1; then
+            if curl -fsS http://127.0.0.1:8767/readyz >/dev/null 2>&1; then
               break
             fi
             sleep 0.5
           done
-          curl -fsS http://127.0.0.1:8767/healthz
+          curl -fsS http://127.0.0.1:8767/readyz
 
           set +e
           uv run python scripts/audit_webkit_e2e.py --base-url http://127.0.0.1:8767 --out-dir webkit_eval_out
           E2E_STATUS=$?
+          uv run python tests/e2e/verify_organ2_webkit_e2e.py --base-url http://127.0.0.1:8767 --out-dir webkit_eval_out/organ2
+          ORGAN2_STATUS=$?
           set -e
 
           kill "${UVICORN_PID}" 2>/dev/null || true
@@ -130,7 +151,7 @@ jobs:
             echo "ZERO 5xx backend HTTP errors!"
           fi
 
-          if (( E2E_STATUS != 0 || HTTP_GATE_STATUS != 0 )); then
+          if (( E2E_STATUS != 0 || ORGAN2_STATUS != 0 || HTTP_GATE_STATUS != 0 )); then
             exit 1
           fi
 
@@ -210,18 +231,22 @@ jobs:
             sleep 0.5
           done
 
-          "${PG_BIN}/psql" -h 127.0.0.1 -p 55432 -U postgres -d postgres <<'SQL'
+          "${PG_BIN}/psql" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55432 -U postgres -d postgres <<'SQL'
           CREATE ROLE mindweave_owner LOGIN PASSWORD 'mindweave_owner' CREATEDB;
           CREATE ROLE mindweave_app LOGIN PASSWORD 'mindweave_app' NOSUPERUSER NOBYPASSRLS;
           CREATE ROLE mindweave_system LOGIN PASSWORD 'mindweave_system' NOSUPERUSER BYPASSRLS;
           CREATE DATABASE mindweave OWNER mindweave_owner;
           SQL
 
-          "${PG_BIN}/psql" -h 127.0.0.1 -p 55432 -U postgres -d mindweave <<'SQL'
+          "${PG_BIN}/psql" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55432 -U postgres -d mindweave <<'SQL'
           GRANT ALL PRIVILEGES ON DATABASE mindweave TO mindweave_owner;
           ALTER SCHEMA public OWNER TO mindweave_owner;
           GRANT USAGE, CREATE ON SCHEMA public TO mindweave_owner;
           GRANT USAGE ON SCHEMA public TO mindweave_app, mindweave_system;
+          ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mindweave_app, mindweave_system;
+          ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+            GRANT USAGE, SELECT ON SEQUENCES TO mindweave_app, mindweave_system;
           SQL
 
           export MINDWEAVE_APP_DATABASE_URL="postgresql+asyncpg://mindweave_app:mindweave_app@127.0.0.1:55432/mindweave"
@@ -247,13 +272,13 @@ jobs:
           echo $! > "${RUNNER_TEMP}/uvicorn.pid"
 
           for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:8766/healthz >/dev/null 2>&1; then
+            if curl -fsS http://127.0.0.1:8766/readyz >/dev/null 2>&1; then
               echo "MindWeave backend ready on http://127.0.0.1:8766"
               break
             fi
             sleep 0.5
           done
-          curl -fsS http://127.0.0.1:8766/healthz
+          curl -fsS http://127.0.0.1:8766/readyz
 
       - name: Boot real Apple iPhone Simulator, record 60fps H.264 video & run 3 Real User Sessions
         run: |

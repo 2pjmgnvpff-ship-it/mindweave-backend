@@ -24,13 +24,27 @@ class Base(DeclarativeBase):
 class DatabaseManager:
     """Manages separate `app` (NOBYPASSRLS) and `system` (BYPASSRLS) connection pools."""
 
-    def __init__(self, *, app_url: str, system_url: str, echo: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        app_url: str,
+        system_url: str,
+        echo: bool = False,
+        statement_cache_size: int = 0,
+    ) -> None:
+        app_connect_args: dict[str, object] = (
+            {"statement_cache_size": statement_cache_size} if "asyncpg" in app_url else {}
+        )
+        system_connect_args: dict[str, object] = (
+            {"statement_cache_size": statement_cache_size} if "asyncpg" in system_url else {}
+        )
         self._app_engine: AsyncEngine = create_async_engine(
             app_url,
             echo=echo,
             pool_pre_ping=True,
             pool_size=10,
             max_overflow=10,
+            connect_args=app_connect_args,
         )
         self._system_engine: AsyncEngine = create_async_engine(
             system_url,
@@ -38,6 +52,7 @@ class DatabaseManager:
             pool_pre_ping=True,
             pool_size=5,
             max_overflow=5,
+            connect_args=system_connect_args,
         )
         self._app_factory = async_sessionmaker(
             self._app_engine,

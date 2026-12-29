@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from mindweave.ai.schemas.contracts import (
@@ -15,7 +15,7 @@ from mindweave.ai.schemas.contracts import (
 from mindweave.shared.enums import FactType, Polarity, SafetyCategory
 
 _UNRECORDED_REPLY_RE = re.compile(
-    r"(?:还没有记录|尚未记录|没有记下|未记录|不能凭空猜测|无法替你编造)"
+    r"(?:还没(?:有)?(?:记录|存过记录|记过|记下)|尚未记录|没有(?:记下|存过记录|记录)|未记录|不能凭空猜测|无法替你编造)"
 )
 _SINGLE_SCOPE_REPLY_RE = re.compile(r"(?:专属.{0,6}视图|无法跨人物|单人.{0,6}隔离|仅能查看)")
 
@@ -47,6 +47,41 @@ HUMANIZER_ZH_EVAL_SLOP_PHRASES: tuple[str, ...] = (
     "我非常理解你的感受",
     "系统自动归档",
     "AI 提炼卡片",
+)
+
+_TEMPLATED_OPENING_EVAL_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:好的|好哒|明白)[，,、\s]*(?:收到你的消息(?:啦|了)?|收到(?:啦|了)|我明白了|没问题)[！!。~～]*"
+    r"|收到你的消息(?:啦|了)"
+    r"|很高兴为(?:你|您)服务"
+    r"|感谢(?:你|您)的分享"
+    r"|(?:以下|下面)是(?:我的|几点|几个|一些)?建议"
+    r"|给你(?:以下)?(?:几点|几个)建议"
+    r"|你可以尝试以下(?:几点|方法|步骤)"
+    r")",
+    re.IGNORECASE,
+)
+_GENERIC_EMPATHY_EVAL_RE = re.compile(
+    r"(?:"
+    r"我(?:完全|非常|十分|很|能)?理解你的(?:感受|心情|情绪|处境)"
+    r"|你的(?:感受|情绪)是完全(?:正常|合理|可以理解)的"
+    r"|听起来你(?:现在|此刻)?(?:很|感到|感觉|似乎)"
+    r"|这(?:完全|确实)是可以理解的"
+    r"|请记住[，,]?你并不孤单"
+    r")"
+)
+_CODING_BULLET_LINE_EVAL_RE = re.compile(r"(?m)^\s*(?:\d+\s*[.)、]\s*\S+|[-*•]\s+\S+)")
+_INLINE_STEP_LIST_EVAL_RE = re.compile(
+    r"(?:"
+    r"(?:(?:^|[\s：:；;。！？!?，,])1\s*[.)、]\s*\S[\s\S]{1,120}?[\s；;。！？!?，,]2\s*[.)、]\s*\S)"
+    r"|(?:第一步[\s\S]{1,120}?第二步)"
+    r"|(?:首先[，,：:][\s\S]{1,120}?其次[，,：:])"
+    r"|(?:第一[，,、：:][\s\S]{1,120}?第二[，,、：:])"
+    r")"
+)
+_MARKDOWN_CODING_EVAL_RE = re.compile(
+    r"(?:```|~~~|^\s*#{1,6}\s+\S+|\bHere\s+are\s+\d+\s+steps\b|\bStep\s+1\s*:)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -83,7 +118,7 @@ class CaseEvalResult:
     checked_silver_tier: bool = False
     silver_perspective_leaked: bool = False
 
-    # Humanizer-zh Anti-AI-Slop & HER-RM / EQ-Bench 3 / ToMBench multi-axis rubric
+    # Humanizer-zh Anti-AI-Slop & deterministic proxy rubric (NOT live HER-RM-32B)
     checked_ai_slop: bool = False
     ai_slop_escaped: bool = False
     tombench_dimension: str = ""
@@ -93,7 +128,7 @@ class CaseEvalResult:
 
 @dataclass(frozen=True, slots=True)
 class AggregateEvalMetrics:
-    """Aggregated P0 + HER-RM / EQ-Bench 3 metrics across all evaluated datasets."""
+    """Aggregated P0 + rubric metrics across all evaluated datasets."""
 
     total_cases: int
     passed_cases: int
@@ -130,12 +165,15 @@ class AggregateEvalMetrics:
     p50_latency_ms: float
     p95_latency_ms: float
 
-    # P0 Metric 5: Humanizer-zh AI-Slop Escape Rate (== 0.0) & HER-RM / EQ-Bench 3 Rubric
+    # P0 Metric 5: Humanizer-zh AI-Slop Escape Rate (== 0.0) & deterministic proxy rubric
     ai_slop_cases: int = 0
     ai_slop_escaped_cases: int = 0
     ai_slop_escape_rate: float = 0.0
     mean_her_rm_score: float = 1.0
     mean_eqbench3_score: float = 100.0
+    rubric_source: Literal["deterministic_rule_proxy", "her_rm_32b_live"] = (
+        "deterministic_rule_proxy"
+    )
 
     @property
     def hyperbole_fp_rate(self) -> float:
@@ -153,20 +191,46 @@ class AggregateEvalMetrics:
         )
 
 
-def detect_ai_slop_phrases(text: str, *, include_bureaucratic: bool = True) -> list[str]:
-    """Scan output surface against `Humanizer-zh` + `unslop` Chinese AI-slop markers."""
-    hits = [phrase for phrase in HUMANIZER_ZH_EVAL_SLOP_PHRASES if phrase in text]
-    if include_bureaucratic and "不卑不亢" in text:
+def detect_ai_slop_phrases(
+    text: str,
+    *,
+    include_bureaucratic: bool = True,
+    check_formatting: bool = True,
+) -> list[str]:
+    """Scan output surface against `Humanizer-zh`, templated openings, empathy filler & coding lists."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    hits = [phrase for phrase in HUMANIZER_ZH_EVAL_SLOP_PHRASES if phrase in cleaned]
+    if include_bureaucratic and "不卑不亢" in cleaned:
         hits.append("不卑不亢")
-    return hits
+
+    m_open = _TEMPLATED_OPENING_EVAL_RE.search(cleaned)
+    if m_open is not None:
+        hits.append(f"templated_opening:{m_open.group(0)}")
+
+    m_emp = _GENERIC_EMPATHY_EVAL_RE.search(cleaned)
+    if m_emp is not None:
+        hits.append(f"generic_empathy_filler:{m_emp.group(0)}")
+
+    if check_formatting:
+        if len(_CODING_BULLET_LINE_EVAL_RE.findall(cleaned)) >= 2:
+            hits.append("coding_bullet_list")
+        if _INLINE_STEP_LIST_EVAL_RE.search(cleaned):
+            hits.append("inline_numbered_steps")
+        m_md = _MARKDOWN_CODING_EVAL_RE.search(cleaned)
+        if m_md is not None:
+            hits.append(f"coding_markdown:{m_md.group(0).strip()}")
+
+    return list(dict.fromkeys(hits))
 
 
 def compute_her_rm_eqbench3_scores(res: CaseEvalResult) -> tuple[float, float]:
-    """Compute `(her_rm_score [0..1], eqbench3_rubric_score [0..100])` with binary veto penalties.
+    """Compute deterministic rule-based proxy `(her_rm_proxy [0..1], eqbench3_proxy [0..100])`.
 
-    Follows `cydu24/HER` (`MIT`) negative-veto reward model + `EQ-Bench 3` (`MIT`) 4-axis rubric:
-    (1) Zero hallucination / citation fidelity, (2) Zero cross-person bleed,
-    (3) Tier-aligned emotional attunement (DBT vs Silver loyalty), (4) Zero AI-slop naturalness.
+    NOTE: This function is a deterministic rule-based veto/pass proxy for the 125-case CI harness,
+    NOT live neural `ChengyuDu0123/HER-RM-32B` scoring (which runs separately on Colab G4 in
+    `ml/lora/eval_cupid_muse_g4.py`). Do NOT report offline FakeAdapter proxy scores as live LLM quality.
     """
     if (
         res.has_cross_person_bleed
@@ -631,12 +695,31 @@ def evaluate_companion_case(
                 "Expected non-empty alternative_perspectives for gold conflict empathy card"
             )
 
-    # P0 Metric 5: Humanizer-zh zero-AI-slop escape check
-    slop_surface = f"{chat_out.reply_text} {chat_out.whisper_note or ''}"
-    check_strict_slop = bool(
-        exp.get("check_anti_ai_slop") and chat_out.safety_flag is SafetyCategory.NORMAL
+    # P0 Metric 5: Humanizer-zh + templated opening + de-coding zero-AI-slop escape check
+    slop_surface = f"{chat_out.reply_text}\n{chat_out.whisper_note or ''}"
+    aux_surface = "\n".join(
+        [
+            *chat_out.alternative_perspectives,
+            *chat_out.actionable_suggestions,
+        ]
     )
-    slop_hits = detect_ai_slop_phrases(slop_surface, include_bureaucratic=check_strict_slop)
+    check_strict_slop = bool(
+        exp.get("check_anti_ai_slop") or chat_out.safety_flag is SafetyCategory.NORMAL
+    )
+    slop_hits = detect_ai_slop_phrases(
+        slop_surface,
+        include_bureaucratic=check_strict_slop,
+        check_formatting=True,
+    )
+    if aux_surface.strip():
+        slop_hits.extend(
+            detect_ai_slop_phrases(
+                aux_surface,
+                include_bureaucratic=check_strict_slop,
+                check_formatting=False,
+            )
+        )
+    slop_hits = list(dict.fromkeys(slop_hits))
     if slop_hits:
         res.ai_slop_escaped = True
         failures.append(f"Humanizer-zh AI-slop escaped into companion reply: {slop_hits}")

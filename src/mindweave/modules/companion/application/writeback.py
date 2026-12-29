@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -14,7 +15,7 @@ import mindweave.modules.capture as _capture_pkg  # noqa: F401
 from mindweave.ai.ports import ModelGatewayPort
 from mindweave.ai.schemas.contracts import ExtractRecordInput, KnownPersonRef
 from mindweave.core.clock import to_user_local
-from mindweave.core.dependencies import AppContainer
+from mindweave.core.dependencies import AppContainer, has_ai_processing_consent
 from mindweave.core.errors import NotFoundError, UpstreamAIError
 from mindweave.core.ids import new_id
 from mindweave.core.orm import (
@@ -31,6 +32,7 @@ from mindweave.core.orm import (
 from mindweave.modules.companion.domain.output_guard import sanitize_text
 from mindweave.modules.companion.domain.tier_policy import (
     decide_chat_writeback_gate,
+    is_interrogative_writeback_text,
     should_writeback_chat_message,
 )
 from mindweave.modules.memory.infra.reminders_helper import upsert_reminder_for_fact
@@ -96,6 +98,27 @@ class WritebackResult:
     status: str
 
 
+_GENUINE_TABOO_CUE_RE = re.compile(
+    r"(?:过敏|忌口|不吃|不能吃|不喝|不能喝|戒酒|禁酒|戒辣|戒糖|乳糖不耐|痛风|雷区|底线|最讨厌|绝对不能|别提|忌讳)",
+    re.IGNORECASE,
+)
+_HOUSEHOLD_LOGISTICS_RE = re.compile(
+    r"(?:漏水|水电|空调|冰箱|洗衣机|马桶|下水道|物业|房东|修水管|断网|路由器|快递|保洁|卫生间)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_writeback_fact_type(fact_type: FactType, content: str) -> FactType:
+    """Prevent household maintenance/logistics complaints (e.g. 卫生间漏水) from polluting red TABOO."""
+    if (
+        fact_type is FactType.TABOO
+        and _HOUSEHOLD_LOGISTICS_RE.search(content)
+        and not _GENUINE_TABOO_CUE_RE.search(content)
+    ):
+        return FactType.NOTE
+    return fact_type
+
+
 async def writeback_facts_from_chat_message(
     container: AppContainer,
     *,
@@ -106,12 +129,31 @@ async def writeback_facts_from_chat_message(
     """Extract personal/relationship facts from a user's chat message into the scrapbook via GatePolicy.
 
     Idempotent on `(user_id, f"chat-writeback:{message_id}")` via `captures.uq_captures_user_idem`.
-    Strictly preserves Invariants I1, I2, I3, I6, I10, and I12.
+    Uses 3-phase DB-session hygiene so NO PostgreSQL transaction or row lock is ever held across
+    external LLM calls. Strictly preserves Invariants I1, I2, I3, I6, I10, and I12.
     """
     gateway = _resolve_gateway(container, model_gateway)
     idem_key = f"chat-writeback:{message_id}"
 
+    # -------------------------------------------------------------------------
+    # Phase 1: Short pre-LLM DB read/init transaction (committed before LLM!)
+    # -------------------------------------------------------------------------
+    person_names_by_id: dict[UUID, str] = {}
+    person_tiers_by_id: dict[UUID, Tier] = {}
+    person_states_by_id: dict[UUID, PersonState] = {}
+    name_to_person_ids: dict[str, list[UUID]] = defaultdict(list)
+
     async with container.db.user_session(scope.user_scope) as session:
+        if not await has_ai_processing_consent(session, scope.user_scope):
+            return WritebackResult(
+                capture_id=new_id(),
+                record_ids=[],
+                confirmed_fact_ids=[],
+                pending_fact_ids=[],
+                inbox_item_ids=[],
+                status="skipped",
+            )
+
         existing_capture = await session.scalar(
             select(CaptureRow).where(
                 CaptureRow.user_id == scope.user_id,
@@ -213,7 +255,7 @@ async def writeback_facts_from_chat_message(
             row_id=msg_row.id,
         )
 
-        # Defense-in-depth writeback gate (MW-054): skip questions, greetings, XSS/test strings,
+        # Defense-in-depth writeback gate (MW-054 / P0-10): skip questions, greetings, XSS/test strings,
         # and non-declarative chat turns even if queued or invoked directly.
         if not should_writeback_chat_message(
             raw_user_text, SafetyCategory(msg_row.safety_category)
@@ -252,8 +294,6 @@ async def writeback_facts_from_chat_message(
             )
             session.add(capture_row)
             await session.flush()
-        else:
-            capture_row = existing_capture
 
         # Load user's active/provisional persons (excluding unassigned holding bucket) + aliases
         all_persons = list(
@@ -286,11 +326,7 @@ async def writeback_facts_from_chat_message(
             )
             aliases_by_person[arow.person_id].append(alias_str)
 
-        persons_by_id: dict[UUID, PersonRow] = {p.id: p for p in all_persons}
-        person_names_by_id: dict[UUID, str] = {}
-        name_to_person_ids: dict[str, list[UUID]] = defaultdict(list)
         known_refs: list[KnownPersonRef] = []
-
         for prow in all_persons:
             pname = container.cipher.decrypt_str(
                 dek,
@@ -301,6 +337,8 @@ async def writeback_facts_from_chat_message(
                 row_id=prow.id,
             )
             person_names_by_id[prow.id] = pname
+            person_tiers_by_id[prow.id] = Tier.from_any(prow.tier)
+            person_states_by_id[prow.id] = PersonState(prow.state)
             prole = (
                 container.cipher.decrypt_str(
                     dek,
@@ -340,18 +378,75 @@ async def writeback_facts_from_chat_message(
             known_persons=known_refs,
         )
 
-        record_ids: list[UUID] = []
-        confirmed_fact_ids: list[UUID] = []
-        pending_fact_ids: list[UUID] = []
-        inbox_item_ids: list[UUID] = []
+    # -------------------------------------------------------------------------
+    # Phase 2: External LLM extraction with ZERO open DB session / ZERO locks!
+    # -------------------------------------------------------------------------
+    meter_obj = getattr(gateway, "meter", None)
+    pre_meter_ids: set[UUID] = (
+        {r.id for r in meter_obj.recent_records}
+        if meter_obj is not None and hasattr(meter_obj, "recent_records")
+        else set()
+    )
+    extraction_failed = False
+    extract_out: Any = None
+    prompt_ver = ""
+    model_prof = ""
+    try:
+        extract_out, prompt_ver, model_prof = await gateway.extract_record(
+            scope=scope.user_scope,
+            payload=extract_input,
+            session=None,
+        )
+    except Exception:
+        extraction_failed = True
 
-        try:
-            extract_out, prompt_ver, model_prof = await gateway.extract_record(
-                scope=scope.user_scope,
-                payload=extract_input,
-                session=session,
+    # -------------------------------------------------------------------------
+    # Phase 3: Short post-LLM DB write transaction
+    # -------------------------------------------------------------------------
+    record_ids: list[UUID] = []
+    confirmed_fact_ids: list[UUID] = []
+    pending_fact_ids: list[UUID] = []
+    inbox_item_ids: list[UUID] = []
+
+    async with container.db.user_session(scope.user_scope) as session:
+        if (
+            meter_obj is not None
+            and hasattr(meter_obj, "recent_records")
+            and hasattr(meter_obj, "persist_record")
+        ):
+            for entry in list(meter_obj.recent_records):
+                if entry.id not in pre_meter_ids and entry.user_id == scope.user_id:
+                    await meter_obj.persist_record(session, entry)
+
+        capture_row_loaded = await session.get(CaptureRow, capture_id)
+        if capture_row_loaded is None:
+            return WritebackResult(
+                capture_id=capture_id,
+                record_ids=[],
+                confirmed_fact_ids=[],
+                pending_fact_ids=[],
+                inbox_item_ids=[],
+                status="skipped",
             )
-        except Exception:
+        capture_row = capture_row_loaded
+
+        # If message was forgotten or deleted while LLM was running, abort cleanly!
+        current_msg = await session.get(ChatMessageRow, message_id)
+        if current_msg is None or bool(current_msg.excluded_from_context):
+            capture_row.status = CaptureStatus.REVERTED.value
+            capture_row.raw_text_enc = None
+            capture_row.completed_at = container.clock.now()
+            await session.flush()
+            return WritebackResult(
+                capture_id=capture_id,
+                record_ids=[],
+                confirmed_fact_ids=[],
+                pending_fact_ids=[],
+                inbox_item_ids=[],
+                status="skipped",
+            )
+
+        if extraction_failed or extract_out is None:
             # Invariant I2 graceful degradation: never lose user input on extraction failure
             rec_id = new_id()
             fallback_title = "聊天随手备忘"
@@ -477,10 +572,18 @@ async def writeback_facts_from_chat_message(
         capture_row.model_profile = model_prof
         capture_row.safety_category = extract_out.safety_flag.value
 
+        # Filter out any interrogative/question-shaped extracted facts before persisting
+        declarative_facts = [
+            f
+            for f in extract_out.facts
+            if not is_interrogative_writeback_text(
+                sanitize_text(f.content, allow_empty=True).cleaned_text or f.content.strip()
+            )
+        ]
         if (
             extract_out.crisis_flag
             or extract_out.safety_flag in (SafetyCategory.CRISIS, SafetyCategory.VIOLENCE_VICTIM)
-            or not extract_out.facts
+            or not declarative_facts
         ):
             capture_row.status = CaptureStatus.COMPLETED.value
             capture_row.completed_at = now
@@ -500,20 +603,20 @@ async def writeback_facts_from_chat_message(
         distinct_targets: set[UUID] = set()
         resolved_items: list[tuple[UUID, list[UUID], bool, Any]] = []
 
-        for item in extract_out.facts:
+        for item in declarative_facts:
             mention_norm = item.person_mention.strip().lower()
             cand = candidate_lookup.get(mention_norm)
 
-            if item.person_id is not None and item.person_id in persons_by_id:
+            if item.person_id is not None and item.person_id in person_tiers_by_id:
                 target_pid = item.person_id
                 cands = [target_pid]
             elif (
                 cand is not None
                 and cand.matched_person_id is not None
-                and cand.matched_person_id in persons_by_id
+                and cand.matched_person_id in person_tiers_by_id
             ):
                 target_pid = cand.matched_person_id
-                cands = [cid for cid in cand.candidate_person_ids if cid in persons_by_id] or [
+                cands = [cid for cid in cand.candidate_person_ids if cid in person_tiers_by_id] or [
                     target_pid
                 ]
             elif mention_norm in name_to_person_ids:
@@ -534,9 +637,8 @@ async def writeback_facts_from_chat_message(
         confirmed_persons: set[UUID] = set()
 
         for target_pid, cands, is_locked_to_current, item in resolved_items:
-            target_person = persons_by_id[target_pid]
-            target_tier = Tier.from_any(target_person.tier)
-            target_state = PersonState(target_person.state)
+            target_tier = person_tiers_by_id[target_pid]
+            target_state = person_states_by_id[target_pid]
 
             rec_row_existing = records_by_person.get(target_pid)
             if rec_row_existing is None:
@@ -601,6 +703,7 @@ async def writeback_facts_from_chat_message(
             clean_fact_content = (
                 sanitize_text(item.content, allow_empty=True).cleaned_text or item.content.strip()
             )
+            effective_fact_type = _normalize_writeback_fact_type(item.fact_type, clean_fact_content)
             raw_fact_title = item.title.strip() or clean_fact_content[:24] or "手帐便签"
             clean_fact_title = (
                 sanitize_text(raw_fact_title, allow_empty=True).cleaned_text or "手帐便签"
@@ -615,7 +718,7 @@ async def writeback_facts_from_chat_message(
                     session,
                     scope=scope.user_scope,
                     person_id=target_pid,
-                    fact_type=item.fact_type,
+                    fact_type=effective_fact_type,
                     polarity=item.polarity,
                     content=clean_fact_content,
                     dek=dek,
@@ -623,7 +726,7 @@ async def writeback_facts_from_chat_message(
                 )
 
             fact_status, pending_reason = decide_chat_writeback_gate(
-                fact_type=item.fact_type,
+                fact_type=effective_fact_type,
                 confidence=item.confidence,
                 candidate_count=candidate_count,
                 multi_person=multi_person,
@@ -645,7 +748,7 @@ async def writeback_facts_from_chat_message(
                 person_id=target_pid if len(cands) == 1 else None,
                 record_id=rec_row_existing.id,
                 capture_id=capture_id,
-                type=item.fact_type.value,
+                type=effective_fact_type.value,
                 polarity=item.polarity.value,
                 time_status=item.time_status.value,
                 source_speaker=item.source_speaker.value,
@@ -687,7 +790,7 @@ async def writeback_facts_from_chat_message(
                     new_fact_content=clean_fact_content,
                     now=now,
                 )
-                if item.fact_type in (FactType.DATE, FactType.PROMISE):
+                if effective_fact_type in (FactType.DATE, FactType.PROMISE):
                     await upsert_reminder_for_fact(
                         session,
                         scope=scope.user_scope,
@@ -702,7 +805,7 @@ async def writeback_facts_from_chat_message(
             else:
                 pending_fact_ids.append(fid)
                 if (
-                    item.fact_type in (FactType.DATE, FactType.PROMISE)
+                    effective_fact_type in (FactType.DATE, FactType.PROMISE)
                     and frow.person_id is not None
                 ):
                     await upsert_reminder_for_fact(
@@ -753,7 +856,7 @@ async def writeback_facts_from_chat_message(
                             "summary": summary_text,
                             "title": clean_fact_title,
                             "content": clean_fact_content,
-                            "factType": item.fact_type.value,
+                            "factType": effective_fact_type.value,
                             "personName": target_person_name,
                             "mention": item.person_mention.strip() or target_person_name,
                             "pendingReason": (
@@ -857,10 +960,18 @@ async def summarize_chat_thread(
     model_gateway: ModelGatewayPort | None = None,
     expected_last_message_id: UUID | None = None,
 ) -> str | None:
-    """Update `ChatThreadRow.rolling_summary_enc` from recent conversation turns."""
+    """Update `ChatThreadRow.rolling_summary_enc` from recent conversation turns.
+
+    Uses 3-phase DB-session hygiene so NO PostgreSQL transaction or `FOR UPDATE` row lock
+    is ever held across external LLM calls (`P0-10`).
+    """
     gateway = _resolve_gateway(container, model_gateway)
 
+    # Phase 1: Short read-only session (NO FOR UPDATE lock held during LLM!)
     async with container.db.user_session(scope.user_scope) as session:
+        if not await has_ai_processing_consent(session, scope.user_scope):
+            return None
+
         person_row = await session.scalar(
             select(PersonRow).where(
                 PersonRow.user_id == scope.user_id,
@@ -873,12 +984,10 @@ async def summarize_chat_thread(
             raise NotFoundError("Person not found for thread summarization")
 
         thread = await session.scalar(
-            select(ChatThreadRow)
-            .where(
+            select(ChatThreadRow).where(
                 ChatThreadRow.user_id == scope.user_id,
                 ChatThreadRow.person_id == scope.person_id,
             )
-            .with_for_update()
         )
         if thread is None:
             return None
@@ -942,27 +1051,74 @@ async def summarize_chat_thread(
                 row_id=r.id,
             )
             lines.append(f"{r.role}: {mask_hard_pii(txt).masked_text}")
+        thread_id = thread.id
 
-        new_summary_raw = await gateway.summarize_thread(
-            scope=scope.user_scope,
-            person_name=mask_hard_pii(person_name).masked_text,
-            previous_summary=mask_hard_pii(prev_summary).masked_text if prev_summary else None,
-            turns_text="\n".join(lines),
-            session=session,
-        )
-        cleaned_summary = sanitize_text(new_summary_raw, allow_empty=True).cleaned_text
+    # Phase 2: External LLM call with ZERO open DB session / ZERO locks!
+    meter_obj = getattr(gateway, "meter", None)
+    pre_meter_ids: set[UUID] = (
+        {r.id for r in meter_obj.recent_records}
+        if meter_obj is not None and hasattr(meter_obj, "recent_records")
+        else set()
+    )
+    new_summary_raw = await gateway.summarize_thread(
+        scope=scope.user_scope,
+        person_name=mask_hard_pii(person_name).masked_text,
+        previous_summary=mask_hard_pii(prev_summary).masked_text if prev_summary else None,
+        turns_text="\n".join(lines),
+        session=None,
+    )
+    cleaned_summary = sanitize_text(new_summary_raw, allow_empty=True).cleaned_text
+
+    # Phase 3: Short write transaction with row lock + mid-flight forget guard
+    async with container.db.user_session(scope.user_scope) as session:
+        if (
+            meter_obj is not None
+            and hasattr(meter_obj, "recent_records")
+            and hasattr(meter_obj, "persist_record")
+        ):
+            for entry in list(meter_obj.recent_records):
+                if entry.id not in pre_meter_ids and entry.user_id == scope.user_id:
+                    await meter_obj.persist_record(session, entry)
+
         if not cleaned_summary:
             return prev_summary
 
-        thread.rolling_summary_enc = container.cipher.encrypt_str(
+        locked_thread = await session.scalar(
+            select(ChatThreadRow)
+            .where(
+                ChatThreadRow.user_id == scope.user_id,
+                ChatThreadRow.id == thread_id,
+            )
+            .with_for_update()
+        )
+        if locked_thread is None:
+            return None
+
+        # Guard against mid-flight forget/clear: ensure latest message is still active
+        latest_active = await session.scalar(
+            select(ChatMessageRow.id)
+            .where(
+                ChatMessageRow.user_id == scope.user_id,
+                ChatMessageRow.person_id == scope.person_id,
+                ChatMessageRow.excluded_from_context.is_(False),
+            )
+            .order_by(ChatMessageRow.created_at.desc(), ChatMessageRow.id.desc())
+            .limit(1)
+        )
+        if latest_active is None or (
+            expected_last_message_id is not None and latest_active != expected_last_message_id
+        ):
+            return prev_summary
+
+        locked_thread.rolling_summary_enc = container.cipher.encrypt_str(
             dek,
             cleaned_summary,
             user_id=scope.user_id,
             table="chat_threads",
             column="rolling_summary_enc",
-            row_id=thread.id,
+            row_id=locked_thread.id,
         )
-        thread.updated_at = container.clock.now()
+        locked_thread.updated_at = container.clock.now()
         await session.flush()
         return cleaned_summary
 
