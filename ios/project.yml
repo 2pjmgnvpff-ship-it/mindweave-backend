@@ -29,10 +29,13 @@ targets:
       - path: MindWeave/Resources/Assets.xcassets
       - path: MindWeave/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      - path: MindWeave/Resources/EdgeGrammars
+        type: folder
       - path: MindWeave/WebBundle
         type: folder
     dependencies:
       - sdk: AuthenticationServices.framework
+      - sdk: Vision.framework
       - sdk: WebKit.framework
       - sdk: Speech.framework
       - sdk: AVFoundation.framework

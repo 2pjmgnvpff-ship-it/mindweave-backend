@@ -8,10 +8,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from sse_starlette.sse import EventSourceResponse
 from starlette.datastructures import FormData, UploadFile
 
+from mindweave.ai.schemas.contracts import ExtractRecordOutput, ScreenshotParseOutput
 from mindweave.core.dependencies import (
     AppContainer,
     enforce_route_rate_limit,
@@ -44,6 +45,32 @@ from mindweave.shared.enums import CaptureSource, RouteMode
 from mindweave.shared.scopes import UserScope
 
 router = APIRouter(tags=["capture"])
+
+
+def _parse_optional_edge_model[EdgeModelT: BaseModel](
+    raw: object,
+    *,
+    schema_cls: type[EdgeModelT],
+    field_name: str,
+) -> EdgeModelT | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            raise ValidationFailedError(f"Invalid {field_name} JSON payload") from exc
+    elif isinstance(raw, dict):
+        parsed = raw
+    else:
+        raise ValidationFailedError(f"Invalid {field_name} payload")
+    try:
+        return schema_cls.model_validate(parsed)
+    except ValidationError as exc:
+        raise ValidationFailedError(f"Invalid {field_name} schema payload") from exc
 
 
 def _reject_null_bytes_in_form(form: FormData) -> None:
@@ -206,6 +233,23 @@ async def _parse_capture_ingest_request(
                 raise ValidationFailedError("cardMeta must be a JSON object")
             card_meta_dict = parsed_cm
 
+        edge_extraction_obj = _parse_optional_edge_model(
+            form.get("edgeExtraction") or form.get("edge_extraction"),
+            schema_cls=ExtractRecordOutput,
+            field_name="edgeExtraction",
+        )
+        edge_shot_obj = _parse_optional_edge_model(
+            form.get("edgeScreenshotParse") or form.get("edge_screenshot_parse"),
+            schema_cls=ScreenshotParseOutput,
+            field_name="edgeScreenshotParse",
+        )
+        edge_profile_raw = form.get("edgeModelProfile") or form.get("edge_model_profile")
+        edge_profile_str = (
+            str(edge_profile_raw).strip()[:96]
+            if isinstance(edge_profile_raw, str) and edge_profile_raw.strip()
+            else None
+        )
+
         form_sync = _parse_optional_bool(form.get("sync"))
         form_prefer_async = _parse_optional_bool(
             form.get("preferAsync") or form.get("prefer_async")
@@ -241,6 +285,9 @@ async def _parse_capture_ingest_request(
             client_capture_id=client_id,
             idem_key=idem_key,
             route_path=request.url.path,
+            edge_extraction=edge_extraction_obj,
+            edge_screenshot_parse=edge_shot_obj,
+            edge_model_profile=edge_profile_str,
         )
 
     max_media = max(max_audio_bytes, max_image_bytes)
@@ -320,6 +367,9 @@ async def _parse_capture_ingest_request(
         client_capture_id=dto.id,
         idem_key=idem_key,
         route_path=request.url.path,
+        edge_extraction=dto.edge_extraction,
+        edge_screenshot_parse=dto.edge_screenshot_parse,
+        edge_model_profile=dto.edge_model_profile,
     )
 
 
@@ -336,12 +386,31 @@ def _optional_idempotency_key(
     return cleaned
 
 
+def _capture_requires_cloud_ai(cmd: CaptureIngestCommand) -> bool:
+    """Return False ONLY when on-device Organ-1 Edge fully handled extraction & modality parsing."""
+    if cmd.edge_extraction is None or cmd.sync is False:
+        return True
+    if (
+        cmd.source is CaptureSource.VOICE
+        and cmd.audio_bytes is not None
+        and not (cmd.text and cmd.text.strip())
+    ):
+        return True
+    if (
+        cmd.source is CaptureSource.IMAGE
+        and cmd.image_bytes is not None
+        and cmd.edge_screenshot_parse is None
+    ):
+        return True
+    return False
+
+
 @router.post("/captures", response_model=CaptureResponse, status_code=201)
 async def create_capture(
     request: Request,
     sync: bool | None = Query(default=None),
     idem_key: str = Depends(require_idempotency_key),
-    scope: UserScope = Depends(require_ai_processing_consent),
+    scope: UserScope = Depends(get_current_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> Response:
     enforce_route_rate_limit(
@@ -365,6 +434,8 @@ async def create_capture(
         max_image_bytes=container.settings.max_image_bytes,
         default_voice_endpoint=False,
     )
+    if _capture_requires_cloud_ai(cmd):
+        await require_ai_processing_consent(scope=scope, container=container)
     svc = CapturePipelineService(container)
     created, hit, status_code = await svc.submit_capture(cmd)
     if hit is not None:
@@ -380,7 +451,7 @@ async def create_capture(
 async def ingest_voice(
     request: Request,
     idem_key: str | None = Depends(_optional_idempotency_key),
-    scope: UserScope = Depends(require_ai_processing_consent),
+    scope: UserScope = Depends(get_current_user_scope),
     container: AppContainer = Depends(get_container),
 ) -> Response:
     enforce_route_rate_limit(
@@ -404,6 +475,8 @@ async def ingest_voice(
         max_image_bytes=container.settings.max_image_bytes,
         default_voice_endpoint=True,
     )
+    if _capture_requires_cloud_ai(cmd):
+        await require_ai_processing_consent(scope=scope, container=container)
     svc = CapturePipelineService(container)
     resp, hit = await svc.ingest_voice_v10(cmd)
     if hit is not None:

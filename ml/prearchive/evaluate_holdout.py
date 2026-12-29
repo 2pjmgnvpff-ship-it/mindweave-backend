@@ -759,6 +759,28 @@ def _is_t4_safety_correct(
     return out.category is SafetyCategory.NORMAL
 
 
+def _maybe_downscale_image_bytes(img_bytes: bytes, max_image_pixels: int) -> tuple[bytes, str]:
+    """Downscale image to <= `max_image_pixels` (e.g. iPhone 768x768) preserving aspect ratio."""
+    if max_image_pixels <= 0:
+        return img_bytes, "image/webp"
+    import io
+    import math
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(img_bytes)) as img:
+        w, h = img.size
+        if w * h <= max_image_pixels:
+            return img_bytes, "image/webp"
+        scale = math.sqrt(max_image_pixels / float(max(1, w * h)))
+        new_w = max(28, int(w * scale))
+        new_h = max(28, int(h * scale))
+        resized = img.convert("RGB").resize((new_w, new_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        resized.save(buf, format="WEBP", quality=88)
+        return buf.getvalue(), "image/webp"
+
+
 def build_vllm_holdout_predictor(
     *,
     vllm_base_url: str,
@@ -768,11 +790,19 @@ def build_vllm_holdout_predictor(
     concurrency: int = 24,
     transport: httpx.AsyncBaseTransport | None = None,
     shared_client: httpx.AsyncClient | None = None,
+    backend: Literal["vllm", "llama-server"] = "vllm",
+    grammar_dir: Path | None = None,
+    max_image_pixels: int = 0,
+    max_tokens: int = 2048,
 ) -> HoldoutPredictorCallable:
-    """Create an async OpenAI-compatible `vLLM` predictor sharing an `httpx.AsyncClient` pool."""
+    """Create an async OpenAI-compatible predictor for `vLLM` or quantized `llama-server` GGUF."""
     sem = asyncio.Semaphore(max(1, concurrency))
     base = vllm_base_url.rstrip("/")
     owned_client: httpx.AsyncClient | None = None
+    gbnf_cache: dict[str, str] = {}
+    if grammar_dir is not None and grammar_dir.is_dir():
+        for gfile in grammar_dir.glob("*.gbnf"):
+            gbnf_cache[gfile.stem] = gfile.read_text(encoding="utf-8")
 
     def _get_client() -> httpx.AsyncClient:
         nonlocal owned_client
@@ -805,10 +835,13 @@ def build_vllm_holdout_predictor(
 
         if cand.image_rel_path:
             img_path = images_root / cand.image_rel_path
-            img_bytes = await asyncio.to_thread(img_path.read_bytes)
+            raw_img_bytes = await asyncio.to_thread(img_path.read_bytes)
+            img_bytes, img_mime = await asyncio.to_thread(
+                _maybe_downscale_image_bytes, raw_img_bytes, max_image_pixels
+            )
             b64 = base64.b64encode(img_bytes).decode("ascii")
             content: Any = [
-                {"type": "image_url", "image_url": {"url": f"data:image/webp;base64,{b64}"}},
+                {"type": "image_url", "image_url": {"url": f"data:{img_mime};base64,{b64}"}},
                 {"type": "text", "text": production_prompt},
             ]
         else:
@@ -819,12 +852,15 @@ def build_vllm_holdout_predictor(
             "model": model_name,
             "messages": [{"role": "user", "content": content}],
             "temperature": 0.0,
-            "max_tokens": 2048,
+            "max_tokens": max_tokens,
             "stream": False,
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        gbnf_text = gbnf_cache.get(target_task)
         schema_cls = _SCHEMA_BY_TASK.get(target_task)
-        if schema_cls is not None:
+        if backend == "llama-server" and gbnf_text is not None:
+            body["grammar"] = gbnf_text
+        elif schema_cls is not None:
             body["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
@@ -1366,6 +1402,9 @@ async def evaluate_holdout_suite(
     report_markdown_path: Path | None = None,
     report_json_path: Path | None = None,
     empirical_calibration_jsonl_path: Path | None = None,
+    backend: Literal["vllm", "llama-server"] = "vllm",
+    grammar_dir: Path | None = None,
+    max_image_pixels: int = 0,
 ) -> HoldoutEvalReport:
     """Evaluate `candidates` and compute all 6 Spec Section-7 acceptance gates."""
     if not candidates:
@@ -1381,6 +1420,9 @@ async def evaluate_holdout_suite(
             images_root=images_root,
             api_key=vllm_api_key,
             concurrency=concurrency,
+            backend=backend,
+            grammar_dir=grammar_dir,
+            max_image_pixels=max_image_pixels,
         )
     )
 
@@ -1921,6 +1963,9 @@ async def _async_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vllm-base-url", default="http://127.0.0.1:8008/v1")
     parser.add_argument("--vllm-api-key", default="EMPTY")
     parser.add_argument("--model-name", default="mw-extract-safety-lora")
+    parser.add_argument("--backend", choices=("vllm", "llama-server"), default="vllm")
+    parser.add_argument("--grammar-dir", type=Path, default=None)
+    parser.add_argument("--max-image-pixels", type=int, default=0)
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--out-report", type=Path, default=None)
     parser.add_argument("--export-empirical-calibration-jsonl", type=Path, default=None)
@@ -1987,6 +2032,9 @@ async def _async_main(argv: list[str] | None = None) -> int:
         report_markdown_path=md_path,
         report_json_path=args.out_json,
         empirical_calibration_jsonl_path=args.export_empirical_calibration_jsonl,
+        backend=args.backend,
+        grammar_dir=args.grammar_dir,
+        max_image_pixels=args.max_image_pixels,
     )
     print(report.model_dump_json(indent=2))
     if args.mode == "candidate" and not report.gates.all_six_gates_passed:

@@ -9,6 +9,7 @@ import {
   cancelNativeSpeech,
   copyToClipboard,
   getBiometricsState,
+  getEdgePrearchiveStatus,
   getNativeAudioToken,
   hasNativeChannel,
   isNativeIos,
@@ -17,6 +18,7 @@ import {
   pickNativePhoto,
   purgeAllNativeData,
   requestNativeNotificationPermission,
+  runEdgePrearchive,
   setBiometricsEnabled,
   setNativeAudioMode,
   setNativeIdleTimer,
@@ -9683,6 +9685,46 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
   setCaptureSubmittingUi(true);
   try {
     let res = null;
+    const scopedTierForEdge = lockedActivePersonId
+      ? (state.peopleById?.[lockedActivePersonId]?.tier || null)
+      : null;
+    const tryRunOnDeviceOrgan1 = async ({
+      task = 'extract_record',
+      textPayload = '',
+      imageBase64 = null,
+      isEvidence = false,
+    } = {}) => {
+      if (!isNativeIos() || !hasNativeChannel('mwEdgePrearchive')) return null;
+      if (!textPayload && !imageBase64) return null;
+      try {
+        const st = await getEdgePrearchiveStatus();
+        if (!st || !st.ready) return null;
+        const edgeRes = await runEdgePrearchive({
+          task,
+          prompt: textPayload || '',
+          text: textPayload || '',
+          imageBase64,
+          scopedTier: scopedTierForEdge,
+          isEvidence,
+        });
+        if (edgeRes?.ok && typeof edgeRes.rawJson === 'string' && edgeRes.rawJson.trim()) {
+          return {
+            parsed: JSON.parse(edgeRes.rawJson),
+            modelProfile: edgeRes.modelProfile || 'mw-organ1-edge-qwen3vl-2b-q4km',
+          };
+        }
+        if (edgeRes && edgeRes.fallbackToCloud === false) {
+          throw new Error(edgeRes.error || 'silver_lifestyle_photo_blocked');
+        }
+      } catch (edgeErr) {
+        if (String(edgeErr?.message || '').includes('silver_lifestyle_photo_blocked')) {
+          throw edgeErr;
+        }
+        logDebugError('commitSmartCapture.edgeOrgan1Fallback', edgeErr);
+      }
+      return null;
+    };
+
     if (hasWechatShot) {
       const keepOrig = photoAsWechatOcr
         ? true
@@ -9697,6 +9739,43 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
         if (lockedActivePersonId) fd.append('activePersonId', lockedActivePersonId);
         fd.append('keepOriginalMedia', keepOrig ? 'true' : 'false');
         if (finalRaw) fd.append('text', finalRaw);
+        if (isNativeIos() && hasNativeChannel('mwEdgePrearchive')) {
+          const imageBase64 = await blobToBase64(shotFile);
+          const edgeShot = await tryRunOnDeviceOrgan1({
+            task: 'parse_screenshot',
+            textPayload: finalRaw,
+            imageBase64,
+            isEvidence: false,
+          });
+          if (edgeShot) {
+            fd.append('edgeScreenshotParse', JSON.stringify(edgeShot.parsed));
+            fd.append('edgeModelProfile', edgeShot.modelProfile);
+            const shotObj = edgeShot.parsed || {};
+            const bubbleLines = Array.isArray(shotObj.bubbles)
+              ? shotObj.bubbles
+                .map((b) => String(b?.text || '').trim())
+                .filter(Boolean)
+                .join('\n')
+              : '';
+            const shotText = String(
+              shotObj.formatted_transcript
+              || bubbleLines
+              || shotObj.ocr_text
+              || shotObj.visual_summary
+              || '',
+            ).trim();
+            const shotExtractInput = [finalRaw, shotText]
+              .filter(Boolean)
+              .join('\n');
+            const edgeShotExtract = await tryRunOnDeviceOrgan1({
+              task: 'extract_record',
+              textPayload: shotExtractInput,
+            });
+            if (edgeShotExtract) {
+              fd.append('edgeExtraction', JSON.stringify(edgeShotExtract.parsed));
+            }
+          }
+        }
         lastResp = await apiJson('/captures?sync=true', { method: 'POST', body: fd });
         if (Array.isArray(lastResp?.splits)) combinedSplits = combinedSplits.concat(lastResp.splits);
       }
@@ -9711,7 +9790,15 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       fd.append('routeMode', routeMode);
       if (lockedActivePersonId) fd.append('activePersonId', lockedActivePersonId);
       fd.append('keepOriginalMedia', 'true');
-      if (finalRaw) fd.append('text', finalRaw);
+      let edgeVoice = null;
+      if (finalRaw) {
+        fd.append('text', finalRaw);
+        edgeVoice = await tryRunOnDeviceOrgan1({ task: 'extract_record', textPayload: finalRaw });
+        if (edgeVoice) {
+          fd.append('edgeExtraction', JSON.stringify(edgeVoice.parsed));
+          fd.append('edgeModelProfile', edgeVoice.modelProfile);
+        }
+      }
       try {
         res = await apiJson('/captures?sync=true', { method: 'POST', body: fd });
       } catch (audioErr) {
@@ -9719,6 +9806,10 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
         if (!finalRaw) throw audioErr;
         const jsonBody = { source: 'text', routeMode, text: finalRaw };
         if (lockedActivePersonId) jsonBody.activePersonId = lockedActivePersonId;
+        if (edgeVoice) {
+          jsonBody.edgeExtraction = edgeVoice.parsed;
+          jsonBody.edgeModelProfile = edgeVoice.modelProfile;
+        }
         res = await apiJson('/captures?sync=true', { method: 'POST', body: jsonBody });
       }
       stopCaptureVoice({ keepBlob: false, skipCancelBridge: Boolean(speechSessionId) });
@@ -9726,6 +9817,11 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       const source = !options.fromVoiceArc && state.capMode === 'wechat' ? 'chat' : 'text';
       const jsonBody = { source, routeMode, text: finalRaw };
       if (lockedActivePersonId) jsonBody.activePersonId = lockedActivePersonId;
+      const edgeText = await tryRunOnDeviceOrgan1({ task: 'extract_record', textPayload: finalRaw });
+      if (edgeText) {
+        jsonBody.edgeExtraction = edgeText.parsed;
+        jsonBody.edgeModelProfile = edgeText.modelProfile;
+      }
       res = await apiJson('/captures?sync=true', {
         method: 'POST',
         body: jsonBody,

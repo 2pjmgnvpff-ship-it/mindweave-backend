@@ -271,3 +271,30 @@ test('Round 2 P1/P2 UX craft regressions stay permanently locked in CSS & JS', (
   assert.match(js, /syncAuthOtpRequestBtnUi\(true\)/);
   assert.match(js, /const userIdx = threadList\.indexOf\(userMsg\);/);
 });
+
+test('Organ-1 Edge native bridge exports degrade safely outside iOS WKWebView and wire into app.mjs', async () => {
+  const bridge = await import('../../src/mindweave/webapp/scripts/native_bridge.mjs');
+  assert.equal(typeof bridge.getEdgePrearchiveStatus, 'function');
+  assert.equal(typeof bridge.runEdgePrearchive, 'function');
+  assert.equal(typeof bridge.unloadEdgePrearchive, 'function');
+
+  const status = await bridge.getEdgePrearchiveStatus();
+  assert.equal(status.ok, false);
+  assert.equal(status.ready, false);
+  assert.equal(status.unavailable, true);
+
+  const runRes = await bridge.runEdgePrearchive({ task: 'extract_record', text: '测试' });
+  assert.equal(runRes.ok, false);
+  assert.equal(runRes.fallbackToCloud, true);
+
+  const unloadRes = await bridge.unloadEdgePrearchive();
+  assert.equal(unloadRes.ok, true);
+  assert.equal(unloadRes.skipped, true);
+
+  const js = fs.readFileSync(path.join(WEBAPP_DIR, 'scripts/app.mjs'), 'utf-8');
+  assert.match(js, /hasNativeChannel\('mwEdgePrearchive'\)/);
+  assert.match(js, /edgeExtraction/);
+  assert.match(js, /edgeScreenshotParse/);
+  assert.match(js, /edgeModelProfile/);
+});
+

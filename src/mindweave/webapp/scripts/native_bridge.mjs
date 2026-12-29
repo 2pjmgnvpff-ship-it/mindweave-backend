@@ -584,10 +584,66 @@ export function purgeNativeLocalData() {
   });
 }
 
+export function getEdgePrearchiveStatus({
+  llmFilename = 'mw-prearchive-qwen3vl-2b-q4_k_m.gguf',
+  mmprojFilename = 'mw-prearchive-qwen3vl-2b-mmproj-q8_0.gguf',
+} = {}) {
+  return invokeNativeChannel('mwEdgePrearchive', {
+    action: 'status',
+    llmFilename,
+    mmprojFilename,
+  }, {
+    timeoutMs: 4000,
+    fallback: {
+      type: 'edgePrearchive.result',
+      ok: false,
+      ready: false,
+      deviceTier: 'cloud_fallback_only',
+    },
+  });
+}
+
+export function runEdgePrearchive({
+  task = 'extract_record',
+  prompt = '',
+  text = '',
+  imageBase64 = null,
+  scopedTier = null,
+  isEvidence = false,
+} = {}) {
+  return invokeNativeChannel('mwEdgePrearchive', {
+    action: 'run',
+    task,
+    prompt: String(prompt ?? ''),
+    text: String(text ?? prompt ?? ''),
+    imageBase64: imageBase64 || null,
+    scopedTier: scopedTier || null,
+    isEvidence: Boolean(isEvidence),
+  }, {
+    timeoutMs: 25000,
+    fallback: {
+      type: 'edgePrearchive.result',
+      ok: false,
+      fallbackToCloud: true,
+      error: 'edge_bridge_unavailable',
+    },
+  });
+}
+
+export function unloadEdgePrearchive() {
+  if (!hasNativeChannel('mwEdgePrearchive')) {
+    return Promise.resolve({ ok: true, skipped: true });
+  }
+  return invokeNativeChannel('mwEdgePrearchive', { action: 'unload' }, {
+    timeoutMs: 4000,
+    fallback: { type: 'edgePrearchive.result', ok: true, unloaded: false },
+  });
+}
+
 /**
  * Mandatory logout & account-deletion local cleanup (`MW-010`):
  * cancels active speech, wipes Class-A local `.m4a`/`.json` audio drafts, QuickLook temps,
- * session cookies, and WKWebsiteDataStore caches across `mwAudio` + `mwNativeUI`.
+ * session cookies, WKWebsiteDataStore caches, and unloads Organ-1 Edge GGUF memory.
  */
 export async function purgeAllNativeData() {
   if (!isNativeIos()) return { ok: true, skipped: true };
@@ -597,14 +653,16 @@ export async function purgeAllNativeData() {
   } catch (err) {
     logBridgeDebug('purgeAllNativeData.cancel', err);
   }
-  const [audioRes, uiRes] = await Promise.allSettled([
+  const [audioRes, uiRes, edgeRes] = await Promise.allSettled([
     purgeAllNativeAudio(),
     purgeNativeLocalData(),
+    unloadEdgePrearchive(),
   ]);
   return {
     ok: true,
     audio: audioRes.status === 'fulfilled' ? audioRes.value : null,
     nativeUI: uiRes.status === 'fulfilled' ? uiRes.value : null,
+    edgePrearchive: edgeRes.status === 'fulfilled' ? edgeRes.value : null,
   };
 }
 

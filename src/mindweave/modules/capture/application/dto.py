@@ -8,7 +8,11 @@ from uuid import UUID
 
 from pydantic import Field
 
-from mindweave.ai.schemas.contracts import CrisisCardPayload
+from mindweave.ai.schemas.contracts import (
+    CrisisCardPayload,
+    ExtractRecordOutput,
+    ScreenshotParseOutput,
+)
 from mindweave.core.dto import CamelModel
 from mindweave.shared.enums import (
     CaptureSource,
@@ -64,6 +68,9 @@ class CaptureCreateJsonRequest(CamelModel):
     evidence_kind: str | None = Field(default=None, max_length=64)
     card_meta: dict[str, Any] | None = None
     sync: bool | None = None
+    edge_extraction: ExtractRecordOutput | None = None
+    edge_screenshot_parse: ScreenshotParseOutput | None = None
+    edge_model_profile: str | None = Field(default=None, max_length=96)
 
 
 class CaptureResponse(CamelModel):

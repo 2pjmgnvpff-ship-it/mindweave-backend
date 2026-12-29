@@ -17,12 +17,15 @@ from zoneinfo import ZoneInfo
 import structlog
 from sqlalchemy import select
 
+from mindweave.ai.extract_normalizer import normalize_extract_record_output
 from mindweave.ai.ports import ModelGatewayPort, SafetyServicePort
 from mindweave.ai.schemas.contracts import (
     ExtractedFactItem,
     ExtractRecordInput,
+    ExtractRecordOutput,
     ImageKindLiteral,
     KnownPersonRef,
+    SafetyClassifyOutput,
     SafetyDecision,
     ScreenshotParseOutput,
     TranscribeInput,
@@ -109,6 +112,8 @@ from mindweave.modules.memory.infra.repository import (
     require_person_row,
 )
 from mindweave.modules.reminders.domain.chinese_temporal import resolve_chinese_colloquial_time
+from mindweave.modules.safety.application.service import build_safety_decision, merge_l1_and_l2
+from mindweave.modules.safety.domain.l1_rules import L1SafetyEngine
 from mindweave.shared.enums import (
     CaptureSource,
     CaptureStatus,
@@ -264,6 +269,9 @@ class CaptureIngestCommand:
     client_capture_id: UUID | None = None
     idem_key: str | None = None
     route_path: str = "/v1/captures"
+    edge_extraction: ExtractRecordOutput | None = None
+    edge_screenshot_parse: ScreenshotParseOutput | None = None
+    edge_model_profile: str | None = None
 
 
 @dataclass(slots=True)
@@ -356,7 +364,9 @@ class CapturePipelineService:
                 raise ValidationFailedError("Text capture requires non-empty text")
 
         job_queue = self._get_job_queue()
-        if cmd.prefer_async and cmd.sync is not True:
+        if cmd.edge_extraction is not None and cmd.sync is not False:
+            run_inline = True
+        elif cmd.prefer_async and cmd.sync is not True:
             run_inline = False
         elif force_sync or cmd.sync is True or job_queue is None:
             run_inline = True
@@ -608,6 +618,9 @@ class CapturePipelineService:
             idem_row_id=idem_row_id,
             idem_status_code=200 if force_sync else 201,
             response_serializer=response_serializer,
+            edge_extraction=cmd.edge_extraction,
+            edge_screenshot_parse=cmd.edge_screenshot_parse,
+            edge_model_profile=cmd.edge_model_profile,
         )
         return result_dto, None, (200 if force_sync else 201)
 
@@ -687,6 +700,9 @@ class CapturePipelineService:
         idem_row_id: UUID | None = None,
         idem_status_code: int = 201,
         response_serializer: Callable[[CaptureResponse], dict[str, Any]] | None = None,
+        edge_extraction: ExtractRecordOutput | None = None,
+        edge_screenshot_parse: ScreenshotParseOutput | None = None,
+        edge_model_profile: str | None = None,
     ) -> CaptureResponse:
         """Process a `received` capture into per-person records, gated facts, inbox items, and reminders."""
         # 1. Load capture metadata & known persons in a short locked session and mark in-progress
@@ -791,9 +807,10 @@ class CapturePipelineService:
                         user_edited_transcript=is_user_edited,
                         has_audio_bytes=bool(audio_bytes),
                     )
-                    if fusion_mode == "skip_cloud_asr_keep_edited":
-                        # UX-P0-03 & Task 5: Never overwrite hand-edited text with cloud ASR,
-                        # while keeping real container duration_ms probed via TinyTag/ebmlite!
+                    if fusion_mode == "skip_cloud_asr_keep_edited" or (
+                        edge_extraction is not None and raw_text.strip()
+                    ):
+                        # UX-P0-03 & Organ-1 Edge: keep on-device / hand-edited transcript without cloud ASR.
                         effective_text = strip_control_chars(raw_text.strip())
                         duration_ms = probed_duration_ms if probed_duration_ms > 0 else None
                     else:
@@ -821,8 +838,6 @@ class CapturePipelineService:
                             duration_ms = 0
 
                 elif source is CaptureSource.IMAGE:
-                    if gateway is None:
-                        raise RuntimeError("AI ModelGatewayPort is not configured")
                     img_bytes: bytes | None = None
                     img_mime: str | None = None
                     if in_memory_ephemeral_image is not None:
@@ -839,15 +854,23 @@ class CapturePipelineService:
                             dek=dek,
                             object_key=image_object_key,
                         )
-                    else:
+                    elif edge_screenshot_parse is None:
                         raise RuntimeError("No screenshot image bytes available")
 
-                    parsed_shot = await gateway.parse_screenshot(
-                        scope=scope,
-                        image_bytes=img_bytes,
-                        mime_type=img_mime,
-                        target_person_name=scoped_profile.display_name if scoped_profile else None,
-                    )
+                    if edge_screenshot_parse is not None:
+                        parsed_shot = edge_screenshot_parse
+                    else:
+                        if gateway is None:
+                            raise RuntimeError("AI ModelGatewayPort is not configured")
+                        assert img_bytes is not None and img_mime is not None
+                        parsed_shot = await gateway.parse_screenshot(
+                            scope=scope,
+                            image_bytes=img_bytes,
+                            mime_type=img_mime,
+                            target_person_name=scoped_profile.display_name
+                            if scoped_profile
+                            else None,
+                        )
                     parsed_image_kind = parsed_shot.image_kind
                     parsed_visual_summary = strip_control_chars(parsed_shot.visual_summary).strip()
                     parsed_detected_date = (
@@ -864,7 +887,12 @@ class CapturePipelineService:
                     if parsed_image_kind in _SILVER_FORBIDDEN_PHOTO_KINDS:
                         if scoped_profile is not None and scoped_profile.tier is Tier.SILVER:
                             resolved_evidence_meta = None
-                    elif keep_original_media and image_object_key is not None:
+                    elif (
+                        keep_original_media
+                        and image_object_key is not None
+                        and img_bytes is not None
+                        and img_mime is not None
+                    ):
                         ev_kind_for_silver = (
                             "chat_evidence"
                             if parsed_image_kind == "chat_screenshot"
@@ -920,7 +948,7 @@ class CapturePipelineService:
                     effective_text = correct_contact_homophones(effective_text, known_names)
 
                 # 2b & 2c. Parallel Independent Safety Channel (Invariant I5) + Structured Extraction
-                if gateway is None:
+                if edge_extraction is None and gateway is None:
                     raise RuntimeError("AI ModelGatewayPort is not configured")
                 if not effective_text.strip():
                     raise ValueError("Empty transcript after modality ingestion")
@@ -976,29 +1004,60 @@ class CapturePipelineService:
                     ],
                 )
 
-                async def _eval_safety() -> SafetyDecision:
-                    if safety_svc is None or not effective_text.strip():
-                        return SafetyDecision(category=SafetyCategory.NORMAL)
-                    try:
-                        return await safety_svc.evaluate(scope=scope, text=effective_text)
-                    except Exception:
-                        logger.warning("safety_evaluate_failed", capture_id=str(capture_id))
-                        return SafetyDecision(category=SafetyCategory.NORMAL)
-
-                safety_task = asyncio.create_task(_eval_safety())
-                extract_coro = (
-                    gateway.extract_record(
-                        scope=scope,
-                        payload=extract_in,
-                        media_bytes=extract_media_bytes,
-                        media_mime_type=extract_media_mime,
+                if edge_extraction is not None:
+                    # On-device Organ-1 Edge fast-path: ZERO cloud LLM calls!
+                    # Merge deterministic server L1 safety with on-device Organ-1 safety flag,
+                    # and run canonical extract_normalizer to guarantee full 6-gate parity.
+                    l1_engine = (
+                        getattr(safety_svc, "l1_engine", None) if safety_svc is not None else None
                     )
-                    if extract_media_bytes is not None
-                    else gateway.extract_record(scope=scope, payload=extract_in)
-                )
-                extract_task = asyncio.create_task(extract_coro)
-                safety_decision = await safety_task
-                extract_out, prompt_version, model_profile = await extract_task
+                    if not isinstance(l1_engine, L1SafetyEngine):
+                        l1_engine = L1SafetyEngine()
+                    l1_res = l1_engine.evaluate(effective_text)
+                    edge_cat = (
+                        SafetyCategory.CRISIS
+                        if edge_extraction.crisis_flag
+                        else edge_extraction.safety_flag
+                    )
+                    edge_l2 = SafetyClassifyOutput(
+                        category=edge_cat,
+                        is_hyperbole_or_joke=False,
+                        rationale_code="edge_organ1",
+                    )
+                    merged_cat, trigger_src = merge_l1_and_l2(l1_res, edge_l2)
+                    safety_decision = build_safety_decision(merged_cat, trigger_source=trigger_src)
+                    extract_out = normalize_extract_record_output(extract_in, edge_extraction)
+                    prompt_version = "organ1_edge_v1"
+                    raw_profile = (edge_model_profile or "mw-organ1-edge-qwen3vl-2b-q4km").strip()
+                    model_profile = (
+                        raw_profile if raw_profile.startswith("edge:") else f"edge:{raw_profile}"
+                    )
+                else:
+                    assert gateway is not None
+
+                    async def _eval_safety() -> SafetyDecision:
+                        if safety_svc is None or not effective_text.strip():
+                            return SafetyDecision(category=SafetyCategory.NORMAL)
+                        try:
+                            return await safety_svc.evaluate(scope=scope, text=effective_text)
+                        except Exception:
+                            logger.warning("safety_evaluate_failed", capture_id=str(capture_id))
+                            return SafetyDecision(category=SafetyCategory.NORMAL)
+
+                    safety_task = asyncio.create_task(_eval_safety())
+                    extract_coro = (
+                        gateway.extract_record(
+                            scope=scope,
+                            payload=extract_in,
+                            media_bytes=extract_media_bytes,
+                            media_mime_type=extract_media_mime,
+                        )
+                        if extract_media_bytes is not None
+                        else gateway.extract_record(scope=scope, payload=extract_in)
+                    )
+                    extract_task = asyncio.create_task(extract_coro)
+                    safety_decision = await safety_task
+                    extract_out, prompt_version, model_profile = await extract_task
             finally:
                 if safety_task is not None and not safety_task.done():
                     safety_task.cancel()

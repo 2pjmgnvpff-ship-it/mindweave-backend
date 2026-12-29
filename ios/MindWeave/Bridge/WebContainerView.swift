@@ -14,6 +14,7 @@ private enum BridgeChannel: String, CaseIterable {
     case biometrics = "mwBiometrics"
     case nativeUI = "mwNativeUI"
     case auth = "mwAuth"
+    case edgePrearchive = "mwEdgePrearchive"
     #if DEBUG
     case config = "mwConfig"
     #endif
@@ -176,6 +177,7 @@ struct WebContainerView: UIViewRepresentable {
         window.__MW_SPEECH_NATIVE__ = true;
         window.__MW_NATIVE_UI__ = true;
         window.__MW_APPLE_AUTH_NATIVE__ = true;
+        window.__MW_EDGE_PREARCHIVE_NATIVE__ = true;
         window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
         window.__MW_DEBUG_BUILD__ = true;
         window.__MW_API_BASE__ = "";
@@ -190,6 +192,7 @@ struct WebContainerView: UIViewRepresentable {
         window.__MW_SPEECH_NATIVE__ = true;
         window.__MW_NATIVE_UI__ = true;
         window.__MW_APPLE_AUTH_NATIVE__ = true;
+        window.__MW_EDGE_PREARCHIVE_NATIVE__ = true;
         window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
         window.__MW_DEBUG_BUILD__ = false;
         window.__MW_API_BASE__ = "";
@@ -329,6 +332,7 @@ struct WebContainerView: UIViewRepresentable {
         private var speechEngine: NativeSpeechEngine?
         private var nativeUI: NativeUICoordinator?
         private var nativeAuth: NativeAuthCoordinator?
+        private var edgePrearchive: EdgePrearchiveCoordinator?
         private var statusBarTapProxy: UIScrollView?
         private let pathMonitor = NWPathMonitor()
         private let pathMonitorQueue = DispatchQueue(label: "app.mindweave.netpath", qos: .utility)
@@ -381,6 +385,10 @@ struct WebContainerView: UIViewRepresentable {
             self.nativeAuth = NativeAuthCoordinator(biometricLock: biometricLock) { [weak self] dict in
                 self?.emitNativeEventDict(dict)
             }
+
+            self.edgePrearchive = EdgePrearchiveCoordinator { [weak self] dict in
+                self?.emitNativeEventDict(dict)
+            }
         }
 
         func attach(webView: WKWebView) {
@@ -412,6 +420,9 @@ struct WebContainerView: UIViewRepresentable {
 
             nativeAuth?.teardown()
             nativeAuth = nil
+
+            edgePrearchive?.teardown()
+            edgePrearchive = nil
 
             speechEngine?.shutdown()
             speechEngine = nil
@@ -604,6 +615,7 @@ struct WebContainerView: UIViewRepresentable {
             window.__MW_SPEECH_NATIVE__ = true;
             window.__MW_NATIVE_UI__ = true;
             window.__MW_APPLE_AUTH_NATIVE__ = true;
+            window.__MW_EDGE_PREARCHIVE_NATIVE__ = true;
             window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
             window.__MW_DEBUG_BUILD__ = true;
             window.__MW_API_BASE__ = "";
@@ -617,6 +629,7 @@ struct WebContainerView: UIViewRepresentable {
             window.__MW_SPEECH_NATIVE__ = true;
             window.__MW_NATIVE_UI__ = true;
             window.__MW_APPLE_AUTH_NATIVE__ = true;
+            window.__MW_EDGE_PREARCHIVE_NATIVE__ = true;
             window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
             window.__MW_DEBUG_BUILD__ = false;
             window.__MW_API_BASE__ = "";
@@ -990,6 +1003,8 @@ struct WebContainerView: UIViewRepresentable {
                 nativeUI?.handleBridgeMessage(message.body, webView: webView)
             case .auth:
                 nativeAuth?.handleBridgeMessage(message.body)
+            case .edgePrearchive:
+                edgePrearchive?.handleBridgeMessage(message.body)
             #if DEBUG
             case .config:
                 handleConfigMessage(message.body)

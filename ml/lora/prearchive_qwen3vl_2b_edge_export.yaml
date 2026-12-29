@@ -1,0 +1,16 @@
+### MindWeave Organ-1 Edge Multimodal Pre-Archive LoRA Merge & Export Manifest (LLaMA-Factory >= 0.9.5)
+### Merges `Qwen3-VL-2B-Instruct` LoRA adapters + unfrozen multimodal projector into standalone bf16 weights
+### ready for `ml/prearchive/export_edge_gguf.py` (`Q4_K_M` LLM + `Q8_0` `mmproj` split GGUF export).
+
+model_name_or_path: Qwen/Qwen3-VL-2B-Instruct
+adapter_name_or_path: /mnt/local-scratch/mw_work/checkpoints/mw-extract-safety-qwen3vl-2b-edge-lora
+template: qwen3_vl_nothink
+finetuning_type: lora
+trust_remote_code: true
+image_max_pixels: 589824
+image_min_pixels: 16384
+
+export_dir: /mnt/local-scratch/mw_work/merged/mw-extract-safety-qwen3vl-2b-edge-merged
+export_size: 5
+export_device: auto
+export_legacy_format: false
