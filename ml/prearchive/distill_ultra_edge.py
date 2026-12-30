@@ -140,6 +140,143 @@ def compute_sparse_topk_kl_and_ce(
     return total, token_weight * ce_val, token_weight * scaled_kl
 
 
+def align_teacher_steps_to_student_tokens(
+    *,
+    student_tokens: list[str],
+    teacher_steps: list[SparseTeacherTokenLogprobs],
+) -> list[tuple[int, SparseTeacherTokenLogprobs]]:
+    """Strictly align teacher top-K steps to student assistant token positions by text identity.
+
+    Prevents silent KL corruption when teacher (8B 151k/248k vocab) and pruned student (32k vocab)
+    segment a word into different numbers of subwords: misaligned spans fall back cleanly to
+    high-stakes weighted CE while exact-matching token positions receive full KL distillation.
+    """
+    aligned: list[tuple[int, SparseTeacherTokenLogprobs]] = []
+    s_idx = 0
+    t_idx = 0
+    while s_idx < len(student_tokens) and t_idx < len(teacher_steps):
+        s_tok = student_tokens[s_idx]
+        t_tok = teacher_steps[t_idx].token_text
+        if s_tok == t_tok:
+            aligned.append((s_idx, teacher_steps[t_idx]))
+            s_idx += 1
+            t_idx += 1
+            continue
+        # Resynchronize character cursors whenever subword granularity differs
+        s_acc = s_tok
+        t_acc = t_tok
+        s_idx += 1
+        t_idx += 1
+        while s_acc != t_acc and (s_idx < len(student_tokens) or t_idx < len(teacher_steps)):
+            if len(s_acc) <= len(t_acc) and s_idx < len(student_tokens):
+                s_acc += student_tokens[s_idx]
+                s_idx += 1
+            elif t_idx < len(teacher_steps):
+                t_acc += teacher_steps[t_idx].token_text
+                t_idx += 1
+            else:
+                break
+    return aligned
+
+
+async def collect_teacher_topk_logits(
+    *,
+    sft_jsonl: Path,
+    out_distill_jsonl: Path,
+    teacher_base_url: str,
+    teacher_model: str,
+    api_key: str = "EMPTY",
+    top_k: int = 16,
+    max_samples: int = 0,
+    concurrency: int = 8,
+    transport: Any | None = None,
+) -> int:
+    """Collect real Top-K teacher logprobs from our 8B Organ-1 vLLM server over training rows."""
+    import asyncio
+
+    import httpx
+
+    rows: list[dict[str, Any]] = []
+    with sft_jsonl.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if line:
+                rows.append(json.loads(line))
+    if max_samples > 0:
+        rows = rows[:max_samples]
+
+    sem = asyncio.Semaphore(max(1, concurrency))
+    base = teacher_base_url.rstrip("/")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    async def _fetch_one(
+        client: httpx.AsyncClient, idx: int, row: dict[str, Any]
+    ) -> DistillSampleRecord | None:
+        msgs = row.get("messages") or []
+        if len(msgs) < 2:
+            return None
+        asst_msg = next((m for m in reversed(msgs) if m.get("role") == "assistant"), None)
+        if asst_msg is None or not isinstance(asst_msg.get("content"), str):
+            return None
+        asst_json = asst_msg["content"].strip()
+        prompt_msgs = [m for m in msgs if m is not asst_msg]
+        # Query vLLM OpenAI chat completions with prompt+forced-prefix or top_logprobs
+        payload = {
+            "model": teacher_model,
+            "messages": prompt_msgs,
+            "temperature": 0.0,
+            "max_tokens": 1024,
+            "logprobs": True,
+            "top_logprobs": top_k,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        async with sem:
+            resp = await client.post("/chat/completions", headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        choice = (data.get("choices") or [{}])[0]
+        lp_items = ((choice.get("logprobs") or {}).get("content")) or []
+        teacher_steps: list[SparseTeacherTokenLogprobs] = []
+        for item in lp_items:
+            tok_txt = str(item.get("token") or "")
+            top_map = {
+                str(cand.get("token") or ""): float(cand.get("logprob", -10.0))
+                for cand in (item.get("top_logprobs") or [])
+                if cand.get("token") is not None
+            }
+            if tok_txt and top_map:
+                teacher_steps.append(
+                    SparseTeacherTokenLogprobs(token_text=tok_txt, top_logprobs=top_map)
+                )
+
+        return DistillSampleRecord(
+            sample_id=str(row.get("id") or f"distill_{idx:05d}"),
+            task_name=str(row.get("target_task") or "extract_record"),
+            messages=prompt_msgs,
+            assistant_json=asst_json,
+            teacher_model_id=teacher_model,
+            teacher_top_logprobs=teacher_steps,
+        )
+
+    out_distill_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    async with httpx.AsyncClient(
+        base_url=base,
+        timeout=httpx.Timeout(120.0, connect=30.0),
+        transport=transport,
+    ) as client:
+        results = await asyncio.gather(*[_fetch_one(client, i, r) for i, r in enumerate(rows)])
+    with out_distill_jsonl.open("w", encoding="utf-8") as out_fh:
+        for rec in results:
+            if rec is not None:
+                out_fh.write(rec.model_dump_json() + "\n")
+                written += 1
+    return written
+
+
 def train_pytorch_topk_distillation(
     *,
     student_model_dir: Path,
@@ -151,8 +288,12 @@ def train_pytorch_topk_distillation(
     kl_alpha: float = 0.6,
     high_stakes_weight: float = 2.5,
     max_seq_len: int = 2048,
+    grad_accum_steps: int = 8,
+    seed: int = 42,
 ) -> dict[str, Any]:
-    """Run GPU PyTorch Top-K Logit Distillation on the vocab-pruned 0.8B student checkpoint."""
+    """Run GPU PyTorch Top-K Logit Distillation with gradient accumulation, shuffle & alignment."""
+    import random
+
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as torch_f  # type: ignore[import-not-found]
     from transformers import (  # type: ignore[import-not-found]
@@ -179,20 +320,28 @@ def train_pytorch_topk_distillation(
     if not records:
         raise ValueError(f"No distillation records found in {distill_jsonl}")
 
+    rng = random.Random(seed)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=0.01)
-    total_steps = max(1, int(len(records) * epochs))
+    micro_steps_total = max(1, int(len(records) * epochs))
+    opt_steps_total = max(1, math.ceil(micro_steps_total / max(1, grad_accum_steps)))
     scheduler = get_cosine_schedule_with_warmup(
         optimizer,
-        num_warmup_steps=max(1, int(total_steps * 0.08)),
-        num_training_steps=total_steps,
+        num_warmup_steps=max(1, int(opt_steps_total * 0.08)),
+        num_training_steps=opt_steps_total,
     )
 
-    step = 0
+    micro_step = 0
+    opt_step = 0
     loss_sum = 0.0
+    aligned_kl_tokens = 0
     full_epochs = max(1, math.ceil(epochs))
+    optimizer.zero_grad(set_to_none=True)
+
     for _epoch in range(full_epochs):
-        for rec in records:
-            if step >= total_steps:
+        epoch_records = list(records)
+        rng.shuffle(epoch_records)
+        for rec in epoch_records:
+            if micro_step >= micro_steps_total:
                 break
             prompt_msgs = [m for m in rec.messages if m.get("role") != "assistant"]
             prompt_text = tokenizer.apply_chat_template(
@@ -246,20 +395,28 @@ def train_pytorch_topk_distillation(
             denom = tok_weights.sum().clamp_min(1.0)
             ce_loss = (ce_per_tok * tok_weights).sum() / denom
 
-            # Sparse Top-K Teacher KL when teacher_top_logprobs are attached
+            # Strictly text-aligned Sparse Top-K Teacher KL (never corrupts mismatched subwords)
             kl_terms: list[torch.Tensor] = []
             if rec.teacher_top_logprobs:
+                asst_ids = enc["input_ids"][asst_start:]
+                student_asst_tokens = [
+                    tokenizer.decode([tid], skip_special_tokens=False) for tid in asst_ids
+                ]
+                aligned_pairs = align_teacher_steps_to_student_tokens(
+                    student_tokens=student_asst_tokens,
+                    teacher_steps=rec.teacher_top_logprobs,
+                )
                 student_log_probs = torch_f.log_softmax(shift_logits[0] / temperature, dim=-1)
-                for rel_idx, teacher_step in enumerate(rec.teacher_top_logprobs):
+                for rel_idx, teacher_step in aligned_pairs:
                     pos = asst_start - 1 + rel_idx
                     if pos < 0 or pos >= shift_labels.shape[1]:
-                        break
+                        continue
                     mapped_ids: list[int] = []
                     mapped_lp: list[float] = []
                     for tok_txt, lp in teacher_step.top_logprobs.items():
-                        tid = tokenizer.convert_tokens_to_ids(tok_txt)
-                        if isinstance(tid, int) and 0 <= tid < shift_logits.size(-1):
-                            mapped_ids.append(tid)
+                        enc_ids = tokenizer.encode(tok_txt, add_special_tokens=False)
+                        if len(enc_ids) == 1 and 0 <= enc_ids[0] < shift_logits.size(-1):
+                            mapped_ids.append(enc_ids[0])
                             mapped_lp.append(float(lp) / temperature)
                     if len(mapped_ids) < 2:
                         continue
@@ -272,6 +429,7 @@ def train_pytorch_topk_distillation(
                         temperature * temperature
                     )
                     kl_terms.append(kl_step * tok_weights[0, pos])
+                    aligned_kl_tokens += 1
 
             if kl_terms:
                 kl_loss = torch.stack(kl_terms).mean()
@@ -279,21 +437,25 @@ def train_pytorch_topk_distillation(
             else:
                 loss = ce_loss
 
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
-            scheduler.step()
-
+            (loss / max(1, grad_accum_steps)).backward()
             loss_sum += float(loss.item())
-            step += 1
+            micro_step += 1
+
+            if micro_step % max(1, grad_accum_steps) == 0 or micro_step == micro_steps_total:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                opt_step += 1
 
     output_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(output_dir), safe_serialization=True)
     tokenizer.save_pretrained(str(output_dir))
     summary = {
-        "steps": step,
-        "mean_loss": round(loss_sum / max(1, step), 5),
+        "micro_steps": micro_step,
+        "optimizer_steps": opt_step,
+        "aligned_kl_tokens": aligned_kl_tokens,
+        "mean_loss": round(loss_sum / max(1, micro_step), 5),
         "student_output_dir": str(output_dir),
     }
     (output_dir / "distill_summary.json").write_text(
@@ -305,20 +467,55 @@ def train_pytorch_topk_distillation(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="8B-teacher -> 0.8B vocab-pruned student Top-K logit distillation."
+        description="8B-teacher -> 0.8B Ultra-Edge Top-K logit collector & distillation trainer."
     )
-    parser.add_argument("--student-model-dir", type=Path, required=True)
-    parser.add_argument("--distill-jsonl", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--epochs", type=float, default=3.0)
-    parser.add_argument("--lr", type=float, default=3.0e-5)
-    parser.add_argument("--temperature", type=float, default=2.0)
-    parser.add_argument("--kl-alpha", type=float, default=0.6)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_col = sub.add_parser(
+        "collect-teacher-logits", help="Export Top-K logits from 8B vLLM teacher"
+    )
+    p_col.add_argument("--sft-jsonl", type=Path, required=True)
+    p_col.add_argument("--out-jsonl", type=Path, required=True)
+    p_col.add_argument("--teacher-base-url", required=True)
+    p_col.add_argument("--teacher-model", default="mw-extract-safety-lora")
+    p_col.add_argument("--api-key", default="EMPTY")
+    p_col.add_argument("--top-k", type=int, default=16)
+    p_col.add_argument("--max-samples", type=int, default=0)
+    p_col.add_argument("--concurrency", type=int, default=8)
+
+    p_tr = sub.add_parser("train", help="Run aligned Top-K logit distillation training")
+    p_tr.add_argument("--student-model-dir", type=Path, required=True)
+    p_tr.add_argument("--distill-jsonl", type=Path, required=True)
+    p_tr.add_argument("--output-dir", type=Path, required=True)
+    p_tr.add_argument("--epochs", type=float, default=3.0)
+    p_tr.add_argument("--lr", type=float, default=3.0e-5)
+    p_tr.add_argument("--temperature", type=float, default=2.0)
+    p_tr.add_argument("--kl-alpha", type=float, default=0.6)
+    p_tr.add_argument("--grad-accum", type=int, default=8)
+
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
+    import asyncio
+
     args = _parse_args(argv)
+    if args.command == "collect-teacher-logits":
+        n = asyncio.run(
+            collect_teacher_topk_logits(
+                sft_jsonl=args.sft_jsonl,
+                out_distill_jsonl=args.out_jsonl,
+                teacher_base_url=args.teacher_base_url,
+                teacher_model=args.teacher_model,
+                api_key=args.api_key,
+                top_k=args.top_k,
+                max_samples=args.max_samples,
+                concurrency=args.concurrency,
+            )
+        )
+        print(json.dumps({"collected_records": n, "out_jsonl": str(args.out_jsonl)}))
+        return 0
+
     summary = train_pytorch_topk_distillation(
         student_model_dir=args.student_model_dir,
         distill_jsonl=args.distill_jsonl,
@@ -327,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
         learning_rate=args.lr,
         temperature=args.temperature,
         kl_alpha=args.kl_alpha,
+        grad_accum_steps=args.grad_accum,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

@@ -54,6 +54,10 @@ import {
   clearAccountStorage,
   createSessionEpochController,
 } from './state_epoch.mjs?v=25';
+import {
+  buildCompactEdgeExtractPrompt,
+  buildCompactEdgeScreenshotPrompt,
+} from './edge_prompt_compact.mjs?v=25';
 
 const API_BASE = '/v1';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -9685,12 +9689,23 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
   setCaptureSubmittingUi(true);
   try {
     let res = null;
-    const scopedTierForEdge = lockedActivePersonId
-      ? (state.peopleById?.[lockedActivePersonId]?.tier || null)
+    const scopedPersonObj = lockedActivePersonId
+      ? (state.peopleById?.[lockedActivePersonId] || null)
       : null;
+    const scopedTierForEdge = scopedPersonObj?.tier || null;
+    const edgeKnownPersons = Array.isArray(state.people)
+      ? state.people.map((person) => ({
+        id: person.id,
+        name: person.name || person.nameCn || '',
+        tier: person.tier || 'gold',
+        roleTag: person.role || person.roleTag || '',
+        aliases: Array.isArray(person.aliases) ? person.aliases : [],
+      }))
+      : [];
     const tryRunOnDeviceOrgan1 = async ({
       task = 'extract_record',
       textPayload = '',
+      inputSource = 'text',
       imageBase64 = null,
       isEvidence = false,
     } = {}) => {
@@ -9699,9 +9714,22 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       try {
         const st = await getEdgePrearchiveStatus();
         if (!st || !st.ready) return null;
+        const structuredPrompt = task === 'parse_screenshot'
+          ? buildCompactEdgeScreenshotPrompt({
+            targetPersonName: scopedPersonObj?.name || null,
+            visionOcrText: '',
+          })
+          : buildCompactEdgeExtractPrompt({
+            userInput: textPayload || '',
+            routeMode,
+            inputSource,
+            scopedPersonId: lockedActivePersonId,
+            scopedPersonTier: scopedTierForEdge,
+            knownPersons: edgeKnownPersons,
+          });
         const edgeRes = await runEdgePrearchive({
           task,
-          prompt: textPayload || '',
+          prompt: structuredPrompt,
           text: textPayload || '',
           imageBase64,
           scopedTier: scopedTierForEdge,
@@ -9747,6 +9775,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
           const edgeShot = await tryRunOnDeviceOrgan1({
             task: 'parse_screenshot',
             textPayload: finalRaw,
+            inputSource: 'image',
             imageBase64,
             isEvidence: false,
           });
@@ -9773,6 +9802,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
             const edgeShotExtract = await tryRunOnDeviceOrgan1({
               task: 'extract_record',
               textPayload: shotExtractInput,
+              inputSource: 'image',
             });
             if (edgeShotExtract) {
               fd.append('edgeExtraction', JSON.stringify(edgeShotExtract.parsed));
@@ -9799,7 +9829,11 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       let edgeVoice = null;
       if (finalRaw) {
         fd.append('text', finalRaw);
-        edgeVoice = await tryRunOnDeviceOrgan1({ task: 'extract_record', textPayload: finalRaw });
+        edgeVoice = await tryRunOnDeviceOrgan1({
+          task: 'extract_record',
+          textPayload: finalRaw,
+          inputSource: 'voice',
+        });
         if (edgeVoice) {
           fd.append('edgeExtraction', JSON.stringify(edgeVoice.parsed));
           fd.append('edgeModelProfile', edgeVoice.modelProfile);
@@ -9827,7 +9861,11 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       const source = !options.fromVoiceArc && state.capMode === 'wechat' ? 'chat' : 'text';
       const jsonBody = { source, routeMode, text: finalRaw };
       if (lockedActivePersonId) jsonBody.activePersonId = lockedActivePersonId;
-      const edgeText = await tryRunOnDeviceOrgan1({ task: 'extract_record', textPayload: finalRaw });
+      const edgeText = await tryRunOnDeviceOrgan1({
+        task: 'extract_record',
+        textPayload: finalRaw,
+        inputSource: source,
+      });
       if (edgeText) {
         jsonBody.edgeExtraction = edgeText.parsed;
         jsonBody.edgeModelProfile = edgeText.modelProfile;

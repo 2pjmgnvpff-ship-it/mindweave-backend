@@ -1,6 +1,6 @@
-### MindWeave Organ-1 Ultra-Edge (~285-308 MB) Recovery SFT Config
-### Target: Vocab-pruned Qwen/Qwen3.5-0.8B (`vocab_size=32,768`, zero mmproj; Apple Vision handles OCR/Face)
-### Compression: ~80.6% smaller than 2B split GGUF (1.52 GB -> ~295 MB) & ~98.2% smaller than 8B BF16
+### MindWeave Organ-1 Ultra-Edge (~282-308 MB) Recovery SFT Config
+### Target: Qwen/Qwen3.5-0.8B (pre-surgery or zh32k post-surgery, zero mmproj; Apple Vision handles OCR/Face)
+### Uses canonical dataset keys matching ml/lora/dataset_info.json + cutoff_len: 4096 (zero truncation!)
 
 ### model
 model_name_or_path: artifacts/organ1_ultra_edge_300m/base_qwen35_08b_zh32k
@@ -11,12 +11,12 @@ stage: sft
 do_train: true
 finetuning_type: full
 
-### dataset (reuses verified 9-source Organ-1 text + Vision-OCR-flattened SFT corpus; ZERO corpora dropped)
+### dataset (matches exact dataset_info.json keys; ZERO corpora dropped)
 dataset_dir: artifacts/prearchive/lf_data
-dataset: prearchive_text_train
-eval_dataset: prearchive_text_val
+dataset: mw_prearchive_text_train
+eval_dataset: mw_prearchive_text_val
 template: qwen3_nothink
-cutoff_len: 2048
+cutoff_len: 4096
 overwrite_cache: true
 preprocessing_num_workers: 8
 
@@ -28,9 +28,9 @@ save_total_limit: 2
 plot_loss: true
 overwrite_output_dir: true
 
-### train (stabilized for sub-1B post-vocab-surgery full-parameter recovery + high precision)
-per_device_train_batch_size: 4
-gradient_accumulation_steps: 8
+### train (stabilized full-parameter SFT for 0.8B student)
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 16
 learning_rate: 3.0e-5
 num_train_epochs: 3.0
 lr_scheduler_type: cosine
@@ -39,6 +39,7 @@ weight_decay: 0.01
 max_grad_norm: 1.0
 neftune_noise_alpha: 5.0
 bf16: true
+gradient_checkpointing: true
 ddp_timeout: 180000000
 
 ### eval

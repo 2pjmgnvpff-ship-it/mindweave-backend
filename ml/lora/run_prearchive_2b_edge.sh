@@ -37,7 +37,7 @@ LLAMA_CPP_DIR="${MW_LLAMA_CPP_DIR:-/mnt/local-scratch/llama.cpp}"
 TRAIN_MODE="${MW_TRAIN_MODE:-full}" # full (recommended on L4/A100) | lora (r=64 low-VRAM)
 LLM_QUANT="${MW_LLM_QUANT:-Q4_K_M}"
 MMPROJ_QUANT="${MW_MMPROJ_QUANT:-Q8_0}"
-EDGE_CTX_SIZE="${MW_EDGE_CTX_SIZE:-2048}"
+EDGE_CTX_SIZE="${MW_EDGE_CTX_SIZE:-4096}"
 EDGE_MAX_PIXELS="${MW_EDGE_MAX_PIXELS:-589824}"
 
 RAW_BUNDLE_DIR="${MW_RAW_BUNDLE_DIR:-/mnt/local-scratch/mw_work/raw_bundle}"

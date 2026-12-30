@@ -3,26 +3,26 @@
     "consolidate_memory": {
       "filename": "consolidate_memory.gbnf",
       "schema_class": "ConsolidateMemoryOutput",
-      "sha256": "6563f7d408f6ede22064ff5d9a9da786462f7dce315930b5deeb1ae5c15e4971",
-      "size_bytes": 1642
+      "sha256": "792638a1dda9b23c22c9349e202821ca74579ae2e9ab6cf894862d7d1d011d24",
+      "size_bytes": 1617
     },
     "extract_record": {
       "filename": "extract_record.gbnf",
       "schema_class": "ExtractRecordOutput",
-      "sha256": "9a0f5eb8afaf5f37c4ade98c2a39910b9868ff093e2696cddbdc7b10e915627e",
-      "size_bytes": 3095
+      "sha256": "236482af2b3b0e609400938a91d422a347516d0315f37bf25b1f0d313ff01854",
+      "size_bytes": 3070
     },
     "parse_screenshot": {
       "filename": "parse_screenshot.gbnf",
       "schema_class": "ScreenshotParseOutput",
-      "sha256": "b0cedd8c8dd3c8d88d43832782e80997cdb6bba2b0210ba782ffec5997e54251",
-      "size_bytes": 2021
+      "sha256": "4b4b21b609576b86e459673d497f0438bf6761055ce5da3126e29c34ec739ab4",
+      "size_bytes": 1996
     },
     "safety_classify": {
       "filename": "safety_classify.gbnf",
       "schema_class": "SafetyClassifyOutput",
-      "sha256": "3663a6d7b7bfc00f27ded285ad4e03a2b33bdc25a95352b4f885aa88170701e1",
-      "size_bytes": 1498
+      "sha256": "3733e5dea7d0e13816194f6b857ec13c9f2165975d38e0b79076eab9c7b3c7f7",
+      "size_bytes": 1473
     }
   },
   "version": "organ1-edge-gbnf-v1"

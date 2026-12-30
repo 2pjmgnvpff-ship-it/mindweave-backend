@@ -339,10 +339,18 @@ def collect_corpus_token_counts(
     tokenizer_dir: Path,
     corpus_paths: list[Path],
 ) -> Counter[str]:
-    """Tokenize MindWeave corpora with original HuggingFace tokenizer to rank domain tokens."""
-    from transformers import AutoTokenizer  # type: ignore[import-not-found]
+    """Tokenize non-holdout MindWeave corpora using fast `tokenizers.Tokenizer` (zero leakage)."""
+    for path in corpus_paths:
+        if "holdout" in path.name.lower():
+            raise ValueError(
+                f"Data leakage blocked: holdout file {path.name!r} must NOT be passed to vocab_surgery"
+            )
+    from tokenizers import Tokenizer  # type: ignore[import-not-found]
 
-    tok = AutoTokenizer.from_pretrained(str(tokenizer_dir), trust_remote_code=False)
+    tok_json = tokenizer_dir / "tokenizer.json"
+    if not tok_json.is_file():
+        raise FileNotFoundError(f"Expected fast tokenizer.json at {tok_json}")
+    tok = Tokenizer.from_file(str(tok_json))
     counts: Counter[str] = Counter()
     for path in corpus_paths:
         if not path.is_file():
@@ -353,12 +361,78 @@ def collect_corpus_token_counts(
                 line = raw_line.strip()
                 if not line:
                     continue
-                for piece in tok.tokenize(line):
+                for piece in tok.encode(line, add_special_tokens=False).tokens:
                     counts[piece] += 1
         else:
-            for piece in tok.tokenize(text):
+            for piece in tok.encode(text, add_special_tokens=False).tokens:
                 counts[piece] += 1
     return counts
+
+
+def _remap_special_id_fields(
+    cfg_dict: dict[str, Any],
+    old_to_new: dict[int, int],
+    new_vocab_size: int,
+) -> None:
+    """Remap vocab_size and all special token ID fields in HF config.json & nested text_config."""
+    id_keys = (
+        "bos_token_id",
+        "eos_token_id",
+        "pad_token_id",
+        "image_token_id",
+        "video_token_id",
+        "vision_start_token_id",
+        "vision_end_token_id",
+    )
+    if "vocab_size" in cfg_dict:
+        cfg_dict["vocab_size"] = new_vocab_size
+    for key in id_keys:
+        val = cfg_dict.get(key)
+        if isinstance(val, int) and val in old_to_new:
+            cfg_dict[key] = old_to_new[val]
+        elif isinstance(val, list):
+            cfg_dict[key] = [old_to_new.get(int(v), int(v)) for v in val]
+    nested_text = cfg_dict.get("text_config")
+    if isinstance(nested_text, dict):
+        _remap_special_id_fields(nested_text, old_to_new, new_vocab_size)
+
+
+def _remap_tokenizer_config(
+    tok_cfg: dict[str, Any],
+    old_to_new: dict[int, int],
+    kept_token_strings: set[str] | None = None,
+) -> dict[str, Any]:
+    """Remap `added_tokens_decoder` and prune phantom special tokens absent from pruned vocab."""
+    updated: dict[str, Any] = json.loads(json.dumps(tok_cfg))
+    decoder = updated.get("added_tokens_decoder")
+    if isinstance(decoder, dict):
+        new_decoder: dict[str, Any] = {}
+        for old_id_str, meta in decoder.items():
+            try:
+                old_id = int(old_id_str)
+            except ValueError:
+                continue
+            if old_id in old_to_new:
+                new_decoder[str(old_to_new[old_id])] = meta
+        updated["added_tokens_decoder"] = new_decoder
+    if kept_token_strings is not None:
+        extra_spec = updated.get("extra_special_tokens")
+        if isinstance(extra_spec, dict):
+            updated["extra_special_tokens"] = {
+                k: v
+                for k, v in extra_spec.items()
+                if isinstance(v, str) and v in kept_token_strings
+            }
+        elif isinstance(extra_spec, list):
+            updated["extra_special_tokens"] = [
+                v for v in extra_spec if isinstance(v, str) and v in kept_token_strings
+            ]
+        add_spec = updated.get("additional_special_tokens")
+        if isinstance(add_spec, list):
+            updated["additional_special_tokens"] = [
+                v for v in add_spec if isinstance(v, str) and v in kept_token_strings
+            ]
+    return updated
 
 
 def run_hf_model_vocab_surgery(
@@ -367,25 +441,36 @@ def run_hf_model_vocab_surgery(
     output_dir: Path,
     target_vocab_size: int = 32_768,
     corpus_paths: list[Path] | None = None,
+    strip_vision: bool = True,
+    strip_mtp: bool = True,
 ) -> VocabSurgeryReport:
-    """Execute full HF checkpoint + tokenizer vocabulary surgery on GPU/CPU host."""
+    """Execute direct safetensors + BPE tokenizer surgery (works natively on Qwen3.5 / Qwen3-VL).
+
+    Slices embedding (`model.language_model.embed_tokens.weight` or `model.embed_tokens.weight`)
+    and optional untied `lm_head.weight` directly in `safetensors` format without requiring
+    architecture-specific `AutoModelForCausalLM` classes, remaps every special token ID in
+    `config.json` and `tokenizer_config.json`, writes synchronized `tokenizer.json`,
+    `vocab.json`, `merges.txt`, and verifies 100% lossless round-trip UTF-8 encoding.
+    """
     import shutil
 
     import torch  # type: ignore[import-not-found]
-    from transformers import (
-        AutoConfig,
-        AutoModelForCausalLM,
-        AutoTokenizer,
-    )
+    from safetensors import safe_open  # type: ignore[import-not-found]
+    from safetensors.torch import save_file  # type: ignore[import-not-found]
+    from tokenizers import Tokenizer
 
     tok_json_path = source_model_dir / "tokenizer.json"
-    if not tok_json_path.is_file():
-        raise FileNotFoundError(f"Expected HuggingFace fast tokenizer at {tok_json_path}")
+    cfg_path = source_model_dir / "config.json"
+    if not tok_json_path.is_file() or not cfg_path.is_file():
+        raise FileNotFoundError(f"Expected tokenizer.json and config.json under {source_model_dir}")
 
-    cfg = AutoConfig.from_pretrained(str(source_model_dir), trust_remote_code=False)
-    text_cfg = getattr(cfg, "text_config", cfg)
-    hidden_size = int(getattr(text_cfg, "hidden_size", 1024))
-    tied_embeddings = bool(getattr(text_cfg, "tie_word_embeddings", True))
+    raw_cfg: dict[str, Any] = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw_text_cfg = raw_cfg.get("text_config")
+    text_cfg: dict[str, Any] = raw_text_cfg if isinstance(raw_text_cfg, dict) else raw_cfg
+    hidden_size = int(text_cfg.get("hidden_size", 1024))
+    tied_embeddings = bool(
+        text_cfg.get("tie_word_embeddings", raw_cfg.get("tie_word_embeddings", True))
+    )
 
     observed = (
         collect_corpus_token_counts(tokenizer_dir=source_model_dir, corpus_paths=corpus_paths)
@@ -400,77 +485,111 @@ def run_hf_model_vocab_surgery(
         hidden_size=hidden_size,
         tied_embeddings=tied_embeddings,
     )
+    old_to_new = {old_id: new_id for new_id, old_id in enumerate(kept_old_ids)}
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    # Copy tokenizer sidecars (chat_template, tokenizer_config, special_tokens_map)
-    for sidecar in ("tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja"):
-        src_file = source_model_dir / sidecar
-        if src_file.is_file():
-            shutil.copy2(src_file, output_dir / sidecar)
+    # 1. Write synchronized tokenizer files (tokenizer.json + tokenizer_config.json + vocab.json + merges.txt)
     (output_dir / "tokenizer.json").write_text(
         json.dumps(pruned_tok_json, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-
-    # Load model weights, slice embedding & lm_head rows cleanly via kept_old_ids, and save
-    model = AutoModelForCausalLM.from_pretrained(
-        str(source_model_dir),
-        torch_dtype=torch.bfloat16,
-        trust_remote_code=False,
+    (output_dir / "vocab.json").write_text(
+        json.dumps(pruned_tok_json["model"]["vocab"], ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
     )
-    index_tensor = torch.tensor(kept_old_ids, dtype=torch.long)
-    with torch.no_grad():
-        old_in = model.get_input_embeddings()
-        new_in = torch.nn.Embedding(
-            len(kept_old_ids),
-            old_in.weight.shape[1],
-            dtype=old_in.weight.dtype,
+    merges_lines = ["#version: 0.2"]
+    for m in pruned_tok_json["model"]["merges"]:
+        merges_lines.append(" ".join(m) if isinstance(m, list) else str(m))
+    (output_dir / "merges.txt").write_text("\n".join(merges_lines) + "\n", encoding="utf-8")
+
+    kept_token_strings = set(pruned_tok_json["model"]["vocab"].keys()) | {
+        str(at["content"])
+        for at in pruned_tok_json.get("added_tokens", [])
+        if isinstance(at, dict) and "content" in at
+    }
+    tok_cfg_src = source_model_dir / "tokenizer_config.json"
+    if tok_cfg_src.is_file():
+        remapped_tok_cfg = _remap_tokenizer_config(
+            json.loads(tok_cfg_src.read_text(encoding="utf-8")),
+            old_to_new,
+            kept_token_strings=kept_token_strings,
         )
-        new_in.weight.copy_(old_in.weight.data[index_tensor])
-        model.set_input_embeddings(new_in)
+        (output_dir / "tokenizer_config.json").write_text(
+            json.dumps(remapped_tok_cfg, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    for sidecar in ("special_tokens_map.json", "chat_template.jinja"):
+        src_file = source_model_dir / sidecar
+        if src_file.is_file():
+            shutil.copy2(src_file, output_dir / sidecar)
 
-        if not tied_embeddings:
-            old_out = model.get_output_embeddings()
-            if old_out is not None:
-                new_out = torch.nn.Linear(
-                    old_out.weight.shape[1],
-                    len(kept_old_ids),
-                    bias=old_out.bias is not None,
-                    dtype=old_out.weight.dtype,
-                )
-                new_out.weight.copy_(old_out.weight.data[index_tensor])
-                if old_out.bias is not None and new_out.bias is not None:
-                    new_out.bias.copy_(old_out.bias.data[index_tensor])
-                model.set_output_embeddings(new_out)
-        else:
-            model.tie_weights()
+    # 2. Remap config.json (and optional generation_config.json)
+    new_cfg = json.loads(json.dumps(raw_cfg))
+    _remap_special_id_fields(new_cfg, old_to_new, report.pruned_vocab_size)
+    if strip_mtp and isinstance(new_cfg.get("text_config"), dict):
+        new_cfg["text_config"].pop("mtp_num_hidden_layers", None)
+    (output_dir / "config.json").write_text(
+        json.dumps(new_cfg, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    gen_cfg_src = source_model_dir / "generation_config.json"
+    if gen_cfg_src.is_file():
+        gen_cfg = json.loads(gen_cfg_src.read_text(encoding="utf-8"))
+        _remap_special_id_fields(gen_cfg, old_to_new, report.pruned_vocab_size)
+        (output_dir / "generation_config.json").write_text(
+            json.dumps(gen_cfg, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
-    model.config.vocab_size = len(kept_old_ids)
-    if hasattr(model.config, "text_config"):
-        model.config.text_config.vocab_size = len(kept_old_ids)
+    # 3. Direct safetensors slicing (zero architecture-class mismatch; preserves exact BF16 weights)
+    index_path = source_model_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map: dict[str, str] = json.loads(index_path.read_text("utf-8"))["weight_map"]
+        shard_files = sorted({source_model_dir / fname for fname in weight_map.values()})
+    else:
+        shard_files = sorted(source_model_dir.glob("*.safetensors"))
+    if not shard_files:
+        raise FileNotFoundError(f"No .safetensors weight files found in {source_model_dir}")
 
-    # Remap eos/bos/pad token IDs in config & generation_config
-    pruned_tok = AutoTokenizer.from_pretrained(str(output_dir), trust_remote_code=False)
-    for attr in ("bos_token_id", "eos_token_id", "pad_token_id"):
-        tok_str = getattr(pruned_tok, attr.replace("_id", ""), None)
-        if isinstance(tok_str, str):
-            mapped = pruned_tok.convert_tokens_to_ids(tok_str)
-            if isinstance(mapped, int) and mapped >= 0:
-                setattr(model.config, attr, mapped)
+    index_tensor = torch.tensor(kept_old_ids, dtype=torch.long)
+    out_tensors: dict[str, torch.Tensor] = {}
+    sliced_embed_keys: list[str] = []
+    for shard in shard_files:
+        with safe_open(str(shard), framework="pt", device="cpu") as sf:
+            for key in sf.keys():
+                if strip_vision and (key.startswith("model.visual.") or key.startswith("visual.")):
+                    continue
+                if strip_mtp and key.startswith("mtp."):
+                    continue
+                tensor = sf.get_tensor(key)
+                if key.endswith("embed_tokens.weight") or key == "lm_head.weight":
+                    if tensor.shape[0] < max(kept_old_ids) + 1:
+                        raise ValueError(
+                            f"Tensor {key} rows ({tensor.shape[0]}) < max kept_old_id ({max(kept_old_ids)})"
+                        )
+                    tensor = tensor.index_select(0, index_tensor).contiguous()
+                    sliced_embed_keys.append(key)
+                out_tensors[key] = tensor
 
-    # Verify 100% lossless round-trip encoding on Chinese + English + JSON + unseen UTF-8!
+    if not sliced_embed_keys:
+        raise RuntimeError(f"Failed to locate embed_tokens.weight in {source_model_dir}")
+
+    out_shard_name = "model.safetensors"
+    save_file(out_tensors, str(output_dir / out_shard_name), metadata={"format": "pt"})
+
+    # 4. Verify 100% lossless round-trip encoding with the real `tokenizers` crate!
+    pruned_tok = Tokenizer.from_file(str(output_dir / "tokenizer.json"))
     probes = [
         '{"safety_flag":"normal","crisis_flag":false,"persons":[{"mention":"满子"}]}',
         "满子对芒果过敏，昨天在安福路喝桂花拿铁，她说下周三去北京出差。",
         "Unseen UTF-8 byte fallback check: 한국어 / 日本語 / €100 / 🎉",
     ]
     for probe in probes:
-        ids = pruned_tok.encode(probe, add_special_tokens=False)
-        decoded = pruned_tok.decode(ids, skip_special_tokens=False)
+        enc = pruned_tok.encode(probe, add_special_tokens=False)
+        decoded = pruned_tok.decode(enc.ids, skip_special_tokens=False)
         if decoded != probe:
             raise RuntimeError(f"Round-trip tokenizer mismatch: {probe!r} -> {decoded!r}")
 
-    model.save_pretrained(str(output_dir), safe_serialization=True)
     (output_dir / "vocab_surgery_report.json").write_text(
         report.model_dump_json(indent=2) + "\n",
         encoding="utf-8",
@@ -486,6 +605,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--target-vocab-size", type=int, default=32_768)
     parser.add_argument("--corpus", type=Path, action="append", default=[])
+    parser.add_argument("--keep-vision", action="store_true", help="Keep model.visual.* tensors")
+    parser.add_argument("--keep-mtp", action="store_true", help="Keep mtp.* tensors")
     return parser.parse_args(argv)
 
 
@@ -496,6 +617,8 @@ def main(argv: list[str] | None = None) -> int:
         output_dir=args.output_dir,
         target_vocab_size=args.target_vocab_size,
         corpus_paths=list(args.corpus),
+        strip_vision=not args.keep_vision,
+        strip_mtp=not args.keep_mtp,
     )
     print(report.model_dump_json(indent=2))
     return 0

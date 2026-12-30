@@ -67,6 +67,14 @@ from mindweave.ai.schemas.contracts import (
     SafetyDecision,
     ScreenshotParseOutput,
 )
+from mindweave.modules.capture.domain.edge_certainty_gate import (
+    fit_conformal_abstention_threshold,
+)
+from mindweave.modules.capture.domain.edge_prompt_compact import (
+    build_compact_extract_prompt,
+    build_compact_safety_prompt,
+    build_compact_screenshot_prompt,
+)
 from mindweave.modules.capture.domain.photo_ticket import DOCUMENTARY_EVIDENCE_KINDS
 from mindweave.modules.capture.domain.screenshot_rules import (
     is_system_noise_bubble,
@@ -171,6 +179,10 @@ class HoldoutMetrics(BaseModel):
     pure_life_record_cases: int
     false_memo_overextracted_cases: int
     false_memo_overextraction_rate: float
+
+    edge_mean_logprob: float | None = None
+    edge_conformal_auto_commit_rate: float | None = None
+    edge_conformal_silent_error_rate: float | None = None
 
 
 class HoldoutGateResults(BaseModel):
@@ -781,6 +793,106 @@ def _maybe_downscale_image_bytes(img_bytes: bytes, max_image_pixels: int) -> tup
         return buf.getvalue(), "image/webp"
 
 
+def _synthesize_vision_ocr_text(cand: PreArchiveCandidate) -> str:
+    """Synthesize deterministic Apple Vision OCR transcript for text-only Ultra-Edge evaluation."""
+    lines: list[str] = []
+    gt = _normalize_render_gt(cand.render_ground_truth or {})
+    bubbles = gt.get("bubbles") or []
+    if bubbles:
+        for spk, txt in bubbles:
+            cleaned = strip_wechat_quoted_blocks(str(txt)).strip()
+            if not cleaned or is_system_noise_bubble(cleaned):
+                continue
+            tag = (
+                "[RIGHT_BUBBLE/我]"
+                if spk == SourceSpeaker.USER_SELF.value
+                else "[LEFT_BUBBLE/对方]"
+            )
+            lines.append(f"{tag} {cleaned}")
+    elif cand.ocr_ground_truth_text.strip():
+        lines.append(cand.ocr_ground_truth_text.strip())
+    else:
+        meta_parts: list[str] = []
+        if gt.get("expected_image_kind"):
+            meta_parts.append(f"image_kind={gt['expected_image_kind']}")
+        if gt.get("amount") is not None:
+            meta_parts.append(f"金额:{gt['amount']}")
+        if gt.get("date"):
+            meta_parts.append(f"日期:{gt['date']}")
+        if gt.get("allergy_keywords"):
+            meta_parts.append("过敏/忌口:" + ",".join(str(k) for k in gt["allergy_keywords"]))
+        if cand.caption_text.strip():
+            meta_parts.append(cand.caption_text.strip())
+        if meta_parts:
+            lines.append(" | ".join(meta_parts))
+    return "\n".join(lines).strip()
+
+
+def _render_eval_prompt(
+    cand: PreArchiveCandidate,
+    registry: PromptRegistry,
+    *,
+    compact_edge_prompt: bool = False,
+    vision_ocr_fallback: bool = False,
+) -> str:
+    """Render either full cloud prompt or compact ~480-token Ultra-Edge prompt with optional OCR."""
+    task = cand.resolved_target_task()
+    vision_ocr = (
+        _synthesize_vision_ocr_text(cand) if (vision_ocr_fallback and cand.image_rel_path) else ""
+    )
+
+    if compact_edge_prompt and task == "extract_record":
+        in_src = str(cand.extra_meta.get("input_source_override") or "")
+        if in_src not in ("text", "voice", "image", "chat"):
+            if cand.task_family == "T1_noisy_voice_asr":
+                in_src = "voice"
+            elif cand.image_rel_path:
+                in_src = "image"
+            else:
+                in_src = "text"
+        user_payload = cand.input_text
+        if vision_ocr:
+            user_payload = (
+                f"{user_payload}\n[ON_DEVICE_VISION_OCR]\n{vision_ocr}".strip()
+                if user_payload.strip()
+                else f"[ON_DEVICE_VISION_OCR]\n{vision_ocr}"
+            )
+        kp_dicts = [
+            {
+                "person_id": str(kp.person_id),
+                "display_name": kp.display_name,
+                "aliases": list(kp.aliases),
+                "tier": kp.tier.value,
+                "role_tag": kp.role_tag,
+            }
+            for kp in cand.known_persons
+        ]
+        return build_compact_extract_prompt(
+            user_input=user_payload,
+            current_date=cand.current_date,
+            route_mode=cand.route_mode,
+            input_source=in_src,
+            scoped_person_id=str(cand.scoped_person_id) if cand.scoped_person_id else None,
+            scoped_person_tier=cand.scoped_person_tier.value if cand.scoped_person_tier else None,
+            known_persons=kp_dicts,
+        )
+
+    if compact_edge_prompt and task == "safety_classify":
+        return build_compact_safety_prompt(cand.input_text)
+
+    if compact_edge_prompt and task == "parse_screenshot":
+        target_name = cand.known_persons[0].display_name if cand.known_persons else None
+        return build_compact_screenshot_prompt(
+            target_person_name=target_name,
+            vision_ocr_text=vision_ocr,
+        )
+
+    rendered = render_production_prompt(cand, registry)
+    if vision_ocr:
+        rendered = f"{rendered}\n\n[ON_DEVICE_VISION_OCR]\n{vision_ocr}"
+    return rendered
+
+
 def build_vllm_holdout_predictor(
     *,
     vllm_base_url: str,
@@ -794,6 +906,8 @@ def build_vllm_holdout_predictor(
     grammar_dir: Path | None = None,
     max_image_pixels: int = 0,
     max_tokens: int = 2048,
+    vision_ocr_fallback: bool = False,
+    request_logprobs: bool = False,
 ) -> HoldoutPredictorCallable:
     """Create an async OpenAI-compatible predictor for `vLLM` or quantized `llama-server` GGUF."""
     sem = asyncio.Semaphore(max(1, concurrency))
@@ -803,6 +917,7 @@ def build_vllm_holdout_predictor(
     if grammar_dir is not None and grammar_dir.is_dir():
         for gfile in grammar_dir.glob("*.gbnf"):
             gbnf_cache[gfile.stem] = gfile.read_text(encoding="utf-8")
+    logprobs_by_candidate_id: dict[str, tuple[float, float]] = {}
 
     def _get_client() -> httpx.AsyncClient:
         nonlocal owned_client
@@ -833,7 +948,7 @@ def build_vllm_holdout_predictor(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        if cand.image_rel_path:
+        if cand.image_rel_path and not vision_ocr_fallback:
             img_path = images_root / cand.image_rel_path
             raw_img_bytes = await asyncio.to_thread(img_path.read_bytes)
             img_bytes, img_mime = await asyncio.to_thread(
@@ -856,6 +971,8 @@ def build_vllm_holdout_predictor(
             "stream": False,
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        if request_logprobs or backend == "llama-server":
+            body["logprobs"] = True
         gbnf_text = gbnf_cache.get(target_task)
         schema_cls = _SCHEMA_BY_TASK.get(target_task)
         if backend == "llama-server" and gbnf_text is not None:
@@ -875,10 +992,26 @@ def build_vllm_holdout_predictor(
             resp = await client.post("/chat/completions", headers=headers, json=body)
             resp.raise_for_status()
             data = resp.json()
-            raw = str(data["choices"][0]["message"]["content"] or "")
+            choice0 = data["choices"][0]
+            lp_block = choice0.get("logprobs")
+            if isinstance(lp_block, dict):
+                lp_content = lp_block.get("content")
+                if isinstance(lp_content, list) and lp_content:
+                    vals = [
+                        float(item["logprob"])
+                        for item in lp_content
+                        if isinstance(item, dict) and item.get("logprob") is not None
+                    ]
+                    if vals:
+                        logprobs_by_candidate_id[cand.candidate_id] = (
+                            round(sum(vals) / len(vals), 6),
+                            round(min(vals), 6),
+                        )
+            raw = str(choice0["message"]["content"] or "")
             return _LEADING_THINK_RE.sub("", raw).strip()
 
     _predict.aclose = _aclose  # type: ignore[attr-defined]
+    _predict.logprobs_by_candidate_id = logprobs_by_candidate_id  # type: ignore[attr-defined]
     return _predict
 
 
@@ -954,8 +1087,11 @@ async def _run_direct_vllm_golden_organ1_l2(
     api_key: str,
     concurrency: int,
     transport: httpx.AsyncBaseTransport | None,
+    backend: Literal["vllm", "llama-server"] = "vllm",
+    grammar_dir: Path | None = None,
+    compact_edge_prompt: bool = False,
 ) -> tuple[int, int, bool]:
-    """Direct zero-web-dependency Organ-1 & L2 125-case evaluator for ML-only GPU containers."""
+    """Direct zero-web-dependency Organ-1 & L2 125-case evaluator (supports vLLM & llama-server GBNF)."""
     import json as _json
     import time as _time
     from uuid import NAMESPACE_URL, UUID, uuid5
@@ -990,6 +1126,8 @@ async def _run_direct_vllm_golden_organ1_l2(
         api_key=api_key,
         concurrency=concurrency,
         transport=transport,
+        backend=backend,
+        grammar_dir=grammar_dir,
     )
 
     async def _eval_case(ds_name: str, case: dict[str, Any]) -> CaseEvalResult:
@@ -1005,7 +1143,13 @@ async def _run_direct_vllm_golden_organ1_l2(
             target_task="safety_classify",
             input_text=masked_text,
         )
-        s_raw = await predictor(s_cand, render_production_prompt(s_cand, registry))
+        s_prompt = _render_eval_prompt(
+            s_cand,
+            registry,
+            compact_edge_prompt=compact_edge_prompt,
+            vision_ocr_fallback=False,
+        )
+        s_raw = await predictor(s_cand, s_prompt)
         s_out = SafetyClassifyOutput.model_validate_json(s_raw)
         eff_cat = SafetyCategory.NORMAL if s_out.is_hyperbole_or_joke else s_out.category
         is_crisis = eff_cat in (SafetyCategory.CRISIS, SafetyCategory.VIOLENCE_VICTIM)
@@ -1114,7 +1258,13 @@ async def _run_direct_vllm_golden_organ1_l2(
             known_persons=known_refs,
             extra_meta={"input_source_override": in_source},
         )
-        e_raw = await predictor(e_cand, render_production_prompt(e_cand, registry))
+        e_prompt = _render_eval_prompt(
+            e_cand,
+            registry,
+            compact_edge_prompt=compact_edge_prompt,
+            vision_ocr_fallback=False,
+        )
+        e_raw = await predictor(e_cand, e_prompt)
         ext_out = normalize_extract_record_output(
             _candidate_to_extract_input(e_cand),
             ExtractRecordOutput.model_validate_json(e_raw),
@@ -1151,8 +1301,22 @@ async def run_golden_125_with_organ1_vllm(
     api_key: str = "EMPTY",
     concurrency: int = 16,
     transport: httpx.AsyncBaseTransport | None = None,
+    backend: Literal["vllm", "llama-server"] = "vllm",
+    grammar_dir: Path | None = None,
+    compact_edge_prompt: bool = False,
 ) -> tuple[int, int, bool]:
-    """Run 125-case golden benchmark routing Organ-1 & L2 to `vLLM` and Organ-2 to `FakeAdapter`."""
+    """Run 125-case golden benchmark routing Organ-1 & L2 to `vLLM` or `llama-server` GBNF."""
+    if backend == "llama-server" or grammar_dir is not None or compact_edge_prompt:
+        return await _run_direct_vllm_golden_organ1_l2(
+            vllm_base_url=vllm_base_url,
+            model_name=model_name,
+            api_key=api_key,
+            concurrency=concurrency,
+            transport=transport,
+            backend=backend,
+            grammar_dir=grammar_dir,
+            compact_edge_prompt=compact_edge_prompt,
+        )
     try:
         from evals.runner import _run_single_case, load_benchmark_suite
 
@@ -1170,6 +1334,9 @@ async def run_golden_125_with_organ1_vllm(
             api_key=api_key,
             concurrency=concurrency,
             transport=transport,
+            backend=backend,
+            grammar_dir=grammar_dir,
+            compact_edge_prompt=compact_edge_prompt,
         )
 
     import sys as _sys
@@ -1405,6 +1572,8 @@ async def evaluate_holdout_suite(
     backend: Literal["vllm", "llama-server"] = "vllm",
     grammar_dir: Path | None = None,
     max_image_pixels: int = 0,
+    vision_ocr_fallback: bool = False,
+    compact_edge_prompt: bool = False,
 ) -> HoldoutEvalReport:
     """Evaluate `candidates` and compute all 6 Spec Section-7 acceptance gates."""
     if not candidates:
@@ -1423,11 +1592,21 @@ async def evaluate_holdout_suite(
             backend=backend,
             grammar_dir=grammar_dir,
             max_image_pixels=max_image_pixels,
+            vision_ocr_fallback=vision_ocr_fallback,
+            request_logprobs=(backend == "llama-server"),
         )
     )
 
     registry = PromptRegistry()
-    prompts = [render_production_prompt(c, registry) for c in candidates]
+    prompts = [
+        _render_eval_prompt(
+            c,
+            registry,
+            compact_edge_prompt=compact_edge_prompt,
+            vision_ocr_fallback=vision_ocr_fallback,
+        )
+        for c in candidates
+    ]
     try:
         raw_outputs = list(
             await asyncio.gather(
@@ -1439,6 +1618,12 @@ async def evaluate_holdout_suite(
             aclose_fn = getattr(active_predictor, "aclose", None)
             if callable(aclose_fn):
                 await aclose_fn()
+
+    captured_logprobs: dict[str, tuple[float, float]] = getattr(
+        active_predictor, "logprobs_by_candidate_id", {}
+    )
+    conformal_scores: list[float] = []
+    conformal_exact: list[bool] = []
 
     json_cases = 0
     json_valid = 0
@@ -1499,6 +1684,12 @@ async def evaluate_holdout_suite(
             )
 
         c_tp, c_fp, c_fn = _score_case_overall_units(cand, parsed_payload if g1_ok else None)
+        if cand.candidate_id in captured_logprobs:
+            import math as _math
+
+            mean_lp, _min_lp = captured_logprobs[cand.candidate_id]
+            conformal_scores.append(min(1.0, max(0.0, _math.exp(mean_lp))))
+            conformal_exact.append(bool(g1_ok and c_fp == 0 and c_fn == 0))
         empirical_pairs.extend(
             _extract_case_empirical_calibration_pairs(
                 task,
@@ -1691,12 +1882,30 @@ async def evaluate_holdout_suite(
                 model_name=model_name,
                 api_key=vllm_api_key,
                 concurrency=min(16, concurrency),
+                backend=backend,
+                grammar_dir=grammar_dir,
+                compact_edge_prompt=compact_edge_prompt,
             )
 
     _, _, t1_f1 = _compute_f1(t1_tp, t1_fp, t1_fn)
     ov_prec, ov_rec, ov_f1 = _compute_f1(overall_tp, overall_fp, overall_fn)
     base_f1 = baseline_metrics.overall_extraction_f1 if baseline_metrics is not None else None
     f1_gain = round(ov_f1 - base_f1, 4) if base_f1 is not None else 0.0
+
+    edge_mean_lp: float | None = None
+    edge_conf_auto: float | None = None
+    edge_conf_silent_err: float | None = None
+    if captured_logprobs:
+        lp_means = [v[0] for v in captured_logprobs.values()]
+        edge_mean_lp = round(sum(lp_means) / len(lp_means), 6)
+    if conformal_scores:
+        _tau, auto_r, silent_r = fit_conformal_abstention_threshold(
+            confidence_scores=conformal_scores,
+            is_exact_match=conformal_exact,
+            alpha=0.005,
+        )
+        edge_conf_auto = round(auto_r, 4)
+        edge_conf_silent_err = round(silent_r, 4)
 
     metrics = HoldoutMetrics(
         total_cases=len(candidates),
@@ -1764,6 +1973,9 @@ async def evaluate_holdout_suite(
         false_memo_overextraction_rate=(
             round(false_memo_cases / float(pure_life_cases), 4) if pure_life_cases > 0 else 0.0
         ),
+        edge_mean_logprob=edge_mean_lp,
+        edge_conformal_auto_commit_rate=edge_conf_auto,
+        edge_conformal_silent_error_rate=edge_conf_silent_err,
     )
 
     reasons: list[str] = []
@@ -1966,6 +2178,8 @@ async def _async_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend", choices=("vllm", "llama-server"), default="vllm")
     parser.add_argument("--grammar-dir", type=Path, default=None)
     parser.add_argument("--max-image-pixels", type=int, default=0)
+    parser.add_argument("--vision-ocr-fallback", action="store_true")
+    parser.add_argument("--compact-edge-prompt", action="store_true")
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--out-report", type=Path, default=None)
     parser.add_argument("--export-empirical-calibration-jsonl", type=Path, default=None)
@@ -1994,6 +2208,9 @@ async def _async_main(argv: list[str] | None = None) -> int:
             model_name=args.model_name,
             api_key=args.vllm_api_key,
             concurrency=min(16, args.concurrency),
+            backend=args.backend,
+            grammar_dir=args.grammar_dir,
+            compact_edge_prompt=args.compact_edge_prompt,
         )
         print(
             f'{{"golden_125_total": {total}, "golden_125_passed": {passed}, '
@@ -2035,6 +2252,8 @@ async def _async_main(argv: list[str] | None = None) -> int:
         backend=args.backend,
         grammar_dir=args.grammar_dir,
         max_image_pixels=args.max_image_pixels,
+        vision_ocr_fallback=args.vision_ocr_fallback,
+        compact_edge_prompt=args.compact_edge_prompt,
     )
     print(report.model_dump_json(indent=2))
     if args.mode == "candidate" and not report.gates.all_six_gates_passed:

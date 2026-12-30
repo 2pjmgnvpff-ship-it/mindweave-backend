@@ -25,7 +25,7 @@ template: qwen3_vl_nothink
 dataset_dir: /mnt/local-scratch/mw_work/lf_data
 dataset: mw_prearchive_vision_train,mw_prearchive_text_train
 eval_dataset: mw_prearchive_vision_val,mw_prearchive_text_val
-cutoff_len: 2048
+cutoff_len: 4096
 packing: false
 overwrite_cache: false
 preprocessing_num_workers: 8

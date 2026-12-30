@@ -274,9 +274,15 @@ test('Round 2 P1/P2 UX craft regressions stay permanently locked in CSS & JS', (
 
 test('Organ-1 Edge native bridge exports degrade safely outside iOS WKWebView and wire into app.mjs', async () => {
   const bridge = await import('../../src/mindweave/webapp/scripts/native_bridge.mjs');
+  const compact = await import('../../src/mindweave/webapp/scripts/edge_prompt_compact.mjs');
   assert.equal(typeof bridge.getEdgePrearchiveStatus, 'function');
   assert.equal(typeof bridge.runEdgePrearchive, 'function');
   assert.equal(typeof bridge.unloadEdgePrearchive, 'function');
+  assert.equal(typeof bridge.downloadEdgePrearchiveModel, 'function');
+  assert.equal(typeof bridge.cancelEdgePrearchiveDownload, 'function');
+  assert.equal(typeof bridge.deleteEdgePrearchiveModel, 'function');
+  assert.equal(typeof compact.buildCompactEdgeExtractPrompt, 'function');
+  assert.equal(typeof compact.buildCompactEdgeScreenshotPrompt, 'function');
 
   const status = await bridge.getEdgePrearchiveStatus();
   assert.equal(status.ok, false);
@@ -287,14 +293,35 @@ test('Organ-1 Edge native bridge exports degrade safely outside iOS WKWebView an
   assert.equal(runRes.ok, false);
   assert.equal(runRes.fallbackToCloud, true);
 
+  const dlRes = await bridge.downloadEdgePrearchiveModel({ url: 'https://example.com/m.gguf' });
+  assert.equal(dlRes.ok, false);
+  assert.equal(dlRes.unavailable, true);
+
   const unloadRes = await bridge.unloadEdgePrearchive();
   assert.equal(unloadRes.ok, true);
   assert.equal(unloadRes.skipped, true);
 
+  const prompt = compact.buildCompactEdgeExtractPrompt({
+    userInput: '满子对花生过敏',
+    currentDate: '2026-12-30',
+    routeMode: 'current',
+    inputSource: 'voice',
+    scopedPersonId: '11111111-1111-1111-1111-111111111111',
+    scopedPersonTier: 'gold',
+    knownPersons: [{ id: '11111111-1111-1111-1111-111111111111', name: '满子', tier: 'gold', aliases: ['小满'] }],
+  });
+  assert.match(prompt, /current_date=2026-12-30/);
+  assert.match(prompt, /scoped_person_id=11111111-1111-1111-1111-111111111111/);
+  assert.match(prompt, /满子对花生过敏/);
+  assert.match(prompt, /"safety_flag":"normal\|crisis\|/);
+  assert.ok(prompt.length < 2400, `Compact prompt too long: ${prompt.length}`);
+
   const js = fs.readFileSync(path.join(WEBAPP_DIR, 'scripts/app.mjs'), 'utf-8');
   assert.match(js, /hasNativeChannel\('mwEdgePrearchive'\)/);
+  assert.match(js, /buildCompactEdgeExtractPrompt/);
   assert.match(js, /edgeExtraction/);
   assert.match(js, /edgeScreenshotParse/);
   assert.match(js, /edgeModelProfile/);
 });
+
 

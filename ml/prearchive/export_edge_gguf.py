@@ -521,6 +521,61 @@ def build_manifest_from_eval(
     return draft
 
 
+def convert_pruned_hf_to_gguf(
+    *,
+    model_dir: Path,
+    out_gguf: Path,
+    llama_cpp_dir: Path,
+    fallback_pre_tokenizer: str = "qwen35",
+    outtype: str = "f16",
+    no_mtp: bool = True,
+) -> Path:
+    """Convert a vocab-pruned HuggingFace checkpoint via stock `llama.cpp/convert_hf_to_gguf.py`.
+
+    Vocab surgery compacts token IDs (e.g. 248,070 -> 32,768), which alters llama.cpp's fixed
+    `chkhsh` pre-tokenizer probe hash even though the BPE pre-tokenizer regex (`qwen35`) is
+    unchanged. This wrapper falls back cleanly to `fallback_pre_tokenizer` without patching
+    upstream `llama.cpp` source files.
+    """
+    import importlib
+    import sys
+
+    llama_root = str(llama_cpp_dir.resolve())
+    if llama_root not in sys.path:
+        sys.path.insert(0, llama_root)
+
+    conv_base = importlib.import_module("conversion.base")
+    conv_cli = importlib.import_module("convert_hf_to_gguf")
+    orig_get_pre = conv_base.TextModel.get_vocab_base_pre
+
+    def _patched_get_pre(self: Any, tokenizer: Any) -> str:
+        try:
+            return str(orig_get_pre(self, tokenizer))
+        except NotImplementedError:
+            return fallback_pre_tokenizer
+
+    conv_base.TextModel.get_vocab_base_pre = _patched_get_pre
+    argv_backup = list(sys.argv)
+    try:
+        cli_args = [
+            str(llama_cpp_dir / "convert_hf_to_gguf.py"),
+            str(model_dir),
+            "--outfile",
+            str(out_gguf),
+            "--outtype",
+            outtype,
+        ]
+        if no_mtp:
+            cli_args.append("--no-mtp")
+        sys.argv = cli_args
+        out_gguf.parent.mkdir(parents=True, exist_ok=True)
+        conv_cli.main()
+    finally:
+        sys.argv = argv_backup
+        conv_base.TextModel.get_vocab_base_pre = orig_get_pre
+    return out_gguf
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="MindWeave Organ-1 Edge (2B split / Ultra-Edge ~300 MB) GGUF & gate verifier."
@@ -531,6 +586,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_im.add_argument("--lf-data-dir", type=Path, required=True)
     p_im.add_argument("--out-txt", type=Path, required=True)
     p_im.add_argument("--max-samples", type=int, default=320)
+
+    p_pruned = sub.add_parser(
+        "convert-pruned-gguf",
+        help="Convert vocab-pruned HF checkpoint to GGUF with pre-tokenizer fallback",
+    )
+    p_pruned.add_argument("--model-dir", type=Path, required=True)
+    p_pruned.add_argument("--outfile", type=Path, required=True)
+    p_pruned.add_argument("--llama-cpp-dir", type=Path, required=True)
+    p_pruned.add_argument("--fallback-pre", default="qwen35")
+    p_pruned.add_argument("--outtype", default="f16")
+    p_pruned.add_argument("--keep-mtp", action="store_true")
 
     p_exp = sub.add_parser("export-gguf", help="Convert & imatrix-quantize merged HF model")
     p_exp.add_argument("--merged-hf-dir", type=Path, required=True)
@@ -576,6 +642,18 @@ def main(argv: list[str] | None = None) -> int:
             max_samples=args.max_samples,
         )
         print(json.dumps({"imatrix_samples": n, "out_txt": str(args.out_txt)}))
+        return 0
+
+    if args.command == "convert-pruned-gguf":
+        out = convert_pruned_hf_to_gguf(
+            model_dir=args.model_dir,
+            out_gguf=args.outfile,
+            llama_cpp_dir=args.llama_cpp_dir,
+            fallback_pre_tokenizer=args.fallback_pre,
+            outtype=args.outtype,
+            no_mtp=not args.keep_mtp,
+        )
+        print(json.dumps({"outfile": str(out), "size_bytes": out.stat().st_size}))
         return 0
 
     if args.command == "export-gguf":

@@ -346,14 +346,25 @@ def test_ultra_edge_300m_configs_swift_and_canonical_naming_contracts() -> None:
         (REPO_ROOT / "ml" / "lora" / "prearchive_qwen35_08b_ultra_edge_sft.yaml").read_text("utf-8")
     )
     assert sft_cfg["finetuning_type"] == "full"
-    assert sft_cfg["cutoff_len"] == 2048
+    assert sft_cfg["cutoff_len"] == 4096
     assert sft_cfg["template"] == "qwen3_nothink"
+    assert sft_cfg["dataset"] == "mw_prearchive_text_train"
+    assert sft_cfg["eval_dataset"] == "mw_prearchive_text_val"
 
     sh_text = (REPO_ROOT / "ml" / "lora" / "run_prearchive_ultra_edge_300m.sh").read_text("utf-8")
     assert "Qwen/Qwen3.5-0.8B" in sh_text
     assert "ml.prearchive.vocab_surgery" in sh_text
     assert "ml.prearchive.distill_ultra_edge" in sh_text
     assert "--profile ultra_edge_300m" in sh_text
+    assert "--vision-ocr-fallback" in sh_text
+    assert "convert-pruned-gguf" in sh_text
+    assert "--fallback-pre qwen35" in sh_text
+    assert "ml.lora.fit_conformal_calibration" in sh_text
+    # Ensure holdout file is NEVER passed to vocab_surgery!
+    vocab_block = sh_text.split("ml.prearchive.vocab_surgery", 1)[1].split(
+        "convert-pruned-gguf", 1
+    )[0]
+    assert "holdout" not in vocab_block.lower()
 
     swift_engine = (
         REPO_ROOT / "ios" / "MindWeave" / "Bridge" / "EdgePrearchiveEngine.swift"
@@ -361,13 +372,113 @@ def test_ultra_edge_300m_configs_swift_and_canonical_naming_contracts() -> None:
     assert "case ultraEdgeOnly4GB" in swift_engine
     assert "mw-prearchive-qwen35-08b-zh32k-iq4_xs.gguf" in swift_engine
     assert "requiresDualPassCheck" in swift_engine
-    assert "checkDualPassAgreement" in swift_engine
+    assert "checkFactLevelDualPassAgreement" in swift_engine
+    assert "checkSafetyDualPassAgreement" in swift_engine
+    assert "llama_model_load_from_file" in swift_engine
+    assert "llama_sampler_init_grammar" in swift_engine
+    assert "llama_get_logits_ith" in swift_engine
+    assert "classifyWeChatBubbleSpeaker" in swift_engine
+    assert "class EdgeModelDownloader" in swift_engine
 
     # Zero stray 银盾 across all new Ultra-Edge modules
     for rel in (
         "ml/prearchive/vocab_surgery.py",
         "ml/prearchive/distill_ultra_edge.py",
         "src/mindweave/modules/capture/domain/edge_certainty_gate.py",
+        "src/mindweave/modules/capture/domain/edge_prompt_compact.py",
+        "src/mindweave/webapp/scripts/edge_prompt_compact.mjs",
         "ml/lora/run_prearchive_ultra_edge_300m.sh",
     ):
         assert "银盾" not in (REPO_ROOT / rel).read_text("utf-8"), f"Stray 银盾 in {rel}"
+
+
+def test_vocab_surgery_blocks_holdout_leakage_and_prunes_phantom_special_tokens(
+    tmp_path: Path,
+) -> None:
+    import pytest
+    from ml.prearchive.vocab_surgery import (
+        _remap_tokenizer_config,
+        collect_corpus_token_counts,
+    )
+
+    holdout_fake = tmp_path / "prearchive_multimodal_holdout_240.jsonl"
+    holdout_fake.write_text('{"text":"secret"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="Data leakage blocked"):
+        collect_corpus_token_counts(tokenizer_dir=tmp_path, corpus_paths=[holdout_fake])
+
+    tok_cfg = {
+        "added_tokens_decoder": {
+            "248044": {"content": "<|im_end|>", "special": True},
+        },
+        "extra_special_tokens": {
+            "audio_token": "<|audio_pad|>",
+            "image_token": "<|image_pad|>",
+        },
+        "additional_special_tokens": ["<|im_end|>", "<|audio_pad|>"],
+    }
+    remapped = _remap_tokenizer_config(
+        tok_cfg,
+        old_to_new={248044: 32744},
+        kept_token_strings={"<|im_end|>", "<|image_pad|>"},
+    )
+    assert "32744" in remapped["added_tokens_decoder"]
+    assert "audio_token" not in remapped["extra_special_tokens"]
+    assert remapped["extra_special_tokens"]["image_token"] == "<|image_pad|>"
+    assert remapped["additional_special_tokens"] == ["<|im_end|>"]
+
+
+def test_distillation_teacher_student_token_alignment_and_compact_prompt_budget() -> None:
+    from ml.prearchive.distill_ultra_edge import (
+        SparseTeacherTokenLogprobs,
+        align_teacher_steps_to_student_tokens,
+    )
+
+    from mindweave.modules.capture.domain.edge_prompt_compact import (
+        build_compact_extract_prompt,
+        build_compact_safety_prompt,
+        build_compact_screenshot_prompt,
+    )
+
+    steps = [
+        SparseTeacherTokenLogprobs(token_text="满", top_logprobs={"满": -0.05}),
+        SparseTeacherTokenLogprobs(token_text="子", top_logprobs={"子": -0.08}),
+        SparseTeacherTokenLogprobs(token_text="过敏", top_logprobs={"过敏": -0.02}),
+    ]
+    # Exact match aligns all 3; merged student piece "满子" skips misaligned KL safely!
+    exact_aligned = align_teacher_steps_to_student_tokens(
+        student_tokens=["满", "子", "过敏"],
+        teacher_steps=steps,
+    )
+    assert [idx for idx, _ in exact_aligned] == [0, 1, 2]
+    merged_aligned = align_teacher_steps_to_student_tokens(
+        student_tokens=["满子", "过敏"],
+        teacher_steps=steps,
+    )
+    assert len(merged_aligned) == 1
+    assert merged_aligned[0][0] == 1 and merged_aligned[0][1].token_text == "过敏"
+
+    prompt = build_compact_extract_prompt(
+        user_input="满子不吃香菜",
+        current_date="2026-12-30",
+        route_mode="current",
+        input_source="voice",
+        scoped_person_id="11111111-1111-1111-1111-111111111111",
+        scoped_person_tier="gold",
+        known_persons=[
+            {
+                "person_id": "11111111-1111-1111-1111-111111111111",
+                "display_name": "满子",
+                "tier": "gold",
+                "aliases": ["小满"],
+            }
+        ],
+    )
+    assert len(prompt) < 2400
+    assert '"safety_flag":"normal|crisis|' in prompt
+    assert "current_date=2026-12-30" in prompt
+    assert "scoped_person_id=11111111-1111-1111-1111-111111111111" in prompt
+    assert "满子不吃香菜" in prompt
+    assert '"is_hyperbole_or_joke":bool' in build_compact_safety_prompt("今天改PPT想死哈哈")
+    assert "[LEFT_BUBBLE/对方]" in build_compact_screenshot_prompt(
+        target_person_name="满子", vision_ocr_text="[LEFT_BUBBLE/对方] 我不吃花生"
+    )

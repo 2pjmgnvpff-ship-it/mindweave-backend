@@ -53,7 +53,7 @@ _CONSOLIDATION_ACTION_VALUES: Final[tuple[str, ...]] = (
 )
 
 _COMMON_PRIMITIVES_GBNF: Final[str] = r"""
-ws ::= ([ \t\n\r]*)
+ws ::= " "?
 bool ::= "true" | "false"
 null ::= "null"
 string ::= "\"" ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]))* "\""
@@ -70,7 +70,7 @@ lunar-month ::= "1" [0-2] | [1-9]
 lunar-month-or-null ::= lunar-month | null
 lunar-day ::= "30" | [1-2] [0-9] | [1-9]
 lunar-day-or-null ::= lunar-day | null
-confidence ::= "1" (".0" ("0")?)? | "0" ("." [0-9] ([0-9] ([0-9])?)?)?
+confidence ::= "1" (".0" ("0")*)? | "0" ("." [0-9]+)?
 """.strip()
 
 

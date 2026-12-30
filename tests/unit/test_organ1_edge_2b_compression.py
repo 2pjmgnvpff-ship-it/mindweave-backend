@@ -386,7 +386,7 @@ def test_2b_edge_training_configs_and_ios_bridge_contracts() -> None:
         assert cfg["freeze_vision_tower"] is True
         assert cfg["freeze_multi_modal_projector"] is False
         assert cfg["image_max_pixels"] == EDGE_IMAGE_MAX_PIXELS
-        assert cfg["cutoff_len"] == 2048
+        assert cfg["cutoff_len"] == 4096
 
     assert sft_cfg["finetuning_type"] == "full"
     assert lora_cfg["finetuning_type"] == "lora"
@@ -420,3 +420,64 @@ def test_2b_edge_training_configs_and_ios_bridge_contracts() -> None:
         "ios/MindWeaveTests/EdgePrearchiveTests.swift",
     ):
         assert "银盾" not in (REPO_ROOT / rel).read_text("utf-8"), f"Stray 银盾 in {rel}"
+
+
+@pytest.mark.asyncio
+async def test_llama_server_vision_ocr_fallback_sends_pure_text_and_captures_logprobs(
+    tmp_path: Path,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"safety_flag":"normal","crisis_flag":false,"is_venting_or_irony":false,"needs_disambiguation":false,"scoped_person_locked":false,"suggest_new_person":null,"persons":[],"facts":[]}'
+                        },
+                        "logprobs": {
+                            "content": [
+                                {"token": "{", "logprob": -0.02},
+                                {"token": '"safety_flag"', "logprob": -0.18},
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    predictor = build_vllm_holdout_predictor(
+        vllm_base_url="http://127.0.0.1:8088/v1",
+        model_name="mw-prearchive-qwen35-08b-zh32k-iq4_xs.gguf",
+        images_root=tmp_path,
+        transport=httpx.MockTransport(handler),
+        backend="llama-server",
+        grammar_dir=IOS_GRAMMAR_DIR,
+        vision_ocr_fallback=True,
+        request_logprobs=True,
+    )
+    cand = PreArchiveCandidate(
+        candidate_id="ocr_fallback_1",
+        origin_id="ocr_fallback_1",
+        split="holdout",
+        task_family="V3_receipt_ticket",
+        target_task="extract_record",
+        source_dataset="unit_test",
+        license_tier="permissive",
+        input_text="星巴克小票",
+        ocr_ground_truth_text="星巴克 2026-11-18 实付 42.50元",
+        image_rel_path="missing_does_not_open.png",
+        current_date="2026-12-30",
+        route_mode="global",
+    )
+    out = await predictor(cand, "compact prompt with [ON_DEVICE_VISION_OCR]")
+    assert '"safety_flag":"normal"' in out
+    assert len(captured) == 1
+    assert isinstance(captured[0]["messages"][0]["content"], str)
+    assert captured[0]["logprobs"] is True
+    assert "root ::=" in captured[0]["grammar"]
+    lps = getattr(predictor, "logprobs_by_candidate_id", {})
+    assert lps["ocr_fallback_1"] == (-0.1, -0.18)

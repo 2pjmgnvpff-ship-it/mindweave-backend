@@ -15,6 +15,7 @@ const CHANNEL_NAMES = Object.freeze([
   'mwHaptic',
   'mwNativeUI',
   'mwAuth',
+  'mwEdgePrearchive',
 ]);
 
 let reqSeq = 0;
@@ -637,6 +638,39 @@ export function unloadEdgePrearchive() {
   return invokeNativeChannel('mwEdgePrearchive', { action: 'unload' }, {
     timeoutMs: 4000,
     fallback: { type: 'edgePrearchive.result', ok: true, unloaded: false },
+  });
+}
+
+export function downloadEdgePrearchiveModel({
+  url,
+  filename = 'mw-prearchive-qwen35-08b-zh32k-iq4_xs.gguf',
+  sha256 = '',
+} = {}) {
+  return invokeNativeChannel('mwEdgePrearchive', {
+    action: 'download',
+    url: String(url || ''),
+    filename: String(filename || 'mw-prearchive-qwen35-08b-zh32k-iq4_xs.gguf'),
+    sha256: String(sha256 || ''),
+  }, {
+    timeoutMs: 600000,
+    fallback: { type: 'edgePrearchive.result', ok: false, error: 'edge_bridge_unavailable' },
+  });
+}
+
+export function cancelEdgePrearchiveDownload() {
+  return invokeNativeChannel('mwEdgePrearchive', { action: 'cancelDownload' }, {
+    timeoutMs: 5000,
+    fallback: { type: 'edgePrearchive.result', ok: false, cancelled: false },
+  });
+}
+
+export function deleteEdgePrearchiveModel(filename = 'mw-prearchive-qwen35-08b-zh32k-iq4_xs.gguf') {
+  return invokeNativeChannel('mwEdgePrearchive', {
+    action: 'deleteModel',
+    filename: String(filename || 'mw-prearchive-qwen35-08b-zh32k-iq4_xs.gguf'),
+  }, {
+    timeoutMs: 10000,
+    fallback: { type: 'edgePrearchive.result', ok: false, deleted: false },
   });
 }
 
