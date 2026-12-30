@@ -213,7 +213,7 @@ struct ServerConfigSheet: View {
         case .idle:
             return "尚未测试连接"
         case .testing:
-            return "正在检测 /healthz …"
+            return "正在检测服务连接状态 …"
         case let .reachable(code, latencyMs, _):
             return "连接正常 · HTTP \(code) · \(latencyMs) ms"
         case .unreachable:
@@ -327,8 +327,8 @@ struct ServerConfigSheet: View {
     private func runHealthCheck() async {
         guard let normalized = ServerConfigStore.normalizeURLString(draftURL),
               let baseURL = URL(string: normalized),
-              let healthURL = MindWeaveSchemeHandler.buildUpstreamURL(
-                  for: URL(string: "mindweave://app/healthz")!,
+              let readyURL = MindWeaveSchemeHandler.buildUpstreamURL(
+                  for: URL(string: "mindweave://app/readyz")!,
                   baseURL: baseURL
               ) else {
             validationMessage = "请输入有效的 http:// 或 https:// 服务器地址"
@@ -341,16 +341,27 @@ struct ServerConfigSheet: View {
         draftURL = normalized
         testState = .testing
 
-        var request = URLRequest(url: healthURL)
-        request.httpMethod = "GET"
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 8
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("ios-wkwebview", forHTTPHeaderField: "X-Client-Platform")
+        func makeProbeRequest(_ targetURL: URL) -> URLRequest {
+            var req = URLRequest(url: targetURL)
+            req.httpMethod = "GET"
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.timeoutInterval = 8
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("ios-wkwebview", forHTTPHeaderField: "X-Client-Platform")
+            return req
+        }
 
         let start = CFAbsoluteTimeGetCurrent()
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            var (data, response) = try await URLSession.shared.data(for: makeProbeRequest(readyURL))
+            if let firstHttp = response as? HTTPURLResponse,
+               firstHttp.statusCode == 404,
+               let fallbackURL = MindWeaveSchemeHandler.buildUpstreamURL(
+                   for: URL(string: "mindweave://app/healthz")!,
+                   baseURL: baseURL
+               ) {
+                (data, response) = try await URLSession.shared.data(for: makeProbeRequest(fallbackURL))
+            }
             let latencyMs = max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
             guard let http = response as? HTTPURLResponse else {
                 testState = .unreachable("收到非 HTTP 响应，请检查地址。")
@@ -363,11 +374,11 @@ struct ServerConfigSheet: View {
                 testState = .reachable(statusCode: http.statusCode, latencyMs: latencyMs, note: note)
                 NativeHaptics.shared.trigger("success")
             } else {
-                testState = .unreachable("健康检查返回 HTTP \(http.statusCode)，请确认服务已启动。")
+                testState = .unreachable("服务状态检查返回 HTTP \(http.statusCode)，请确认后端已就绪。")
                 NativeHaptics.shared.trigger("warning")
             }
         } catch {
-            testState = .unreachable("无法访问 \(normalized)/healthz，请确认网络或局域网端口可达。")
+            testState = .unreachable("无法连接到该服务地址，请确认网络通畅或局域网端口已开启。")
             NativeHaptics.shared.trigger("error")
         }
     }

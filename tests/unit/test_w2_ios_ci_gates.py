@@ -407,8 +407,8 @@ def test_simulator_xcuitest_anti_blindness_mw049() -> None:
     assert 'if tapButtonExpecting("打开手帐抽屉"' not in src
     # Required new assertions: consent, Silver veil multi-view, Crisis reload persistence, Inbox Gold preservation, Step-Up OTP
     assert "acceptAuthConsent()" in src
-    assert "S3: Silver veiled text MUST NOT leak in 月册" in src
-    assert "S3: Silver veiled text MUST NOT leak in 年轮" in src
+    assert "S3: Silver veiled text MUST NOT leak in 拾光" in src
+    assert "S3: Silver veiled text MUST NOT leak in 友圈近况" in src
     assert "app.terminate()" in src
     assert "Crisis 12356 safety card MUST persist after app reload!" in src
     assert "MUST preserve Gold (金箭) tier" in src

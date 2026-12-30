@@ -38,7 +38,21 @@ http_get() {
 echo "🔎 Verifying MindWeave deployment alignment: ${BASE_URL}"
 echo "   Repo OpenAPI baseline: ${REPO_OPENAPI}"
 
-# 1. /healthz must return HTTP 200 and status=ok
+# 1. /readyz must return HTTP 200 and status=ready
+READY_OK=0
+READY_CODE="$(http_get "${BASE_URL}/readyz" "${TMP_DIR}/readyz.json")"
+if [[ "$READY_CODE" == "200" ]] && python3 -c '
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data.get("status") == "ready", f"unexpected readyz payload: {data!r}"
+' "${TMP_DIR}/readyz.json" 2>/dev/null; then
+  READY_OK=1
+  pass "GET /readyz -> 200 (status=ready)"
+else
+  fail "GET /readyz -> HTTP ${READY_CODE} (expected 200 with status=ready)"
+fi
+
+# 2. /healthz must return HTTP 200 (or Cloud Run GFE edge-intercepted HTML 404 when /readyz is healthy)
 HEALTH_CODE="$(http_get "${BASE_URL}/healthz" "${TMP_DIR}/healthz.json")"
 if [[ "$HEALTH_CODE" == "200" ]] && python3 -c '
 import json, sys
@@ -46,20 +60,14 @@ data = json.load(open(sys.argv[1], encoding="utf-8"))
 assert data.get("status") == "ok", f"unexpected healthz payload: {data!r}"
 ' "${TMP_DIR}/healthz.json" 2>/dev/null; then
   pass "GET /healthz -> 200 (status=ok)"
+elif [[ "$HEALTH_CODE" == "404" && "$READY_OK" == "1" ]] && python3 -c '
+import pathlib, sys
+body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+assert ("<html" in body.lower() and "google" in body.lower() and "/healthz" in body)
+' "${TMP_DIR}/healthz.json" 2>/dev/null; then
+  pass "GET /healthz -> 404 (Google Cloud Run GFE reserved path; service verified ready via /readyz)"
 else
   fail "GET /healthz -> HTTP ${HEALTH_CODE} (expected 200 with status=ok)"
-fi
-
-# 2. /readyz must return HTTP 200 and status=ready
-READY_CODE="$(http_get "${BASE_URL}/readyz" "${TMP_DIR}/readyz.json")"
-if [[ "$READY_CODE" == "200" ]] && python3 -c '
-import json, sys
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-assert data.get("status") == "ready", f"unexpected readyz payload: {data!r}"
-' "${TMP_DIR}/readyz.json" 2>/dev/null; then
-  pass "GET /readyz -> 200 (status=ready)"
-else
-  fail "GET /readyz -> HTTP ${READY_CODE} (expected 200 with status=ready)"
 fi
 
 # 3. GET / must serve v16 Lumina HTML (app.mjs, glebTriDock, dockCupidOrb) and NOT legacy pre-v16 shell

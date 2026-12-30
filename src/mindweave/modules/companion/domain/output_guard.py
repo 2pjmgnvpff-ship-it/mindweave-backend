@@ -88,6 +88,14 @@ _RESIDUAL_REC_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+_CHATBOT_THROAT_CLEARING_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:好的[呀啦呢]?[，,！!。.\s]*)?收到你的(?:消息|提问|问题|倾诉|分享)(?:啦|了|呀|呢)?[！!。，,\s]+|"
+    r"感谢你的(?:提问|分享|信任)[！!。，,\s]+|"
+    r"这(?:真)?是一个很(?:好|棒|有价值)的问题[！!。，,\s]+|"
+    r"作为(?:一[个名位])?(?:AI|人工智能)(?:助手|伴侣|模型|语言模型)?[，,。！!\s]*"
+    r")"
+)
 _CLEAN_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 _STRAY_CLAUSE_PUNCT_RE = re.compile(
     r"(?:^[，,。；;、·\-—:：\s]+)|(?:[，,、·\-—:：\s]+(?=[。！？!?]))"
@@ -318,7 +326,14 @@ def sanitize_text(text: str, *, allow_empty: bool = True) -> GuardrailReport:
             removed_jargon.append(phrase)
             masked = masked.replace(phrase, "")
 
-    cleaned = _restore_code_spans(_tidy_prose_masked(masked), protected)
+    tidied_masked = _tidy_prose_masked(masked)
+    prefix_match = _CHATBOT_THROAT_CLEARING_PREFIX_RE.match(tidied_masked)
+    if prefix_match is not None:
+        remainder = tidied_masked[prefix_match.end() :].lstrip()
+        if len(remainder) >= 4:
+            tidied_masked = remainder
+
+    cleaned = _restore_code_spans(tidied_masked, protected)
     if not cleaned and not allow_empty:
         cleaned = FALLBACK_SAFE_REPLY
 

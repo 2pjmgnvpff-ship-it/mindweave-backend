@@ -1,3 +1,6 @@
+/* Explicit CSS Cascade Layer Priority Stack (Zero-Build Architecture) */
+@layer reset, tokens, base, layout, components, sheets, modals, utilities;
+
 :root {
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
   --font-serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", Georgia, serif;

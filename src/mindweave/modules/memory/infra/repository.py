@@ -329,9 +329,9 @@ async def create_person_with_primary_alias(
     norm = normalize_alias_for_index(cleaned_name)
     if norm and slug != UNASSIGNED_PERSON_SLUG:
         alias_id = new_id()
-        alias_hmac = cipher.compute_blind_index(
-            dek,
+        alias_hmac = cipher.compute_user_blind_index(
             user_id=scope.user_id,
+            dek=dek,
             domain="alias",
             normalized_value=norm,
         )

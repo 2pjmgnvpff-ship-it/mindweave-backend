@@ -56,3 +56,32 @@ forbidden_modules =
     mindweave.core.orm
     mindweave.core.db
     mindweave.core.dependencies
+
+[importlinter:contract:modules-never-import-peer-api-layers]
+name = Feature modules never import peer module FastAPI API layers
+type = forbidden
+source_modules =
+    mindweave.modules
+forbidden_modules =
+    mindweave.modules.identity.api
+    mindweave.modules.preferences.api
+    mindweave.modules.people.api
+    mindweave.modules.bootstrap.api
+    mindweave.modules.capture.api
+    mindweave.modules.memory.api
+    mindweave.modules.companion.api
+    mindweave.modules.reminders.api
+    mindweave.modules.safety.api
+    mindweave.modules.data_rights.api
+    mindweave.modules.telemetry.api
+    mindweave.modules.audit.api
+ignore_imports =
+    mindweave.modules.identity.api.* -> mindweave.modules.identity.api.*
+    mindweave.modules.preferences.api.* -> mindweave.modules.preferences.api.*
+    mindweave.modules.people.api.* -> mindweave.modules.people.api.*
+    mindweave.modules.bootstrap.api.* -> mindweave.modules.bootstrap.api.*
+    mindweave.modules.memory.api.* -> mindweave.modules.memory.api.*
+    mindweave.modules.companion.api.* -> mindweave.modules.companion.api.*
+    mindweave.modules.reminders.api.* -> mindweave.modules.reminders.api.*
+    mindweave.modules.data_rights.api.* -> mindweave.modules.data_rights.api.*
+    mindweave.modules.telemetry.api.* -> mindweave.modules.telemetry.api.*

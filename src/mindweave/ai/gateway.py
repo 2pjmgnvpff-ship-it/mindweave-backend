@@ -80,6 +80,7 @@ from mindweave.core.logging import get_logger
 from mindweave.modules.companion.domain.agent_tools import (
     CUPID_ATEM_TOOL_DECLARATIONS,
     AgentMemorySandbox,
+    SandboxRecordEntry,
 )
 from mindweave.modules.companion.domain.atem_protocol import (
     AtemStreamingParser,
@@ -92,7 +93,14 @@ from mindweave.modules.companion.domain.cupid_lorebook import (
 from mindweave.modules.companion.domain.turn_director import (
     compile_depth1_turn_director,
 )
-from mindweave.modules.safety.domain.sentinel_taint import ProposedActionCard
+from mindweave.modules.memory.domain.ephemeral_retriever import (
+    DecryptedMemoryChildSlice,
+    DecryptedMemorySlice,
+)
+from mindweave.modules.safety.domain.sentinel_taint import (
+    ProposedActionCard,
+    SentinelTaintTracker,
+)
 from mindweave.shared.enums import FactType, Tier
 from mindweave.shared.pii import (
     PiiVaultMap,
@@ -518,6 +526,98 @@ def _scrub_and_rehydrate_short_field(
     if vault and cleaned:
         cleaned = rehydrate_pii_tokens(cleaned, vault)
     return cleaned
+
+
+def _build_ephemeral_payload_sandbox(
+    payload: CompanionChatInput,
+    *,
+    is_global_scope: bool = False,
+) -> AgentMemorySandbox:
+    """Synthesize a zero-DB read-only `AgentMemorySandbox` from inline `CompanionChatInput` facts."""
+    pid_str = str(payload.person_id)
+    pname = payload.person_name.strip() or "当前好友"
+    mode: Literal["person", "global"] = "global" if is_global_scope else "person"
+
+    facts_by_rec: dict[UUID, list[Any]] = {}
+    ordered_rec_ids: list[UUID] = []
+    for f_item in payload.confirmed_facts:
+        if f_item.record_id not in facts_by_rec:
+            ordered_rec_ids.append(f_item.record_id)
+            facts_by_rec[f_item.record_id] = []
+        facts_by_rec[f_item.record_id].append(f_item)
+
+    mats_by_rec = {m_item.record_id: m_item for m_item in payload.referenced_materials}
+    for m_id in mats_by_rec:
+        if m_id not in facts_by_rec:
+            ordered_rec_ids.append(m_id)
+
+    records_map: dict[str, SandboxRecordEntry] = {}
+    slices_list: list[DecryptedMemorySlice] = []
+    for rec_uuid in ordered_rec_ids:
+        rec_str = str(rec_uuid)
+        mat = mats_by_rec.get(rec_uuid)
+        rec_facts = facts_by_rec.get(rec_uuid, [])
+        linked_texts = tuple(str(f.content) for f in rec_facts if str(f.content).strip())
+        body = mat.body if mat is not None else "；".join(linked_texts)
+        title = mat.title if mat is not None else (linked_texts[0][:40] if linked_texts else pname)
+        happened_on = (mat.happened_on if mat is not None else None) or next(
+            (f.happened_on for f in rec_facts if f.happened_on),
+            None,
+        )
+        kind = mat.kind if mat is not None else "note"
+        is_taboo = any(f.fact_type is FactType.TABOO for f in rec_facts)
+
+        entry = SandboxRecordEntry(
+            record_id=rec_str,
+            person_id=pid_str,
+            person_name=pname,
+            tier=payload.tier,
+            kind=kind,
+            title=title,
+            body=body,
+            snippet=body[:140],
+            happened_on=happened_on,
+            source_speaker="narrator",
+            has_untrusted_quote=False,
+            linked_facts=linked_texts,
+        )
+        records_map[rec_str] = entry
+        children = tuple(
+            DecryptedMemoryChildSlice(child_id=str(f.fact_id), text=str(f.content))
+            for f in rec_facts
+            if str(f.content).strip()
+        )
+        slices_list.append(
+            DecryptedMemorySlice(
+                record_id=rec_uuid,
+                person_id=payload.person_id,
+                person_name=pname,
+                text=f"{title} {body}".strip(),
+                children=children,
+                slot_key="dietary::allergy" if is_taboo else None,
+                is_taboo_or_allergy=is_taboo,
+            )
+        )
+
+    sentinel = SentinelTaintTracker(
+        mode=mode,
+        scoped_person_id=None if is_global_scope else pid_str,
+        scoped_tier=payload.tier,
+        raw_user_message=payload.user_message,
+        person_tiers={pid_str: payload.tier},
+    )
+    return AgentMemorySandbox(
+        mode=mode,
+        scoped_person_id=None if is_global_scope else pid_str,
+        records=records_map,
+        slices=slices_list,
+        person_pages={},
+        circle_pages={},
+        person_aliases={pname: (pid_str, pname)},
+        sentinel=sentinel,
+        max_rounds=1,
+        person_tiers={pid_str: payload.tier},
+    )
 
 
 def _finalize_companion_output(
@@ -1709,13 +1809,33 @@ class ModelGateway(ModelGatewayPort):
                     if clean_comm:
                         commentary_steps.append(clean_comm)
 
-                if parsed_round.tool_calls and sandbox is not None and not is_final_forced_round:
-                    prev_card_count = len(sandbox.proposed_cards)
-                    tool_results = sandbox.execute_round(parsed_round.tool_calls)
-                    discovered = self._parse_discovered_record_uuids(sandbox.discovered_record_ids)
+                active_sandbox = sandbox
+                synthesized_ephemeral = False
+                if (
+                    active_sandbox is None
+                    and parsed_round.tool_calls
+                    and not parsed_round.user_text.strip()
+                    and not is_final_forced_round
+                ):
+                    active_sandbox = _build_ephemeral_payload_sandbox(
+                        masked_payload,
+                        is_global_scope=prep.is_global,
+                    )
+                    synthesized_ephemeral = True
+
+                if (
+                    parsed_round.tool_calls
+                    and active_sandbox is not None
+                    and not is_final_forced_round
+                ):
+                    prev_card_count = len(active_sandbox.proposed_cards)
+                    tool_results = active_sandbox.execute_round(parsed_round.tool_calls)
+                    discovered = self._parse_discovered_record_uuids(
+                        active_sandbox.discovered_record_ids
+                    )
                     allowed_ids.update(discovered)
 
-                    for raw_card in sandbox.proposed_cards[prev_card_count:]:
+                    for raw_card in active_sandbox.proposed_cards[prev_card_count:]:
                         proposed_cards.append(self._rehydrate_proposed_card(raw_card, turn_vault))
 
                     if not parsed_round.user_text.strip():
@@ -1747,6 +1867,79 @@ class ModelGateway(ModelGatewayPort):
                         conversation_messages.append(
                             {"role": "tool", "content": masked_results_xml}
                         )
+                        if synthesized_ephemeral:
+                            conversation_messages.append(
+                                {
+                                    "role": "user",
+                                    "content": "已返回手帐检索结果，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。",
+                                }
+                            )
+                            followup_req = AdapterCallRequest(
+                                task=task_name,
+                                model=model_name,
+                                prompt=rendered.rendered_text,
+                                temperature=spec.temperature,
+                                timeout_seconds=timeout_sec,
+                                response_schema=CompanionChatOutput,
+                                structured_context={
+                                    "current_local_date": self._clock.now().date().isoformat(),
+                                    "soul_prefs_hint": masked_payload.soul_prefs_hint,
+                                    "force_user_channel_prefill": True,
+                                    "payload": masked_payload.model_dump(mode="json"),
+                                },
+                                system_instruction=prep.system_instruction,
+                                thinking_level=prep.thinking_level,
+                                fallback_models=self._fallback_models_for(task_name, provider_name),
+                                json_schema=self._json_schema_for(
+                                    provider_name,
+                                    CompanionChatOutput,
+                                ),
+                                messages=tuple(conversation_messages),
+                                tools=(),
+                                raw_atem_passthrough=False,
+                            )
+                            try:
+                                followup_resp = await self._call_adapter_with_retries(
+                                    adapter,
+                                    breaker,
+                                    followup_req,
+                                )
+                            except (AdapterError, TimeoutError) as exc:
+                                lat_ms = int((time.perf_counter() - t0) * 1000)
+                                outcome = (
+                                    "timeout" if isinstance(exc, TimeoutError) else "upstream_error"
+                                )
+                                await self._meter.record(
+                                    scope=scope,
+                                    task=task_name,
+                                    provider=provider_name,
+                                    model=model_name,
+                                    prompt_id=rendered.prompt_id,
+                                    prompt_version=rendered.version,
+                                    prompt_hash=rendered.sha256,
+                                    input_tokens=max(
+                                        total_in_tok,
+                                        estimate_token_count(rendered.rendered_text),
+                                    ),
+                                    output_tokens=total_out_tok,
+                                    latency_ms=lat_ms,
+                                    outcome=outcome,
+                                    session=session,
+                                )
+                                last_error_code = outcome
+                                provider_failed = True
+                                break
+
+                            total_in_tok += followup_resp.input_tokens
+                            total_out_tok += followup_resp.output_tokens
+                            final_resp_model = followup_resp.model
+                            followup_parser = AtemStreamingParser()
+                            followup_parser.feed(followup_resp.text)
+                            followup_parsed = followup_parser.finalize()
+                            final_user_text = (
+                                followup_parsed.user_text.strip() or followup_resp.text.strip()
+                            )
+                            break
                         continue
 
                 final_user_text = parsed_round.user_text.strip() or resp.text.strip()

@@ -84,6 +84,8 @@ fi
 [[ -n "${MINDWEAVE_DASHSCOPE_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_DASHSCOPE_API_KEY" "$MINDWEAVE_DASHSCOPE_API_KEY_SECRET"
 [[ -n "${MINDWEAVE_ARK_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_ARK_API_KEY" "$MINDWEAVE_ARK_API_KEY_SECRET"
 [[ -n "${MINDWEAVE_DEEPSEEK_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_DEEPSEEK_API_KEY" "$MINDWEAVE_DEEPSEEK_API_KEY_SECRET"
+[[ -n "${MINDWEAVE_LORA_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_LORA_API_KEY" "$MINDWEAVE_LORA_API_KEY_SECRET"
+[[ -n "${MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_S3_SECRET_ACCESS_KEY" "$MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET"
 [[ -n "${MINDWEAVE_SMTP_PASSWORD_SECRET:-}" ]] && add_secret "MINDWEAVE_SMTP_PASSWORD" "$MINDWEAVE_SMTP_PASSWORD_SECRET"
 
 CORS_ORIGINS_VALUE="${MINDWEAVE_CORS_ORIGINS:-${CORS_ORIGINS:-}}"
@@ -180,6 +182,30 @@ if [[ "$DEPLOY_MODE" == "prod" ]]; then
   fi
   if [[ -n "${MINDWEAVE_AI_FALLBACK_PROVIDER:-}" ]]; then
     add_env "MINDWEAVE_AI_FALLBACK_PROVIDER" "$MINDWEAVE_AI_FALLBACK_PROVIDER"
+  fi
+  if [[ -n "${MINDWEAVE_LORA_BASE_URL:-}" ]]; then
+    add_env "MINDWEAVE_LORA_BASE_URL" "$MINDWEAVE_LORA_BASE_URL"
+  fi
+  if [[ -n "${MINDWEAVE_LORA_EXTRACT_BASE_URL:-}" ]]; then
+    add_env "MINDWEAVE_LORA_EXTRACT_BASE_URL" "$MINDWEAVE_LORA_EXTRACT_BASE_URL"
+  fi
+  if [[ -n "${MINDWEAVE_STORAGE_BACKEND:-}" ]]; then
+    add_env "MINDWEAVE_STORAGE_BACKEND" "$MINDWEAVE_STORAGE_BACKEND"
+  fi
+  if [[ -n "${MINDWEAVE_S3_ENDPOINT_URL:-}" ]]; then
+    add_env "MINDWEAVE_S3_ENDPOINT_URL" "$MINDWEAVE_S3_ENDPOINT_URL"
+  fi
+  if [[ -n "${MINDWEAVE_S3_BUCKET:-}" ]]; then
+    add_env "MINDWEAVE_S3_BUCKET" "$MINDWEAVE_S3_BUCKET"
+  fi
+  if [[ -n "${MINDWEAVE_S3_REGION:-}" ]]; then
+    add_env "MINDWEAVE_S3_REGION" "$MINDWEAVE_S3_REGION"
+  fi
+  if [[ -n "${MINDWEAVE_S3_ACCESS_KEY_ID:-}" ]]; then
+    add_env "MINDWEAVE_S3_ACCESS_KEY_ID" "$MINDWEAVE_S3_ACCESS_KEY_ID"
+  fi
+  if [[ -n "${MINDWEAVE_S3_KEY_PREFIX:-}" ]]; then
+    add_env "MINDWEAVE_S3_KEY_PREFIX" "$MINDWEAVE_S3_KEY_PREFIX"
   fi
   if [[ -n "${MINDWEAVE_SMTP_HOST:-}" ]]; then
     add_env "MINDWEAVE_SMTP_HOST" "$MINDWEAVE_SMTP_HOST"
@@ -313,6 +339,5 @@ echo ""
 echo "=================================================================="
 echo "✅ MindWeave (心络) 部署与契约校验通过！(模式: ${DEPLOY_MODE})"
 echo "🌐 服务地址       : ${SERVICE_URL}"
-echo "🩺 健康探针       : ${SERVICE_URL}/healthz"
-echo "🩺 数据库就绪探针 : ${SERVICE_URL}/readyz"
+echo "🩺 服务与库就绪探针: ${SERVICE_URL}/readyz (Cloud Run GFE 推荐使用 /readyz)"
 echo "=================================================================="

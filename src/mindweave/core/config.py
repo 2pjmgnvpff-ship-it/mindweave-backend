@@ -88,10 +88,17 @@ class Settings(BaseSettings):
     smtp_use_ssl: bool = False
     smtp_timeout_seconds: float = Field(default=10.0, gt=0.0)
 
-    # Storage
+    # Storage (`local` for dev/single-node; `s3` for Cloud Run GCS/Supabase S3 & M6 Alibaba OSS)
+    storage_backend: Literal["local", "s3"] = "local"
     blob_storage_dir: Path = Field(
         default_factory=lambda: Path(__file__).resolve().parents[3] / ".data" / "blobs"
     )
+    s3_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_region: str = "auto"
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = Field(default="", repr=False)
+    s3_key_prefix: str = ""
     ephemeral_screenshot_by_default: bool = True
     max_audio_bytes: int = 10 * 1024 * 1024  # 10 MB
     max_audio_duration_sec: int = 120
@@ -186,6 +193,22 @@ class Settings(BaseSettings):
             raise ValueError(
                 "Wildcard CORS origin '*' cannot be combined with allow_credentials=True"
             )
+
+        if self.storage_backend == "s3":
+            missing_s3 = [
+                name
+                for name, val in (
+                    ("s3_endpoint_url", self.s3_endpoint_url),
+                    ("s3_bucket", self.s3_bucket),
+                    ("s3_access_key_id", self.s3_access_key_id),
+                    ("s3_secret_access_key", self.s3_secret_access_key),
+                )
+                if not val.strip()
+            ]
+            if missing_s3:
+                raise ValueError(
+                    f"storage_backend='s3' requires non-empty S3 settings: {', '.join(missing_s3)}"
+                )
 
         if self.environment == "prod_cn":
             if self.ai_primary_provider == "gemini" or self.ai_fallback_provider == "gemini":

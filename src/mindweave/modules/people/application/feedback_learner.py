@@ -193,9 +193,9 @@ async def record_alias_reassignment(
 
     norm = normalize_alias_for_index(cleaned)
     if register_alias_row and norm:
-        alias_hmac = cipher.compute_blind_index(
-            dek,
+        alias_hmac = cipher.compute_user_blind_index(
             user_id=scope.user_id,
+            dek=dek,
             domain=ALIAS_BLIND_INDEX_DOMAIN,
             normalized_value=norm,
         )

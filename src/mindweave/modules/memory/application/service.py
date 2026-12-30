@@ -1982,9 +1982,9 @@ class MemoryService:
                         provisional_person.monogram = derive_monogram(clean_name)
                         norm = normalize_alias_for_index(clean_name)
                         if norm:
-                            hmac_val = self.container.cipher.compute_blind_index(
-                                dek,
+                            hmac_val = self.container.cipher.compute_user_blind_index(
                                 user_id=scope.user_id,
+                                dek=dek,
                                 domain="alias",
                                 normalized_value=norm,
                             )

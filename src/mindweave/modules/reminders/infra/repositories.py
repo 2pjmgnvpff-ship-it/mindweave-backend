@@ -109,9 +109,9 @@ class DeviceRepository:
             raise ValidationFailedError("pushToken must not be empty")
 
         cleaned_label = device_label.strip() if device_label and device_label.strip() else None
-        token_hmac = self._cipher.compute_blind_index(
-            dek,
+        token_hmac = self._cipher.compute_user_blind_index(
             user_id=scope.user_id,
+            dek=dek,
             domain="device_push_token",
             normalized_value=normalized_token,
         )

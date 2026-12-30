@@ -107,15 +107,51 @@ class AliyunKmsStubProvider:
         raise NotImplementedError("Enable aliyun-python-sdk-kms in M6 mainland deployment")
 
 
+class RotatingKekProvider:
+    """Multi-KEK keyring enabling zero-downtime KEK rotation across local/KMS providers.
+
+    New DEKs are wrapped with `primary`. Historical `wrapped_dek` envelopes are unwrapped
+    by routing on their persisted `kek_id`.
+    """
+
+    def __init__(
+        self,
+        primary: KekProvider,
+        historical: tuple[KekProvider, ...] = (),
+    ) -> None:
+        self._primary = primary
+        self._ring: dict[str, KekProvider] = {primary.kek_id: primary}
+        for provider in historical:
+            self._ring[provider.kek_id] = provider
+
+    @property
+    def kek_id(self) -> str:
+        return self._primary.kek_id
+
+    def wrap_dek(self, *, user_id: UUID, dek: bytes) -> bytes:
+        return self._primary.wrap_dek(user_id=user_id, dek=dek)
+
+    def unwrap_dek(self, *, user_id: UUID, wrapped_dek: bytes, kek_id: str) -> bytes:
+        provider = self._ring.get(kek_id)
+        if provider is None:
+            raise CryptoError(
+                f"Unknown KEK id {kek_id!r} (available: {sorted(self._ring.keys())!r})"
+            )
+        return provider.unwrap_dek(user_id=user_id, wrapped_dek=wrapped_dek, kek_id=kek_id)
+
+
 @dataclass(slots=True)
 class _CachedDek:
     dek: bytearray
-    blind_subkey: bytes
+    blind_subkey: bytearray
+    kek_id: str
     expires_at: float
 
     def zeroize(self) -> None:
         for i in range(len(self.dek)):
             self.dek[i] = 0
+        for i in range(len(self.blind_subkey)):
+            self.blind_subkey[i] = 0
 
 
 class EnvelopeCipher:
@@ -141,7 +177,7 @@ class EnvelopeCipher:
     def generate_wrapped_dek(self, user_id: UUID) -> tuple[bytes, str]:
         dek = os.urandom(32)
         wrapped = self._kek.wrap_dek(user_id=user_id, dek=dek)
-        self._put_cache(user_id, dek)
+        self._put_cache(user_id, dek, kek_id=self._kek.kek_id)
         return wrapped, self._kek.kek_id
 
     def load_dek(
@@ -160,14 +196,14 @@ class EnvelopeCipher:
         with self._lock:
             cached = self._cache.get(user_id)
             if cached is not None:
-                if cached.expires_at > now:
+                if cached.expires_at > now and cached.kek_id == kek_id:
                     self._cache.move_to_end(user_id)
                     return bytes(cached.dek)
                 cached.zeroize()
                 del self._cache[user_id]
 
         dek = self._kek.unwrap_dek(user_id=user_id, wrapped_dek=wrapped_dek, kek_id=kek_id)
-        self._put_cache(user_id, dek)
+        self._put_cache(user_id, dek, kek_id=kek_id)
         return dek
 
     def evict_user_dek(self, user_id: UUID) -> None:
@@ -183,7 +219,7 @@ class EnvelopeCipher:
                 cached.zeroize()
             self._cache.clear()
 
-    def _put_cache(self, user_id: UUID, dek: bytes) -> None:
+    def _put_cache(self, user_id: UUID, dek: bytes, *, kek_id: str) -> None:
         subkey = _derive_blind_subkey(dek, user_id)
         with self._lock:
             old = self._cache.pop(user_id, None)
@@ -194,7 +230,8 @@ class EnvelopeCipher:
                 evicted.zeroize()
             self._cache[user_id] = _CachedDek(
                 dek=bytearray(dek),
-                blind_subkey=subkey,
+                blind_subkey=bytearray(subkey),
+                kek_id=kek_id,
                 expires_at=time.monotonic() + self._ttl,
             )
 
@@ -288,6 +325,27 @@ class EnvelopeCipher:
             row_id=row_id,
         )
         return json.loads(raw)
+
+    def compute_user_blind_index(
+        self,
+        *,
+        user_id: UUID,
+        dek: bytes,
+        domain: str,
+        normalized_value: str,
+    ) -> bytes:
+        """Compute tenant-isolated HMAC-SHA256 blind index reusing cached subkey in O(1)."""
+        subkey: bytes | None = None
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(user_id)
+            if cached is not None and cached.expires_at > now:
+                self._cache.move_to_end(user_id)
+                subkey = bytes(cached.blind_subkey)
+        if subkey is None:
+            subkey = _derive_blind_subkey(dek, user_id)
+        msg = f"{domain}:{normalized_value}".encode()
+        return hmac.new(subkey, msg, hashlib.sha256).digest()
 
     @staticmethod
     def compute_blind_index(

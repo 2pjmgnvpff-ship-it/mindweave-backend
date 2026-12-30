@@ -412,16 +412,17 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
     page.wait_for_selector("#emptyWelcomeStage.is-show", timeout=15000)
     probe_page_health(page, "S1", "empty_welcome", audit)
 
-    # Seed 8-persona demo pack
+    # Seed v17 youth-friendship demo pack (primary hero: 满子)
     page.locator("#btnLoadDemoPack").tap()
     page.wait_for_function(
-        "() => document.getElementById('personNameTitle')?.textContent?.trim() === '妈妈' "
+        "() => ['满子', '妈妈'].includes(document.getElementById('personNameTitle')?.textContent?.trim() || '') "
         "&& !document.getElementById('emptyWelcomeStage')?.classList.contains('is-show')",
         timeout=110000,
     )
     page.wait_for_timeout(900)
-    probe_page_health(page, "S1", "mom_home_seeded", audit)
-    audit.capture_shot(page, "S1-2 Mom Home", "s1_02_mom_home.png")
+    seeded_hero_name = (page.locator("#personNameTitle").text_content() or "").strip() or "满子"
+    probe_page_health(page, "S1", "hero_home_seeded", audit)
+    audit.capture_shot(page, f"S1-2 {seeded_hero_name} Home", "s1_02_mom_home.png")
 
     # Toggle favorite & verify reload persistence
     fav_btn = page.locator(".kind-voice .slip-fav-btn").first
@@ -434,7 +435,7 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
         audit.finding("HIGH", "S1", f"Favorite toggle failed: {before_fav!r} == {after_fav!r}")
     page.reload(wait_until="networkidle")
     page.wait_for_function(
-        "() => document.getElementById('personNameTitle')?.textContent?.trim() === '妈妈'",
+        f"() => document.getElementById('personNameTitle')?.textContent?.trim() === {seeded_hero_name!r}",
         timeout=15000,
     )
     reloaded_fav = (page.locator(".kind-voice .slip-fav-btn").first.text_content() or "").strip()
@@ -445,16 +446,18 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
             f"Favorite toggle did NOT persist after reload: expected {after_fav!r}, got {reloaded_fav!r}",
         )
 
-    # Scale 2 (月册) & Scale 3 (年轮)
+    # Scale 2 (拾光 / season) & Cross-Friend Moments (近况 / #btnDockMoments)
     page.evaluate(
         "() => { const sc = document.getElementById('mainScroller'); if (sc) sc.scrollTop = 0; }"
     )
     page.locator(".scale-tab[data-scale='season']").tap()
     page.wait_for_timeout(350)
     probe_page_health(page, "S1", "season_grid", audit)
-    page.locator(".scale-tab[data-scale='rings']").tap()
+    page.locator("#btnDockMoments").tap()
     page.wait_for_timeout(350)
-    probe_page_health(page, "S1", "rings_astrolabe", audit)
+    probe_page_health(page, "S1", "moments_feed", audit)
+    page.locator("#btnDockMoments").tap()
+    page.wait_for_timeout(250)
     page.locator(".scale-tab[data-scale='folio']").tap()
     page.wait_for_timeout(300)
 
@@ -613,7 +616,7 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
     audit.capture_shot(page, "S1-3 Post 5s Undo Clean Feed", "s1_03_post_undo.png")
     page.reload(wait_until="networkidle")
     page.wait_for_function(
-        "() => document.getElementById('personNameTitle')?.textContent?.trim() === '妈妈'",
+        f"() => document.getElementById('personNameTitle')?.textContent?.trim() === {seeded_hero_name!r}",
         timeout=15000,
     )
     if undo_marker in (page.locator("#feedViewport").text_content() or ""):
@@ -826,7 +829,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
 
     # 1. Cross-tenant RLS + Direct IDOR Probe
     body_txt = page.locator("body").text_content() or ""
-    if "林晚" in body_txt or "妈妈" in body_txt:
+    if any(leaked in body_txt for leaked in ("满子", "林晚", "妈妈")):
         audit.finding(
             "CRITICAL", "S3", "RLS DOM breach: S1/S2 persona visible in fresh S3 account!"
         )
@@ -836,7 +839,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         audit.finding("HIGH", "S3", f"GET /v1/bootstrap failed in S3: status={b_status}")
     else:
         boot_json = json.dumps(boot, ensure_ascii=False)
-        if "林晚" in boot_json or "妈妈" in boot_json:
+        if any(leaked in boot_json for leaked in ("满子", "林晚", "妈妈")):
             audit.finding(
                 "CRITICAL", "S3", "RLS API breach: S1/S2 persona leaked in S3 /v1/bootstrap!"
             )
@@ -913,12 +916,17 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
         )
     probe_page_health(page, "S3", "silver_view2_season", audit)
 
-    # View 3: Rings (年轮)
-    page.locator(".scale-tab[data-scale='rings']").tap()
+    # View 3: Moments Cross-Friend Feed (replaces retired Rings scale; Silver MUST never leak into Moments)
+    page.locator("#btnDockMoments").tap()
     page.wait_for_timeout(350)
-    if page.locator("#feedViewport .fluted-veil-box.is-veiled").count() == 0:
-        audit.finding("CRITICAL", "S3", "Silver View 3 (Rings): missing .fluted-veil-box.is-veiled")
-    probe_page_health(page, "S3", "silver_view3_rings", audit)
+    moments_txt = page.locator("#feedViewport").text_content() or ""
+    if veiled_boundary_phrase in moments_txt or "陆主管" in moments_txt:
+        audit.finding(
+            "CRITICAL", "S3", "Silver View 3 (Rings): Silver record leaked into Moments feed"
+        )
+    probe_page_health(page, "S3", "silver_view3_moments", audit)
+    page.locator("#btnDockMoments").tap()
+    page.wait_for_timeout(250)
     page.locator(".scale-tab[data-scale='folio']").tap()
     page.wait_for_timeout(300)
 
@@ -1103,7 +1111,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
             person_names = [p.get("nameCn") or p.get("displayName") for p in exp.get("persons", [])]
             if "陆主管" not in person_names:
                 audit.finding("CRITICAL", "S3", f"PIPL ZIP missing 陆主管: {person_names}")
-            if "林晚" in person_names or "妈妈" in person_names:
+            if any(leaked in person_names for leaked in ("满子", "林晚", "妈妈")):
                 audit.finding("CRITICAL", "S3", f"Cross-tenant leak in PIPL ZIP: {person_names}")
             if not exp.get("facts") or not exp.get("materials"):
                 audit.finding(

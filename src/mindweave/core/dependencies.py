@@ -27,9 +27,17 @@ from mindweave.core.errors import (
 )
 from mindweave.core.idempotency import IdempotencyService
 from mindweave.core.orm import ConsumedReauthJtiRow, UserKeyRow, UserRow
-from mindweave.core.ratelimit import QuotaService, TokenBucketRateLimiter
+from mindweave.core.ratelimit import (
+    QuotaService,
+    TokenBucketRateLimiter,
+    anonymize_rate_limit_subject,
+)
 from mindweave.core.security import TokenClaims, TokenService
-from mindweave.core.storage import LocalEncryptedBlobStore, ObjectStoragePort
+from mindweave.core.storage import (
+    LocalEncryptedBlobStore,
+    ObjectStoragePort,
+    S3CompatibleEncryptedBlobStore,
+)
 from mindweave.shared.events import EventBus
 from mindweave.shared.scopes import UserScope
 
@@ -146,7 +154,19 @@ class AppContainer:
             access_ttl_seconds=settings.access_token_ttl_seconds,
             reauth_ttl_seconds=settings.reauth_token_ttl_seconds,
         )
-        storage = LocalEncryptedBlobStore(settings.blob_storage_dir, cipher)
+        storage: ObjectStoragePort
+        if settings.storage_backend == "s3":
+            storage = S3CompatibleEncryptedBlobStore(
+                endpoint_url=settings.s3_endpoint_url,
+                bucket=settings.s3_bucket,
+                access_key_id=settings.s3_access_key_id,
+                secret_access_key=settings.s3_secret_access_key,
+                cipher=cipher,
+                region=settings.s3_region,
+                key_prefix=settings.s3_key_prefix,
+            )
+        else:
+            storage = LocalEncryptedBlobStore(settings.blob_storage_dir, cipher)
         idempotency = IdempotencyService(clk, cipher=cipher)
         rate_limiter = TokenBucketRateLimiter()
         quotas = QuotaService(
@@ -343,10 +363,10 @@ def enforce_route_rate_limit(
         capacity=effective_cap,
         refill_per_second=effective_cap / window,
     )
-    ip_key = (client_ip or "").strip() or "unknown"
+    ip_digest = anonymize_rate_limit_subject(client_ip or "")
     ip_cap = max(effective_cap * 2, effective_cap)
     container.rate_limiter.check(
-        f"rl:{bucket}:ip:{ip_key}",
+        f"rl:{bucket}:ip:{ip_digest}",
         capacity=ip_cap,
         refill_per_second=ip_cap / window,
     )
