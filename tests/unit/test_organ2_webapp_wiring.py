@@ -94,7 +94,7 @@ def test_organ2_silver_shield_zero_leak_and_modal_lifecycle_invariants() -> None
     assert "'mwForgetModal'" in modal_stack
     assert js.count("getElementById('mwForgetModal')") >= 5
 
-    reset_block = js.split("function resetAllAccountState()", 1)[1].split("\n}\n", 1)[0]
+    reset_block = js.split("function resetAllAccountState(", 1)[1].split("\n}\n", 1)[0]
     for expected_reset in (
         "state.livingPagesByPerson.clear()",
         "state.sparks = []",
