@@ -191,7 +191,7 @@ final class BiometricLockManager: ObservableObject {
         }
     }
 
-    private static func queryBiometryInfo() -> (available: Bool, kind: String, label: String) {
+    nonisolated private static func queryBiometryInfo() -> (available: Bool, kind: String, label: String) {
         let context = LAContext()
         var authError: NSError?
         let canAuth = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError)
