@@ -65,10 +65,17 @@ _RUNNING_TOTAL_CUE_RE = re.compile(
     r"(?:一共|总共|合计|共计|总计|加起来(?:一共|共)?)\s*[¥￥]?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)"
 )
 _NEW_DISTINCT_CHARGE_RE = re.compile(
-    r"(?:又借|再次借|再借|另借|新增借款|新借|第二笔|第三笔|额外垫付|又垫付|另垫付)"
+    r"(?:又借|再次借|再借|另借|新增借款|新借|第二笔|第三笔|额外垫付|又垫付|另垫付|又欠|再欠|另转)"
 )
 _FOLLOWUP_REFERENCE_CUE_RE = re.compile(
-    r"(?:问过|催|什么时候转|借的|加上|一共|合计|总共|共计|退租|清算|核对|仍|逾期|未还|还没还|装傻|拖延)"
+    r"(?:之前|上次|先前|原先|早先|那笔|这笔|上回|问过|催|什么时候转|什么时候还|"
+    r"借的|加上|一共|合计|总共|共计|总计|退租|清算|核对|"
+    r"还是没还|还没还|仍未还|仍未归还|依然未还|还是没转|还没转|仍未转|仍欠|依然欠|"
+    r"逾期|装傻|拖延|未归还)"
+)
+_BILLING_PERIOD_RE = re.compile(
+    r"(?:(?:20[0-9]{2}年)?\s*(?:1[0-2]|0?[1-9])月(?!\s*[0-9]{1,2}[日号])|"
+    r"第[一二三四五六七八九十0-9]+(?:期|个月|季度)|Q[1-4])"
 )
 _COUNTERMEASURE_CLAUSE_RE = re.compile(
     r"([^。；;\n]*(?:已存|已截存|已留痕|电子回单|书面|录音|合同|凭证|催还|结清|拒绝|退租|报修|账单)[^。；;\n]*)"
@@ -297,17 +304,27 @@ def compute_entry_amount_total(text: str, amounts: Sequence[float | Decimal]) ->
     return round(float(sum(principals, Decimal("0.00"))), 2)
 
 
+def _extract_billing_periods(text: str) -> frozenset[str]:
+    return frozenset("".join(m.group(0).split()) for m in _BILLING_PERIOD_RE.finditer(text or ""))
+
+
 def _compute_deduplicated_ledger_total(ordered: Sequence[DisputeLedgerEntry]) -> float:
     """Compute exact CNY total across chronological narrative entries without double-counting.
 
     Rules:
     - Running-sum totals preceded by `一共`/`总共`/`合计`/`共计` equal to the sum of prior/sibling
       items are treated as derived summaries rather than additive line items.
-    - Re-mentions of an already recorded principal amount inside follow-up / collection entries
-      (`问过`, `催`, `什么时候转`, `借的`, `加上`, `退租清算`) are NOT double-counted, while
-      explicitly distinct new loans (`又借`, `再借`, `新增借款`, `第二笔`) ARE summed.
+    - Genuine follow-up / chase re-mentions (`之前`, `上次`, `问过`, `催`, `什么时候转`, `借的`,
+      `还是没还`, `加上`, `退租清算`) of an already recorded principal are deduplicated.
+    - Legitimately distinct recurring charges on distinct dates or distinct billing periods
+      (e.g. `1月房租1800元未转`, `2月房租1800元未转`, `3月房租1800元未转`) without follow-up cues,
+      as well as explicitly distinct new charges (`又借`, `再借`, `新增借款`, `第二笔`), ARE summed.
+    - Duplicate corroborating notes/receipts on the exact same `happened_on` date with the same
+      amount and no distinct billing period or new-charge cue are deduplicated.
     """
     counted: list[Decimal] = []
+    seen_by_amount: dict[Decimal, list[tuple[str, frozenset[str]]]] = {}
+
     for entry in ordered:
         combined_text = f"{entry.title} {entry.summary}".strip()
         running_sum_vals: set[Decimal] = set()
@@ -317,18 +334,37 @@ def _compute_deduplicated_ledger_total(ordered: Sequence[DisputeLedgerEntry]) ->
                 running_sum_vals.add(d)
 
         entry_decs = filter_entry_principal_decimals(combined_text, entry.amounts)
-
-        is_explicit_new_charge = bool(_NEW_DISTINCT_CHARGE_RE.search(combined_text)) and not bool(
-            _FOLLOWUP_REFERENCE_CUE_RE.search(combined_text)
+        has_followup_cue = bool(_FOLLOWUP_REFERENCE_CUE_RE.search(combined_text))
+        is_explicit_new_charge = (
+            bool(_NEW_DISTINCT_CHARGE_RE.search(combined_text)) and not has_followup_cue
         )
+        entry_periods = _extract_billing_periods(combined_text)
         prior_total = sum(counted, Decimal("0.00"))
 
         for dec in entry_decs:
             if dec in running_sum_vals and prior_total > Decimal("0.00") and dec == prior_total:
                 continue
-            if dec in counted and not is_explicit_new_charge:
-                continue
+
+            prior_occurrences = seen_by_amount.get(dec)
+            if prior_occurrences is not None:
+                if is_explicit_new_charge:
+                    should_count = True
+                elif has_followup_cue:
+                    should_count = False
+                elif entry_periods and all(
+                    entry_periods.isdisjoint(prev_periods) for _, prev_periods in prior_occurrences
+                ):
+                    should_count = True
+                elif all(prev_date != entry.happened_on for prev_date, _ in prior_occurrences):
+                    should_count = True
+                else:
+                    should_count = False
+
+                if not should_count:
+                    continue
+
             counted.append(dec)
+            seen_by_amount.setdefault(dec, []).append((entry.happened_on, entry_periods))
 
     return round(float(sum(counted, Decimal("0.00"))), 2)
 

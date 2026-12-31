@@ -465,7 +465,7 @@ def run_organ2_verification(
         if 10 <= local_h <= 20:
             daytime_tz = tz_cand
             break
-    api_call(page, "PUT", "/v1/me/preferences", token=token, payload={"timezone": daytime_tz})
+    api_call(page, "PATCH", "/v1/me/preferences", token=token, payload={"timezone": daytime_tz})
 
     sp_status, sp_body = api_call(page, "GET", "/v1/companion/sparks?status=open", token=token)
     existing_sparks = sp_body.get("items", []) if isinstance(sp_body, dict) else []

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -85,6 +86,7 @@ from mindweave.core.logging import get_logger
 from mindweave.modules.companion.domain.agent_tools import (
     CUPID_ATEM_TOOL_DECLARATIONS,
     AgentMemorySandbox,
+    SandboxRecordEntry,
 )
 from mindweave.modules.companion.domain.atem_protocol import (
     AtemStreamingParser,
@@ -97,7 +99,14 @@ from mindweave.modules.companion.domain.cupid_lorebook import (
 from mindweave.modules.companion.domain.turn_director import (
     compile_depth1_turn_director,
 )
-from mindweave.modules.safety.domain.sentinel_taint import ProposedActionCard
+from mindweave.modules.memory.domain.ephemeral_retriever import (
+    DecryptedMemoryChildSlice,
+    DecryptedMemorySlice,
+)
+from mindweave.modules.safety.domain.sentinel_taint import (
+    ProposedActionCard,
+    SentinelTaintTracker,
+)
 from mindweave.shared.enums import FactType, Tier
 from mindweave.shared.pii import (
     PiiVaultMap,
@@ -588,6 +597,175 @@ def _scrub_and_rehydrate_short_field(
     if vault and cleaned:
         cleaned = rehydrate_pii_tokens(cleaned, vault)
     return cleaned
+
+
+_DIETARY_TABOO_CUE_RE = re.compile(
+    r"(?:花生|坚果|海鲜|香菜|辣|过敏|忌口|乳糖|麸质|吃|喝|酒|芒果|牛奶|鸡蛋|痛风|戒糖|素食|葱|姜|蒜|饮食|"
+    r"\b(?:allerg\w*|diet\w*|peanut|nut|seafood|gluten|lactose|cilantro|spicy|alcohol|food|drink)\b)",
+    re.IGNORECASE,
+)
+_GLOBAL_PERSON_PREFIX_RE = re.compile(r"^【([^【】]{1,24})】")
+
+
+def _build_ephemeral_payload_sandbox(
+    payload: CompanionChatInput,
+    *,
+    is_global_scope: bool = False,
+) -> AgentMemorySandbox:
+    """Synthesize a zero-DB read-only `AgentMemorySandbox` from inline `CompanionChatInput` facts.
+
+    - Distinguishes dietary/allergy taboos (`slot_key="dietary::allergy"`, `is_taboo_or_allergy=True`)
+      from emotional/social boundary taboos (`slot_key="boundary::taboo"`, `is_taboo_or_allergy=False`)
+      so `_is_pure_practical_slice` never hides non-dietary boundary taboos during emotional chats.
+    - Preserves per-person attribution when `is_global_scope=True` (using a record/fact's own
+      `person_id`/`person_name` or leading `【姓名】` prefix when present instead of collapsing all
+      records onto `payload.person_id`).
+    """
+    pid_str = str(payload.person_id)
+    pname = payload.person_name.strip() or "当前好友"
+    mode: Literal["person", "global"] = "global" if is_global_scope else "person"
+
+    facts_by_rec: dict[UUID, list[Any]] = {}
+    ordered_rec_ids: list[UUID] = []
+    for f_item in payload.confirmed_facts:
+        if f_item.record_id not in facts_by_rec:
+            ordered_rec_ids.append(f_item.record_id)
+            facts_by_rec[f_item.record_id] = []
+        facts_by_rec[f_item.record_id].append(f_item)
+
+    mats_by_rec = {m_item.record_id: m_item for m_item in payload.referenced_materials}
+    for m_id in mats_by_rec:
+        if m_id not in facts_by_rec:
+            ordered_rec_ids.append(m_id)
+
+    person_tiers: dict[str, Tier] = {pid_str: payload.tier}
+    person_aliases: dict[str, tuple[str, str]] = {pname: (pid_str, pname)}
+    records_map: dict[str, SandboxRecordEntry] = {}
+    slices_list: list[DecryptedMemorySlice] = []
+
+    for rec_uuid in ordered_rec_ids:
+        rec_str = str(rec_uuid)
+        mat = mats_by_rec.get(rec_uuid)
+        rec_facts = facts_by_rec.get(rec_uuid, [])
+        linked_texts = tuple(str(f.content) for f in rec_facts if str(f.content).strip())
+        body = mat.body if mat is not None else "；".join(linked_texts)
+        title = mat.title if mat is not None else (linked_texts[0][:40] if linked_texts else pname)
+        happened_on = (mat.happened_on if mat is not None else None) or next(
+            (f.happened_on for f in rec_facts if f.happened_on),
+            None,
+        )
+        kind = mat.kind if mat is not None else "note"
+
+        explicit_pid = getattr(mat, "person_id", None) if mat is not None else None
+        if explicit_pid is None:
+            explicit_pid = next(
+                (
+                    getattr(f, "person_id", None)
+                    for f in rec_facts
+                    if getattr(f, "person_id", None) is not None
+                ),
+                None,
+            )
+        explicit_pname = getattr(mat, "person_name", None) if mat is not None else None
+        if not explicit_pname:
+            explicit_pname = next(
+                (
+                    getattr(f, "person_name", None)
+                    for f in rec_facts
+                    if getattr(f, "person_name", None)
+                ),
+                None,
+            )
+
+        inferred_pname = ""
+        if is_global_scope and not explicit_pname:
+            for candidate_text in (title, body, *linked_texts):
+                m_prefix = _GLOBAL_PERSON_PREFIX_RE.match(candidate_text.strip())
+                if m_prefix is not None:
+                    inferred_pname = m_prefix.group(1).strip()
+                    break
+
+        rec_person_name = (
+            (str(explicit_pname).strip() if explicit_pname else "") or inferred_pname or pname
+        )
+        if explicit_pid is not None:
+            rec_person_id_obj: UUID | str = (
+                explicit_pid if isinstance(explicit_pid, UUID) else str(explicit_pid).strip()
+            )
+        elif is_global_scope and rec_person_name != pname:
+            rec_person_id_obj = f"global::{rec_person_name}"
+        else:
+            rec_person_id_obj = payload.person_id
+
+        rec_pid_str = str(rec_person_id_obj)
+        raw_tier = (getattr(mat, "tier", None) if mat is not None else None) or next(
+            (getattr(f, "tier", None) for f in rec_facts if getattr(f, "tier", None) is not None),
+            None,
+        )
+        rec_tier = raw_tier if isinstance(raw_tier, Tier) else payload.tier
+        person_tiers.setdefault(rec_pid_str, rec_tier)
+        person_aliases.setdefault(rec_person_name, (rec_pid_str, rec_person_name))
+
+        taboo_facts = [f for f in rec_facts if f.fact_type is FactType.TABOO]
+        is_taboo = bool(taboo_facts)
+        is_dietary_taboo = is_taboo and any(
+            _DIETARY_TABOO_CUE_RE.search(str(f.content)) for f in taboo_facts
+        )
+        slot_key = (
+            "dietary::allergy" if is_dietary_taboo else ("boundary::taboo" if is_taboo else None)
+        )
+
+        entry = SandboxRecordEntry(
+            record_id=rec_str,
+            person_id=rec_pid_str,
+            person_name=rec_person_name,
+            tier=rec_tier,
+            kind=kind,
+            title=title,
+            body=body,
+            snippet=body[:140],
+            happened_on=happened_on,
+            source_speaker="narrator",
+            has_untrusted_quote=False,
+            linked_facts=linked_texts,
+        )
+        records_map[rec_str] = entry
+        children = tuple(
+            DecryptedMemoryChildSlice(child_id=str(f.fact_id), text=str(f.content))
+            for f in rec_facts
+            if str(f.content).strip()
+        )
+        slices_list.append(
+            DecryptedMemorySlice(
+                record_id=rec_uuid,
+                person_id=rec_person_id_obj,
+                person_name=rec_person_name,
+                text=f"{title} {body}".strip(),
+                children=children,
+                slot_key=slot_key,
+                is_taboo_or_allergy=is_dietary_taboo,
+            )
+        )
+
+    sentinel = SentinelTaintTracker(
+        mode=mode,
+        scoped_person_id=None if is_global_scope else pid_str,
+        scoped_tier=payload.tier,
+        raw_user_message=payload.user_message,
+        person_tiers=person_tiers,
+    )
+    return AgentMemorySandbox(
+        mode=mode,
+        scoped_person_id=None if is_global_scope else pid_str,
+        records=records_map,
+        slices=slices_list,
+        person_pages={},
+        circle_pages={},
+        person_aliases=person_aliases,
+        sentinel=sentinel,
+        max_rounds=1,
+        person_tiers=person_tiers,
+    )
 
 
 def _finalize_companion_output(
@@ -1832,13 +2010,33 @@ class ModelGateway(ModelGatewayPort):
                     if clean_comm:
                         commentary_steps.append(clean_comm)
 
-                if parsed_round.tool_calls and sandbox is not None and not is_final_forced_round:
-                    prev_card_count = len(sandbox.proposed_cards)
-                    tool_results = sandbox.execute_round(parsed_round.tool_calls)
-                    discovered = self._parse_discovered_record_uuids(sandbox.discovered_record_ids)
+                active_sandbox = sandbox
+                synthesized_ephemeral = False
+                if (
+                    active_sandbox is None
+                    and parsed_round.tool_calls
+                    and not parsed_round.user_text.strip()
+                    and not is_final_forced_round
+                ):
+                    active_sandbox = _build_ephemeral_payload_sandbox(
+                        masked_payload,
+                        is_global_scope=prep.is_global,
+                    )
+                    synthesized_ephemeral = True
+
+                if (
+                    parsed_round.tool_calls
+                    and active_sandbox is not None
+                    and not is_final_forced_round
+                ):
+                    prev_card_count = len(active_sandbox.proposed_cards)
+                    tool_results = active_sandbox.execute_round(parsed_round.tool_calls)
+                    discovered = self._parse_discovered_record_uuids(
+                        active_sandbox.discovered_record_ids
+                    )
                     allowed_ids.update(discovered)
 
-                    for raw_card in sandbox.proposed_cards[prev_card_count:]:
+                    for raw_card in active_sandbox.proposed_cards[prev_card_count:]:
                         proposed_cards.append(self._rehydrate_proposed_card(raw_card, turn_vault))
 
                     if not parsed_round.user_text.strip():
@@ -1870,6 +2068,93 @@ class ModelGateway(ModelGatewayPort):
                         conversation_messages.append(
                             {"role": "tool", "content": masked_results_xml}
                         )
+                        if synthesized_ephemeral:
+                            is_lora_target = (
+                                provider_name == "lora" or adapter.provider_name == "lora"
+                            )
+                            forced_ephemeral_msg = (
+                                "已返回手帐检索结果，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。"
+                                if is_lora_target
+                                else "已返回手帐检索结果，请直接基于现有证据输出符合 CompanionChatOutput 的合法 JSON 回复。"
+                            )
+                            conversation_messages.append(
+                                {"role": "user", "content": forced_ephemeral_msg}
+                            )
+                            followup_req = AdapterCallRequest(
+                                task=task_name,
+                                model=model_name,
+                                prompt=eff_prompt,
+                                temperature=spec.temperature,
+                                timeout_seconds=timeout_sec,
+                                response_schema=CompanionChatOutput,
+                                structured_context={
+                                    "current_local_date": self._clock.now().date().isoformat(),
+                                    "soul_prefs_hint": masked_payload.soul_prefs_hint,
+                                    "payload": masked_payload.model_dump(mode="json"),
+                                },
+                                system_instruction=eff_sys,
+                                thinking_level=prep.thinking_level,
+                                fallback_models=self._fallback_models_for(task_name, provider_name),
+                                json_schema=self._json_schema_for(
+                                    provider_name,
+                                    CompanionChatOutput,
+                                ),
+                                messages=tuple(conversation_messages),
+                                tools=(),
+                                raw_atem_passthrough=False,
+                                chat_template_kwargs=(
+                                    {"force_user_channel_prefill": True} if is_lora_target else None
+                                ),
+                            )
+                            try:
+                                followup_resp = await self._call_adapter_with_retries(
+                                    adapter,
+                                    breaker,
+                                    followup_req,
+                                )
+                            except (AdapterError, TimeoutError) as exc:
+                                lat_ms = int((time.perf_counter() - t0) * 1000)
+                                outcome = (
+                                    "timeout" if isinstance(exc, TimeoutError) else "upstream_error"
+                                )
+                                await self._meter.record(
+                                    scope=scope,
+                                    task=task_name,
+                                    provider=provider_name,
+                                    model=model_name,
+                                    prompt_id=rendered.prompt_id,
+                                    prompt_version=rendered.version,
+                                    prompt_hash=rendered.sha256,
+                                    input_tokens=max(
+                                        total_in_tok,
+                                        estimate_token_count(rendered.rendered_text),
+                                    ),
+                                    output_tokens=total_out_tok,
+                                    latency_ms=lat_ms,
+                                    outcome=outcome,
+                                    session=session,
+                                )
+                                last_error_code = outcome
+                                provider_failed = True
+                                break
+
+                            total_in_tok += followup_resp.input_tokens
+                            total_out_tok += followup_resp.output_tokens
+                            final_resp_model = followup_resp.model
+                            followup_parser = AtemStreamingParser()
+                            followup_parser.feed(followup_resp.text)
+                            followup_parsed = followup_parser.finalize()
+                            if followup_parsed.commentary_text.strip():
+                                clean_comm = self._clean_and_rehydrate_commentary(
+                                    followup_parsed.commentary_text,
+                                    turn_vault,
+                                )
+                                if clean_comm:
+                                    commentary_steps.append(clean_comm)
+                            final_user_text = (
+                                followup_parsed.user_text.strip() or followup_resp.text.strip()
+                            )
+                            break
                         continue
 
                 final_user_text = parsed_round.user_text.strip() or resp.text.strip()
@@ -2028,6 +2313,8 @@ class ModelGateway(ModelGatewayPort):
             ]
             commentary_step_seq = 0
             start_round = 0
+            effective_max_tool_rounds = max_tool_rounds
+            ephemeral_followup_active = False
 
             last_err: Exception | None = None
             last_error_code = "all_providers_failed"
@@ -2081,6 +2368,7 @@ class ModelGateway(ModelGatewayPort):
                 total_in_tok = estimate_token_count(eff_prompt)
                 total_out_tok = 0
                 t0 = time.perf_counter()
+                is_lora_target = provider_name == "lora" or adapter.provider_name == "lora"
                 use_raw_atem = (provider_name == "lora") and (sandbox is not None)
 
                 try:
@@ -2088,17 +2376,37 @@ class ModelGateway(ModelGatewayPort):
                         adapter.provider_name,
                         adapter_key=adapter_key,
                     )
-                    for round_idx in range(start_round, max_tool_rounds + 1):
-                        is_final_forced_round = round_idx == max_tool_rounds and round_idx > 0
-                        active_tools = () if is_final_forced_round else tool_decls
+                    round_idx = start_round
+                    while round_idx <= effective_max_tool_rounds:
+                        is_final_forced_round = (
+                            round_idx == effective_max_tool_rounds and round_idx > 0
+                        )
+                        active_tools = (
+                            ()
+                            if (is_final_forced_round or ephemeral_followup_active)
+                            else tool_decls
+                        )
+                        round_raw_atem = use_raw_atem and not ephemeral_followup_active
+                        round_chat_template_kwargs = (
+                            {"force_user_channel_prefill": True}
+                            if (ephemeral_followup_active and is_lora_target)
+                            else None
+                        )
 
                         round_messages = list(conversation_messages)
                         if is_final_forced_round:
-                            forced_msg = (
-                                "已达最大工具检索轮次，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。"
-                                if provider_name == "lora"
-                                else "已达最大工具检索轮次，请直接基于现有证据输出符合 CompanionChatOutput 的合法 JSON 回复。"
-                            )
+                            if ephemeral_followup_active:
+                                forced_msg = (
+                                    "已返回手帐检索结果，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。"
+                                    if is_lora_target
+                                    else "已返回手帐检索结果，请直接基于现有证据输出符合 CompanionChatOutput 的合法 JSON 回复。"
+                                )
+                            else:
+                                forced_msg = (
+                                    "已达最大工具检索轮次，请直接基于现有证据在 <|channel|>user 输出最终 JSON 回复。"
+                                    if is_lora_target
+                                    else "已达最大工具检索轮次，请直接基于现有证据输出符合 CompanionChatOutput 的合法 JSON 回复。"
+                                )
                             round_messages.append({"role": "user", "content": forced_msg})
                             total_in_tok += estimate_token_count(forced_msg)
 
@@ -2119,12 +2427,13 @@ class ModelGateway(ModelGatewayPort):
                             fallback_models=self._fallback_models_for(task_name, provider_name),
                             json_schema=(
                                 None
-                                if use_raw_atem
+                                if round_raw_atem
                                 else self._json_schema_for(provider_name, CompanionChatOutput)
                             ),
                             messages=tuple(round_messages),
                             tools=active_tools,
-                            raw_atem_passthrough=use_raw_atem,
+                            raw_atem_passthrough=round_raw_atem,
+                            chat_template_kwargs=round_chat_template_kwargs,
                         )
 
                         atem_parser = AtemStreamingParser()
@@ -2211,15 +2520,31 @@ class ModelGateway(ModelGatewayPort):
                                     tool_names=tool_names_tuple,
                                 )
 
+                        active_sandbox = sandbox
+                        synthesized_ephemeral = False
                         if (
-                            parsed_round.tool_calls
-                            and sandbox is not None
+                            active_sandbox is None
+                            and parsed_round.tool_calls
+                            and not parsed_round.user_text.strip()
                             and not is_final_forced_round
                         ):
-                            prev_card_count = len(sandbox.proposed_cards)
-                            tool_results = sandbox.execute_round(parsed_round.tool_calls)
+                            active_sandbox = _build_ephemeral_payload_sandbox(
+                                masked_payload,
+                                is_global_scope=prep.is_global,
+                            )
+                            synthesized_ephemeral = True
+
+                        if (
+                            parsed_round.tool_calls
+                            and active_sandbox is not None
+                            and not is_final_forced_round
+                        ):
+                            prev_card_count = len(active_sandbox.proposed_cards)
+                            tool_results = active_sandbox.execute_round(parsed_round.tool_calls)
                             discovered = (
-                                self._parse_discovered_record_uuids(sandbox.discovered_record_ids)
+                                self._parse_discovered_record_uuids(
+                                    active_sandbox.discovered_record_ids
+                                )
                                 - allowed_ids
                             )
                             if discovered:
@@ -2230,7 +2555,7 @@ class ModelGateway(ModelGatewayPort):
                                     discovered_record_ids=frozenset(discovered),
                                 )
 
-                            for raw_card in sandbox.proposed_cards[prev_card_count:]:
+                            for raw_card in active_sandbox.proposed_cards[prev_card_count:]:
                                 clean_card = self._rehydrate_proposed_card(raw_card, turn_vault)
                                 proposed_cards.append(clean_card)
                                 yield CompanionAgentStreamEvent(
@@ -2252,7 +2577,13 @@ class ModelGateway(ModelGatewayPort):
                                 conversation_messages.append(
                                     {"role": "tool", "content": masked_results_xml}
                                 )
+                                if synthesized_ephemeral:
+                                    ephemeral_followup_active = True
+                                    effective_max_tool_rounds = max(
+                                        effective_max_tool_rounds, round_idx + 1
+                                    )
                                 start_round = round_idx + 1
+                                round_idx += 1
                                 continue
 
                         break

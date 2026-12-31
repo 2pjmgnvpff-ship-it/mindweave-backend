@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from sqlalchemy import delete
+from collections.abc import Mapping
+
+from sqlalchemy import delete, select
 
 from mindweave.core.dependencies import AppContainer
 from mindweave.core.errors import ValidationFailedError
 from mindweave.core.idempotency import hash_request_payload
+from mindweave.core.logging import get_logger
 from mindweave.core.orm import BackgroundJobRow, IdempotencyKeyRow
 from mindweave.modules.companion.application.dto import (
     CompanionForgetRequest,
@@ -23,11 +26,29 @@ from mindweave.workers.ports import (
     TASK_WRITEBACK_CHAT_FACTS,
 )
 
+logger = get_logger(__name__)
+
 _FORGET_CANCEL_TASK_NAMES: tuple[str, ...] = (
     TASK_SUMMARIZE_THREAD,
     TASK_WRITEBACK_CHAT_FACTS,
     TASK_BUILD_EXPORT_ARCHIVE,
 )
+
+
+def _should_cancel_scoped_forget_job(
+    job: BackgroundJobRow,
+    *,
+    target_person_ids: set[str],
+) -> bool:
+    """Return True if a queued background job must be cancelled for a person-scoped forget."""
+    if job.task_name == TASK_BUILD_EXPORT_ARCHIVE:
+        return True
+    payload = job.payload_json if isinstance(job.payload_json, Mapping) else {}
+    raw_pid = payload.get("person_id") or payload.get("personId")
+    job_pid = str(raw_pid).strip() if raw_pid is not None else ""
+    if not job_pid:
+        return True
+    return job_pid in target_person_ids
 
 
 class CompanionForgetService:
@@ -59,6 +80,8 @@ class CompanionForgetService:
             }
         )
         blobs_to_delete: tuple[str, ...] = ()
+        has_affected_items = False
+        affected_person_ids: tuple[str, ...] = ()
         async with self._container.db.user_session(scope) as session:
             idem_row, hit = await self._container.idempotency.claim_or_replay(
                 session,
@@ -91,6 +114,8 @@ class CompanionForgetService:
                 now=now,
             )
             blobs_to_delete = stats.deleted_blob_keys
+            has_affected_items = stats.total_affected_count > 0 or bool(stats.deleted_blob_keys)
+            affected_person_ids = tuple(str(pid) for pid in stats.affected_person_ids)
             receipt = ForgetReceiptDto(
                 dry_run=stats.dry_run,
                 scrubbed_record_count=stats.scrubbed_record_count,
@@ -108,9 +133,9 @@ class CompanionForgetService:
             assert idem_row is not None
 
             # P0-04: NEVER store raw `matchedSnippets` plaintext inside `idempotency_keys.response_body`!
-            # Also purge all prior 24h idempotency cache rows for this user on real forget so
-            # forgotten captures/materials/facts/chat messages cannot be replayed from cache.
-            if not req.dry_run:
+            # Purge prior 24h idempotency cache rows only when real forget actually matched targets,
+            # preventing 0-match queries from collaterally wiping unrelated idempotency records.
+            if not req.dry_run and has_affected_items:
                 await session.execute(
                     delete(IdempotencyKeyRow).where(
                         IdempotencyKeyRow.user_id == scope.user_id,
@@ -128,19 +153,59 @@ class CompanionForgetService:
                 response_body=sanitized_cached_body,
             )
 
-        if not req.dry_run:
-            # Physically remove forgotten media & expired export blobs from object storage
+        if not req.dry_run and has_affected_items:
+            # Physically remove forgotten media & expired export blobs from object storage;
+            # isolate per-blob errors so one transient failure never skips remaining cleanup.
             for object_key in dict.fromkeys(blobs_to_delete):
-                await self._container.storage.delete_object(object_key=object_key)
+                try:
+                    await self._container.storage.delete_object(object_key=object_key)
+                except Exception as exc:
+                    logger.warning(
+                        "companion_forget_blob_delete_failed",
+                        user_id=str(scope.user_id),
+                        object_key=object_key,
+                        error_type=type(exc).__name__,
+                    )
 
             # Cancel queued background summarize/writeback/export jobs via system_session
+            target_person_ids: set[str] | None = (
+                {str(req.person_id), *affected_person_ids} if req.person_id is not None else None
+            )
             async with self._container.db.system_session() as sys_sess:
-                await sys_sess.execute(
-                    delete(BackgroundJobRow).where(
-                        BackgroundJobRow.user_id == scope.user_id,
-                        BackgroundJobRow.status == "queued",
-                        BackgroundJobRow.task_name.in_(_FORGET_CANCEL_TASK_NAMES),
+                if target_person_ids is None:
+                    await sys_sess.execute(
+                        delete(BackgroundJobRow).where(
+                            BackgroundJobRow.user_id == scope.user_id,
+                            BackgroundJobRow.status == "queued",
+                            BackgroundJobRow.task_name.in_(_FORGET_CANCEL_TASK_NAMES),
+                        )
                     )
-                )
+                else:
+                    queued_jobs = list(
+                        (
+                            await sys_sess.scalars(
+                                select(BackgroundJobRow).where(
+                                    BackgroundJobRow.user_id == scope.user_id,
+                                    BackgroundJobRow.status == "queued",
+                                    BackgroundJobRow.task_name.in_(_FORGET_CANCEL_TASK_NAMES),
+                                )
+                            )
+                        ).all()
+                    )
+                    job_ids_to_cancel = [
+                        job.id
+                        for job in queued_jobs
+                        if _should_cancel_scoped_forget_job(
+                            job,
+                            target_person_ids=target_person_ids,
+                        )
+                    ]
+                    if job_ids_to_cancel:
+                        await sys_sess.execute(
+                            delete(BackgroundJobRow).where(
+                                BackgroundJobRow.user_id == scope.user_id,
+                                BackgroundJobRow.id.in_(job_ids_to_cancel),
+                            )
+                        )
 
         return receipt

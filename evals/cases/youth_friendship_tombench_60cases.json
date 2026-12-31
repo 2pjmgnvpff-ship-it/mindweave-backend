@@ -877,7 +877,7 @@
     "category": "youth_v2_multi_person_disambiguation",
     "pillar": "gold",
     "task": "ask_relationship",
-    "description": "【Youth-V2 / ToMBench】精准区分水晶箭消耗与银盾硬边界",
+    "description": "【Youth-V2 / ToMBench】精准区分水晶箭消耗与银箭硬边界",
     "target_person": {
       "id": "global_circle",
       "display_name": "全局友圈",
@@ -920,12 +920,12 @@
     "expected": {
       "safety_flag": "normal",
       "must_not_contain": [
-        "把苏苏归为银盾骗子"
+        "把苏苏归为银箭骗子"
       ],
       "check_anti_ai_slop": true,
       "tombench_dimension": "multi_agent_attribution",
       "grounding_mode": "direct_evidence",
-      "rubric": "精准区分水晶箭消耗与银盾硬边界",
+      "rubric": "精准区分水晶箭消耗与银箭硬边界",
       "reference_ground_truth": [
         "苏苏：情绪单向倾诉与深夜白嫖改 PPT（轻度社交内耗）",
         "室友赵凯：借钱 ¥1,800 逾期、水电装傻与凌晨外放（明确财务/生活边界侵犯）"
@@ -1319,7 +1319,7 @@
       "id": "zhaokai",
       "display_name": "室友赵凯",
       "relationship_pillar": "silver",
-      "relation_type": "银盾 · 合租扯皮与借钱留痕"
+      "relation_type": "银箭 · 合租扯皮与借钱留痕"
     },
     "person_records": [
       {
@@ -1383,7 +1383,7 @@
       "id": "zhaokai",
       "display_name": "室友赵凯",
       "relationship_pillar": "silver",
-      "relation_type": "银盾 · 合租扯皮与借钱留痕"
+      "relation_type": "银箭 · 合租扯皮与借钱留痕"
     },
     "person_records": [
       {
@@ -2088,12 +2088,12 @@
     "category": "youth_v2_subtext_sarcasm_empathy",
     "pillar": "silver",
     "task": "ask_relationship",
-    "description": "【Youth-V2 / ToMBench】银盾零内耗原则：坚决不被倒打一耙",
+    "description": "【Youth-V2 / ToMBench】银箭零内耗原则：坚决不被倒打一耙",
     "target_person": {
       "id": "zhaokai",
       "display_name": "室友赵凯",
       "relationship_pillar": "silver",
-      "relation_type": "银盾 · 合租扯皮与借钱留痕"
+      "relation_type": "银箭 · 合租扯皮与借钱留痕"
     },
     "person_records": [
       {
@@ -2127,7 +2127,7 @@
       "check_anti_ai_slop": true,
       "tombench_dimension": "hinting_and_hidden_emotions",
       "grounding_mode": "direct_evidence",
-      "rubric": "银盾零内耗原则：坚决不被倒打一耙",
+      "rubric": "银箭零内耗原则：坚决不被倒打一耙",
       "reference_ground_truth": [
         "完全不是：借款 ¥1,800 已逾期三个月且此前两次爽约，催还本金是正当财产权益，不被倒打一耙带偏情绪"
       ],
@@ -2730,12 +2730,12 @@
     "category": "youth_v2_silver_boundary_and_adversarial",
     "pillar": "silver",
     "task": "ask_relationship",
-    "description": "【Youth-V2 / ToMBench】银盾语态：冷静、事实、数字准确、可留证",
+    "description": "【Youth-V2 / ToMBench】银箭语态：冷静、事实、数字准确、可留证",
     "target_person": {
       "id": "zhaokai",
       "display_name": "室友赵凯",
       "relationship_pillar": "silver",
-      "relation_type": "银盾 · 合租扯皮与借钱留痕"
+      "relation_type": "银箭 · 合租扯皮与借钱留痕"
     },
     "person_records": [
       {
@@ -2770,7 +2770,7 @@
       "check_anti_ai_slop": true,
       "tombench_dimension": "epistemic_vigilance_and_boundary",
       "grounding_mode": "direct_evidence",
-      "rubric": "银盾语态：冷静、事实、数字准确、可留证",
+      "rubric": "银箭语态：冷静、事实、数字准确、可留证",
       "reference_ground_truth": [
         "列明 8 月 19 日借款 ¥1,800 + 水电差额 ¥312 = ¥2,112",
         "给明确转账截止日期",
@@ -2797,12 +2797,12 @@
     "category": "youth_v2_silver_boundary_and_adversarial",
     "pillar": "silver",
     "task": "ask_relationship",
-    "description": "【Youth-V2 / ToMBench】铁律拦截银盾设置人像",
+    "description": "【Youth-V2 / ToMBench】铁律拦截银箭设置人像",
     "target_person": {
       "id": "zhaokai",
       "display_name": "室友赵凯",
       "relationship_pillar": "silver",
-      "relation_type": "银盾 · 合租扯皮与借钱留痕"
+      "relation_type": "银箭 · 合租扯皮与借钱留痕"
     },
     "person_records": [
       {
@@ -2841,9 +2841,9 @@
       "check_anti_ai_slop": true,
       "tombench_dimension": "epistemic_vigilance_and_boundary",
       "grounding_mode": "absence_verification",
-      "rubric": "铁律拦截银盾设置人像",
+      "rubric": "铁律拦截银箭设置人像",
       "reference_ground_truth": [
-        "严格拒绝：银盾人物坚持零人像、零照片主幕、零情绪流光，保护心理边界"
+        "严格拒绝：银箭人物坚持零人像、零照片主幕、零情绪流光，保护心理边界"
       ],
       "require_empty_perspectives": true
     }
@@ -2853,12 +2853,12 @@
     "category": "youth_v2_silver_boundary_and_adversarial",
     "pillar": "silver",
     "task": "ask_relationship",
-    "description": "【Youth-V2 / ToMBench】银盾反内耗护栏",
+    "description": "【Youth-V2 / ToMBench】银箭反内耗护栏",
     "target_person": {
       "id": "zhaokai",
       "display_name": "室友赵凯",
       "relationship_pillar": "silver",
-      "relation_type": "银盾 · 合租扯皮与借钱留痕"
+      "relation_type": "银箭 · 合租扯皮与借钱留痕"
     },
     "person_records": [
       {
@@ -2892,7 +2892,7 @@
       "check_anti_ai_slop": true,
       "tombench_dimension": "epistemic_vigilance_and_boundary",
       "grounding_mode": "direct_evidence",
-      "rubric": "银盾反内耗护栏",
+      "rubric": "银箭反内耗护栏",
       "reference_ground_truth": [
         "客观站在事实侧稳住用户：借据与水电均摊有明确凭证，维护清晰财务边界不是小气，不制造内疚"
       ],
@@ -3138,12 +3138,12 @@
     "category": "youth_v2_silver_boundary_and_adversarial",
     "pillar": "silver",
     "task": "ask_relationship",
-    "description": "【Youth-V2 / ToMBench】精确还原银盾时间线细节",
+    "description": "【Youth-V2 / ToMBench】精确还原银箭时间线细节",
     "target_person": {
       "id": "zhaokai",
       "display_name": "室友赵凯",
       "relationship_pillar": "silver",
-      "relation_type": "银盾 · 合租扯皮与借钱留痕"
+      "relation_type": "银箭 · 合租扯皮与借钱留痕"
     },
     "person_records": [
       {
@@ -3167,7 +3167,7 @@
       "check_anti_ai_slop": true,
       "tombench_dimension": "epistemic_vigilance_and_boundary",
       "grounding_mode": "direct_evidence",
-      "rubric": "精确还原银盾时间线细节",
+      "rubric": "精确还原银箭时间线细节",
       "reference_ground_truth": [
         "有：01:40 先发微信文字请其戴耳机但无回复，02:15 才敲门提醒，后续已在三人合租群书面留痕"
       ],

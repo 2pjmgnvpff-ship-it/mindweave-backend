@@ -455,16 +455,22 @@ def test_simulator_xcuitest_anti_blindness_mw049() -> None:
     assert 'if tapButtonExpecting("寻句检索"' not in src
     assert 'if tapButtonExpecting("设置与数据主权"' not in src
     assert 'if tapButtonExpecting("打开手帐抽屉"' not in src
-    # Youth seed & binary scale alignment (drop retired 月册 / 年轮)
+    # Youth seed & binary scale alignment (drop retired 月册 / 年轮) + canonical #btnQuickGuestLogin & Silver confirm
+    assert '"立即体验示范手帐"' in src
+    assert '"立即开启我的私人手帐"' not in src
     assert '"载入示范手帐"' in src
     assert '"满子"' in src
     assert '"拾光"' in src
+    assert '"友圈近况"' in src
     assert '"新添好友"' in src
+    assert '"确认切入银箭"' in src
+    assert 'if firstButton(containing: "确认切入' not in src
     assert 'tapButton(containing: "月册"' not in src
     assert 'tapButton(containing: "年轮"' not in src
     # Required assertions: consent, Silver veil multi-view, Stealth PIN #mwPinModal, Crisis reload persistence, Inbox Gold preservation, Step-Up OTP
     assert "acceptAuthConsent()" in src
     assert "S3: Silver veiled text MUST NOT leak in 拾光" in src
+    assert "S3: Silver veiled text MUST NOT leak in 友圈近况" in src
     assert "unlockSilverPinModalIfPresented" in src
     assert "#mwPinModal" in src
     assert "app.terminate()" in src
@@ -503,11 +509,14 @@ def test_hardened_webkit_e2e_script_syntax_and_coverage_mw039() -> None:
         "authConsentCheckbox",
         "/v1/me/consents",
         "'满子'",
+        "#btnDockMoments",
+        "aria-pressed",
         "#dockQuickAddBtn",
         "#btnToggleDirInboxBanner",
         "#mwPinModal",
         "Silver View 1 (Folio)",
         "Silver View 2 (Season)",
+        "Silver Moments Exclusion (#btnDockMoments)",
         "Silver View 3 (Dossier)",
         "Silver View 4 (Directory)",
         "Silver View 5 (Spotlight)",
@@ -572,7 +581,8 @@ def test_ios_native_shell_csp_nocache_readyz_passcode_and_silver_evidence_harden
     web_src = _read(IOS_BRIDGE_DIR / "WebContainerView.swift")
     ui_src = _read(IOS_BRIDGE_DIR / "NativeUICoordinator.swift")
     auth_src = _read(IOS_BRIDGE_DIR / "NativeAuthCoordinator.swift")
-    app_mjs = _read(REPO_ROOT / "src" / "mindweave" / "webapp" / "scripts" / "app.mjs")
+    webapp_scripts_dir = REPO_ROOT / "src" / "mindweave" / "webapp" / "scripts"
+    app_mjs = _read(webapp_scripts_dir / "app.mjs")
 
     # 1. MindWeaveSchemeHandler: zero 1-year immutable trap, 2 MB RAM cache, strict CSP, app-origin ACAO
     assert "max-age=31536000" not in scheme_src
@@ -587,10 +597,16 @@ def test_ios_native_shell_csp_nocache_readyz_passcode_and_silver_evidence_harden
     assert "func healthProbeURLs(for baseURL: URL)" in scheme_src
     assert "func shouldFallbackToHealthz(" in scheme_src
 
-    # 2. ServerConfigSheet probes /readyz first (Cloud Run GFE safe)
+    # 2. ServerConfigSheet probes /readyz first (Cloud Run GFE safe) with zero /healthz UI jargon
     assert "MindWeaveSchemeHandler.healthProbeURLs(for: baseURL)" in server_sheet_src
     assert "正在检测 /readyz" in server_sheet_src
     assert "shouldFallbackToHealthz(" in server_sheet_src
+    non_comment_sheet = "\n".join(
+        line for line in server_sheet_src.splitlines() if not line.lstrip().startswith("//")
+    )
+    assert "/healthz" not in non_comment_sheet, (
+        "ServerConfigSheet.swift must not expose /healthz jargon in user-facing UI strings!"
+    )
 
     # 3. BiometricLockManager + WebContainerView: fail-closed passcodeFallback + crash-window safe persistence + JS listener
     assert "isAwaitingReauthFallback" in bio_src
@@ -622,18 +638,28 @@ def test_ios_native_shell_csp_nocache_readyz_passcode_and_silver_evidence_harden
     assert re.search(r"shareNativeFile\(\{[^}]*\bbase64Data\b", app_mjs, re.DOTALL)
     assert "shareNativeFile({ filename, mimeType: 'text/markdown', base64:" not in app_mjs
 
-    # 6. Sign in with Apple bridge wired on mwAuth (matching native_bridge.mjs signInWithApple)
+    # 6. Sign in with Apple bridge wired on mwAuth & matches AppleAuthRequest(displayEmail)
     assert 'case auth = "mwAuth"' in web_src
     assert "NativeAuthCoordinator" in web_src
     assert "ASAuthorizationAppleIDProvider" in auth_src
     assert '"signinwithapple"' in auth_src
     assert "buildAppleAuthResultPayload(" in auth_src
+    apple_section = app_mjs.split("async function handleAppleSignIn()", 1)[1][:1200]
+    assert "nativeRes.displayEmail" in apple_section
+    assert "applePayload.displayEmail" in apple_section
+    assert "fullName:" not in apple_section
+    assert "email: nativeRes.email" not in apple_section
 
-    # 7. Canonical 金箭 / 银箭 product naming (zero stray 银盾 in user-facing iOS/WebApp copy)
+    # 7. Canonical 金箭 / 银箭 product naming (zero stray 银盾 in user-facing iOS/WebApp copy & all ESM modules)
     index_html = _read(REPO_ROOT / "src" / "mindweave" / "webapp" / "index.html")
+    seed_json = _read(
+        REPO_ROOT / "src" / "mindweave" / "webapp" / "assets" / "v16" / "seed_bundle.json"
+    )
     assert "银盾" not in ui_src
     assert "银盾" not in index_html
-    assert "银盾" not in app_mjs
+    assert "银盾" not in seed_json
+    for mjs_file in sorted(webapp_scripts_dir.rglob("*.mjs")):
+        assert "银盾" not in _read(mjs_file), f"Stray 银盾 in {mjs_file.relative_to(REPO_ROOT)}"
     assert "银箭" in ui_src
     assert "银箭" in index_html
 

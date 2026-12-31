@@ -379,7 +379,7 @@ struct ServerConfigSheet: View {
                    let fbHttp = fbResp as? HTTPURLResponse,
                    (200...299).contains(fbHttp.statusCode) {
                     let fbLatency = max(1, Int((CFAbsoluteTimeGetCurrent() - start) * 1000))
-                    let note = parseHealthNote(from: fbData) ?? "本地/兼容后端 /healthz 响应正常"
+                    let note = parseHealthNote(from: fbData) ?? "后端服务已就绪，可以保存并重新加载手帐。"
                     testState = .reachable(statusCode: fbHttp.statusCode, latencyMs: fbLatency, note: note)
                     NativeHaptics.shared.trigger("success")
                     return

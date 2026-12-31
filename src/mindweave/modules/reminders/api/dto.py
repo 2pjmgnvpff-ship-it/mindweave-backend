@@ -5,12 +5,15 @@ from __future__ import annotations
 from datetime import date, datetime
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from mindweave.core.dto import CamelModel
 from mindweave.modules.reminders.domain.schedule import DEFAULT_LEAD_DAYS
+from mindweave.modules.reminders.infra.push import PushDeliveryError, validate_web_push_endpoint
 from mindweave.modules.reminders.infra.repositories import DecryptedDevice, DecryptedReminder
 from mindweave.shared.enums import PushPlatform, ReminderRule, ReminderStatus
+
+_FORBIDDEN_APNS_TOKEN_CHARS = frozenset("/\\?#%")
 
 
 class RegisterDeviceRequest(CamelModel):
@@ -19,6 +22,24 @@ class RegisterDeviceRequest(CamelModel):
     push_token: str = Field(min_length=1, max_length=4096)
     device_label: str | None = Field(default=None, max_length=120)
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_push_token(self) -> RegisterDeviceRequest:
+        cleaned = self.push_token.strip()
+        if not cleaned:
+            raise ValueError("pushToken must not be blank")
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned):
+            raise ValueError("pushToken must not contain whitespace or control characters")
+        if self.platform is PushPlatform.WEB_PUSH:
+            try:
+                validate_web_push_endpoint(cleaned, resolve_dns=False)
+            except PushDeliveryError as exc:
+                raise ValueError(str(exc)) from exc
+        elif self.platform is PushPlatform.IOS_APNS:
+            if ".." in cleaned or any(ch in _FORBIDDEN_APNS_TOKEN_CHARS for ch in cleaned):
+                raise ValueError("APNs pushToken contains forbidden path or query characters")
+        self.push_token = cleaned
+        return self
 
 
 class DeviceResponse(CamelModel):

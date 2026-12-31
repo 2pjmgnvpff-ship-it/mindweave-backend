@@ -79,14 +79,17 @@ fi
 [[ -n "${MINDWEAVE_SYSTEM_DATABASE_URL_SECRET:-}" ]] && add_secret "MINDWEAVE_SYSTEM_DATABASE_URL" "$MINDWEAVE_SYSTEM_DATABASE_URL_SECRET"
 [[ -n "${MINDWEAVE_MIGRATION_DATABASE_URL_SECRET:-}" ]] && add_secret "MINDWEAVE_MIGRATION_DATABASE_URL" "$MINDWEAVE_MIGRATION_DATABASE_URL_SECRET"
 [[ -n "${MINDWEAVE_KEK_HEX_SECRET:-}" ]] && add_secret "MINDWEAVE_KEK_HEX" "$MINDWEAVE_KEK_HEX_SECRET"
+[[ -n "${MINDWEAVE_KEK_KEYRING_SECRET:-}" ]] && add_secret "MINDWEAVE_KEK_KEYRING" "$MINDWEAVE_KEK_KEYRING_SECRET"
 [[ -n "${MINDWEAVE_JWT_SECRET_SECRET:-}" ]] && add_secret "MINDWEAVE_JWT_SECRET" "$MINDWEAVE_JWT_SECRET_SECRET"
 [[ -n "${MINDWEAVE_GEMINI_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_GEMINI_API_KEY" "$MINDWEAVE_GEMINI_API_KEY_SECRET"
 [[ -n "${MINDWEAVE_DASHSCOPE_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_DASHSCOPE_API_KEY" "$MINDWEAVE_DASHSCOPE_API_KEY_SECRET"
 [[ -n "${MINDWEAVE_ARK_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_ARK_API_KEY" "$MINDWEAVE_ARK_API_KEY_SECRET"
 [[ -n "${MINDWEAVE_DEEPSEEK_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_DEEPSEEK_API_KEY" "$MINDWEAVE_DEEPSEEK_API_KEY_SECRET"
+[[ -n "${MINDWEAVE_LORA_API_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_LORA_API_KEY" "$MINDWEAVE_LORA_API_KEY_SECRET"
 [[ -n "${MINDWEAVE_SMTP_PASSWORD_SECRET:-}" ]] && add_secret "MINDWEAVE_SMTP_PASSWORD" "$MINDWEAVE_SMTP_PASSWORD_SECRET"
 [[ -n "${MINDWEAVE_S3_ACCESS_KEY_ID_SECRET:-}" ]] && add_secret "MINDWEAVE_S3_ACCESS_KEY_ID" "$MINDWEAVE_S3_ACCESS_KEY_ID_SECRET"
 [[ -n "${MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_S3_SECRET_ACCESS_KEY" "$MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET"
+[[ -n "${MINDWEAVE_S3_SESSION_TOKEN_SECRET:-}" ]] && add_secret "MINDWEAVE_S3_SESSION_TOKEN" "$MINDWEAVE_S3_SESSION_TOKEN_SECRET"
 [[ -n "${MINDWEAVE_APNS_PRIVATE_KEY_PEM_SECRET:-}" ]] && add_secret "MINDWEAVE_APNS_PRIVATE_KEY_PEM" "$MINDWEAVE_APNS_PRIVATE_KEY_PEM_SECRET"
 [[ -n "${MINDWEAVE_WEB_PUSH_VAPID_PRIVATE_KEY_SECRET:-}" ]] && add_secret "MINDWEAVE_WEB_PUSH_VAPID_PRIVATE_KEY" "$MINDWEAVE_WEB_PUSH_VAPID_PRIVATE_KEY_SECRET"
 
@@ -109,6 +112,9 @@ if [[ "$DEPLOY_MODE" == "prod" ]]; then
   fi
   if [[ -n "${GEMINI_API_KEY:-}" || -n "${MINDWEAVE_GEMINI_API_KEY:-}" ]]; then
     die "Plaintext GEMINI_API_KEY CLI injection is forbidden in DEPLOY_MODE=prod (BE-16). Bind MINDWEAVE_GEMINI_API_KEY_SECRET=<secret-name>:latest via Secret Manager instead."
+  fi
+  if [[ -n "${MINDWEAVE_S3_SECRET_ACCESS_KEY:-}" ]]; then
+    die "Plaintext MINDWEAVE_S3_SECRET_ACCESS_KEY CLI injection is forbidden in DEPLOY_MODE=prod. Bind MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET=<secret-name>:latest via Secret Manager instead."
   fi
 
   # External managed DB URLs required (either via Secret Manager or explicit env var)
@@ -142,6 +148,23 @@ if [[ "$DEPLOY_MODE" == "prod" ]]; then
     add_env "MINDWEAVE_KEK_HEX" "$MINDWEAVE_KEK_HEX"
   fi
 
+  if [[ -n "${MINDWEAVE_KEK_ID:-}" ]]; then
+    add_env "MINDWEAVE_KEK_ID" "$MINDWEAVE_KEK_ID"
+  fi
+
+  if ! has_secret_binding "MINDWEAVE_KEK_KEYRING" && [[ -n "${MINDWEAVE_KEK_KEYRING:-}" ]]; then
+    python3 -c '
+import json, sys
+data = json.loads(sys.argv[1])
+assert isinstance(data, dict), "MINDWEAVE_KEK_KEYRING must be a JSON object"
+for k, v in data.items():
+    assert isinstance(k, str) and k.strip(), "KEK id must be non-empty"
+    assert isinstance(v, str) and len(bytes.fromhex(v.strip())) == 32, f"KEK {k!r} must be 64 hex chars"
+' "$MINDWEAVE_KEK_KEYRING" >/dev/null 2>&1 || die "MINDWEAVE_KEK_KEYRING must be a valid JSON map of kek_id -> 64-hex-char KEK."
+    echo "⚠️  Warning: Passing MINDWEAVE_KEK_KEYRING via env var; Secret Manager (MINDWEAVE_KEK_KEYRING_SECRET) is strongly recommended." >&2
+    add_env "MINDWEAVE_KEK_KEYRING" "$MINDWEAVE_KEK_KEYRING"
+  fi
+
   if ! has_secret_binding "MINDWEAVE_JWT_SECRET"; then
     [[ -n "${MINDWEAVE_JWT_SECRET:-}" ]] || die "DEPLOY_MODE=prod requires MINDWEAVE_JWT_SECRET_SECRET (recommended) or strong MINDWEAVE_JWT_SECRET."
     if [[ "${MINDWEAVE_JWT_SECRET}" == "$DEFAULT_DEV_JWT_SECRET" ]]; then
@@ -169,26 +192,44 @@ if [[ "$DEPLOY_MODE" == "prod" ]]; then
       ;;
   esac
 
-  BLOB_BACKEND="${MINDWEAVE_BLOB_STORAGE_BACKEND:-local}"
+  BLOB_BACKEND="${MINDWEAVE_BLOB_STORAGE_BACKEND:-${MINDWEAVE_STORAGE_BACKEND:-local}}"
+  S3_ENDPOINT_VALUE="${MINDWEAVE_S3_ENDPOINT_URL:-${MINDWEAVE_S3_ENDPOINT:-}}"
   if [[ "$BLOB_BACKEND" == "s3" ]]; then
-    [[ -n "${MINDWEAVE_S3_BUCKET:-}" ]] || die "DEPLOY_MODE=prod with MINDWEAVE_BLOB_STORAGE_BACKEND=s3 requires MINDWEAVE_S3_BUCKET."
-    [[ -n "${MINDWEAVE_S3_ENDPOINT_URL:-}" ]] || die "DEPLOY_MODE=prod with MINDWEAVE_BLOB_STORAGE_BACKEND=s3 requires MINDWEAVE_S3_ENDPOINT_URL."
-    if ! has_secret_binding "MINDWEAVE_S3_ACCESS_KEY_ID" && [[ -z "${MINDWEAVE_S3_ACCESS_KEY_ID:-}" ]]; then
-      die "DEPLOY_MODE=prod with MINDWEAVE_BLOB_STORAGE_BACKEND=s3 requires MINDWEAVE_S3_ACCESS_KEY_ID_SECRET (or MINDWEAVE_S3_ACCESS_KEY_ID)."
+    [[ -n "${MINDWEAVE_S3_BUCKET:-}" ]] || die "DEPLOY_MODE=prod with S3 storage backend requires MINDWEAVE_S3_BUCKET."
+    [[ -n "$S3_ENDPOINT_VALUE" ]] || die "DEPLOY_MODE=prod with S3 storage backend requires MINDWEAVE_S3_ENDPOINT_URL (or MINDWEAVE_S3_ENDPOINT)."
+    if [[ "$S3_ENDPOINT_VALUE" != https://* && "$S3_ENDPOINT_VALUE" != http://* ]]; then
+      die "MINDWEAVE_S3_ENDPOINT_URL must start with https:// or http://."
     fi
-    if ! has_secret_binding "MINDWEAVE_S3_SECRET_ACCESS_KEY" && [[ -z "${MINDWEAVE_S3_SECRET_ACCESS_KEY:-}" ]]; then
-      die "DEPLOY_MODE=prod with MINDWEAVE_BLOB_STORAGE_BACKEND=s3 requires MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET (or MINDWEAVE_S3_SECRET_ACCESS_KEY)."
+    if ! has_secret_binding "MINDWEAVE_S3_ACCESS_KEY_ID" && [[ -z "${MINDWEAVE_S3_ACCESS_KEY_ID:-}" ]]; then
+      die "DEPLOY_MODE=prod with S3 storage backend requires MINDWEAVE_S3_ACCESS_KEY_ID_SECRET (or MINDWEAVE_S3_ACCESS_KEY_ID)."
+    fi
+    if ! has_secret_binding "MINDWEAVE_S3_SECRET_ACCESS_KEY"; then
+      die "DEPLOY_MODE=prod with S3 storage backend requires MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET bound via Secret Manager."
+    fi
+    if [[ -n "${MINDWEAVE_S3_ADDRESSING_STYLE:-}" ]]; then
+      case "${MINDWEAVE_S3_ADDRESSING_STYLE}" in
+        auto|virtual|path) ;;
+        *) die "Unsupported MINDWEAVE_S3_ADDRESSING_STYLE='${MINDWEAVE_S3_ADDRESSING_STYLE}' (allowed: auto, virtual, path)." ;;
+      esac
     fi
     add_env "MINDWEAVE_BLOB_STORAGE_BACKEND" "s3"
+    add_env "MINDWEAVE_STORAGE_BACKEND" "s3"
     add_env "MINDWEAVE_S3_BUCKET" "$MINDWEAVE_S3_BUCKET"
-    add_env "MINDWEAVE_S3_ENDPOINT_URL" "$MINDWEAVE_S3_ENDPOINT_URL"
+    add_env "MINDWEAVE_S3_ENDPOINT_URL" "$S3_ENDPOINT_VALUE"
+    if ! has_secret_binding "MINDWEAVE_S3_ACCESS_KEY_ID" && [[ -n "${MINDWEAVE_S3_ACCESS_KEY_ID:-}" ]]; then
+      add_env "MINDWEAVE_S3_ACCESS_KEY_ID" "$MINDWEAVE_S3_ACCESS_KEY_ID"
+    fi
     [[ -n "${MINDWEAVE_S3_REGION:-}" ]] && add_env "MINDWEAVE_S3_REGION" "$MINDWEAVE_S3_REGION"
-  elif is_truthy "${ALLOW_SINGLE_NODE_LOCAL_BLOBS:-false}"; then
+    [[ -n "${MINDWEAVE_S3_KEY_PREFIX:-}" ]] && add_env "MINDWEAVE_S3_KEY_PREFIX" "$MINDWEAVE_S3_KEY_PREFIX"
+    [[ -n "${MINDWEAVE_S3_ADDRESSING_STYLE:-}" ]] && add_env "MINDWEAVE_S3_ADDRESSING_STYLE" "$MINDWEAVE_S3_ADDRESSING_STYLE"
+  elif [[ "$BLOB_BACKEND" == "local" ]] && is_truthy "${ALLOW_SINGLE_NODE_LOCAL_BLOBS:-false}"; then
     MAX_INSTANCES="1"
     add_env "MINDWEAVE_BLOB_STORAGE_BACKEND" "local"
     add_env "MINDWEAVE_ALLOW_LOCAL_BLOB_STORAGE_IN_PROD" "true"
-  else
+  elif [[ "$BLOB_BACKEND" == "local" ]]; then
     die "DEPLOY_MODE=prod forbids ephemeral local blob storage across Cloud Run instances. Configure MINDWEAVE_BLOB_STORAGE_BACKEND=s3 (with S3/OSS/R2 bucket & Secret Manager keys) or explicitly set ALLOW_SINGLE_NODE_LOCAL_BLOBS=true (forces MAX_INSTANCES=1)."
+  else
+    die "Unsupported storage backend '${BLOB_BACKEND}'. Allowed values: 's3' or 'local'."
   fi
 
   add_env "MINDWEAVE_ENVIRONMENT" "$TARGET_ENV"
@@ -207,15 +248,39 @@ if [[ "$DEPLOY_MODE" == "prod" ]]; then
   if [[ -n "${MINDWEAVE_AI_FALLBACK_PROVIDER:-}" ]]; then
     add_env "MINDWEAVE_AI_FALLBACK_PROVIDER" "$MINDWEAVE_AI_FALLBACK_PROVIDER"
   fi
-  if [[ -n "${MINDWEAVE_SMTP_HOST:-}" ]]; then
-    add_env "MINDWEAVE_SMTP_HOST" "$MINDWEAVE_SMTP_HOST"
+  if [[ -n "${MINDWEAVE_GEMINI_PAID_TIER_ACKNOWLEDGED:-}" ]]; then
+    case "$(to_lower "${MINDWEAVE_GEMINI_PAID_TIER_ACKNOWLEDGED}")" in
+      true|false|1|0|yes|no|on|off) add_env "MINDWEAVE_GEMINI_PAID_TIER_ACKNOWLEDGED" "$MINDWEAVE_GEMINI_PAID_TIER_ACKNOWLEDGED" ;;
+      *) die "MINDWEAVE_GEMINI_PAID_TIER_ACKNOWLEDGED must be a boolean value." ;;
+    esac
   fi
-  if [[ -n "${MINDWEAVE_SMTP_PORT:-}" ]]; then
-    add_env "MINDWEAVE_SMTP_PORT" "$MINDWEAVE_SMTP_PORT"
+  [[ -n "${MINDWEAVE_LORA_BASE_URL:-}" ]] && add_env "MINDWEAVE_LORA_BASE_URL" "$MINDWEAVE_LORA_BASE_URL"
+  [[ -n "${MINDWEAVE_LORA_EXTRACT_BASE_URL:-}" ]] && add_env "MINDWEAVE_LORA_EXTRACT_BASE_URL" "$MINDWEAVE_LORA_EXTRACT_BASE_URL"
+  [[ -n "${MINDWEAVE_LORA_CUPID_MODEL:-}" ]] && add_env "MINDWEAVE_LORA_CUPID_MODEL" "$MINDWEAVE_LORA_CUPID_MODEL"
+  [[ -n "${MINDWEAVE_LORA_EXTRACT_MODEL:-}" ]] && add_env "MINDWEAVE_LORA_EXTRACT_MODEL" "$MINDWEAVE_LORA_EXTRACT_MODEL"
+
+  # APNs & Web Push public configuration (private keys MUST come via *_SECRET bindings)
+  [[ -n "${MINDWEAVE_APNS_KEY_ID:-}" ]] && add_env "MINDWEAVE_APNS_KEY_ID" "$MINDWEAVE_APNS_KEY_ID"
+  [[ -n "${MINDWEAVE_APNS_TEAM_ID:-}" ]] && add_env "MINDWEAVE_APNS_TEAM_ID" "$MINDWEAVE_APNS_TEAM_ID"
+  [[ -n "${MINDWEAVE_APNS_BUNDLE_ID:-}" ]] && add_env "MINDWEAVE_APNS_BUNDLE_ID" "$MINDWEAVE_APNS_BUNDLE_ID"
+  if [[ -n "${MINDWEAVE_APNS_USE_SANDBOX:-}" ]]; then
+    case "$(to_lower "${MINDWEAVE_APNS_USE_SANDBOX}")" in
+      true|false|1|0|yes|no|on|off) add_env "MINDWEAVE_APNS_USE_SANDBOX" "$MINDWEAVE_APNS_USE_SANDBOX" ;;
+      *) die "MINDWEAVE_APNS_USE_SANDBOX must be a boolean value." ;;
+    esac
   fi
-  if [[ -n "${MINDWEAVE_SMTP_FROM:-}" ]]; then
-    add_env "MINDWEAVE_SMTP_FROM" "$MINDWEAVE_SMTP_FROM"
-  fi
+  [[ -n "${MINDWEAVE_WEB_PUSH_VAPID_PUBLIC_KEY:-}" ]] && add_env "MINDWEAVE_WEB_PUSH_VAPID_PUBLIC_KEY" "$MINDWEAVE_WEB_PUSH_VAPID_PUBLIC_KEY"
+  [[ -n "${MINDWEAVE_WEB_PUSH_VAPID_SUBJECT:-}" ]] && add_env "MINDWEAVE_WEB_PUSH_VAPID_SUBJECT" "$MINDWEAVE_WEB_PUSH_VAPID_SUBJECT"
+
+  # Proxy & SMTP configuration
+  [[ -n "${MINDWEAVE_TRUST_PROXY_HEADERS:-}" ]] && add_env "MINDWEAVE_TRUST_PROXY_HEADERS" "$MINDWEAVE_TRUST_PROXY_HEADERS"
+  [[ -n "${MINDWEAVE_TRUSTED_PROXY_HOPS:-}" ]] && add_env "MINDWEAVE_TRUSTED_PROXY_HOPS" "$MINDWEAVE_TRUSTED_PROXY_HOPS"
+  [[ -n "${MINDWEAVE_SMTP_HOST:-}" ]] && add_env "MINDWEAVE_SMTP_HOST" "$MINDWEAVE_SMTP_HOST"
+  [[ -n "${MINDWEAVE_SMTP_PORT:-}" ]] && add_env "MINDWEAVE_SMTP_PORT" "$MINDWEAVE_SMTP_PORT"
+  [[ -n "${MINDWEAVE_SMTP_USER:-}" ]] && add_env "MINDWEAVE_SMTP_USER" "$MINDWEAVE_SMTP_USER"
+  [[ -n "${MINDWEAVE_SMTP_FROM:-}" ]] && add_env "MINDWEAVE_SMTP_FROM" "$MINDWEAVE_SMTP_FROM"
+  [[ -n "${MINDWEAVE_SMTP_USE_TLS:-}" ]] && add_env "MINDWEAVE_SMTP_USE_TLS" "$MINDWEAVE_SMTP_USE_TLS"
+  [[ -n "${MINDWEAVE_SMTP_USE_SSL:-}" ]] && add_env "MINDWEAVE_SMTP_USE_SSL" "$MINDWEAVE_SMTP_USE_SSL"
 
   if [[ -n "${MINDWEAVE_APP_DATABASE_URL:-}" ]] && [[ -n "${MINDWEAVE_SYSTEM_DATABASE_URL:-}" ]] && [[ "${MINDWEAVE_APP_DATABASE_URL}" == "${MINDWEAVE_SYSTEM_DATABASE_URL}" ]]; then
     die "DEPLOY_MODE=prod forbids reusing the same DB credentials for MINDWEAVE_APP_DATABASE_URL (NOBYPASSRLS) and MINDWEAVE_SYSTEM_DATABASE_URL (BYPASSRLS)."
@@ -347,6 +412,7 @@ if [[ "$DEPLOY_MODE" == "prod" ]] && ! is_truthy "${MINDWEAVE_EMBED_WORKER_IN_AP
     --cpu "${WORKER_CPU:-1}"
     --min-instances 1
     --max-instances "${WORKER_MAX_INSTANCES:-1}"
+    --port "${WORKER_PORT:-8080}"
     --command python
     --args "-m,mindweave.workers"
     --update-env-vars "$ENV_VARS_ARG"

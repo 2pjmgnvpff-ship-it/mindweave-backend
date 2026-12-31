@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
@@ -347,6 +348,87 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+_WORKER_HEALTH_BODY = b'{"status":"ready","worker":"ok"}'
+_WORKER_NOT_FOUND_BODY = b'{"status":"not_found"}'
+
+
+def _resolve_worker_health_port() -> int | None:
+    raw = (os.environ.get("MINDWEAVE_WORKER_HEALTH_PORT") or os.environ.get("PORT") or "").strip()
+    if not raw:
+        return None
+    try:
+        port = int(raw)
+    except ValueError:
+        logger.warning("worker.invalid_health_port", raw_port=raw)
+        return None
+    if 1 <= port <= 65535:
+        return port
+    logger.warning("worker.out_of_range_health_port", port=port)
+    return None
+
+
+async def start_worker_health_server(
+    port: int,
+    *,
+    host: str = "0.0.0.0",  # noqa: S104
+) -> asyncio.Server:
+    """Start a lightweight non-blocking HTTP/1.1 health probe responder for Cloud Run workers."""
+
+    async def _handle_client(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            try:
+                request_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+            except TimeoutError:
+                return
+            if not request_line:
+                return
+            # Drain remaining HTTP headers cleanly (bounded) before responding.
+            for _ in range(64):
+                try:
+                    header_line = await asyncio.wait_for(reader.readline(), timeout=1.0)
+                except TimeoutError:
+                    break
+                if not header_line or header_line in (b"\r\n", b"\n"):
+                    break
+
+            parts = request_line.decode("latin-1", errors="replace").strip().split()
+            method = parts[0].upper() if len(parts) >= 1 else ""
+            raw_path = parts[1] if len(parts) >= 2 else "/"
+            path = raw_path.split("?", 1)[0]
+
+            if method in ("GET", "HEAD") and path in ("/readyz", "/healthz"):
+                body = _WORKER_HEALTH_BODY
+                status_line = "HTTP/1.1 200 OK"
+            else:
+                body = _WORKER_NOT_FOUND_BODY
+                status_line = "HTTP/1.1 404 Not Found"
+
+            headers = (
+                f"{status_line}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n"
+                f"\r\n"
+            ).encode("ascii")
+            writer.write(headers)
+            if method != "HEAD":
+                writer.write(body)
+            await writer.drain()
+        except OSError as exc:
+            logger.debug("worker.health_probe_io_error", error_type=type(exc).__name__)
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except OSError as exc:
+                logger.debug("worker.health_probe_close_error", error_type=type(exc).__name__)
+
+    return await asyncio.start_server(_handle_client, host=host, port=port)
+
+
 async def async_main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     settings = get_settings()
@@ -355,6 +437,7 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
         level=logging.DEBUG if settings.debug else logging.INFO,
     )
     container = AppContainer.build(settings)
+    health_server: asyncio.Server | None = None
     try:
         runner = build_default_worker_runner(
             container,
@@ -373,6 +456,11 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
             logger.info("worker.once_completed", processed_jobs=processed)
             return 0
 
+        health_port = _resolve_worker_health_port()
+        if health_port is not None:
+            health_server = await start_worker_health_server(health_port)
+            logger.info("worker.health_server_started", port=health_port)
+
         await runner.run_forever(
             poll_interval=args.poll_interval,
             max_idle_poll_interval=max(args.poll_interval, args.max_idle_poll_interval),
@@ -380,6 +468,12 @@ async def async_main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
     finally:
+        if health_server is not None:
+            health_server.close()
+            await health_server.wait_closed()
+        aclose_storage = getattr(container.storage, "aclose", None)
+        if callable(aclose_storage):
+            await aclose_storage()
         await container.db.dispose()
 
 

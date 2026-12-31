@@ -29,7 +29,11 @@ from mindweave.core.errors import (
 )
 from mindweave.core.idempotency import IdempotencyService
 from mindweave.core.orm import ConsentRow, ConsumedReauthJtiRow, UserKeyRow, UserRow
-from mindweave.core.ratelimit import QuotaService, TokenBucketRateLimiter
+from mindweave.core.ratelimit import (
+    QuotaService,
+    TokenBucketRateLimiter,
+    anonymize_rate_limit_subject,
+)
 from mindweave.core.security import TokenClaims, TokenService
 from mindweave.core.storage import LocalEncryptedBlobStore, ObjectStoragePort
 from mindweave.shared.enums import ConsentKind
@@ -165,6 +169,8 @@ class AppContainer:
                 secret_access_key=settings.s3_secret_access_key,
                 cipher=cipher,
                 key_prefix=settings.s3_key_prefix,
+                session_token=settings.s3_session_token,
+                addressing_style=settings.s3_addressing_style,
             )
         else:
             storage = LocalEncryptedBlobStore(settings.blob_storage_dir, cipher)
@@ -341,30 +347,56 @@ def parse_uuid_param(value: str, *, field_name: str = "id") -> UUID:
         raise ValidationFailedError(f"Invalid UUID for {field_name}") from exc
 
 
-def extract_client_ip(request: Request, *, trusted_proxy_hops: int = 1) -> str | None:
+def _resolve_proxy_settings(request: Request) -> tuple[bool, int]:
+    scope = getattr(request, "scope", None)
+    app = scope.get("app") if isinstance(scope, dict) else None
+    container = getattr(getattr(app, "state", None), "container", None) if app is not None else None
+    settings = getattr(container, "settings", None) if container is not None else None
+    if settings is not None:
+        return bool(getattr(settings, "trust_proxy_headers", False)), max(
+            1, int(getattr(settings, "trusted_proxy_hops", 1))
+        )
+    return False, 1
+
+
+def extract_client_ip(
+    request: Request,
+    *,
+    trust_proxy_headers: bool | None = None,
+    trusted_proxy_hops: int | None = None,
+) -> str | None:
     """Extract real client IP safely behind reverse proxies (Cloud Run GFE / ALB / Nginx).
 
-    Parses the rightmost trusted-proxy hop from `X-Forwarded-For` and validates it as a real
-    IPv4/IPv6 address so forged client headers cannot spoof or bypass rate-limit buckets.
+    Honors `Settings.trust_proxy_headers` and `Settings.trusted_proxy_hops`. When proxy headers
+    are untrusted, returns the direct peer socket address. When `X-Forwarded-For` is present
+    but malformed, falls back directly to peer socket address instead of trusting `X-Real-IP`.
     """
-    raw_xff = request.headers.get("x-forwarded-for", "").strip()
-    if raw_xff:
+    peer_ip = request.client.host if request.client is not None else None
+    cfg_trust, cfg_hops = _resolve_proxy_settings(request)
+    effective_trust = cfg_trust if trust_proxy_headers is None else bool(trust_proxy_headers)
+    if not effective_trust:
+        return peer_ip
+
+    if "x-forwarded-for" in request.headers:
+        raw_xff = request.headers.get("x-forwarded-for", "").strip()
         parts = [p.strip() for p in raw_xff.split(",") if p.strip()]
         if parts:
-            hops = max(1, int(trusted_proxy_hops))
+            hops = max(1, int(cfg_hops if trusted_proxy_hops is None else trusted_proxy_hops))
             idx = max(0, len(parts) - hops)
             candidate = parts[idx]
             try:
                 return str(ipaddress.ip_address(candidate))
             except ValueError:
-                pass
+                return peer_ip
+        return peer_ip
+
     raw_xri = request.headers.get("x-real-ip", "").strip()
     if raw_xri:
         try:
             return str(ipaddress.ip_address(raw_xri))
         except ValueError:
-            pass
-    return request.client.host if request.client is not None else None
+            return peer_ip
+    return peer_ip
 
 
 async def has_ai_processing_consent(
@@ -411,24 +443,30 @@ def enforce_route_rate_limit(
     window_seconds: float,
     extras_override_key: str | None = None,
 ) -> None:
-    """Enforce per-user and per-IP token-bucket rate limits on high-cost routes (MW-124)."""
+    """Enforce per-IP and per-user token-bucket rate limits atomically (MW-124, zero plaintext IP)."""
     is_deployed = container.settings.environment not in ("dev", "test")
     capacity = prod_capacity if is_deployed else dev_capacity
     if extras_override_key and extras_override_key in container.extras:
         capacity = int(container.extras[extras_override_key])
     effective_cap = max(1, capacity)
     window = max(1.0, float(window_seconds))
+    ip_digest = anonymize_rate_limit_subject(client_ip or "", container.settings.jwt_secret)
+    ip_cap = max(effective_cap * 2, effective_cap)
+    ip_key = f"rl:{bucket}:ip:{ip_digest}"
+    user_key = f"rl:{bucket}:user:{user_id}"
+    if hasattr(container.rate_limiter, "check_many"):
+        container.rate_limiter.check_many(
+            (
+                (ip_key, ip_cap, ip_cap / window),
+                (user_key, effective_cap, effective_cap / window),
+            )
+        )
+        return
+    container.rate_limiter.check(ip_key, capacity=ip_cap, refill_per_second=ip_cap / window)
     container.rate_limiter.check(
-        f"rl:{bucket}:user:{user_id}",
+        user_key,
         capacity=effective_cap,
         refill_per_second=effective_cap / window,
-    )
-    ip_key = (client_ip or "").strip() or "unknown"
-    ip_cap = max(effective_cap * 2, effective_cap)
-    container.rate_limiter.check(
-        f"rl:{bucket}:ip:{ip_key}",
-        capacity=ip_cap,
-        refill_per_second=ip_cap / window,
     )
 
 
@@ -442,16 +480,16 @@ def enforce_ip_rate_limit(
     window_seconds: float,
     extras_override_key: str | None = None,
 ) -> None:
-    """Enforce per-IP token-bucket rate limits on public/unauthenticated routes."""
+    """Enforce per-IP token-bucket rate limits on public/unauthenticated routes (zero plaintext IP)."""
     is_deployed = container.settings.environment not in ("dev", "test")
     capacity = prod_capacity if is_deployed else dev_capacity
     if extras_override_key and extras_override_key in container.extras:
         capacity = int(container.extras[extras_override_key])
     effective_cap = max(1, capacity)
     window = max(1.0, float(window_seconds))
-    ip_key = (client_ip or "").strip() or "unknown"
+    ip_digest = anonymize_rate_limit_subject(client_ip or "", container.settings.jwt_secret)
     container.rate_limiter.check(
-        f"rl:{bucket}:ip:{ip_key}",
+        f"rl:{bucket}:ip:{ip_digest}",
         capacity=effective_cap,
         refill_per_second=effective_cap / window,
     )

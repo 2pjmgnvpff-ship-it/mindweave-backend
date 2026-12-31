@@ -28,7 +28,7 @@ import {
   syncNativeReminders,
   triggerHaptic,
   withNativeAudioToken,
-} from './native_bridge.mjs?v=25';
+} from './native_bridge.mjs?v=26';
 import {
   escapeHtml,
   extractApiErrorCode,
@@ -41,7 +41,7 @@ import {
   sanitizeTelHref,
   stripMachinePrefixes,
   truncateBalancedText,
-} from './dom_safe.mjs?v=25';
+} from './dom_safe.mjs?v=26';
 import {
   STORAGE_FACEID_KEY,
   STORAGE_GUEST_EMAIL_KEY,
@@ -51,209 +51,87 @@ import {
   clearAccountCaches,
   clearAccountStorage,
   createSessionEpochController,
-} from './state_epoch.mjs?v=25';
+} from './state_epoch.mjs?v=26';
+import {
+  DEMO_SEED_CANONICAL_NAMES,
+  MONOGRAM_ROLE_PREFIX_RE,
+  PHOTO_VISUAL_TOKEN_KEYS,
+  assignCollisionFreeMonograms,
+  attachImeEnterGuard,
+  buildPinyinSearchTokens,
+  computeBaseMonogram,
+  isImeComposing,
+  isSilverPerson,
+  loadSilverPin,
+  logDebugError,
+  makeUuid,
+  normalizeDedupText,
+  saveSilverPin,
+} from './modules/pinyin_and_text.mjs?v=26';
+import {
+  LUNAR_DAY_NAMES,
+  LUNAR_MONTH_NAMES,
+  addDaysToIsoDate,
+  daysInSolarMonth,
+  formatDaysLeft,
+  formatLocalIsoDate,
+  formatLunarDisplay,
+  formatShortDate,
+  getDefaultFutureSolarDate,
+  getPersonLatestActivityMs,
+  getRecordSortKey,
+  isoDateInTimeZone,
+  leadDaysChipLabel,
+  leadDaysLabel,
+  parseChineseReminderDate,
+  parseRecordIsoDate,
+  resolveReminderEventDate,
+} from './modules/dates_and_lunar.mjs?v=26';
+import {
+  inferUploadMime,
+  serializeFormDataForIos,
+  signedUrlCache,
+  stabilizeSignedUrl,
+} from './modules/ios_multipart.mjs?v=26';
+import {
+  TICKET_INK_HEX,
+  TICKET_INK_MUTED,
+  TICKET_INK_RGB,
+  amTextureCache,
+  analyzeRealPhotoZones,
+  applyTicketThemeVars,
+  bakeAppleMusicTextures,
+  blurAndGradeCanvas,
+  buildPhotoTicketInnerHtml,
+  bumpPhotoCacheGen,
+  formatVideoClipDuration,
+  getPhotoTicketData,
+  hexToRgb,
+  hslToHex,
+  hydrateTicketCardsInContainer,
+  hydrateTicketElementOklab,
+  linearChannelToSrgb,
+  normalizeTicketCacheKey,
+  oklabToLinearRgbRaw,
+  oklabToRgb,
+  photoCacheGen,
+  renderTwistedArtworkLayer,
+  rgbToHex,
+  rgbToHsl,
+  rgbToOklab,
+  sampleImageOklabTheme,
+  shapeTicketOklabTheme,
+  srgbChannelToLinear,
+  stablePhotoCacheKey,
+  ticketOklabCache,
+  ticketThemeFromPalette,
+  ticketThemeInlineStyle,
+  wcagContrastRatio,
+  wcagRelativeLuminance,
+} from './modules/chroma_and_oklab.mjs?v=26';
 
 const API_BASE = '/v1';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const MONOGRAM_ROLE_PREFIX_RE = /^(?:室友|房东|同事|前任|主管|老板|学长|学姐|学弟|学妹|表姨|表姐|表哥|堂哥|堂姐|导师|领导|客户)+/;
-const DEMO_SEED_CANONICAL_NAMES = new Set([
-  '满子', '老周', '阿宁', '大壮', '陈屿', '室友赵凯', '妈妈', '阿K', '阿哲', '林姐', '小宋',
-]);
-
-// Compact offline GB2312 / Intl Pinyin initial + common-character syllable resolver (zero network!)
-const PINYIN_BOUNDARY_CHARS = '阿八嚓搭妸发旮哈讥咔垃妈拿哦啪期然撒塌挖昔压匝';
-const PINYIN_BOUNDARY_LETTERS = 'ABCDEFGHJKLMNOPQRSTWXYZ';
-const COMMON_HANZI_PINYIN = {
-  '满': 'man', '子': 'zi', '老': 'lao', '周': 'zhou', '阿': 'a', '宁': 'ning',
-  '大': 'da', '壮': 'zhuang', '陈': 'chen', '屿': 'yu', '烁': 'shuo', '室': 'shi',
-  '友': 'you', '赵': 'zhao', '凯': 'kai', '妈': 'ma', '哲': 'zhe', '林': 'lin',
-  '姐': 'jie', '小': 'xiao', '宋': 'song', '张': 'zhang', '王': 'wang', '李': 'li',
-  '刘': 'liu', '杨': 'yang', '黄': 'huang', '吴': 'wu', '徐': 'xu', '孙': 'sun',
-  '胡': 'hu', '朱': 'zhu', '高': 'gao', '何': 'he', '郭': 'guo', '马': 'ma',
-  '罗': 'luo', '梁': 'liang', '郑': 'zheng', '谢': 'xie', '韩': 'han', '唐': 'tang',
-  '冯': 'feng', '于': 'yu', '董': 'dong', '萧': 'xiao', '程': 'cheng', '曹': 'cao',
-  '袁': 'yuan', '邓': 'deng', '许': 'xu', '傅': 'fu', '沈': 'shen', '曾': 'zeng',
-  '彭': 'peng', '吕': 'lv', '苏': 'su', '卢': 'lu', '蒋': 'jiang', '蔡': 'cai',
-  '贾': 'jia', '丁': 'ding', '魏': 'wei', '薛': 'xue', '叶': 'ye', '阎': 'yan',
-  '余': 'yu', '潘': 'pan', '杜': 'du', '戴': 'dai', '夏': 'xia', '钟': 'zhong',
-  '汪': 'wang', '田': 'tian', '任': 'ren', '姜': 'jiang', '范': 'fan', '方': 'fang',
-  '石': 'shi', '姚': 'yao', '谭': 'tan', '廖': 'liao', '邹': 'zou', '熊': 'xiong',
-  '金': 'jin', '陆': 'lu', '郝': 'hao', '孔': 'kong', '白': 'bai', '崔': 'cui',
-  '康': 'kang', '毛': 'mao', '邱': 'qiu', '秦': 'qin', '江': 'jiang', '史': 'shi',
-  '顾': 'gu', '侯': 'hou', '邵': 'shao', '孟': 'meng', '龙': 'long', '万': 'wan',
-  '段': 'duan', '雷': 'lei', '钱': 'qian', '汤': 'tang', '尹': 'yin', '黎': 'li',
-  '易': 'yi', '常': 'chang', '武': 'wu', '乔': 'qiao', '贺': 'he', '赖': 'lai',
-  '龚': 'gong', '文': 'wen', '哥': 'ge', '弟': 'di', '妹': 'mei', '叔': 'shu',
-  '姨': 'yi', '爸': 'ba', '父': 'fu', '母': 'mu',
-};
-let _zhPinyinCollator = null;
-function getZhPinyinCollator() {
-  if (_zhPinyinCollator) return _zhPinyinCollator;
-  try {
-    _zhPinyinCollator = new Intl.Collator('zh-Hans-u-co-pinyin');
-  } catch (_) {
-    try { _zhPinyinCollator = new Intl.Collator('zh-CN'); } catch (_2) { _zhPinyinCollator = null; }
-  }
-  return _zhPinyinCollator;
-}
-
-function charToPinyinToken(ch) {
-  if (!ch) return { initial: '', full: '' };
-  if (/^[A-Za-z0-9]$/.test(ch)) {
-    const lo = ch.toLowerCase();
-    return { initial: lo, full: lo };
-  }
-  if (COMMON_HANZI_PINYIN[ch]) {
-    const py = COMMON_HANZI_PINYIN[ch];
-    return { initial: py[0], full: py };
-  }
-  if (/[\u4e00-\u9fff]/.test(ch)) {
-    const col = getZhPinyinCollator();
-    if (col) {
-      let idx = -1;
-      for (let i = PINYIN_BOUNDARY_CHARS.length - 1; i >= 0; i -= 1) {
-        if (col.compare(ch, PINYIN_BOUNDARY_CHARS[i]) >= 0) {
-          idx = i;
-          break;
-        }
-      }
-      if (idx >= 0) {
-        const letter = PINYIN_BOUNDARY_LETTERS[idx].toLowerCase();
-        return { initial: letter, full: letter };
-      }
-    }
-  }
-  return { initial: '', full: '' };
-}
-
-function buildPinyinSearchTokens(text) {
-  const s = String(text || '').trim();
-  if (!s) return { initials: '', full: '', firstLetter: '#' };
-  let initials = '';
-  let full = '';
-  for (const ch of s) {
-    const tok = charToPinyinToken(ch);
-    if (tok.initial) {
-      initials += tok.initial;
-      full += tok.full;
-    }
-  }
-  const stripped = s.replace(MONOGRAM_ROLE_PREFIX_RE, '').trim() || s;
-  let strippedInitials = '';
-  let strippedFull = '';
-  for (const ch of stripped) {
-    const tok = charToPinyinToken(ch);
-    if (tok.initial) {
-      strippedInitials += tok.initial;
-      strippedFull += tok.full;
-    }
-  }
-  const firstCand = (strippedInitials[0] || initials[0] || '').toUpperCase();
-  const firstLetter = /^[A-Z]$/.test(firstCand) ? firstCand : '#';
-  return {
-    initials: `${initials} ${strippedInitials}`.trim(),
-    full: `${full} ${strippedFull}`.trim(),
-    firstLetter,
-  };
-}
-
-function computeBaseMonogram(rawName, serverMonogram = '') {
-  const name = String(rawName || '').trim();
-  if (!name) return serverMonogram || '络';
-  // Strip relationship prefix first: "室友赵凯" -> "赵凯" -> "赵"
-  const core = name.replace(MONOGRAM_ROLE_PREFIX_RE, '').trim() || name;
-  // Handle "阿K" / "小A" -> "K" / "A"
-  const asciiTail = core.match(/^[阿老小]([A-Za-z0-9]{1,2})$/);
-  if (asciiTail) return asciiTail[1].toUpperCase();
-  // Handle "阿宁" / "老周" / "小满" -> still keep meaningful char if 2-char nickname:
-  // Note: for "室友赵凯", core is "赵凯" -> core[0] is "赵"!
-  return core.slice(0, 1).toUpperCase();
-}
-
-function assignCollisionFreeMonograms(peopleList) {
-  if (!Array.isArray(peopleList)) return;
-  const counts = new Map();
-  peopleList.forEach((p) => {
-    const base = computeBaseMonogram(p.name, p.serverInitial || '');
-    p._baseMono = base;
-    counts.set(base, (counts.get(base) || 0) + 1);
-  });
-  peopleList.forEach((p) => {
-    const base = p._baseMono || '络';
-    if ((counts.get(base) || 0) <= 1) {
-      p.initial = base;
-    } else {
-      const core = String(p.name || '').trim().replace(MONOGRAM_ROLE_PREFIX_RE, '').trim() || String(p.name || '').trim();
-      p.initial = core.length >= 2 ? core.slice(-2) : base;
-    }
-    const py = buildPinyinSearchTokens(p.name);
-    p.pinyinInitials = py.initials;
-    p.pinyinFull = py.full;
-    p.azBucket = py.firstLetter;
-  });
-}
-
-function loadSilverPin() {
-  try {
-    const saved = localStorage.getItem(STORAGE_SILVER_PIN_KEY);
-    if (saved && /^\d{4,6}$/.test(saved)) return saved;
-  } catch (err) {
-    logDebugError('loadSilverPin', err);
-  }
-  return '0000';
-}
-
-function saveSilverPin(pin) {
-  try {
-    localStorage.setItem(STORAGE_SILVER_PIN_KEY, String(pin || '0000'));
-  } catch (err) {
-    logDebugError('saveSilverPin', err);
-  }
-}
-
-const PHOTO_VISUAL_TOKEN_KEYS = new Set([
-  'realWarm',
-  'realCool',
-  'realLight',
-  'realVivid',
-  'faceZone',
-  'deskFocus',
-  'phoneFocus',
-  'activeHeroMaterialId',
-]);
-
-function logDebugError(context, err) {
-  if (typeof console !== 'undefined' && typeof console.debug === 'function') {
-    const info = err && typeof err === 'object' ? (err.status || err.name || err.message || '') : String(err || '');
-    console.debug('[MindWeave]', context, info);
-  }
-}
-
-function isImeComposing(e) {
-  return Boolean(e && (e.isComposing || e.keyCode === 229 || e.which === 229));
-}
-
-function attachImeEnterGuard(el, onPlainEnter = null) {
-  if (!el || el.dataset?.mwImeGuarded === '1') return;
-  if (el.dataset) el.dataset.mwImeGuarded = '1';
-  let composing = false;
-  el.addEventListener('compositionstart', () => { composing = true; });
-  el.addEventListener('compositionend', () => { composing = false; });
-  el.addEventListener('keydown', (e) => {
-    if (e.isComposing || e.keyCode === 229 || composing) return;
-    if (typeof onPlainEnter === 'function' && e.key === 'Enter' && !e.shiftKey) {
-      onPlainEnter(e);
-    }
-  });
-}
-
-function normalizeDedupText(str) {
-  return String(str || '')
-    .toLowerCase()
-    .replace(/[\s，。！？、；：""''（）()【】\[\]·,.!?;:'"\-—…]+/g, '')
-    .trim();
-}
 
 function loadSavedLighting() {
   try {
@@ -277,32 +155,6 @@ function loadSavedFaceIdLock() {
 const INITIAL_LIGHTING = loadSavedLighting();
 if (typeof document !== 'undefined' && document.documentElement) {
   document.documentElement.setAttribute('data-lighting', INITIAL_LIGHTING);
-}
-
-const LUNAR_MONTH_NAMES = [
-  '正月', '二月', '三月', '四月', '五月', '六月',
-  '七月', '八月', '九月', '十月', '冬月', '腊月',
-];
-const LUNAR_DAY_NAMES = [
-  '初一', '初二', '初三', '初四', '初五', '初六', '初七', '初八', '初九', '初十',
-  '十一', '十二', '十三', '十四', '十五', '十六', '十七', '十八', '十九', '二十',
-  '廿一', '廿二', '廿三', '廿四', '廿五', '廿六', '廿七', '廿八', '廿九', '三十',
-];
-
-function getDefaultFutureSolarDate(daysAhead = 1) {
-  const d = new Date();
-  d.setDate(d.getDate() + Math.max(1, daysAhead));
-  return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate() };
-}
-
-function daysInSolarMonth(year, month) {
-  return new Date(year, month, 0).getDate();
-}
-
-function formatLunarDisplay(month, day, isLeap = false) {
-  const mIdx = Math.max(1, Math.min(12, Number(month) || 1)) - 1;
-  const dIdx = Math.max(1, Math.min(30, Number(day) || 1)) - 1;
-  return `农历${isLeap ? '闰' : ''}${LUNAR_MONTH_NAMES[mIdx]}${LUNAR_DAY_NAMES[dIdx]}`;
 }
 
 const ARROW_PINS = {
@@ -643,10 +495,6 @@ const CANONICAL_CRISIS_HOTLINES = [
   { name: '全国妇联妇女维权热线', phone: '12338', note: '妇女维权与反家暴求助' },
 ];
 
-function isSilverPerson(p) {
-  return Boolean(p && (p.tier === 'silver' || p.arrow === 'silver' || p.shield));
-}
-
 function isSilverRecordVeiled(p, recId) {
   if (!isSilverPerson(p)) return false;
   if (state.shieldGlobalOpen) return false;
@@ -693,299 +541,6 @@ function normalizeCrisisCard(card, safetyCategory = 'crisis', fallbackCareMsg = 
     hotlines: merged,
     disclaimer: card?.disclaimer || '当前已暂停常规 AI 伴聊。AI 无法替代专业心理危机干预、警方或医疗救助，请立即寻求现实中的专业帮助。',
   };
-}
-
-function makeUuid() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
-  });
-}
-
-function formatShortDate(iso) {
-  if (!iso) return '今日';
-  const s = String(iso);
-  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return `${s.slice(5, 7)}·${s.slice(8, 10)}`;
-  return s.slice(0, 10);
-}
-
-function formatDaysLeft(isoDate) {
-  if (!isoDate) return '近期';
-  const target = new Date(`${String(isoDate).slice(0, 10)}T00:00:00`);
-  if (Number.isNaN(target.getTime())) return '近期';
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const diff = Math.round((target - today) / 86400000);
-  if (diff < 0) return '已过';
-  if (diff === 0) return '今天';
-  if (diff === 1) return '明天';
-  return `${diff}天后`;
-}
-
-function leadDaysLabel(arr) {
-  if (!Array.isArray(arr) || !arr.length) return '当天';
-  const maxD = Math.max(...arr.map(Number));
-  if (maxD >= 7) return '提前 7 天';
-  if (maxD >= 1) return `提前 ${maxD} 天`;
-  return '当天';
-}
-
-function leadDaysChipLabel(arr) {
-  if (!Array.isArray(arr) || !arr.length) return '当天提醒';
-  const maxD = Math.max(...arr.map(Number).filter((n) => Number.isFinite(n) && n >= 0), 0);
-  if (maxD >= 1) return `提前${maxD}天提醒`;
-  return '当天提醒';
-}
-
-function formatLocalIsoDate(dObj) {
-  if (!dObj) return '';
-  if (dObj instanceof Date) {
-    const y = dObj.getFullYear();
-    const m = String(dObj.getMonth() + 1).padStart(2, '0');
-    const d = String(dObj.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-  const y = Number(dObj.year);
-  const m = String(Number(dObj.month)).padStart(2, '0');
-  const d = String(Number(dObj.day)).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function isoDateInTimeZone(isoTimestamp, tz = 'Asia/Shanghai') {
-  if (!isoTimestamp) return null;
-  const dt = new Date(isoTimestamp);
-  if (Number.isNaN(dt.getTime())) {
-    const s = String(isoTimestamp);
-    return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : null;
-  }
-  try {
-    const fmt = new Intl.DateTimeFormat('en-CA', {
-      timeZone: tz || 'Asia/Shanghai',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    });
-    const out = fmt.format(dt);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(out)) return out;
-  } catch (err) {
-    logDebugError('isoDateInTimeZone', err);
-  }
-  return dt.toISOString().slice(0, 10);
-}
-
-function addDaysToIsoDate(isoYmd, days) {
-  if (!isoYmd || !/^\d{4}-\d{2}-\d{2}$/.test(isoYmd)) return isoYmd;
-  const y = Number(isoYmd.slice(0, 4));
-  const m = Number(isoYmd.slice(5, 7));
-  const d = Number(isoYmd.slice(8, 10));
-  const dt = new Date(Date.UTC(y, m - 1, d + Math.trunc(Number(days) || 0)));
-  return dt.toISOString().slice(0, 10);
-}
-
-/**
- * MW-077: Compute the ACTUAL target event date (never printing a 7-day-early `nextFireAt` push timestamp
- * as the birthday/anniversary date!). Uses server `nextLeadDay` when available, with deterministic fallback.
- */
-function resolveReminderEventDate(r, { extraMeta = null, userTz = 'Asia/Shanghai' } = {}) {
-  const tz = extraMeta?.timezone || r.timezone || userTz || 'Asia/Shanghai';
-  const rule = r.rule || 'once';
-  const nextFireIso = extraMeta?.nextFireAt || r.nextFireAt || null;
-  const rawLead = typeof extraMeta?.nextLeadDay === 'number'
-    ? extraMeta.nextLeadDay
-    : (typeof r.nextLeadDay === 'number' ? r.nextLeadDay : null);
-
-  if (rule === 'once' && r.onceDate && /^\d{4}-\d{2}-\d{2}/.test(String(r.onceDate))) {
-    return String(r.onceDate).slice(0, 10);
-  }
-
-  if (nextFireIso) {
-    const fireLocalYmd = isoDateInTimeZone(nextFireIso, tz);
-    if (fireLocalYmd) {
-      if (rawLead !== null && Number.isFinite(rawLead) && rawLead >= 0) {
-        return addDaysToIsoDate(fireLocalYmd, rawLead);
-      }
-      if (rule === 'yearly' && !r.isLunar && r.targetMonth && r.targetDay) {
-        const fireYr = Number(fireLocalYmd.slice(0, 4));
-        const leads = Array.isArray(r.leadDays) && r.leadDays.length
-          ? r.leadDays.map(Number).filter((n) => Number.isFinite(n) && n >= 0)
-          : [0];
-        for (const yr of [fireYr, fireYr + 1]) {
-          const clampedDay = Math.min(Number(r.targetDay), daysInSolarMonth(yr, Number(r.targetMonth)));
-          const cand = `${yr}-${String(r.targetMonth).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
-          for (const ld of leads) {
-            if (addDaysToIsoDate(cand, -ld) === fireLocalYmd) return cand;
-          }
-        }
-      }
-      const leads = Array.isArray(r.leadDays) && r.leadDays.length
-        ? r.leadDays.map(Number).filter((n) => Number.isFinite(n) && n >= 0).sort((a, b) => b - a)
-        : [0];
-      const maxLead = leads[0] || 0;
-      const todayYmd = isoDateInTimeZone(new Date().toISOString(), tz);
-      if (maxLead > 0 && (!todayYmd || fireLocalYmd >= todayYmd)) {
-        return addDaysToIsoDate(fireLocalYmd, maxLead);
-      }
-      return fireLocalYmd;
-    }
-  }
-
-  if (rule === 'yearly' && !r.isLunar && r.targetMonth && r.targetDay) {
-    const now = new Date();
-    const todayYmd = formatLocalIsoDate(now);
-    for (const yr of [now.getFullYear(), now.getFullYear() + 1]) {
-      const clampedDay = Math.min(Number(r.targetDay), daysInSolarMonth(yr, Number(r.targetMonth)));
-      const cand = `${yr}-${String(r.targetMonth).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
-      if (cand >= todayYmd) return cand;
-    }
-  }
-
-  return r.onceDate ? String(r.onceDate).slice(0, 10) : null;
-}
-
-/**
- * MW-073: Parse Chinese & ISO solar dates from Reminder capture text (e.g. "12月25日", "明天", "下周五", "2026-12-25").
- */
-function parseChineseReminderDate(text) {
-  const s = String(text || '').trim();
-  if (!s) return null;
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const todayIso = formatLocalIsoDate(today);
-
-  // 1. Explicit YYYY年M月D日 / YYYY-MM-DD / YYYY/MM/DD
-  const ymdMatch = s.match(/(20\d{2})\s*[年\-/.]\s*(1[0-2]|0?[1-9])\s*[月\-/.]\s*([12]\d|3[01]|0?[1-9])\s*[日号]?/);
-  if (ymdMatch) {
-    const y = Number(ymdMatch[1]);
-    const m = Number(ymdMatch[2]);
-    const d = Math.min(Number(ymdMatch[3]), daysInSolarMonth(y, m));
-    const iso = formatLocalIsoDate({ year: y, month: m, day: d });
-    return { iso, matched: ymdMatch[0].trim() };
-  }
-
-  // 2. Explicit M月D日 / M月D号
-  const mdMatch = s.match(/(?<!\d)(1[0-2]|0?[1-9])\s*月\s*([12]\d|3[01]|0?[1-9])\s*[日号]/);
-  if (mdMatch) {
-    const m = Number(mdMatch[1]);
-    const dRaw = Number(mdMatch[2]);
-    for (const yr of [today.getFullYear(), today.getFullYear() + 1]) {
-      const d = Math.min(dRaw, daysInSolarMonth(yr, m));
-      const iso = formatLocalIsoDate({ year: yr, month: m, day: d });
-      if (iso >= todayIso) return { iso, matched: mdMatch[0].trim() };
-    }
-  }
-
-  // 3. Relative days ("3天后", "大后天", "后天", "明天", "今天")
-  const nDaysMatch = s.match(/(\d{1,3})\s*天后/);
-  if (nDaysMatch) {
-    const delta = Math.max(0, Math.min(365, Number(nDaysMatch[1])));
-    const dt = new Date(today.getTime() + delta * 86400000);
-    return { iso: formatLocalIsoDate(dt), matched: nDaysMatch[0] };
-  }
-  if (/大后天/.test(s)) {
-    return { iso: formatLocalIsoDate(new Date(today.getTime() + 3 * 86400000)), matched: '大后天' };
-  }
-  if (/后天/.test(s)) {
-    return { iso: formatLocalIsoDate(new Date(today.getTime() + 2 * 86400000)), matched: '后天' };
-  }
-  if (/明天|明日/.test(s)) {
-    return { iso: formatLocalIsoDate(new Date(today.getTime() + 86400000)), matched: '明天' };
-  }
-  if (/今天|今日/.test(s)) {
-    return { iso: todayIso, matched: '今天' };
-  }
-
-  // 4. Relative Chinese weekday ("下周五", "本周六", "周六")
-  const wdMap = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '日': 0, '天': 0 };
-  const wdMatch = s.match(/(这周|本周|下周)?(?:星期|礼拜|周)([一二三四五六日天])/);
-  if (wdMatch) {
-    const prefix = wdMatch[1] || '';
-    const targetJsDay = wdMap[wdMatch[2]];
-    const todayJsDay = today.getDay();
-    const todayMon0 = (todayJsDay + 6) % 7;
-    const targetMon0 = (targetJsDay + 6) % 7;
-    let delta = targetMon0 - todayMon0;
-    if (prefix === '下周') {
-      delta = (7 - todayMon0) + targetMon0;
-    } else if (delta <= 0) {
-      delta += 7;
-    }
-    return { iso: formatLocalIsoDate(new Date(today.getTime() + delta * 86400000)), matched: wdMatch[0] };
-  }
-  return null;
-}
-
-/**
- * MW-081, MW-082 & UX-P1-02: Reverse-chronological sorting & Month grouping for Folio and Season views.
- * Checks explicit photoTakenDate, ticketMeta, and explicit card date (`11·15` / `2026-11-15`) BEFORE
- * backend default `rec.happenedOn` (`today()`), preventing November memories from mis-bucketing into December!
- */
-function parseRecordIsoDate(rec) {
-  if (!rec) return null;
-  const meta = rec.cardMeta || {};
-  const explicitPhotoTaken = rec.photoTakenDate || meta.photoTakenDate || meta.photo_taken_date || null;
-  if (explicitPhotoTaken && /^\d{4}-\d{2}-\d{2}/.test(String(explicitPhotoTaken))) {
-    return String(explicitPhotoTaken).slice(0, 10);
-  }
-  const tm = rec.ticketMeta || meta.ticketMeta || meta.ticket_meta || null;
-  if (tm && tm.year && tm.month && tm.day) {
-    const yr = Number(tm.year);
-    const mo = Number(tm.month);
-    const dy = Number(tm.day);
-    if (yr >= 1970 && yr <= 2100 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
-      return `${yr}-${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
-    }
-  }
-  const d = String(rec.date || meta.dateLabel || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(d)) return d.slice(0, 10);
-  const mmdd = d.match(/^(\d{1,2})[·\-.\/](\d{1,2})(?:\b|[\s·]|$)/) || d.match(/^(\d{1,2})月(\d{1,2})日?/);
-  if (mmdd) {
-    const mo = Number(mmdd[1]);
-    const dy = Number(mmdd[2]);
-    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
-      const mmddTail = `${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
-      if (rec.happenedOn && /^\d{4}-\d{2}-\d{2}/.test(String(rec.happenedOn))) {
-        const hap = String(rec.happenedOn).slice(0, 10);
-        if (hap.slice(5, 10) === mmddTail) return hap;
-      }
-      const now = new Date();
-      const yr = mo > now.getMonth() + 2 ? now.getFullYear() - 1 : now.getFullYear();
-      return `${yr}-${mmddTail}`;
-    }
-  }
-  if (rec.happenedOn && /^\d{4}-\d{2}-\d{2}/.test(String(rec.happenedOn))) {
-    return String(rec.happenedOn).slice(0, 10);
-  }
-  if (rec.createdAt && /^\d{4}-\d{2}-\d{2}/.test(String(rec.createdAt))) {
-    return String(rec.createdAt).slice(0, 10);
-  }
-  return null;
-}
-
-function getRecordSortKey(rec) {
-  const iso = parseRecordIsoDate(rec);
-  if (iso) {
-    const ts = Date.parse(`${iso}T00:00:00Z`);
-    if (Number.isFinite(ts)) return ts;
-  }
-  const now = new Date();
-  return Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
-}
-
-function getPersonLatestActivityMs(person) {
-  if (!person) return 0;
-  let best = 0;
-  for (const r of (person.records || [])) {
-    const rk = getRecordSortKey(r);
-    if (rk > best) best = rk;
-    if (r.createdAt) {
-      const ct = Date.parse(r.createdAt);
-      if (Number.isFinite(ct) && ct > best) best = ct;
-    }
-  }
-  return best;
 }
 
 function setScale(nextScale) {
@@ -1613,61 +1168,6 @@ async function tryRefreshTokens() {
   return currentPromise;
 }
 
-function inferUploadMime(filename, fallbackType) {
-  if (fallbackType && fallbackType !== 'application/octet-stream') return fallbackType;
-  const lower = String(filename || '').toLowerCase();
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.heic')) return 'image/heic';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  if (lower.endsWith('.m4a') || lower.endsWith('.mp4')) return 'audio/mp4';
-  if (lower.endsWith('.webm')) return 'audio/webm';
-  if (lower.endsWith('.ogg')) return 'audio/ogg';
-  if (lower.endsWith('.wav')) return 'audio/wav';
-  if (lower.endsWith('.mp3')) return 'audio/mpeg';
-  return fallbackType || 'application/octet-stream';
-}
-
-async function serializeFormDataForIos(formData) {
-  const boundary = `----MWIOSBoundary${Math.random().toString(16).slice(2)}${Date.now().toString(16)}`;
-  const enc = new TextEncoder();
-  const chunks = [];
-  const pushStr = (s) => chunks.push(enc.encode(s));
-  const esc = (s) => String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r|\n/g, ' ');
-
-  for (const [key, val] of formData.entries()) {
-    pushStr(`--${boundary}\r\n`);
-    if (typeof Blob !== 'undefined' && val instanceof Blob) {
-      const filename = (typeof val.name === 'string' && val.name) ? val.name : 'upload.bin';
-      const contentType = inferUploadMime(filename, val.type);
-      pushStr(`Content-Disposition: form-data; name="${esc(key)}"; filename="${esc(filename)}"\r\n`);
-      pushStr(`Content-Type: ${contentType}\r\n\r\n`);
-      const ab = await val.arrayBuffer();
-      chunks.push(new Uint8Array(ab));
-      pushStr('\r\n');
-    } else {
-      pushStr(`Content-Disposition: form-data; name="${esc(key)}"\r\n\r\n`);
-      pushStr(String(val));
-      pushStr('\r\n');
-    }
-  }
-  pushStr(`--${boundary}--\r\n`);
-
-  let total = 0;
-  for (const c of chunks) total += c.byteLength;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
-  }
-  return {
-    body: out,
-    contentType: `multipart/form-data; boundary=${boundary}`,
-  };
-}
-
 async function apiFetch(path, options = {}, allowRetry = true) {
   const {
     attachBearer = false,
@@ -1811,25 +1311,6 @@ async function apiJson(path, options = {}) {
 /* ============================================================================
    2. HYDRATION FROM `/v1/bootstrap` + `/v1/inbox`
    ============================================================================ */
-const signedUrlCache = new Map(); // basePath -> { url, expSec }
-
-function stabilizeSignedUrl(freshUrl, forceRefresh = false) {
-  if (!freshUrl || typeof freshUrl !== 'string') return freshUrl;
-  const qIdx = freshUrl.indexOf('?');
-  if (qIdx === -1) return freshUrl;
-  const basePath = freshUrl.slice(0, qIdx);
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (!forceRefresh) {
-    const cached = signedUrlCache.get(basePath);
-    if (cached && cached.expSec - nowSec > 90) {
-      return cached.url;
-    }
-  }
-  const m = freshUrl.match(/[?&]exp=(\d+)/);
-  const expSec = m ? Number(m[1]) : (nowSec + 600);
-  signedUrlCache.set(basePath, { url: freshUrl, expSec });
-  return freshUrl;
-}
 
 function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shanghai' } = {}) {
   const rawVt = dto.visualTokens || {};
@@ -2307,626 +1788,8 @@ async function refreshBootstrap({ keepPersonId = true } = {}) {
 }
 
 /* ============================================================================
-   3. TRUE APPLE MUSIC MULTI-COPY RADIAL-TWIST ARTWORK ENGINE
+   3. TRUE APPLE MUSIC MULTI-COPY RADIAL-TWIST ARTWORK ENGINE (via ./modules/chroma_and_oklab.mjs)
    ============================================================================ */
-const amTextureCache = new Map();
-
-function rgbToHsl(r, g, b) {
-  r /= 255; g /= 255; b /= 255;
-  const max = Math.max(r, g, b), min = Math.min(r, g, b);
-  let h = 0, s = 0;
-  const l = (max + min) / 2;
-  if (max !== min) {
-    const d = max - min;
-    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
-    else if (max === g) h = ((b - r) / d + 2) / 6;
-    else h = ((r - g) / d + 4) / 6;
-  }
-  return [h * 360, s * 100, l * 100];
-}
-
-function hslToHex(h, s, l) {
-  h = ((h % 360) + 360) % 360; s /= 100; l /= 100;
-  const c = (1 - Math.abs(2 * l - 1)) * s;
-  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
-  const m = l - c / 2;
-  let r = 0, g = 0, b = 0;
-  if (h < 60) [r, g, b] = [c, x, 0];
-  else if (h < 120) [r, g, b] = [x, c, 0];
-  else if (h < 180) [r, g, b] = [0, c, x];
-  else if (h < 240) [r, g, b] = [0, x, c];
-  else if (h < 300) [r, g, b] = [x, 0, c];
-  else [r, g, b] = [c, 0, x];
-  return '#' + [r, g, b].map((v) => Math.round((v + m) * 255).toString(16).padStart(2, '0')).join('');
-}
-
-function analyzeRealPhotoZones(img) {
-  const S = 48;
-  const cv = document.createElement('canvas');
-  cv.width = S; cv.height = S;
-  const ctx = cv.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(img, 0, 0, S, S);
-  const data = ctx.getImageData(0, 0, S, S).data;
-  const tiles = [];
-  const G = 4, step = S / G;
-  let totalLuma = 0;
-  let lumaCount = 0;
-  for (let gy = 0; gy < G; gy++) {
-    for (let gx = 0; gx < G; gx++) {
-      let rSum = 0, gSum = 0, bSum = 0, cnt = 0;
-      for (let y = Math.floor(gy * step); y < Math.floor((gy + 1) * step); y++) {
-        for (let x = Math.floor(gx * step); x < Math.floor((gx + 1) * step); x++) {
-          const idx = (y * S + x) * 4;
-          rSum += data[idx]; gSum += data[idx + 1]; bSum += data[idx + 2]; cnt++;
-        }
-      }
-      const r = Math.round(rSum / cnt), g = Math.round(gSum / cnt), b = Math.round(bSum / cnt);
-      const [h, s, l] = rgbToHsl(r, g, b);
-      const warmth = (r - b) / 255 + (g - b) * 0.25 / 255;
-      const vividness = s * (1 - Math.abs(l - 50) / 56);
-      const luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-      totalLuma += luma;
-      lumaCount++;
-      tiles.push({ cx: (gx + 0.5) / G, cy: (gy + 0.5) / G, r, g, b, h, s, l, warmth, vividness, luma });
-    }
-  }
-  const avgLuma = lumaCount ? totalLuma / lumaCount : 0.35;
-  const byWarm = [...tiles].sort((a, b) => (b.warmth * 0.7 + b.vividness / 140) - (a.warmth * 0.7 + a.vividness / 140));
-  const byDeep = [...tiles].sort((a, b) => (a.warmth * 0.6 + a.l / 120) - (b.warmth * 0.6 + b.l / 120));
-  const byAiry = [...tiles].sort((a, b) => (b.l - b.s * 0.15) - (a.l - a.s * 0.15));
-  const byVivid = [...tiles].sort((a, b) => b.vividness - a.vividness);
-
-  const warmTile = byWarm[0];
-  const deepTile = byDeep.find((t) => Math.hypot(t.cx - warmTile.cx, t.cy - warmTile.cy) > 0.28) || byDeep[0];
-  const airyTile = byAiry[0];
-  const vividTile = byVivid[0];
-  const liftRealHex = (tile, targetL, minS = 14) => hslToHex(tile.h, Math.min(72, Math.max(minS, tile.s * 1.05)), targetL);
-
-  return {
-    warmTile, deepTile, airyTile, vividTile,
-    avgLuma,
-    isBright: avgLuma > 0.54,
-    realWarm: liftRealHex(warmTile, 72, 22),
-    realCool: liftRealHex(deepTile, 70, 14),
-    realLight: liftRealHex(airyTile, 84, 12),
-    realVivid: liftRealHex(vividTile, 68, 24),
-    deepHex: hslToHex(deepTile.h, Math.min(36, deepTile.s * 0.75), 11),
-  };
-}
-
-/* ============================================================================
-   3B. 「在目 / Frame」 LIVE OKLAB TICKET-STUB COLOR SAMPLER & WCAG >= 5.5:1 GUARD
-   ============================================================================ */
-const ticketOklabCache = new Map();
-const TICKET_INK_HEX = '#F9F4EB';
-const TICKET_INK_RGB = [249, 244, 235];
-const TICKET_INK_MUTED = 'rgba(249, 244, 235, 0.72)';
-
-function srgbChannelToLinear(c255) {
-  const c = Math.max(0, Math.min(1, Number(c255 || 0) / 255));
-  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-}
-
-function linearChannelToSrgb(lin) {
-  const c = Math.max(0, Math.min(1, lin));
-  const s = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
-  return Math.max(0, Math.min(255, Math.round(s * 255)));
-}
-
-function rgbToOklab(r, g, b) {
-  const lr = srgbChannelToLinear(r);
-  const lg = srgbChannelToLinear(g);
-  const lb = srgbChannelToLinear(b);
-  const l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
-  const m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
-  const s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
-  const l_ = Math.cbrt(Math.max(0, l));
-  const m_ = Math.cbrt(Math.max(0, m));
-  const s_ = Math.cbrt(Math.max(0, s));
-  return [
-    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
-    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
-    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
-  ];
-}
-
-function oklabToLinearRgbRaw(L, a, b) {
-  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
-  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
-  const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
-  const l = l_ * l_ * l_;
-  const m = m_ * m_ * m_;
-  const s = s_ * s_ * s_;
-  return [
-    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
-  ];
-}
-
-function oklabToRgb(L, a, b) {
-  let lin = oklabToLinearRgbRaw(L, a, b);
-  const inGamut = (v) => v[0] >= 0 && v[0] <= 1 && v[1] >= 0 && v[1] <= 1 && v[2] >= 0 && v[2] <= 1;
-  if (!inGamut(lin)) {
-    let lo = 0;
-    let hi = 1;
-    for (let i = 0; i < 12; i += 1) {
-      const mid = (lo + hi) * 0.5;
-      const cand = oklabToLinearRgbRaw(L, a * mid, b * mid);
-      if (inGamut(cand)) lo = mid;
-      else hi = mid;
-    }
-    lin = oklabToLinearRgbRaw(L, a * lo, b * lo);
-  }
-  return [
-    linearChannelToSrgb(lin[0]),
-    linearChannelToSrgb(lin[1]),
-    linearChannelToSrgb(lin[2]),
-  ];
-}
-
-function rgbToHex(r, g, b) {
-  return `#${[r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`;
-}
-
-function hexToRgb(hex) {
-  const s = String(hex || '').trim().replace(/^#/, '');
-  if (s.length === 3) {
-    return [
-      parseInt(s[0] + s[0], 16),
-      parseInt(s[1] + s[1], 16),
-      parseInt(s[2] + s[2], 16),
-    ];
-  }
-  if (s.length >= 6) {
-    const r = parseInt(s.slice(0, 2), 16);
-    const g = parseInt(s.slice(2, 4), 16);
-    const b = parseInt(s.slice(4, 6), 16);
-    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
-  }
-  return [143, 100, 72];
-}
-
-function wcagRelativeLuminance(r, g, b) {
-  return (
-    0.2126 * srgbChannelToLinear(r)
-    + 0.7152 * srgbChannelToLinear(g)
-    + 0.0722 * srgbChannelToLinear(b)
-  );
-}
-
-function wcagContrastRatio(rgbA, rgbB) {
-  const l1 = wcagRelativeLuminance(rgbA[0], rgbA[1], rgbA[2]);
-  const l2 = wcagRelativeLuminance(rgbB[0], rgbB[1], rgbB[2]);
-  const hi = Math.max(l1, l2);
-  const lo = Math.min(l1, l2);
-  return (hi + 0.05) / (lo + 0.05);
-}
-
-function shapeTicketOklabTheme(meanL, meanA, meanB) {
-  const hue = Math.atan2(meanB, meanA);
-  const rawC = Math.hypot(meanA, meanB);
-  let curC = Math.min(0.108, Math.max(rawC * 0.88, rawC > 0.008 ? 0.022 : 0.012));
-  let curL = Math.max(0.27, Math.min(0.52, meanL * 0.76 + 0.08));
-  let rgb = oklabToRgb(curL, curC * Math.cos(hue), curC * Math.sin(hue));
-  let cr = wcagContrastRatio(rgb, TICKET_INK_RGB);
-
-  // Strictly enforce WCAG >= 5.5:1 against warm cream #F9F4EB (targeting >= 5.7 for crisp legibility)
-  let guard = 0;
-  while (cr < 5.7 && curL > 0.14 && guard < 48) {
-    curL = Math.max(0.14, curL - 0.012);
-    curC = Math.min(curC, curL * 0.28);
-    rgb = oklabToRgb(curL, curC * Math.cos(hue), curC * Math.sin(hue));
-    cr = wcagContrastRatio(rgb, TICKET_INK_RGB);
-    guard += 1;
-  }
-
-  const solidHex = rgbToHex(rgb[0], rgb[1], rgb[2]);
-  return {
-    washMid: `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.78)`,
-    washSolid: solidHex,
-    backBg: solidHex,
-    ink: TICKET_INK_HEX,
-    inkMuted: TICKET_INK_MUTED,
-    contrastRatio: Number(cr.toFixed(2)),
-  };
-}
-
-function ticketThemeFromPalette(palette) {
-  const firstHex = Array.isArray(palette) && palette.length
-    ? sanitizeCssColor(palette[0], '#8f6448')
-    : '#8f6448';
-  const [r, g, b] = hexToRgb(firstHex);
-  const [L, a, bCh] = rgbToOklab(r, g, b);
-  return shapeTicketOklabTheme(L, a, bCh);
-}
-
-function sampleImageOklabTheme(imgEl, cacheKey) {
-  if (cacheKey && ticketOklabCache.has(cacheKey)) {
-    return ticketOklabCache.get(cacheKey);
-  }
-  if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight) return null;
-  try {
-    const S = 48;
-    const cv = document.createElement('canvas');
-    cv.width = S;
-    cv.height = S;
-    const ctx = cv.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(imgEl, 0, 0, S, S);
-    const data = ctx.getImageData(0, 0, S, S).data;
-
-    let wSum = 0;
-    let lSum = 0;
-    let aSum = 0;
-    let bSum = 0;
-    let fallbackW = 0;
-    let fallbackL = 0;
-    let fallbackA = 0;
-    let fallbackB = 0;
-
-    for (let y = 0; y < S; y += 1) {
-      // Weight lower half heavier so progressive blur melts seamlessly into ticket stub wash
-      const spatialW = y >= Math.floor(S * 0.52) ? 1.65 : 0.55;
-      for (let x = 0; x < S; x += 1) {
-        const idx = (y * S + x) * 4;
-        if (data[idx + 3] < 128) continue;
-        const [L, a, b] = rgbToOklab(data[idx], data[idx + 1], data[idx + 2]);
-        const chroma = Math.hypot(a, b);
-        fallbackW += spatialW;
-        fallbackL += L * spatialW;
-        fallbackA += a * spatialW;
-        fallbackB += b * spatialW;
-        if (L > 0.95 || L < 0.07) continue;
-        const midToneW = 0.5 + 0.5 * (1 - Math.abs(L - 0.52));
-        const w = spatialW * (0.45 + 3.2 * chroma) * midToneW;
-        wSum += w;
-        lSum += L * w;
-        aSum += a * w;
-        bSum += b * w;
-      }
-    }
-
-    const useMain = wSum > 0.01;
-    const denom = useMain ? wSum : Math.max(1, fallbackW);
-    const meanL = (useMain ? lSum : fallbackL) / denom;
-    const meanA = (useMain ? aSum : fallbackA) / denom;
-    const meanB = (useMain ? bSum : fallbackB) / denom;
-    const theme = shapeTicketOklabTheme(meanL, meanA, meanB);
-    if (cacheKey) ticketOklabCache.set(cacheKey, theme);
-    return theme;
-  } catch (err) {
-    logDebugError('sampleImageOklabTheme', err);
-    return null;
-  }
-}
-
-function applyTicketThemeVars(el, theme) {
-  if (!el || !theme) return;
-  el.style.setProperty('--ticket-wash-mid', theme.washMid);
-  el.style.setProperty('--ticket-wash-solid', theme.washSolid);
-  el.style.setProperty('--ticket-back-bg', theme.backBg);
-  el.style.setProperty('--ticket-ink', theme.ink);
-  el.style.setProperty('--ticket-ink-muted', theme.inkMuted);
-  if (el.dataset) el.dataset.ticketContrast = String(theme.contrastRatio);
-}
-
-function ticketThemeInlineStyle(theme) {
-  if (!theme) return '';
-  return `--ticket-wash-mid:${theme.washMid};--ticket-wash-solid:${theme.washSolid};--ticket-back-bg:${theme.backBg};--ticket-ink:${theme.ink};--ticket-ink-muted:${theme.inkMuted};`;
-}
-
-function normalizeTicketCacheKey(url) {
-  return String(url || '').split('?')[0];
-}
-
-function hydrateTicketElementOklab(targetEls, imgEl, fallbackPalette) {
-  const targets = Array.isArray(targetEls) ? targetEls.filter(Boolean) : [targetEls].filter(Boolean);
-  if (!targets.length) return;
-  const cacheKey = normalizeTicketCacheKey(imgEl?.getAttribute('src') || imgEl?.src || '');
-  const initialTheme = (cacheKey && ticketOklabCache.get(cacheKey)) || ticketThemeFromPalette(fallbackPalette);
-  targets.forEach((el) => applyTicketThemeVars(el, initialTheme));
-  if (!imgEl || !cacheKey) return;
-  if (ticketOklabCache.has(cacheKey)) return;
-
-  const runSample = () => {
-    const liveTheme = sampleImageOklabTheme(imgEl, cacheKey);
-    if (liveTheme) targets.forEach((el) => applyTicketThemeVars(el, liveTheme));
-  };
-  if (imgEl.complete && imgEl.naturalWidth > 0) {
-    runSample();
-  } else {
-    imgEl.addEventListener('load', runSample, { once: true });
-  }
-}
-
-function formatVideoClipDuration(raw) {
-  if (!raw) return '00:08';
-  const s = String(raw).trim();
-  if (/^\d{1,2}:\d{2}$/.test(s)) return s.length === 4 ? `0${s}` : s;
-  const num = Number(s);
-  if (Number.isFinite(num) && num > 0) {
-    const mm = String(Math.floor(num / 60)).padStart(2, '0');
-    const ss = String(Math.round(num % 60)).padStart(2, '0');
-    return `${mm}:${ss}`;
-  }
-  return '00:08';
-}
-
-function getPhotoTicketData(rec) {
-  const meta = rec?.cardMeta || {};
-  const tm = rec?.ticketMeta || meta.ticketMeta || meta.ticket_meta || {};
-  const iso = parseRecordIsoDate(rec);
-  const now = new Date();
-  const year = String(tm.year || (iso ? iso.slice(0, 4) : now.getFullYear())).padStart(4, '20');
-  const month = String(tm.month || (iso ? iso.slice(5, 7) : now.getMonth() + 1)).padStart(2, '0');
-  const day = String(tm.day || (iso ? iso.slice(8, 10) : now.getDate())).padStart(2, '0');
-  const dotDate = `${year}.${month}.${day}`;
-
-  const rawTitle = String(rec?.card_title || meta.title || rec?.tag || rec?.scene_label || '生活留影').trim();
-  const title = rawTitle || '生活留影';
-
-  let location = String(tm.location || meta.location || '').trim();
-  if (!location && rec?.date && String(rec.date).includes('·')) {
-    const parts = String(rec.date).split('·').map((s) => s.trim()).filter(Boolean);
-    if (parts.length >= 3) {
-      const tail = parts.slice(2).join(' · ');
-      if (!/^\d{1,2}:\d{2}$/.test(tail)) location = tail;
-    }
-  }
-  if (!location && rec?.scene_label) {
-    const sl = String(rec.scene_label).trim();
-    if (normalizeDedupText(sl) !== normalizeDedupText(title) && !sl.includes('留影相纸')) {
-      location = sl;
-    }
-  }
-
-  const mediaType = (rec?.mediaType || tm.media_type || tm.mediaType || meta.mediaType || meta.media_type) === 'video_clip'
-    ? 'video_clip'
-    : 'photo';
-  const duration = mediaType === 'video_clip'
-    ? formatVideoClipDuration(rec?.mediaDuration || tm.duration || meta.mediaDuration || meta.duration || '00:08')
-    : '';
-  const backText = String(rec?.backText || '').trim();
-  const hasBack = backText.length > 0;
-  const backSource = String(
-    rec?.backSource || meta.backSource || meta.back_source || (mediaType === 'video_clip' ? '短视频配文' : '随手拍配文'),
-  ).trim();
-
-  return {
-    title,
-    year,
-    month,
-    day,
-    dotDate,
-    location,
-    mediaType,
-    duration,
-    backText,
-    hasBack,
-    backSource,
-  };
-}
-
-function buildPhotoTicketInnerHtml(rec, { compact = false } = {}) {
-  const td = getPhotoTicketData(rec);
-  const safeImg = sanitizeImageUrl(rec.img);
-  const cacheKey = normalizeTicketCacheKey(safeImg);
-  const initTheme = (cacheKey && ticketOklabCache.get(cacheKey)) || ticketThemeFromPalette(rec.palette);
-  const ariaLbl = `${td.dotDate} ${td.title}${td.hasBack ? '（背面有字，轻触查看并翻转）' : '（轻触查看相片票根）'}`;
-
-  return `
-    <div class="mw-photo-ticket ${compact ? 'is-compact' : ''}" data-open-ticket="${escapeHtml(rec.id)}" data-open-lb="${escapeHtml(rec.id)}" data-has-back="${td.hasBack ? 'true' : 'false'}" data-media-type="${escapeHtml(td.mediaType)}" data-ticket-contrast="${escapeHtml(String(initTheme.contrastRatio))}" style="${ticketThemeInlineStyle(initTheme)}" tabindex="0" role="button" aria-label="${escapeHtml(ariaLbl)}">
-      <img class="mw-photo-ticket-img" src="${escapeHtml(safeImg)}" alt="${escapeHtml(td.title)}" crossorigin="anonymous" />
-      <img class="mw-photo-ticket-blur" src="${escapeHtml(safeImg)}" alt="" aria-hidden="true" crossorigin="anonymous" />
-      <div class="mw-photo-ticket-wash" aria-hidden="true"></div>
-      <div class="mw-ticket-top-row">
-        ${td.mediaType === 'video_clip' ? `<span class="mw-ticket-video-pill">▶ ${escapeHtml(td.duration)}</span>` : ''}
-        ${td.hasBack ? '<span class="mw-ticket-back-pill">背面有字 ↻</span>' : ''}
-      </div>
-      <div class="mw-ticket-front-head">
-        <div class="mw-ticket-front-title">${escapeHtml(td.title)}</div>
-      </div>
-      <div class="mw-ticket-perf" aria-hidden="true"></div>
-      <div class="mw-ticket-stub">
-        <div class="mw-ticket-stub-col">
-          <span class="mw-ticket-stub-label">YEAR</span>
-          <span class="mw-ticket-stub-val">${escapeHtml(td.year)}</span>
-        </div>
-        <div class="mw-ticket-stub-col">
-          <span class="mw-ticket-stub-label">MONTH</span>
-          <span class="mw-ticket-stub-val">${escapeHtml(td.month)}</span>
-        </div>
-        <div class="mw-ticket-stub-col">
-          <span class="mw-ticket-stub-label">DAY</span>
-          <span class="mw-ticket-stub-val">${escapeHtml(td.day)}</span>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function hydrateTicketCardsInContainer(container, p) {
-  if (!container || !p || isSilverPerson(p)) return;
-  const recById = new Map((p.records || []).map((r) => [r.id, r]));
-  container.querySelectorAll('.mw-photo-ticket[data-open-ticket]').forEach((cardEl) => {
-    const rec = recById.get(cardEl.dataset.openTicket);
-    const imgEl = cardEl.querySelector('.mw-photo-ticket-img');
-    hydrateTicketElementOklab(cardEl, imgEl, rec?.palette);
-  });
-}
-
-/**
- * Engine-independent pure-JS separable 2-pass box blur + saturation/brightness/contrast pass.
- * Guarantees 100% silky Apple Music liquid glass on Apple WebKit & iOS WKWebView where
- * CanvasRenderingContext2D.filter is unsupported or silently ignored.
- */
-function blurAndGradeCanvas(canvas, radius, satVal, brightVal, contrastVal = 1.05) {
-  const S = canvas.width;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  const img = ctx.getImageData(0, 0, S, S);
-  const src = img.data;
-  const tmp = new Uint8ClampedArray(src.length);
-  const dst = new Uint8ClampedArray(src.length);
-  const r = Math.max(2, Math.min(22, Math.round(radius)));
-  const span = r * 2 + 1;
-
-  const boxPass = (inArr, outArr) => {
-    // Horizontal pass (clamp-to-edge)
-    for (let y = 0; y < S; y++) {
-      let rAcc = 0, gAcc = 0, bAcc = 0;
-      const rowOff = y * S;
-      for (let dx = -r; dx <= r; dx++) {
-        const ix = Math.max(0, Math.min(S - 1, dx));
-        const p = (rowOff + ix) * 4;
-        rAcc += inArr[p]; gAcc += inArr[p + 1]; bAcc += inArr[p + 2];
-      }
-      for (let x = 0; x < S; x++) {
-        const op = (rowOff + x) * 4;
-        tmp[op] = rAcc / span;
-        tmp[op + 1] = gAcc / span;
-        tmp[op + 2] = bAcc / span;
-        tmp[op + 3] = 255;
-        const xRem = Math.max(0, x - r);
-        const xAdd = Math.min(S - 1, x + r + 1);
-        const pRem = (rowOff + xRem) * 4;
-        const pAdd = (rowOff + xAdd) * 4;
-        rAcc += inArr[pAdd] - inArr[pRem];
-        gAcc += inArr[pAdd + 1] - inArr[pRem + 1];
-        bAcc += inArr[pAdd + 2] - inArr[pRem + 2];
-      }
-    }
-    // Vertical pass (clamp-to-edge)
-    for (let x = 0; x < S; x++) {
-      let rAcc = 0, gAcc = 0, bAcc = 0;
-      for (let dy = -r; dy <= r; dy++) {
-        const iy = Math.max(0, Math.min(S - 1, dy));
-        const p = (iy * S + x) * 4;
-        rAcc += tmp[p]; gAcc += tmp[p + 1]; bAcc += tmp[p + 2];
-      }
-      for (let y = 0; y < S; y++) {
-        const op = (y * S + x) * 4;
-        outArr[op] = rAcc / span;
-        outArr[op + 1] = gAcc / span;
-        outArr[op + 2] = bAcc / span;
-        outArr[op + 3] = 255;
-        const yRem = Math.max(0, y - r);
-        const yAdd = Math.min(S - 1, y + r + 1);
-        const pRem = (yRem * S + x) * 4;
-        const pAdd = (yAdd * S + x) * 4;
-        rAcc += tmp[pAdd] - tmp[pRem];
-        gAcc += tmp[pAdd + 1] - tmp[pRem + 1];
-        bAcc += tmp[pAdd + 2] - tmp[pRem + 2];
-      }
-    }
-  };
-
-  // Two cascaded box passes approximate a smooth Gaussian blur cleanly in ~1.5ms on 128x128!
-  boxPass(src, dst);
-  boxPass(dst, src);
-
-  // Saturation + brightness + gentle contrast grade
-  for (let i = 0; i < src.length; i += 4) {
-    let rr = src[i], gg = src[i + 1], bb = src[i + 2];
-    const lum = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
-    rr = lum + (rr - lum) * satVal;
-    gg = lum + (gg - lum) * satVal;
-    bb = lum + (bb - lum) * satVal;
-    rr = ((rr * brightVal - 128) * contrastVal) + 128;
-    gg = ((gg * brightVal - 128) * contrastVal) + 128;
-    bb = ((bb * brightVal - 128) * contrastVal) + 128;
-    src[i] = Math.max(0, Math.min(255, rr));
-    src[i + 1] = Math.max(0, Math.min(255, gg));
-    src[i + 2] = Math.max(0, Math.min(255, bb));
-    src[i + 3] = 255;
-  }
-  ctx.putImageData(img, 0, 0);
-}
-
-function renderTwistedArtworkLayer(srcCanvas, S, focusX, focusY, zoom, twistA, twistB, satVal, brightVal, blurPx) {
-  const cropCv = document.createElement('canvas');
-  cropCv.width = S; cropCv.height = S;
-  const cctx = cropCv.getContext('2d', { willReadFrequently: true });
-  const srcW = srcCanvas.width, srcH = srcCanvas.height;
-  const cropW = srcW / zoom, cropH = srcH / zoom;
-  const sx = Math.max(0, Math.min(srcW - cropW, focusX * srcW - cropW * 0.5));
-  const sy = Math.max(0, Math.min(srcH - cropH, focusY * srcH - cropH * 0.5));
-  cctx.drawImage(srcCanvas, sx, sy, cropW, cropH, 0, 0, S, S);
-
-  const srcImg = cctx.getImageData(0, 0, S, S);
-  const dstImg = cctx.createImageData(S, S);
-  const sd = srcImg.data, dd = dstImg.data;
-  const cx1 = S * 0.36, cy1 = S * 0.38, r1 = S * 0.72;
-  const cx2 = S * 0.68, cy2 = S * 0.66, r2 = S * 0.68;
-
-  for (let y = 0; y < S; y++) {
-    for (let x = 0; x < S; x++) {
-      let u = x, v = y;
-      let dx = u - cx1, dy = v - cy1, dist = Math.hypot(dx, dy);
-      if (dist < r1) {
-        const rat = (r1 - dist) / r1, th = rat * rat * twistA;
-        const co = Math.cos(th), si = Math.sin(th);
-        u = cx1 + dx * co - dy * si; v = cy1 + dx * si + dy * co;
-      }
-      dx = u - cx2; dy = v - cy2; dist = Math.hypot(dx, dy);
-      if (dist < r2) {
-        const rat = (r2 - dist) / r2, th = rat * rat * twistB;
-        const co = Math.cos(th), si = Math.sin(th);
-        u = cx2 + dx * co - dy * si; v = cy2 + dx * si + dy * co;
-      }
-      const ix = Math.max(0, Math.min(S - 1, Math.round(u)));
-      const iy = Math.max(0, Math.min(S - 1, Math.round(v)));
-      const si4 = (iy * S + ix) * 4, di4 = (y * S + x) * 4;
-      dd[di4] = sd[si4]; dd[di4 + 1] = sd[si4 + 1]; dd[di4 + 2] = sd[si4 + 2]; dd[di4 + 3] = 255;
-    }
-  }
-  cctx.putImageData(dstImg, 0, 0);
-
-  const out = document.createElement('canvas');
-  out.width = S; out.height = S;
-  const octx = out.getContext('2d', { willReadFrequently: true });
-  octx.drawImage(cropCv, -S * 0.22, -S * 0.22, S * 1.44, S * 1.44);
-  octx.save(); octx.globalAlpha = 0.50; octx.translate(S * 0.52, S * 0.48); octx.rotate(1.95);
-  octx.drawImage(cropCv, -S * 0.78, -S * 0.78, S * 1.56, S * 1.56); octx.restore();
-  octx.save(); octx.globalAlpha = 0.34; octx.translate(S * 0.46, S * 0.54); octx.rotate(-1.18);
-  octx.drawImage(cropCv, -S * 0.76, -S * 0.76, S * 1.52, S * 1.52); octx.restore();
-
-  // Engine-independent Gaussian-like blur + liquid color grading (100% WebKit/iOS native safe!)
-  blurAndGradeCanvas(out, blurPx + 3, satVal, brightVal, 1.06);
-  return out.toDataURL('image/jpeg', 0.84);
-}
-
-const photoCacheGen = Object.create(null);
-
-function bumpPhotoCacheGen(personId) {
-  if (!personId) return;
-  photoCacheGen[personId] = (photoCacheGen[personId] || 0) + 1;
-}
-
-function stablePhotoCacheKey(personId, photoUrl) {
-  const base = String(photoUrl || '').split('?')[0];
-  return `${base}#g${photoCacheGen[personId] || 0}`;
-}
-
-function bakeAppleMusicTextures(img, zones) {
-  const S = 96;
-  const srcCv = document.createElement('canvas');
-  srcCv.width = S; srcCv.height = S;
-  const sctx = srcCv.getContext('2d');
-  const minDim = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
-  const ox = ((img.naturalWidth || img.width) - minDim) * 0.5;
-  const oy = ((img.naturalHeight || img.height) - minDim) * 0.5;
-  sctx.drawImage(img, ox, oy, minDim, minDim, 0, 0, S, S);
-  const adaptiveSat = (tile, targetBoost) => +(targetBoost - Math.min(1, Math.max(0, (tile.s || 30) / 85)) * (targetBoost - 1.12)).toFixed(2);
-  const safeZoom = (tile, z) => (tile.s > 55 ? Math.min(z, 1.12) : z);
-  return {
-    full:  renderTwistedArtworkLayer(srcCv, S, 0.50, 0.50, 1.06,  2.2, -1.9, adaptiveSat(zones.vividTile, 1.50), 0.96, 11),
-    warm:  renderTwistedArtworkLayer(srcCv, S, zones.warmTile.cx,  zones.warmTile.cy,  safeZoom(zones.warmTile, 1.24),  2.5, -1.7, adaptiveSat(zones.warmTile, 1.54), 0.99, 10),
-    deep:  renderTwistedArtworkLayer(srcCv, S, zones.deepTile.cx,  zones.deepTile.cy,  safeZoom(zones.deepTile, 1.28), -2.3,  2.0, adaptiveSat(zones.deepTile, 1.38), 0.88, 10),
-    airy:  renderTwistedArtworkLayer(srcCv, S, zones.airyTile.cx,  zones.airyTile.cy,  safeZoom(zones.airyTile, 1.24),  1.9, -2.2, adaptiveSat(zones.airyTile, 1.36), 1.04, 11),
-    vivid: renderTwistedArtworkLayer(srcCv, S, zones.vividTile.cx, zones.vividTile.cy, safeZoom(zones.vividTile, 1.26), -2.6,  1.8, adaptiveSat(zones.vividTile, 1.56), 0.96, 10),
-  };
-}
 
 function applyChromaTokens(t) {
   syncOrbPaletteCache(t);
@@ -13380,18 +12243,23 @@ async function handleAppleSignIn() {
       if (hint) hint.textContent = nativeRes?.cancelled ? '已取消 Apple 登录' : (nativeRes?.error || '暂无法拉起 Apple 登录，请使用邮箱验证码登录');
       return;
     }
+    const displayEmail = String(nativeRes.displayEmail || nativeRes.email || '').trim();
+    const applePayload = {
+      identityToken: nativeRes.identityToken,
+    };
+    if (nativeRes.authorizationCode) {
+      applePayload.authorizationCode = nativeRes.authorizationCode;
+    }
+    if (displayEmail) {
+      applePayload.displayEmail = displayEmail;
+    }
     const verified = await apiJson('/auth/apple', {
       method: 'POST',
-      body: {
-        identityToken: nativeRes.identityToken,
-        authorizationCode: nativeRes.authorizationCode || undefined,
-        fullName: nativeRes.fullName || undefined,
-        email: nativeRes.email || undefined,
-      },
+      body: applePayload,
     });
     saveSession({
       userId: verified.userId,
-      email: verified.email || nativeRes.email || 'Apple 账号',
+      email: verified.email || displayEmail || 'Apple 账号',
       accessToken: verified.accessToken,
       refreshToken: verified.refreshToken,
     });

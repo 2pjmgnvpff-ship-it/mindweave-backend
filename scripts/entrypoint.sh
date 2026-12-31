@@ -119,16 +119,24 @@ import os, subprocess, sys
 mig_url = os.environ.get("MINDWEAVE_MIGRATION_DATABASE_URL", "")
 if mig_url:
     import asyncio, asyncpg
-    dsn = mig_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+    dsn = mig_url
+    for prefix in ("postgresql+asyncpg://", "postgresql+psycopg://", "postgresql+psycopg2://"):
+        if dsn.startswith(prefix):
+            dsn = "postgresql://" + dsn[len(prefix):]
+            break
     async def _run() -> None:
-        conn = await asyncpg.connect(dsn)
+        conn = await asyncpg.connect(dsn, statement_cache_size=0)
+        locked = False
         try:
+            await conn.execute("SET lock_timeout = '30s'")
             await conn.execute("SELECT pg_advisory_lock(84291731)")
+            locked = True
             res = subprocess.run(["alembic", "upgrade", "head"], check=False)
             if res.returncode != 0:
                 sys.exit(res.returncode)
         finally:
-            await conn.execute("SELECT pg_advisory_unlock(84291731)")
+            if locked:
+                await conn.execute("SELECT pg_advisory_unlock(84291731)")
             await conn.close()
     asyncio.run(_run())
 else:

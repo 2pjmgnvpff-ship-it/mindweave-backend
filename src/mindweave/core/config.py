@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 DEFAULT_DEV_KEK_HEX = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -29,6 +29,22 @@ def _parse_str_list(raw: Any) -> list[str]:
             return [str(item).strip() for item in parsed if str(item).strip()]
         return [part.strip() for part in text.split(",") if part.strip()]
     raise ValueError("Expected a list of strings or comma/JSON-encoded string")
+
+
+def _parse_str_dict(raw: Any) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected a JSON object mapping strings to strings")
+        return {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip()}
+    raise ValueError("Expected a dict or JSON object string")
 
 
 class Settings(BaseSettings):
@@ -61,12 +77,12 @@ class Settings(BaseSettings):
 
     # Cryptography & Auth
     kek_id: str = "kek-local-v1"
-    kek_hex: str = Field(default=DEFAULT_DEV_KEK_HEX, min_length=64, max_length=64)
-    kek_keyring: dict[str, str] = Field(default_factory=dict)
+    kek_hex: str = Field(default=DEFAULT_DEV_KEK_HEX, min_length=64, max_length=64, repr=False)
+    kek_keyring: Annotated[dict[str, str], NoDecode] = Field(default_factory=dict, repr=False)
     dek_cache_ttl_seconds: int = 300
     dek_cache_max_entries: int = 2048
 
-    jwt_secret: str = Field(default=DEFAULT_DEV_JWT_SECRET, min_length=32)
+    jwt_secret: str = Field(default=DEFAULT_DEV_JWT_SECRET, min_length=32, repr=False)
     jwt_issuer: str = "mindweave"
     access_token_ttl_seconds: int = 900  # 15 min
     reauth_token_ttl_seconds: int = 300  # 5 min step-up token for export / account deletion
@@ -90,17 +106,35 @@ class Settings(BaseSettings):
     smtp_timeout_seconds: float = Field(default=10.0, gt=0.0)
 
     # Storage (Local Encrypted Blob Store OR S3/OSS/R2-compatible Encrypted Blob Store)
-    blob_storage_backend: Literal["local", "s3"] = "local"
+    blob_storage_backend: Literal["local", "s3"] = Field(
+        default="local",
+        validation_alias=AliasChoices(
+            "blob_storage_backend",
+            "storage_backend",
+            "MINDWEAVE_BLOB_STORAGE_BACKEND",
+            "MINDWEAVE_STORAGE_BACKEND",
+        ),
+    )
     allow_local_blob_storage_in_prod: bool = False
     blob_storage_dir: Path = Field(
         default_factory=lambda: Path(__file__).resolve().parents[3] / ".data" / "blobs"
     )
     s3_bucket: str = ""
-    s3_endpoint_url: str = ""
+    s3_endpoint_url: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "s3_endpoint_url",
+            "s3_endpoint",
+            "MINDWEAVE_S3_ENDPOINT_URL",
+            "MINDWEAVE_S3_ENDPOINT",
+        ),
+    )
     s3_region: str = "us-east-1"
     s3_access_key_id: str = ""
     s3_secret_access_key: str = Field(default="", repr=False)
+    s3_session_token: str = Field(default="", repr=False)
     s3_key_prefix: str = "mindweave"
+    s3_addressing_style: Literal["auto", "virtual", "path"] = "auto"
     ephemeral_screenshot_by_default: bool = True
     max_audio_bytes: int = 10 * 1024 * 1024  # 10 MB
     max_audio_duration_sec: int = 120
@@ -170,19 +204,37 @@ class Settings(BaseSettings):
     late_night_continuous_minutes: int = 45
     default_timezone: str = "Asia/Shanghai"
 
+    # Reverse-proxy client IP trust (Cloud Run GFE / ALB / Nginx)
+    trust_proxy_headers: bool = False
+    trusted_proxy_hops: int = Field(default=1, ge=1, le=10)
+
     # CORS
     cors_origins: list[str] = Field(
         default_factory=lambda: ["http://127.0.0.1:8790", "http://localhost:8790"]
     )
     cors_allow_credentials: bool = True
 
+    @property
+    def storage_backend(self) -> Literal["local", "s3"]:
+        return self.blob_storage_backend
+
     @field_validator("apple_allowed_audiences", "gemini_fallback_models", mode="before")
     @classmethod
     def _normalize_str_lists(cls, value: Any) -> list[str]:
         return _parse_str_list(value)
 
+    @field_validator("kek_keyring", mode="before")
+    @classmethod
+    def _normalize_kek_keyring(cls, value: Any) -> dict[str, str]:
+        return _parse_str_dict(value)
+
     @model_validator(mode="after")
     def _validate_production_guardrails(self) -> Settings:
+        if "apns_use_sandbox" not in self.model_fields_set:
+            self.apns_use_sandbox = self.environment not in ("prod", "prod_cn")
+        if "trust_proxy_headers" not in self.model_fields_set:
+            self.trust_proxy_headers = self.environment in ("staging", "prod", "prod_cn")
+
         if (
             "reasoner" in self.deepseek_chat_model.lower()
             or "-r1" in self.deepseek_chat_model.lower()

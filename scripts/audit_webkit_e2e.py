@@ -590,6 +590,30 @@ def run_session_1(browser: Browser, audit: AuditState) -> None:
         timeout=6000,
     )
     probe_page_health(page, "S1", "season_grid", audit)
+    # Cross-Friend Moments (`#btnDockMoments` / `友圈近况`) — positively assert active state & aria-pressed
+    page.locator("#btnDockMoments").tap()
+    page.wait_for_function(
+        "() => document.documentElement.getAttribute('data-scale') === 'moments' "
+        "&& document.getElementById('btnDockMoments')?.classList.contains('is-active') "
+        "&& document.getElementById('btnDockMoments')?.getAttribute('aria-pressed') === 'true'",
+        timeout=6000,
+    )
+    moments_txt = page.locator("#feedViewport").text_content() or ""
+    if "友圈近况" not in moments_txt:
+        audit.finding("HIGH", "S1", "Moments view (#btnDockMoments) did not render '友圈近况' feed")
+    page.wait_for_function(
+        "() => Array.from(document.querySelectorAll('#feedViewport img')).every("
+        "(img) => !img.getAttribute('src') || (img.complete && img.naturalWidth > 0))",
+        timeout=8000,
+    )
+    probe_page_health(page, "S1", "moments_stream", audit)
+    page.locator("#btnDockMoments").tap()
+    page.wait_for_function(
+        "() => document.documentElement.getAttribute('data-scale') === 'folio' "
+        "&& !document.getElementById('btnDockMoments')?.classList.contains('is-active') "
+        "&& document.getElementById('btnDockMoments')?.getAttribute('aria-pressed') === 'false'",
+        timeout=6000,
+    )
     page.locator(".scale-tab[data-scale='folio']").tap()
     page.wait_for_function(
         "() => document.documentElement.getAttribute('data-scale') === 'folio'",
@@ -1072,6 +1096,29 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
             "CRITICAL", "S3", "Silver View 2 (Season): missing .fluted-veil-box.is-veiled"
         )
     probe_page_health(page, "S3", "silver_view2_season", audit)
+    # Cross-Friend Moments Exclusion (`#btnDockMoments` / `友圈近况` — Silver MUST never leak!)
+    page.locator("#btnDockMoments").tap()
+    page.wait_for_function(
+        "() => document.documentElement.getAttribute('data-scale') === 'moments' "
+        "&& document.getElementById('btnDockMoments')?.classList.contains('is-active') "
+        "&& document.getElementById('btnDockMoments')?.getAttribute('aria-pressed') === 'true'",
+        timeout=6000,
+    )
+    silver_moments_txt = page.locator("#feedViewport").text_content() or ""
+    if veiled_boundary_phrase in silver_moments_txt or "陆主管" in silver_moments_txt:
+        audit.finding(
+            "CRITICAL",
+            "S3",
+            "Silver Moments Exclusion (#btnDockMoments): Silver contact or boundary text leaked into Moments feed!",
+        )
+    probe_page_health(page, "S3", "silver_moments_exclusion", audit)
+    page.locator("#btnDockMoments").tap()
+    page.wait_for_function(
+        "() => document.documentElement.getAttribute('data-scale') === 'folio' "
+        "&& !document.getElementById('btnDockMoments')?.classList.contains('is-active') "
+        "&& document.getElementById('btnDockMoments')?.getAttribute('aria-pressed') === 'false'",
+        timeout=6000,
+    )
     page.locator(".scale-tab[data-scale='folio']").tap()
     page.wait_for_function(
         "() => document.documentElement.getAttribute('data-scale') === 'folio'",
@@ -1284,7 +1331,7 @@ def run_session_3(browser: Browser, audit: AuditState, s2_person_id: str) -> Non
             person_names = [p.get("nameCn") or p.get("displayName") for p in exp.get("persons", [])]
             if "陆主管" not in person_names:
                 audit.finding("CRITICAL", "S3", f"PIPL ZIP missing 陆主管: {person_names}")
-            if "林晚" in person_names or "满子" in person_names:
+            if any(leaked in person_names for leaked in ("林晚", "满子", "妈妈")):
                 audit.finding("CRITICAL", "S3", f"Cross-tenant leak in PIPL ZIP: {person_names}")
             if not exp.get("facts") or not exp.get("materials"):
                 audit.finding(

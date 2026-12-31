@@ -17,7 +17,7 @@ import {
   sanitizeTelHref,
   stripMachinePrefixes,
   truncateBalancedText,
-} from '../../src/mindweave/webapp/scripts/dom_safe.mjs';
+} from '../../src/mindweave/webapp/scripts/dom_safe.mjs?v=26';
 
 import {
   ACCOUNT_STORAGE_KEYS,
@@ -29,10 +29,151 @@ import {
   clearAccountCaches,
   clearAccountStorage,
   createSessionEpochController,
-} from '../../src/mindweave/webapp/scripts/state_epoch.mjs';
+} from '../../src/mindweave/webapp/scripts/state_epoch.mjs?v=26';
+
+import {
+  STORAGE_SILVER_PIN_KEY as moduleSilverPinKey,
+  assignCollisionFreeMonograms,
+  buildPinyinSearchTokens,
+  computeBaseMonogram,
+  isSilverPerson,
+  localizeApiError as moduleLocalizeApiError,
+  makeUuid,
+  sanitizeCssColor as moduleSanitizeCssColor,
+} from '../../src/mindweave/webapp/scripts/modules/pinyin_and_text.mjs?v=26';
+
+import {
+  daysInSolarMonth,
+  formatLocalIsoDate,
+  formatLunarDisplay,
+  formatShortDate,
+  getDefaultFutureSolarDate,
+  parseChineseReminderDate,
+  parseRecordIsoDate,
+  resolveReminderEventDate,
+} from '../../src/mindweave/webapp/scripts/modules/dates_and_lunar.mjs?v=26';
+
+import {
+  inferUploadMime,
+  serializeFormDataForIos,
+  signedUrlCache,
+  stabilizeSignedUrl,
+} from '../../src/mindweave/webapp/scripts/modules/ios_multipart.mjs?v=26';
+
+import {
+  buildPhotoTicketInnerHtml,
+  getPhotoTicketData,
+  ticketThemeFromPalette,
+} from '../../src/mindweave/webapp/scripts/modules/chroma_and_oklab.mjs?v=26';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEBAPP_DIR = path.resolve(__dirname, '../../src/mindweave/webapp');
+
+function collectMjsFiles(dir) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectMjsFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith('.mjs')) {
+      results.push(full);
+    }
+  }
+  return results.sort();
+}
+
+function stripJsStringsAndComments(code) {
+  let out = '';
+  let i = 0;
+  const n = code.length;
+  const tplStack = [];
+  while (i < n) {
+    const ch = code[i];
+    const nxt = code[i + 1];
+    if (ch === '/' && nxt === '/') {
+      while (i < n && code[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && nxt === '*') {
+      i += 2;
+      while (i < n && !(code[i] === '*' && code[i + 1] === '/')) i += 1;
+      i += 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < n) {
+        if (code[i] === '\\') { i += 2; continue; }
+        if (code[i] === q) { i += 1; break; }
+        i += 1;
+      }
+      out += ' "" ';
+      continue;
+    }
+    if (ch === '`') {
+      i += 1;
+      out += ' "" ';
+      while (i < n) {
+        if (code[i] === '\\') { i += 2; continue; }
+        if (code[i] === '`') { i += 1; break; }
+        if (code[i] === '$' && code[i + 1] === '{') {
+          i += 2;
+          tplStack.push(0);
+          out += ' ( ';
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && nxt !== '/' && nxt !== '*') {
+      const prev = out.trimEnd();
+      const last = prev[prev.length - 1] || '';
+      if (!prev || '=(:,[!&|?;{}~+-*^%<>'.includes(last) || /\b(?:return|case|throw|in|of|typeof|void|delete)$/.test(prev)) {
+        i += 1;
+        let inClass = false;
+        while (i < n && code[i] !== '\n') {
+          if (code[i] === '\\') { i += 2; continue; }
+          if (code[i] === '[') inClass = true;
+          else if (code[i] === ']') inClass = false;
+          else if (code[i] === '/' && !inClass) { i += 1; break; }
+          i += 1;
+        }
+        while (i < n && /[a-z]/i.test(code[i])) i += 1;
+        out += ' /r/ ';
+        continue;
+      }
+    }
+    if (tplStack.length > 0) {
+      if (ch === '{') tplStack[tplStack.length - 1] += 1;
+      else if (ch === '}') {
+        if (tplStack[tplStack.length - 1] === 0) {
+          tplStack.pop();
+          i += 1;
+          out += ' ) ';
+          while (i < n) {
+            if (code[i] === '\\') { i += 2; continue; }
+            if (code[i] === '`') { i += 1; break; }
+            if (code[i] === '$' && code[i + 1] === '{') {
+              i += 2;
+              tplStack.push(0);
+              out += ' ( ';
+              break;
+            }
+            i += 1;
+          }
+          continue;
+        }
+        tplStack[tplStack.length - 1] -= 1;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
 
 test('escapeHtml & renderSafeCupidMarkdown block XSS while preserving Markdown', () => {
   assert.equal(
@@ -136,12 +277,12 @@ test('account reset manifest wipes STORAGE_SILVER_PIN_KEY, all account keys, and
   }
   assert.equal(fakeStorage.getItem('unrelated_key'), 'keep');
 
-  const signedUrlCache = new Map([['/media/a', { url: 'x', expSec: 999 }]]);
+  const localSignedCache = new Map([['/media/a', { url: 'x', expSec: 999 }]]);
   const ticketOklabCache = new Map([['k', { bg: '#000' }]]);
   const modalReturnFocusMap = new Map([['dossierSheet', {}]]);
-  const count = clearAccountCaches([signedUrlCache, ticketOklabCache, modalReturnFocusMap]);
+  const count = clearAccountCaches([localSignedCache, ticketOklabCache, modalReturnFocusMap]);
   assert.equal(count, 3);
-  assert.equal(signedUrlCache.size, 0);
+  assert.equal(localSignedCache.size, 0);
   assert.equal(ticketOklabCache.size, 0);
   assert.equal(modalReturnFocusMap.size, 0);
 });
@@ -209,22 +350,240 @@ test('formatRelativeSeedBundleDates shifts committed seed_bundle.json relative t
   assert.equal(rawBundle.personas[0].voice_memos[0].date, '11·18');
 });
 
-test('webapp static contracts: zero stray 银盾, zero dead rings CSS, global [hidden], favicon, v=25, WebKit redlines', () => {
+test('modules/dates_and_lunar.mjs?v=26: getDefaultFutureSolarDate & solar/lunar formatting work live', () => {
+  const tomorrow = getDefaultFutureSolarDate(1);
+  assert.ok(Number.isInteger(tomorrow.year) && tomorrow.year >= 2026);
+  assert.ok(tomorrow.month >= 1 && tomorrow.month <= 12);
+  assert.ok(tomorrow.day >= 1 && tomorrow.day <= 31);
+
+  const isoTomorrow = formatLocalIsoDate(tomorrow);
+  assert.match(isoTomorrow, /^\d{4}-\d{2}-\d{2}$/);
+  assert.equal(formatShortDate('2026-12-30'), '12·30');
+  assert.equal(daysInSolarMonth(2024, 2), 29);
+  assert.equal(daysInSolarMonth(2026, 2), 28);
+  assert.equal(formatLunarDisplay(11, 14, false), '农历冬月十四');
+  assert.equal(formatLunarDisplay(4, 1, true), '农历闰四月初一');
+  assert.equal(resolveReminderEventDate({ rule: 'once', onceDate: '2027-01-15' }), '2027-01-15');
+  assert.equal(parseRecordIsoDate({ date: '2026-11-15', happenedOn: '2026-12-30' }), '2026-11-15');
+  assert.equal(parseChineseReminderDate('2027年2月14日 约满子吃饭')?.iso, '2027-02-14');
+});
+
+test('modules/pinyin_and_text.mjs?v=26: Single Source of Truth sanitizers, Pinyin indexing & monograms', () => {
+  // Proves Single Source of Truth (no duplicate broken sanitizeCssColor without SAFE_HEX_COLOR_RE)
+  assert.equal(moduleSanitizeCssColor, sanitizeCssColor);
+  assert.equal(moduleLocalizeApiError, localizeApiError);
+  assert.equal(moduleSilverPinKey, STORAGE_SILVER_PIN_KEY);
+  assert.equal(moduleSanitizeCssColor('#aabbcc'), '#aabbcc');
+  assert.equal(moduleSanitizeCssColor('javascript:alert(1)', '#123456'), '#123456');
+
+  const py = buildPinyinSearchTokens('室友赵凯');
+  assert.equal(py.firstLetter, 'Z');
+  assert.match(py.initials, /\bzk\b/);
+  assert.match(py.full, /zhaokai/);
+
+  assert.equal(computeBaseMonogram('室友赵凯'), '赵');
+  assert.equal(computeBaseMonogram('阿K'), 'K');
+
+  const people = [{ name: '满子' }, { name: '室友赵凯' }, { name: '阿K' }];
+  assignCollisionFreeMonograms(people);
+  assert.deepEqual(people.map((p) => p.initial), ['满', '赵', 'K']);
+  assert.equal(isSilverPerson({ tier: 'silver' }), true);
+  assert.equal(isSilverPerson({ tier: 'gold' }), false);
+  assert.match(makeUuid(), /^[0-9a-f-]{36}$/i);
+});
+
+test('modules/chroma_and_oklab.mjs?v=26: OKLab WCAG >= 5.5:1 guard & safe ticket HTML builder', () => {
+  const warmTheme = ticketThemeFromPalette(['#8f6448']);
+  assert.match(warmTheme.washSolid, /^#[0-9a-f]{6}$/i);
+  assert.equal(warmTheme.ink, '#F9F4EB');
+  assert.ok(warmTheme.contrastRatio >= 5.5, `Expected WCAG >= 5.5, got ${warmTheme.contrastRatio}`);
+
+  // Even pure white input must be shaped dark enough to satisfy WCAG >= 5.5 against cream ink
+  const brightTheme = ticketThemeFromPalette(['#ffffff']);
+  assert.ok(brightTheme.contrastRatio >= 5.5, `Bright palette failed WCAG guard: ${brightTheme.contrastRatio}`);
+
+  const rec = {
+    id: 'rec_ticket_1',
+    img: '/assets/v16/yf_manzi_hero.webp',
+    card_title: '安福路糖水 <script>alert(1)</script>',
+    date: '2026-11-15',
+    backText: '桂花酒酿圆子少冰',
+    palette: ['#8f6448'],
+  };
+  const td = getPhotoTicketData(rec);
+  assert.equal(td.year, '2026');
+  assert.equal(td.month, '11');
+  assert.equal(td.day, '15');
+  assert.equal(td.hasBack, true);
+
+  const html = buildPhotoTicketInnerHtml(rec, { compact: true });
+  assert.match(html, /class="mw-photo-ticket is-compact"/);
+  assert.match(html, /背面有字 ↻/);
+  assert.match(html, /2026/);
+  assert.doesNotMatch(html, /<script>/i);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+});
+
+test('modules/ios_multipart.mjs?v=26: serializeFormDataForIos encodes multipart fields & binary blobs', async () => {
+  const fd = new FormData();
+  fd.append('source', 'photo');
+  const blob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+  fd.append('file', blob, 'ticket.png');
+
+  const { body, contentType } = await serializeFormDataForIos(fd);
+  assert.ok(body instanceof Uint8Array);
+  assert.match(contentType, /^multipart\/form-data; boundary=----MWIOSBoundary/);
+  const boundary = contentType.split('boundary=')[1];
+  const decoded = new TextDecoder().decode(body);
+  assert.ok(decoded.includes(`--${boundary}\r\n`));
+  assert.ok(decoded.includes('Content-Disposition: form-data; name="source"\r\n\r\nphoto\r\n'));
+  assert.ok(decoded.includes('name="file"; filename="ticket.png"'));
+  assert.ok(decoded.includes('Content-Type: image/png\r\n\r\n'));
+  assert.ok(decoded.endsWith(`--${boundary}--\r\n`));
+
+  assert.equal(inferUploadMime('clip.m4a', 'application/octet-stream'), 'audio/mp4');
+  assert.equal(inferUploadMime('hero.webp', ''), 'image/webp');
+
+  signedUrlCache.clear();
+  const u1 = '/v1/media/42?sig=aaa&exp=9999999999';
+  const u2 = '/v1/media/42?sig=bbb&exp=9999999999';
+  assert.equal(stabilizeSignedUrl(u1), u1);
+  assert.equal(stabilizeSignedUrl(u2), u1, 'Cached non-expiring signed URL should stay stable');
+  assert.equal(stabilizeSignedUrl(u2, true), u2, 'forceRefresh should replace cached signed URL');
+  signedUrlCache.clear();
+});
+
+test('app.mjs static undefined-identifier smoke check & ESM ?v=26 import/export integrity', async () => {
+  const scriptsDir = path.join(WEBAPP_DIR, 'scripts');
+  const mjsFiles = collectMjsFiles(scriptsDir);
+  assert.ok(mjsFiles.length >= 8, `Expected >= 8 .mjs files, found ${mjsFiles.length}`);
+
+  // 1. Every relative import in every .mjs file MUST carry ?v=26 AND resolve to real exported bindings
+  const importRe = /import\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]\s*;/g;
+  for (const filePath of mjsFiles) {
+    const src = fs.readFileSync(filePath, 'utf-8');
+    for (const m of src.matchAll(importRe)) {
+      const spec = m[2];
+      assert.match(spec, /\?v=26$/, `${path.relative(WEBAPP_DIR, filePath)} import "${spec}" missing ?v=26`);
+      const targetUrl = new URL(spec, `file://${filePath}`);
+      const mod = await import(targetUrl.href);
+      const names = m[1].split(',').map((s) => s.trim()).filter(Boolean).map((s) => s.split(/\s+as\s+/)[0].trim());
+      for (const name of names) {
+        assert.ok(name in mod, `${path.relative(WEBAPP_DIR, filePath)} imports missing export "${name}" from ${spec}`);
+      }
+    }
+  }
+
+  // 2. Every standalone function call in app.mjs MUST resolve to a declared/imported binding or standard global
+  const appSrc = fs.readFileSync(path.join(scriptsDir, 'app.mjs'), 'utf-8');
+  const clean = stripJsStringsAndComments(appSrc);
+  const declared = new Set();
+
+  for (const m of clean.matchAll(/import\s*\{([^}]+)\}\s*from/g)) {
+    for (const part of m[1].split(',')) {
+      const s = part.trim();
+      if (!s) continue;
+      const asParts = s.split(/\s+as\s+/);
+      declared.add((asParts[1] || asParts[0]).trim());
+    }
+  }
+  for (const m of clean.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)) {
+    declared.add(m[1]);
+  }
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g)) {
+    declared.add(m[1]);
+  }
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s*\{([^}]+)\}/g)) {
+    for (const p of m[1].split(',')) {
+      const tok = p.trim().split('=')[0].trim();
+      const parts = tok.split(':');
+      const id = (parts[1] || parts[0]).replace(/^\.\.\./, '').trim();
+      if (/^[A-Za-z_$][\w$]*$/.test(id)) declared.add(id);
+    }
+  }
+  for (const m of clean.matchAll(/\b(?:const|let|var)\s*\[([^\]]+)\]/g)) {
+    for (const p of m[1].split(',')) {
+      const id = p.trim().split('=')[0].replace(/^\.\.\./, '').trim();
+      if (/^[A-Za-z_$][\w$]*$/.test(id)) declared.add(id);
+    }
+  }
+  for (const m of clean.matchAll(/(?:function\s*[A-Za-z_$]?[\w$]*\s*|\bcatch\s*)\(([^)]*)\)/g)) {
+    for (const idm of m[1].matchAll(/\b([A-Za-z_$][\w$]*)\b/g)) declared.add(idm[1]);
+  }
+  for (const m of clean.matchAll(/\(([^()]*)\)\s*=>/g)) {
+    for (const idm of m[1].matchAll(/\b([A-Za-z_$][\w$]*)\b/g)) declared.add(idm[1]);
+  }
+  for (const m of clean.matchAll(/\b([A-Za-z_$][\w$]*)\s*=>/g)) {
+    declared.add(m[1]);
+  }
+
+  const jsAndDomGlobals = new Set([
+    'if', 'for', 'while', 'switch', 'catch', 'return', 'typeof', 'void', 'delete', 'new', 'throw', 'await', 'yield',
+    'import', 'super', 'function', 'class', 'async', 'else', 'do', 'try', 'finally', 'case', 'default', 'break', 'continue',
+    'of', 'in',
+    'Array', 'Boolean', 'Date', 'Error', 'Function', 'Intl', 'JSON', 'Map', 'Math', 'Number', 'Object', 'Promise',
+    'Proxy', 'Reflect', 'RegExp', 'Set', 'String', 'Symbol', 'TypeError', 'WeakMap', 'WeakSet', 'BigInt',
+    'URL', 'URLSearchParams', 'FormData', 'Blob', 'File', 'FileReader', 'Headers', 'Request', 'Response',
+    'AbortController', 'TextEncoder', 'TextDecoder', 'Uint8Array', 'Uint8ClampedArray', 'Int32Array', 'Float32Array', 'ArrayBuffer',
+    'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI',
+    'atob', 'btoa', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame',
+    'queueMicrotask', 'structuredClone', 'fetch', 'console', 'window', 'document', 'navigator', 'location', 'history',
+    'localStorage', 'sessionStorage', 'crypto', 'performance', 'getComputedStyle', 'matchMedia', 'CustomEvent', 'Event',
+    'MutationObserver', 'ResizeObserver', 'IntersectionObserver', 'Audio', 'Image', 'MediaRecorder', 'AudioContext',
+    'webkitAudioContext', 'SpeechRecognition', 'webkitSpeechRecognition', 'HTMLElement', 'Element', 'Node', 'NodeFilter',
+    'DOMParser', 'XMLSerializer', 'CSS', 'globalThis', 'self', 'undefined', 'NaN', 'Infinity',
+  ]);
+
+  const unresolved = [];
+  for (const m of clean.matchAll(/(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const name = m[1];
+    if (declared.has(name) || jsAndDomGlobals.has(name)) continue;
+    const before = clean.slice(Math.max(0, m.index - 20), m.index).trimEnd();
+    if (before.endsWith('{') || before.endsWith(',') || before.endsWith('async')) {
+      let depth = 1;
+      let j = m.index + m[0].length;
+      while (j < clean.length && depth > 0) {
+        if (clean[j] === '(') depth += 1;
+        else if (clean[j] === ')') depth -= 1;
+        j += 1;
+      }
+      if (clean.slice(j).trimStart().startsWith('{')) continue;
+    }
+    unresolved.push(name);
+  }
+  assert.deepEqual(
+    [...new Set(unresolved)],
+    [],
+    `Unresolved standalone function call(s) in app.mjs: ${[...new Set(unresolved)].join(', ')}`,
+  );
+});
+
+test('webapp static contracts: zero stray 银盾 across all .mjs, zero dead rings CSS, global [hidden], favicon, v=26, Apple contract, WebKit redlines', () => {
   const html = fs.readFileSync(path.join(WEBAPP_DIR, 'index.html'), 'utf-8');
   const css = fs.readFileSync(path.join(WEBAPP_DIR, 'styles/app.css'), 'utf-8');
   const js = fs.readFileSync(path.join(WEBAPP_DIR, 'scripts/app.mjs'), 'utf-8');
   const seed = fs.readFileSync(path.join(WEBAPP_DIR, 'assets/v16/seed_bundle.json'), 'utf-8');
 
-  // Canonical 金箭 / 银箭 naming — zero stray 银盾 in user-facing webapp files
+  // Canonical 金箭 / 银箭 naming — zero stray 银盾 in ANY user-facing webapp file or ESM module
   assert.equal(html.includes('银盾'), false, 'Stray 银盾 in index.html');
-  assert.equal(js.includes('银盾'), false, 'Stray 银盾 in app.mjs');
   assert.equal(seed.includes('银盾'), false, 'Stray 银盾 in seed_bundle.json');
+  for (const mjsPath of collectMjsFiles(path.join(WEBAPP_DIR, 'scripts'))) {
+    const content = fs.readFileSync(mjsPath, 'utf-8');
+    assert.equal(content.includes('银盾'), false, `Stray 银盾 in ${path.relative(WEBAPP_DIR, mjsPath)}`);
+  }
 
-  // Favicon exists and is non-empty
+  // Favicon exists and is non-empty; cache-bust version consistently at v=26
   assert.ok(fs.statSync(path.join(WEBAPP_DIR, 'favicon.ico')).size > 100);
-  assert.match(html, /favicon\.ico\?v=25/);
-  assert.match(html, /app\.css\?v=25/);
-  assert.match(html, /app\.mjs\?v=25/);
+  assert.match(html, /favicon\.ico\?v=26/);
+  assert.match(html, /app\.css\?v=26/);
+  assert.match(html, /app\.mjs\?v=26/);
+
+  // Sign in with Apple contract matches backend AppleAuthRequest (displayEmail, never fullName/email)
+  const appleBlock = js.split("apiJson('/auth/apple'", 2)[0].slice(-450);
+  assert.match(appleBlock, /nativeRes\.displayEmail/);
+  assert.match(appleBlock, /applePayload\.displayEmail\s*=/);
+  assert.doesNotMatch(appleBlock, /\bfullName\s*:/);
+  assert.doesNotMatch(appleBlock, /\bemail\s*:\s*nativeRes\.email/);
 
   // Global [hidden] guard & P0-09 voice-seg transition fix
   assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);

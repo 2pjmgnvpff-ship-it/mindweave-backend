@@ -97,7 +97,7 @@ def upgrade() -> None:
                     ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
                         REVOKE ALL ON TABLES FROM mindweave_app;
                 EXCEPTION
-                    WHEN insufficient_privilege THEN
+                    WHEN insufficient_privilege OR undefined_object THEN
                         RAISE NOTICE 'Skipping ALTER DEFAULT PRIVILEGES REVOKE for mindweave_app';
                 END;
             END IF;
@@ -113,29 +113,15 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Security-preserving downgrade: NEVER re-grant the 7 non-RLS system tables
+    # (`users`, `auth_identities`, `refresh_tokens`, `email_otp_challenges`,
+    # `background_jobs`, `audit_log`, `alembic_version`) back to `mindweave_app`,
+    # as doing so would reopen cross-tenant privilege escalation on rollback.
     op.execute(
         """
         DO $$
         BEGIN
-            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mindweave_app') THEN
-                GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
-                    public."users",
-                    public."auth_identities",
-                    public."refresh_tokens",
-                    public."email_otp_challenges",
-                    public."background_jobs",
-                    public."audit_log",
-                    public."alembic_version"
-                TO mindweave_app;
-
-                BEGIN
-                    ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
-                        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mindweave_app;
-                EXCEPTION
-                    WHEN insufficient_privilege THEN
-                        RAISE NOTICE 'Skipping ALTER DEFAULT PRIVILEGES GRANT for mindweave_app';
-                END;
-            END IF;
+            RAISE NOTICE '0005_harden_app_role_privileges downgrade is a security-preserving no-op; non-RLS tables remain revoked from mindweave_app.';
         END
         $$;
         """

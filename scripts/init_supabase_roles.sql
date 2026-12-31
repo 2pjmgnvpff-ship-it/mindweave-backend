@@ -10,13 +10,15 @@
 --   4. External managed databases do NOT auto-run migrations unless you explicitly set
 --      `MINDWEAVE_MIGRATE_ON_BOOT=true` or run `alembic upgrade head` in your release job.
 --
--- Role Separation & RLS Model (matches migrations 0001_baseline .. 0003_p0_auth_revocation):
+-- Role Separation & RLS Model (matches migrations 0001_baseline .. 0005_harden_app_role_privileges):
 --   - `mindweave_owner`: Alembic DDL owner for tables, indexes, RLS policies, and schema upgrades
 --                        (`0001_baseline_baseline_schema_and_rls_policies`,
---                         `0002_v16_card_meta_and_favorites`, `0003_p0_auth_revocation`).
+--                         `0002_v16_card_meta_and_favorites`, `0003_p0_auth_revocation`,
+--                         `0004_organ2_muse_pages_sparks`, `0005_harden_app_role_privileges`).
 --   - `mindweave_app`:   Least-privilege runtime API role (`NOSUPERUSER NOBYPASSRLS`); strictly
 --                        enforced by `ENABLE` + `FORCE ROW LEVEL SECURITY` (`tenant_isolation`
 --                        policy on every tenant table, including `consumed_reauth_jtis` in 0003).
+--                        NEVER receives blanket `ON ALL TABLES` grants.
 --   - `mindweave_system`: Internal auth/worker/bootstrap role (`NOSUPERUSER BYPASSRLS`) used
 --                         only for controlled cross-tenant system flows (OTP, refresh, purge).
 
@@ -64,7 +66,7 @@ BEGIN
     EXECUTE format('GRANT mindweave_owner TO %I', current_user);
   END IF;
 EXCEPTION
-  WHEN insufficient_privilege THEN
+  WHEN insufficient_privilege OR undefined_object THEN
     RAISE NOTICE 'Skipping role membership grant for %; execute ALTER DEFAULT PRIVILEGES as mindweave_owner if needed.', current_user;
 END
 $$;
@@ -72,24 +74,30 @@ $$;
 BEGIN;
 
 -- Existing tables & sequences (idempotent if re-run after Alembic migrations 0001..0005).
--- Executed atomically inside BEGIN..COMMIT so there is ZERO transient window on non-RLS tables.
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO mindweave_app, mindweave_system;
+-- Blanket ALL TABLES DML grants are restricted STRICTLY to `mindweave_system` (never `mindweave_app`!).
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO mindweave_system;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO mindweave_app, mindweave_system;
 
 -- Future tables & sequences created by `mindweave_owner` during Alembic migrations:
-ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
-  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mindweave_app, mindweave_system;
-ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
-  GRANT USAGE, SELECT ON SEQUENCES TO mindweave_app, mindweave_system;
+-- Wrapped in an exception handler so managed DBs where CURRENT_USER lacks membership still succeed.
+-- `mindweave_app` explicitly NEVER inherits default table grants; per-table RLS grants are explicit.
+DO $$
+BEGIN
+  ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mindweave_system;
+  ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+    REVOKE ALL ON TABLES FROM mindweave_app;
+  ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO mindweave_app, mindweave_system;
+EXCEPTION
+  WHEN insufficient_privilege OR undefined_object THEN
+    RAISE NOTICE 'Skipping ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner (run as mindweave_owner if needed).';
+END
+$$;
 
 -- P0-02 Least-Privilege Hardening (matches migration 0005_harden_app_role_privileges):
--- Prevent future non-RLS tables from automatically inheriting `mindweave_app` grants,
--- and strictly enforce dynamically via `pg_class.relrowsecurity` that `mindweave_app` ONLY
--- holds DML grants on RLS-protected tables (`relrowsecurity = true`) and ZERO privileges on
--- any non-RLS system/meta table (current or future!).
-ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public
-  REVOKE ALL ON TABLES FROM mindweave_app;
-
+-- Explicitly revoke all privileges on the 7 core non-RLS system tables and scope `mindweave_app`
+-- DML grants strictly to RLS-protected (`pg_class.relrowsecurity = true`) tables in `public`.
 DO $$
 DECLARE
   rec record;
@@ -134,4 +142,3 @@ END
 $$;
 
 COMMIT;
-

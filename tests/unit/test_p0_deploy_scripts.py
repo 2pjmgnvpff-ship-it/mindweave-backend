@@ -81,6 +81,8 @@ def _mock_mindweave_server(
     openapi_spec: dict[str, Any] | None = None,
     openapi_status: int = 200,
     healthz_status: int = 200,
+    healthz_body: bytes | None = None,
+    healthz_content_type: str = "application/json",
     readyz_status: int = 200,
     bg_post_status: int = 401,
     stale_captures_get_status: int = 405,
@@ -109,8 +111,12 @@ def _mock_mindweave_server(
 
         def do_GET(self) -> None:
             if self.path == "/healthz":
-                payload = json.dumps({"status": "ok", "service": "mindweave-backend"}).encode()
-                self._send_bytes(healthz_status, payload, "application/json")
+                payload = (
+                    healthz_body
+                    if healthz_body is not None
+                    else json.dumps({"status": "ok", "service": "mindweave-backend"}).encode()
+                )
+                self._send_bytes(healthz_status, payload, healthz_content_type)
             elif self.path == "/readyz":
                 payload = json.dumps({"status": "ready", "database": "ok"}).encode()
                 self._send_bytes(readyz_status, payload, "application/json")
@@ -867,3 +873,194 @@ def test_entrypoint_demo_mode_rejects_repo_default_secrets(
         )
     assert res.returncode != 0
     assert expected_fragment in res.stderr
+
+
+def test_verify_live_openapi_accepts_gfe_healthz_404_only_when_readyz_is_200() -> None:
+    gfe_404_html = (
+        b"<!DOCTYPE html><html lang=en><title>Error 404 (Not Found)!!1</title>"
+        b"<p><b>404.</b> That's an error. The requested URL <code>/healthz</code> "
+        b"was not found on this server. Google.</p></html>"
+    )
+    # 1. /readyz=200 + Google GFE HTML 404 on /healthz -> PASS
+    with _mock_mindweave_server(
+        healthz_status=404,
+        healthz_body=gfe_404_html,
+        healthz_content_type="text/html; charset=utf-8",
+        readyz_status=200,
+    ) as gfe_url:
+        res_ok = subprocess.run(
+            [BASH_BIN, str(VERIFY_SCRIPT), gfe_url],
+            env=_minimal_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert res_ok.returncode == 0, (
+        f"GFE /healthz 404 should pass:\n{res_ok.stdout}\n{res_ok.stderr}"
+    )
+    assert "Google Cloud Run GFE reserved path" in res_ok.stdout
+
+    # 2. /readyz=200 + non-GFE JSON 404 on /healthz -> FAIL
+    with _mock_mindweave_server(
+        healthz_status=404,
+        healthz_body=b'{"detail":"Not Found"}',
+        healthz_content_type="application/json",
+        readyz_status=200,
+    ) as non_gfe_url:
+        res_non_gfe = subprocess.run(
+            [BASH_BIN, str(VERIFY_SCRIPT), non_gfe_url],
+            env=_minimal_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert res_non_gfe.returncode != 0
+
+    # 3. /readyz=503 + GFE HTML 404 on /healthz -> FAIL
+    with _mock_mindweave_server(
+        healthz_status=404,
+        healthz_body=gfe_404_html,
+        healthz_content_type="text/html; charset=utf-8",
+        readyz_status=503,
+    ) as unready_url:
+        res_unready = subprocess.run(
+            [BASH_BIN, str(VERIFY_SCRIPT), unready_url],
+            env=_minimal_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert res_unready.returncode != 0
+
+    # 4. /readyz=200 + HTTP 500 on /healthz -> FAIL
+    with _mock_mindweave_server(healthz_status=500, readyz_status=200) as err_url:
+        res_500 = subprocess.run(
+            [BASH_BIN, str(VERIFY_SCRIPT), err_url],
+            env=_minimal_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert res_500.returncode != 0
+
+
+def test_deploy_cloudrun_forwards_validated_vars_and_rejects_plaintext_s3_secret(
+    tmp_path: Path,
+) -> None:
+    # 1. Plaintext MINDWEAVE_S3_SECRET_ACCESS_KEY CLI injection fails closed in prod
+    bad_env = _minimal_env(
+        {
+            "MINDWEAVE_ENVIRONMENT": "prod",
+            "MINDWEAVE_APP_DATABASE_URL_SECRET": "app-db:latest",
+            "MINDWEAVE_SYSTEM_DATABASE_URL_SECRET": "sys-db:latest",
+            "MINDWEAVE_KEK_HEX_SECRET": "kek:latest",
+            "MINDWEAVE_JWT_SECRET_SECRET": "jwt:latest",
+            "CORS_ORIGINS": '["https://app.mindweave.example"]',
+            "MINDWEAVE_STORAGE_BACKEND": "s3",
+            "MINDWEAVE_S3_BUCKET": "mw-prod-blobs",
+            "MINDWEAVE_S3_ENDPOINT": "https://oss-cn-shanghai.aliyuncs.com",
+            "MINDWEAVE_S3_ACCESS_KEY_ID": "ak-public",
+            "MINDWEAVE_S3_SECRET_ACCESS_KEY": "plaintext-s3-secret-must-fail",
+        }
+    )
+    res_bad = subprocess.run(
+        [BASH_BIN, str(DEPLOY_SCRIPT)],
+        env=bad_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad.returncode != 0
+    assert "MINDWEAVE_S3_SECRET_ACCESS_KEY" in res_bad.stderr
+
+    # 2. Valid prod config forwards Gemini ack, S3 alias/style/prefix, KEK, LoRA, APNs/VAPID & worker --port
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    gcloud_log = tmp_path / "gcloud_forward.jsonl"
+    with _mock_mindweave_server() as mock_url:
+        _install_fake_gcloud(stub_bin, gcloud_log, mock_url)
+        ok_env = _minimal_env(
+            {
+                "PATH": f"{stub_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "PROJECT_ID": "mw-prod-project",
+                "MINDWEAVE_ENVIRONMENT": "prod",
+                "MINDWEAVE_APP_DATABASE_URL_SECRET": "app-db:latest",
+                "MINDWEAVE_SYSTEM_DATABASE_URL_SECRET": "sys-db:latest",
+                "MINDWEAVE_KEK_HEX_SECRET": "kek:latest",
+                "MINDWEAVE_KEK_KEYRING_SECRET": "kek-ring:latest",
+                "MINDWEAVE_KEK_ID": "kek-prod-v2",
+                "MINDWEAVE_JWT_SECRET_SECRET": "jwt:latest",
+                "MINDWEAVE_STORAGE_BACKEND": "s3",
+                "MINDWEAVE_S3_BUCKET": "mw-prod-blobs",
+                "MINDWEAVE_S3_ENDPOINT": "https://oss-cn-shanghai.aliyuncs.com",
+                "MINDWEAVE_S3_REGION": "cn-shanghai",
+                "MINDWEAVE_S3_KEY_PREFIX": "mw-v2",
+                "MINDWEAVE_S3_ADDRESSING_STYLE": "virtual",
+                "MINDWEAVE_S3_ACCESS_KEY_ID_SECRET": "s3-ak:latest",
+                "MINDWEAVE_S3_SECRET_ACCESS_KEY_SECRET": "s3-sk:latest",
+                "MINDWEAVE_S3_SESSION_TOKEN_SECRET": "s3-sts:latest",
+                "MINDWEAVE_GEMINI_PAID_TIER_ACKNOWLEDGED": "true",
+                "MINDWEAVE_LORA_BASE_URL": "https://lora.internal.example/v1",
+                "MINDWEAVE_LORA_EXTRACT_BASE_URL": "https://lora-ext.internal.example/v1",
+                "MINDWEAVE_LORA_API_KEY_SECRET": "lora-key:latest",
+                "MINDWEAVE_APNS_KEY_ID": "KEY1234567",
+                "MINDWEAVE_APNS_TEAM_ID": "TEAM123456",
+                "MINDWEAVE_APNS_BUNDLE_ID": "app.mindweave.ios",
+                "MINDWEAVE_APNS_USE_SANDBOX": "false",
+                "MINDWEAVE_WEB_PUSH_VAPID_PUBLIC_KEY": "BPubKeyProd",
+                "MINDWEAVE_WEB_PUSH_VAPID_SUBJECT": "mailto:push@mindweave.app",
+                "CORS_ORIGINS": '["https://app.mindweave.example"]',
+            }
+        )
+        res_ok = subprocess.run(
+            [BASH_BIN, str(DEPLOY_SCRIPT)],
+            env=ok_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert res_ok.returncode == 0, (
+        f"Prod forward failed:\nstdout={res_ok.stdout}\nstderr={res_ok.stderr}"
+    )
+    calls = [json.loads(line) for line in gcloud_log.read_text(encoding="utf-8").splitlines()]
+    deploy_calls = [c for c in calls if c[:2] == ["run", "deploy"]]
+    assert len(deploy_calls) == 2
+    api_env = deploy_calls[0][deploy_calls[0].index("--update-env-vars") + 1]
+    api_secrets = deploy_calls[0][deploy_calls[0].index("--set-secrets") + 1]
+    for expected in (
+        "MINDWEAVE_GEMINI_PAID_TIER_ACKNOWLEDGED=true",
+        "MINDWEAVE_STORAGE_BACKEND=s3",
+        "MINDWEAVE_BLOB_STORAGE_BACKEND=s3",
+        "MINDWEAVE_S3_ENDPOINT_URL=https://oss-cn-shanghai.aliyuncs.com",
+        "MINDWEAVE_S3_KEY_PREFIX=mw-v2",
+        "MINDWEAVE_S3_ADDRESSING_STYLE=virtual",
+        "MINDWEAVE_KEK_ID=kek-prod-v2",
+        "MINDWEAVE_LORA_BASE_URL=https://lora.internal.example/v1",
+        "MINDWEAVE_LORA_EXTRACT_BASE_URL=https://lora-ext.internal.example/v1",
+        "MINDWEAVE_APNS_KEY_ID=KEY1234567",
+        "MINDWEAVE_APNS_TEAM_ID=TEAM123456",
+        "MINDWEAVE_APNS_BUNDLE_ID=app.mindweave.ios",
+        "MINDWEAVE_APNS_USE_SANDBOX=false",
+        "MINDWEAVE_WEB_PUSH_VAPID_PUBLIC_KEY=BPubKeyProd",
+        "MINDWEAVE_WEB_PUSH_VAPID_SUBJECT=mailto:push@mindweave.app",
+    ):
+        assert expected in api_env, f"Missing {expected!r} in {api_env!r}"
+    for expected_secret in (
+        "MINDWEAVE_KEK_KEYRING=kek-ring:latest",
+        "MINDWEAVE_LORA_API_KEY=lora-key:latest",
+        "MINDWEAVE_S3_SESSION_TOKEN=s3-sts:latest",
+    ):
+        assert expected_secret in api_secrets
+
+    worker_call = deploy_calls[1]
+    assert "--port" in worker_call
+    assert worker_call[worker_call.index("--port") + 1] == "8080"
+
+
+def test_entrypoint_advisory_lock_uses_statement_cache_zero_lock_timeout_and_scheme_norm() -> None:
+    content = ENTRYPOINT_SCRIPT.read_text(encoding="utf-8")
+    assert "statement_cache_size=0" in content
+    assert "SET lock_timeout = '30s'" in content
+    assert "postgresql+psycopg://" in content
+    assert "postgresql+psycopg2://" in content
+    assert "postgresql+asyncpg://" in content

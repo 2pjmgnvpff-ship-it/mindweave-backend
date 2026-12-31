@@ -401,6 +401,9 @@ def create_app(
                     pass
                 app_instance.state.embedded_worker_task = None
             if owns_container:
+                aclose_storage = getattr(app_container.storage, "aclose", None)
+                if callable(aclose_storage):
+                    await aclose_storage()
                 await app_container.db.dispose()
             logger.info("app.shutdown", service=resolved_settings.service_name)
 

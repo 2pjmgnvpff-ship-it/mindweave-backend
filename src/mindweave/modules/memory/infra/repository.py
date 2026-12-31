@@ -331,9 +331,9 @@ async def create_person_with_primary_alias(
         from mindweave.core.crypto import ALIAS_BLIND_INDEX_DOMAIN
 
         alias_id = new_id()
-        alias_hmac = cipher.compute_blind_index(
-            dek,
+        alias_hmac = cipher.compute_user_blind_index(
             user_id=scope.user_id,
+            dek=dek,
             domain=ALIAS_BLIND_INDEX_DOMAIN,
             normalized_value=norm,
         )

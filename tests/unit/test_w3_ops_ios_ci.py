@@ -55,11 +55,12 @@ def test_init_supabase_roles_sql_least_privilege_grants_mw094() -> None:
     assert "GRANT USAGE ON SCHEMA public TO mindweave_app, mindweave_system;" in sql
     assert "REVOKE CREATE ON SCHEMA public FROM mindweave_app, mindweave_system;" in sql
 
-    # Existing table & sequence DML grants
+    # Existing table & sequence DML grants (blanket ALL TABLES strictly restricted to mindweave_system)
     assert (
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO mindweave_app, mindweave_system;"
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO mindweave_system;"
         in sql
     )
+    assert "ON ALL TABLES IN SCHEMA public TO mindweave_app" not in sql
     assert (
         "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO mindweave_app, mindweave_system;"
         in sql
@@ -69,22 +70,26 @@ def test_init_supabase_roles_sql_least_privilege_grants_mw094() -> None:
     normalized = re.sub(r"\s+", " ", sql)
     assert (
         "ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public "
-        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mindweave_app, mindweave_system;"
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mindweave_system;"
     ) in normalized
     assert (
         "ALTER DEFAULT PRIVILEGES FOR ROLE mindweave_owner IN SCHEMA public "
         "GRANT USAGE, SELECT ON SEQUENCES TO mindweave_app, mindweave_system;"
     ) in normalized
 
-    # Comments document migrations 0001..0003 and RLS separation accurately
+    # Comments document migrations 0001..0005 and RLS separation accurately
     assert "0001_baseline" in sql
     assert "0002_v16_card_meta_and_favorites" in sql
     assert "0003_p0_auth_revocation" in sql
+    assert "0005_harden_app_role_privileges" in sql
     assert "consumed_reauth_jtis" in sql
 
     # P0-02 least-privilege hardening: revoke mindweave_app DML on all 7 non-RLS tables
+    # and scope mindweave_app DML grants strictly to relrowsecurity=true tables
     assert "REVOKE ALL ON TABLES FROM mindweave_app" in normalized
     assert "REVOKE ALL PRIVILEGES ON TABLE public.%I FROM mindweave_app" in sql
+    assert "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO mindweave_app" in sql
+    assert "rec.relrowsecurity" in sql
     for non_rls_table in (
         "users",
         "auth_identities",
@@ -133,6 +138,10 @@ def test_sync_ios_web_bundle_syntax_and_atomic_structure_mw096() -> None:
     assert "scripts/dom_safe.mjs" in src
     assert "scripts/state_epoch.mjs" in src
     assert "scripts/native_bridge.mjs" in src
+    assert "scripts/modules/pinyin_and_text.mjs" in src
+    assert "scripts/modules/dates_and_lunar.mjs" in src
+    assert "scripts/modules/ios_multipart.mjs" in src
+    assert "scripts/modules/chroma_and_oklab.mjs" in src
     assert "favicon.ico" in src
 
 
@@ -184,6 +193,13 @@ def test_sync_ios_web_bundle_standard_vs_release_mode_mw096(tmp_path: Path) -> N
     assert (std_dest / "scripts" / "native_bridge.mjs").is_file()
     assert (std_dest / "scripts" / "dom_safe.mjs").is_file()
     assert (std_dest / "scripts" / "state_epoch.mjs").is_file()
+    for mod_name in (
+        "pinyin_and_text.mjs",
+        "dates_and_lunar.mjs",
+        "ios_multipart.mjs",
+        "chroma_and_oklab.mjs",
+    ):
+        assert (std_dest / "scripts" / "modules" / mod_name).is_file()
     assert (std_dest / "assets" / "v16" / "seed_bundle.json").is_file()
     assert (std_dest / "assets" / "v16" / "yf_manzi_hero.webp").is_file()
 
@@ -199,6 +215,13 @@ def test_sync_ios_web_bundle_standard_vs_release_mode_mw096(tmp_path: Path) -> N
     assert (rel_dest / "scripts" / "app.mjs").is_file()
     assert (rel_dest / "scripts" / "dom_safe.mjs").is_file()
     assert (rel_dest / "scripts" / "state_epoch.mjs").is_file()
+    for mod_name in (
+        "pinyin_and_text.mjs",
+        "dates_and_lunar.mjs",
+        "ios_multipart.mjs",
+        "chroma_and_oklab.mjs",
+    ):
+        assert (rel_dest / "scripts" / "modules" / mod_name).is_file()
     assert (rel_dest / "assets" / "v16" / "seed_bundle.json").is_file()
     assert not (rel_dest / "assets" / "gleb").exists()
     assert not (rel_dest / "assets" / "photos").exists()
@@ -425,12 +448,14 @@ def test_simulator_xcuitest_semantic_labels_and_deprecated_selector_guard() -> N
 
     # All current canonical 金箭 / 银箭 semantic accessibility labels must be used
     required_labels = (
+        '"立即体验示范手帐"',
         '"记一笔"',
         '"打开丘比特关系伴侣"',
         '"关闭人物档案面板"',
         '"关闭人物名册面板"',
         '"关闭设置面板"',
         '"全部人物名册"',
+        '"友圈近况"',
         '"断弧分拣"',
         '"寻句检索"',
         '"设置与数据主权"',
@@ -438,6 +463,7 @@ def test_simulator_xcuitest_semantic_labels_and_deprecated_selector_guard() -> N
         '"关闭手帐抽屉"',
         '"返回手帐"',
         '"银箭 · 边界"',
+        '"确认切入银箭"',
         '"银箭"',
         '"人物名册"',
     )
@@ -450,8 +476,9 @@ def test_simulator_xcuitest_semantic_labels_and_deprecated_selector_guard() -> N
     assert "app.textFields.matching(" in src
     assert "findCupidChatInput(timeout: 10)" in src
 
-    # Zero deprecated / drifted selectors (including retired 银盾) may re-enter XCUITest
+    # Zero deprecated / drifted selectors (including retired 银盾 & stale guest CTA) may re-enter XCUITest
     deprecated_tokens = (
+        "立即开启我的私人手帐",
         "按住断弧语音或轻点随记",
         "进入丘比特全屏对话",
         '"关闭面板"',
@@ -499,6 +526,7 @@ def test_xcuitest_labels_cross_checked_against_live_webapp_sources() -> None:
     )
 
     cross_checked_labels = (
+        "立即体验示范手帐",
         "记一笔",
         "断弧分拣",
         "打开丘比特关系伴侣",
@@ -506,7 +534,9 @@ def test_xcuitest_labels_cross_checked_against_live_webapp_sources() -> None:
         "关闭人物名册面板",
         "关闭设置面板",
         "全部人物名册",
+        "友圈近况",
         "银箭 · 边界",
+        "确认切入银箭",
         "金箭 · 记爱",
         "寻句检索",
         "设置与数据主权",

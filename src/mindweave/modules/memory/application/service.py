@@ -1986,9 +1986,9 @@ class MemoryService:
                         if norm:
                             from mindweave.core.crypto import ALIAS_BLIND_INDEX_DOMAIN
 
-                            hmac_val = self.container.cipher.compute_blind_index(
-                                dek,
+                            hmac_val = self.container.cipher.compute_user_blind_index(
                                 user_id=scope.user_id,
+                                dek=dek,
                                 domain=ALIAS_BLIND_INDEX_DOMAIN,
                                 normalized_value=norm,
                             )

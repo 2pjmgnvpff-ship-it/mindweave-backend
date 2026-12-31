@@ -61,13 +61,17 @@ class EnvKekProvider:
         kek_id: str = "kek-local-v1",
         kek_keyring: dict[str, str] | None = None,
     ) -> None:
-        raw = bytes.fromhex(kek_hex)
+        raw = bytes.fromhex(kek_hex.strip())
         if len(raw) != 32:
             raise ValueError("KEK must be 32 bytes (64 hex chars)")
+        clean_primary_id = kek_id.strip()
+        if not clean_primary_id:
+            raise ValueError("KEK id must be non-empty")
         self._kek = raw
         self._aes = AESGCM(raw)
-        self._kek_id = kek_id
-        self._keyring: dict[str, AESGCM] = {kek_id: self._aes}
+        self._kek_id = clean_primary_id
+        self._keyring: dict[str, AESGCM] = {clean_primary_id: self._aes}
+        raw_seen: dict[str, bytes] = {clean_primary_id: raw}
         if kek_keyring:
             for ring_id, ring_hex in kek_keyring.items():
                 clean_id = str(ring_id).strip()
@@ -76,6 +80,14 @@ class EnvKekProvider:
                 ring_bytes = bytes.fromhex(str(ring_hex).strip())
                 if len(ring_bytes) != 32:
                     raise ValueError(f"Keyring entry {clean_id!r} must be 32 bytes (64 hex chars)")
+                existing_raw = raw_seen.get(clean_id)
+                if existing_raw is not None:
+                    if not hmac.compare_digest(existing_raw, ring_bytes):
+                        raise ValueError(
+                            f"Conflicting KEK material for kek_id {clean_id!r} in kek_keyring"
+                        )
+                    continue
+                raw_seen[clean_id] = ring_bytes
                 self._keyring[clean_id] = AESGCM(ring_bytes)
 
     @property
@@ -134,12 +146,15 @@ class AliyunKmsStubProvider:
 @dataclass(slots=True)
 class _CachedDek:
     dek: bytearray
-    blind_subkey: bytes
+    blind_subkey: bytearray
+    kek_id: str
     expires_at: float
 
     def zeroize(self) -> None:
         for i in range(len(self.dek)):
             self.dek[i] = 0
+        for i in range(len(self.blind_subkey)):
+            self.blind_subkey[i] = 0
 
 
 class EnvelopeCipher:
@@ -165,7 +180,7 @@ class EnvelopeCipher:
     def generate_wrapped_dek(self, user_id: UUID) -> tuple[bytes, str]:
         dek = os.urandom(32)
         wrapped = self._kek.wrap_dek(user_id=user_id, dek=dek)
-        self._put_cache(user_id, dek)
+        self._put_cache(user_id, dek, kek_id=self._kek.kek_id)
         return wrapped, self._kek.kek_id
 
     def load_dek(
@@ -184,14 +199,14 @@ class EnvelopeCipher:
         with self._lock:
             cached = self._cache.get(user_id)
             if cached is not None:
-                if cached.expires_at > now:
+                if cached.expires_at > now and cached.kek_id == kek_id:
                     self._cache.move_to_end(user_id)
                     return bytes(cached.dek)
                 cached.zeroize()
                 del self._cache[user_id]
 
         dek = self._kek.unwrap_dek(user_id=user_id, wrapped_dek=wrapped_dek, kek_id=kek_id)
-        self._put_cache(user_id, dek)
+        self._put_cache(user_id, dek, kek_id=kek_id)
         return dek
 
     def evict_user_dek(self, user_id: UUID) -> None:
@@ -207,7 +222,7 @@ class EnvelopeCipher:
                 cached.zeroize()
             self._cache.clear()
 
-    def _put_cache(self, user_id: UUID, dek: bytes) -> None:
+    def _put_cache(self, user_id: UUID, dek: bytes, *, kek_id: str) -> None:
         subkey = _derive_blind_subkey(dek, user_id)
         with self._lock:
             old = self._cache.pop(user_id, None)
@@ -218,7 +233,8 @@ class EnvelopeCipher:
                 evicted.zeroize()
             self._cache[user_id] = _CachedDek(
                 dek=bytearray(dek),
-                blind_subkey=subkey,
+                blind_subkey=bytearray(subkey),
+                kek_id=kek_id,
                 expires_at=time.monotonic() + self._ttl,
             )
 
@@ -312,6 +328,32 @@ class EnvelopeCipher:
             row_id=row_id,
         )
         return json.loads(raw)
+
+    def compute_user_blind_index(
+        self,
+        *,
+        user_id: UUID,
+        dek: bytes,
+        domain: str,
+        normalized_value: str,
+    ) -> bytes:
+        """Compute tenant-isolated HMAC-SHA256 blind index reusing cached subkey in O(1) iff DEK matches."""
+        subkey: bytes | None = None
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cache.get(user_id)
+            if cached is not None:
+                if cached.expires_at > now:
+                    if hmac.compare_digest(cached.dek, dek):
+                        self._cache.move_to_end(user_id)
+                        subkey = bytes(cached.blind_subkey)
+                else:
+                    cached.zeroize()
+                    del self._cache[user_id]
+        if subkey is None:
+            subkey = _derive_blind_subkey(dek, user_id)
+        msg = f"{domain}:{normalized_value}".encode()
+        return hmac.new(subkey, msg, hashlib.sha256).digest()
 
     @staticmethod
     def compute_blind_index(

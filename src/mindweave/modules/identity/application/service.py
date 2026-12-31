@@ -234,10 +234,15 @@ class IdentityService:
         client_ip: str | None,
         capacity: int,
     ) -> None:
-        ip_key = (client_ip or "").strip() or "unknown"
+        from mindweave.core.ratelimit import anonymize_rate_limit_subject
+
+        ip_digest = anonymize_rate_limit_subject(
+            client_ip or "",
+            self._container.settings.jwt_secret,
+        )
         window = float(self.OTP_RATE_LIMIT_WINDOW_SECONDS)
         self._container.rate_limiter.check(
-            f"otp:{action}:ip:{ip_key}",
+            f"otp:{action}:ip:{ip_digest}",
             capacity=max(1, capacity),
             refill_per_second=max(1, capacity) / window,
         )
@@ -249,10 +254,15 @@ class IdentityService:
         email_hmac: bytes,
         capacity: int,
     ) -> None:
-        ip_key = (client_ip or "").strip() or "unknown"
+        from mindweave.core.ratelimit import anonymize_rate_limit_subject
+
+        ip_digest = anonymize_rate_limit_subject(
+            client_ip or "",
+            self._container.settings.jwt_secret,
+        )
         window = float(self.OTP_RATE_LIMIT_WINDOW_SECONDS)
         self._container.rate_limiter.check(
-            f"otp:request:ip_email:{ip_key}:{email_hmac.hex()}",
+            f"otp:request:ip_email:{ip_digest}:{email_hmac.hex()}",
             capacity=max(1, capacity),
             refill_per_second=max(1, capacity) / window,
         )

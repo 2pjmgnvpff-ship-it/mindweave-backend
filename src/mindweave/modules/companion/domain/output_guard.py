@@ -88,6 +88,22 @@ _RESIDUAL_REC_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Clear AI/customer-service throat-clearing prefixes stripped from the start of replies.
+# Deliberately excludes "感谢你的信任，" so natural human clauses like
+# "感谢你的信任，愿意把这么私密的事告诉我。" are never mangled into sentence fragments.
+_CHATBOT_THROAT_CLEARING_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:(?:好的|好哒|明白)[呀啦呢]?[，,、！!。.\s]*)?收到你的(?:消息|提问|问题|倾诉|分享)(?:啦|了|呀|呢)?[！!。，,~～\s]+|"
+    r"(?:好的|好哒|明白)[呀啦呢]?[，,、\s]*(?:收到(?:啦|了)|我明白了)[！!。，,~～\s]+|"
+    r"感谢(?:你|您)的(?:提问|分享)[！!。，,~～\s]+|"
+    r"很高兴为(?:你|您)服务[！!。，,~～\s]+|"
+    r"这(?:真)?是一个很(?:好|棒|有价值)的问题[！!。，,~～\s]+|"
+    r"作为(?:一[个名位])?(?:AI|人工智能)(?:助手|伴侣|模型|语言模型)?[，,。！!\s]*|"
+    r"(?:(?:好的|好哒)[呀啦呢]?[，,、！!。.\s]*)?(?:当然可以|没问题)(?:啦|呀|呢)?[！!。，,~～\s]+"
+    r")",
+    re.IGNORECASE,
+)
+
 _CLEAN_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 _STRAY_CLAUSE_PUNCT_RE = re.compile(
     r"(?:^[，,。；;、·\-—:：\s]+)|(?:[，,、·\-—:：\s]+(?=[。！？!?]))"
@@ -121,10 +137,16 @@ class GuardrailReport:
     removed_parasitic: tuple[str, ...] = field(default_factory=tuple)
     removed_scoring: tuple[str, ...] = field(default_factory=tuple)
     removed_dev_jargon: tuple[str, ...] = field(default_factory=tuple)
+    stripped_robotic_prefixes: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def triggered(self) -> bool:
-        return bool(self.removed_parasitic or self.removed_scoring or self.removed_dev_jargon)
+        return bool(
+            self.removed_parasitic
+            or self.removed_scoring
+            or self.removed_dev_jargon
+            or self.stripped_robotic_prefixes
+        )
 
 
 def _iter_code_spans(text: str) -> list[tuple[int, int]]:
@@ -318,7 +340,21 @@ def sanitize_text(text: str, *, allow_empty: bool = True) -> GuardrailReport:
             removed_jargon.append(phrase)
             masked = masked.replace(phrase, "")
 
-    cleaned = _restore_code_spans(_tidy_prose_masked(masked), protected)
+    tidied_masked = _tidy_prose_masked(masked)
+    stripped_prefixes: list[str] = []
+    while True:
+        prefix_match = _CHATBOT_THROAT_CLEARING_PREFIX_RE.match(tidied_masked)
+        if prefix_match is None:
+            break
+        remainder = tidied_masked[prefix_match.end() :].lstrip()
+        if len(remainder) < 4:
+            break
+        matched_prefix = prefix_match.group(0).strip()
+        if matched_prefix:
+            stripped_prefixes.append(matched_prefix)
+        tidied_masked = remainder
+
+    cleaned = _restore_code_spans(tidied_masked, protected)
     if not cleaned and not allow_empty:
         cleaned = FALLBACK_SAFE_REPLY
 
@@ -327,6 +363,7 @@ def sanitize_text(text: str, *, allow_empty: bool = True) -> GuardrailReport:
         removed_parasitic=tuple(dict.fromkeys(removed_parasitic)),
         removed_scoring=tuple(dict.fromkeys(removed_scoring)),
         removed_dev_jargon=tuple(dict.fromkeys(removed_jargon)),
+        stripped_robotic_prefixes=tuple(dict.fromkeys(stripped_prefixes)),
     )
 
 
@@ -378,6 +415,7 @@ def sanitize_companion_output(
     parasitic = list(reply_rep.removed_parasitic)
     scoring = list(reply_rep.removed_scoring)
     jargon = list(reply_rep.removed_dev_jargon)
+    robotic_prefixes = list(reply_rep.stripped_robotic_prefixes)
 
     if output.whisper_note:
         w_rep = sanitize_text(output.whisper_note, allow_empty=True)
@@ -385,6 +423,7 @@ def sanitize_companion_output(
         parasitic.extend(w_rep.removed_parasitic)
         scoring.extend(w_rep.removed_scoring)
         jargon.extend(w_rep.removed_dev_jargon)
+        robotic_prefixes.extend(w_rep.stripped_robotic_prefixes)
 
     cleaned_perspectives: list[str] = []
     if tier is None or tier is Tier.GOLD:
@@ -393,6 +432,7 @@ def sanitize_companion_output(
             parasitic.extend(p_rep.removed_parasitic)
             scoring.extend(p_rep.removed_scoring)
             jargon.extend(p_rep.removed_dev_jargon)
+            robotic_prefixes.extend(p_rep.stripped_robotic_prefixes)
             if p_rep.cleaned_text:
                 cleaned_perspectives.append(p_rep.cleaned_text)
 
@@ -403,6 +443,7 @@ def sanitize_companion_output(
         parasitic.extend(s_rep.removed_parasitic)
         scoring.extend(s_rep.removed_scoring)
         jargon.extend(s_rep.removed_dev_jargon)
+        robotic_prefixes.extend(s_rep.stripped_robotic_prefixes)
         if s_rep.cleaned_text:
             cleaned_suggestions.append(s_rep.cleaned_text)
 
@@ -410,6 +451,7 @@ def sanitize_companion_output(
     if output.disclaimer:
         d_rep = sanitize_text(output.disclaimer, allow_empty=True)
         disclaimer_cleaned = d_rep.cleaned_text or None
+        robotic_prefixes.extend(d_rep.stripped_robotic_prefixes)
 
     sanitized = output.model_copy(
         update={
@@ -425,6 +467,7 @@ def sanitize_companion_output(
         removed_parasitic=tuple(dict.fromkeys(parasitic)),
         removed_scoring=tuple(dict.fromkeys(scoring)),
         removed_dev_jargon=tuple(dict.fromkeys(jargon)),
+        stripped_robotic_prefixes=tuple(dict.fromkeys(robotic_prefixes)),
     )
     return sanitized, combined_report
 

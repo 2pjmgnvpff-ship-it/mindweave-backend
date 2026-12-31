@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -16,43 +20,106 @@ from mindweave.core.errors import QuotaExceededError, RateLimitedError
 from mindweave.core.orm import CaptureRow, ChatMessageRow
 from mindweave.shared.scopes import UserScope
 
+_IDLE_EVICTION_SCAN_LIMIT = 8
+
+
+def anonymize_rate_limit_subject(raw_subject: str, key: str | bytes) -> str:
+    """Compute keyed HMAC-SHA256 zero-PII digest (32 hex chars) for rate-limit keys (Invariant I10)."""
+    key_bytes = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+    if not key_bytes:
+        raise ValueError("Rate-limit subject anonymization requires a non-empty HMAC key")
+    cleaned = (raw_subject or "").strip() or "unknown"
+    msg = f"mw:rl:subject:v1:{cleaned}".encode()
+    return hmac.new(key_bytes, msg, hashlib.sha256).hexdigest()[:32]
+
 
 @dataclass(slots=True)
 class _Bucket:
     tokens: float
     last_refill: float
+    capacity: float
+    refill_per_second: float
 
 
 class TokenBucketRateLimiter:
-    """Thread-safe token-bucket rate limiter keyed by `(scope, route)`."""
+    """Thread-safe O(1) LRU idle-first token-bucket rate limiter keyed by `(scope, route)`."""
 
     def __init__(self, *, max_buckets: int = 10_000) -> None:
         self._lock = threading.Lock()
-        self._buckets: dict[str, _Bucket] = {}
-        self._max_buckets = max_buckets
+        self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
+        self._max_buckets = max(1, int(max_buckets))
+
+    def _evict_idle_or_lru_unlocked(self, now: float) -> None:
+        evict_key: str | None = None
+        scanned = 0
+        for cand_key, cand_b in self._buckets.items():
+            scanned += 1
+            refilled = cand_b.tokens + max(0.0, now - cand_b.last_refill) * cand_b.refill_per_second
+            if refilled >= cand_b.capacity:
+                evict_key = cand_key
+                break
+            if scanned >= _IDLE_EVICTION_SCAN_LIMIT:
+                break
+        if evict_key is not None:
+            del self._buckets[evict_key]
+        elif self._buckets:
+            self._buckets.popitem(last=False)
 
     def check(self, key: str, *, capacity: int, refill_per_second: float) -> None:
+        self.check_many(((key, capacity, refill_per_second),))
+
+    def check_many(self, checks: Sequence[tuple[str, int, float]]) -> None:
+        """Atomically verify all `(key, capacity, refill_per_second)` buckets before consuming tokens."""
+        if not checks:
+            return
         now = time.monotonic()
         with self._lock:
-            bucket = self._buckets.get(key)
-            if bucket is None:
-                if len(self._buckets) >= self._max_buckets:
-                    # Evict oldest inserted key
-                    oldest = next(iter(self._buckets))
-                    del self._buckets[oldest]
-                self._buckets[key] = _Bucket(tokens=float(capacity - 1), last_refill=now)
-                return
+            # Phase 1: evaluate effective token counts without deducting any token on failure.
+            planned: list[tuple[str, float, float, float]] = []
+            pending_deductions: dict[str, float] = {}
+            for key, capacity, refill_per_second in checks:
+                cap_f = float(max(1, capacity))
+                rate_f = max(float(refill_per_second), 0.0001)
+                bucket = self._buckets.get(key)
+                if bucket is None:
+                    base_available = cap_f
+                else:
+                    elapsed = max(0.0, now - bucket.last_refill)
+                    base_available = min(cap_f, bucket.tokens + elapsed * rate_f)
+                available = base_available - pending_deductions.get(key, 0.0)
+                if available < 1.0:
+                    retry_after = max(1, int((1.0 - available) / rate_f))
+                    if bucket is not None:
+                        bucket.capacity = cap_f
+                        bucket.refill_per_second = rate_f
+                        bucket.tokens = base_available
+                        bucket.last_refill = now
+                        self._buckets.move_to_end(key)
+                    raise RateLimitedError(
+                        "Rate limit exceeded. Please slow down and try again shortly.",
+                        extensions={"retryAfterSeconds": retry_after},
+                    )
+                pending_deductions[key] = pending_deductions.get(key, 0.0) + 1.0
+                planned.append((key, cap_f, rate_f, available - 1.0))
 
-            elapsed = max(0.0, now - bucket.last_refill)
-            bucket.tokens = min(float(capacity), bucket.tokens + elapsed * refill_per_second)
-            bucket.last_refill = now
-            if bucket.tokens < 1.0:
-                retry_after = max(1, int((1.0 - bucket.tokens) / max(refill_per_second, 0.001)))
-                raise RateLimitedError(
-                    "Rate limit exceeded. Please slow down and try again shortly.",
-                    extensions={"retryAfterSeconds": retry_after},
-                )
-            bucket.tokens -= 1.0
+            # Phase 2: all checks passed — commit deductions and refresh LRU order.
+            for key, cap_f, rate_f, remaining in planned:
+                bucket = self._buckets.get(key)
+                if bucket is None:
+                    if len(self._buckets) >= self._max_buckets:
+                        self._evict_idle_or_lru_unlocked(now)
+                    self._buckets[key] = _Bucket(
+                        tokens=remaining,
+                        last_refill=now,
+                        capacity=cap_f,
+                        refill_per_second=rate_f,
+                    )
+                else:
+                    bucket.capacity = cap_f
+                    bucket.refill_per_second = rate_f
+                    bucket.tokens = remaining
+                    bucket.last_refill = now
+                    self._buckets.move_to_end(key)
 
     def reset(self) -> None:
         with self._lock:
@@ -77,8 +144,6 @@ class QuotaService:
         tz = ZoneInfo(tz_name)
         local_now = self._clock.now().astimezone(tz)
         start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-        from datetime import timedelta
-
         end_local = start_local + timedelta(days=1)
         return start_local.astimezone(UTC), end_local.astimezone(UTC)
 

@@ -470,6 +470,7 @@ class OpenAICompatibleAdapter:
             raw_content = str(message.get("content") or "")
             reasoning_content = str(message.get("reasoning_content") or "")
             stripped_content, inline_think = _strip_leading_think_block(raw_content)
+            inline_atem_tool_calls: tuple[dict[str, Any], ...] = ()
             if not request.raw_atem_passthrough and (
                 "<|channel|>" in stripped_content
                 or "<|end|>" in stripped_content
@@ -491,6 +492,18 @@ class OpenAICompatibleAdapter:
                     inline_think = "\n".join(
                         p for p in (inline_think, atem_parsed.self_thought.strip()) if p
                     )
+                if atem_parsed.tool_calls:
+                    inline_atem_tool_calls = tuple(
+                        {
+                            "id": tc.call_id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for tc in atem_parsed.tool_calls
+                    )
             clean_content = raw_content if request.raw_atem_passthrough else stripped_content
 
             raw_tcs = message.get("tool_calls")
@@ -499,6 +512,8 @@ class OpenAICompatibleAdapter:
                 if isinstance(raw_tcs, list)
                 else ()
             )
+            if not tool_calls and inline_atem_tool_calls:
+                tool_calls = inline_atem_tool_calls
 
             usage = data.get("usage") or {}
             in_tok = int(usage.get("prompt_tokens") or 0) or estimate_token_count(request.prompt)

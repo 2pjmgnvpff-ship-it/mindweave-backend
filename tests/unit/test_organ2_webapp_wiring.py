@@ -111,18 +111,30 @@ def test_organ2_css_mobile_ios_redlines_and_cache_version_bump() -> None:
     css = _read(APP_CSS)
     js = _read(APP_MJS)
 
-    # Cache-bust query versions match across CSS & JS and >= 25
+    # Cache-bust query versions match across favicon, CSS & JS and >= 26
+    fav_ver = re.search(r"/favicon\.ico\?v=(\d+)", html)
     css_ver = re.search(r"/styles/app\.css\?v=(\d+)", html)
     js_ver = re.search(r"/scripts/app\.mjs\?v=(\d+)", html)
-    assert css_ver is not None and js_ver is not None
-    assert css_ver.group(1) == js_ver.group(1)
-    assert int(css_ver.group(1)) >= 25
+    assert fav_ver is not None and css_ver is not None and js_ver is not None
+    assert fav_ver.group(1) == css_ver.group(1) == js_ver.group(1)
+    assert int(css_ver.group(1)) >= 26
+    ver = css_ver.group(1)
 
-    # Build-less ESM modules + favicon exist and are imported cleanly
+    # Build-less ESM modules + favicon exist and are imported cleanly with matching ?v=<ver>
     assert (WEBAPP_DIR / "favicon.ico").is_file()
-    assert (WEBAPP_DIR / "scripts" / "dom_safe.mjs").is_file()
-    assert (WEBAPP_DIR / "scripts" / "state_epoch.mjs").is_file()
-    assert "native_bridge.mjs?v=" in js
+    for rel_mod in (
+        "native_bridge.mjs",
+        "dom_safe.mjs",
+        "state_epoch.mjs",
+        "modules/pinyin_and_text.mjs",
+        "modules/dates_and_lunar.mjs",
+        "modules/ios_multipart.mjs",
+        "modules/chroma_and_oklab.mjs",
+    ):
+        mod_path = WEBAPP_DIR / "scripts" / rel_mod
+        assert mod_path.is_file(), f"Missing ESM module: {rel_mod}"
+        assert f"{rel_mod}?v={ver}" in js, f"app.mjs missing ?v={ver} import for {rel_mod}"
+        assert "银盾" not in _read(mod_path), f"Stray 银盾 in {rel_mod}"
 
     # Global [hidden] guard prevents inline-flex override leaks on Silver & photo-less personas
     assert re.search(r"\[hidden\]\s*\{[^}]*display\s*:\s*none\s*!important", css)

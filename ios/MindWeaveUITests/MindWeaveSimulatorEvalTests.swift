@@ -364,7 +364,7 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             dismissKeyboardSafely()
             XCTAssertTrue(tapButtonExpecting("设置与数据主权", expectButton: "退出当前账号", timeout: 15, expectTimeout: 6, settle: 0.95), "Should open Settings")
             XCTAssertTrue(tapButton(containing: "退出当前账号", timeout: 12, settle: 1.3), "Should tap 退出当前账号")
-            XCTAssertTrue(firstButton(containing: "立即开启我的私人手帐", timeout: 20).exists, "Should return to Auth Gate")
+            XCTAssertTrue(firstButton(containing: "立即体验示范手帐", timeout: 20).exists, "Should return to Auth Gate")
         }
 
         /// Unlocks or initializes the Stealth Silver Vault 4-digit PIN modal (`#mwPinModal`) when prompted.
@@ -406,14 +406,14 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         app.launch()
 
         // =====================================================================
-        // SESSION 1: 年轻挚友高频日常用户 (Consent + 1-Tap Start + Youth Seed 满子 + Binary Scales 纸页/拾光 + Dossier Dynamic Date Wheel + Split-Arc 5s Undo)
+        // SESSION 1: 年轻挚友高频日常用户 (Consent + 1-Tap Start + Youth Seed 满子 + Binary Scales 纸页/拾光 + 友圈近况 + Dossier Dynamic Date Wheel + Split-Arc 5s Undo)
         // =====================================================================
-        XCTAssertTrue(firstButton(containing: "立即开启我的私人手帐", timeout: 35).exists, "S1: Auth Gate must render")
+        XCTAssertTrue(firstButton(containing: "立即体验示范手帐", timeout: 35).exists, "S1: Auth Gate must render")
         pause(1.0)
         mark("s1_01_auth_gate", hold: 1.0)
 
         acceptAuthConsent()
-        XCTAssertTrue(tapButton(containing: "立即开启我的私人手帐", timeout: 15, settle: 1.3), "S1: 1-tap start")
+        XCTAssertTrue(tapButton(containing: "立即体验示范手帐", timeout: 15, settle: 1.3), "S1: 1-tap start")
         XCTAssertTrue(firstButton(containing: "载入示范手帐", timeout: 45).exists, "S1: Empty Welcome must appear")
         mark("s1_02_empty_welcome", hold: 1.0)
 
@@ -427,9 +427,13 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         mark("s1_04_manzi_scrolled", hold: 1.0)
         scrollFeed(up: false)
 
-        // Binary Scale Views: `纸页` (folio) <-> `拾光` (season) (`年轮` retired)
+        // Binary Scale Views: `纸页` (folio) <-> `拾光` (season) + Cross-Friend Moments (`友圈近况`) (`年轮` retired)
         XCTAssertTrue(tapButton(containing: "拾光", timeout: 12, settle: 1.0), "S1: Switch to 拾光")
         mark("s1_05_season_gallery", hold: 1.0)
+        XCTAssertTrue(tapButton(containing: "友圈近况", timeout: 12, settle: 1.0), "S1: Switch to 友圈近况")
+        XCTAssertTrue(firstStaticText(containing: "友圈近况", timeout: 8).exists, "S1: Moments feed heading MUST render")
+        mark("s1_05b_moments_stream", hold: 0.9)
+        XCTAssertTrue(tapButton(containing: "友圈近况", timeout: 12, settle: 0.85), "S1: Exit 友圈近况 back to 纸页")
         XCTAssertTrue(tapButton(containing: "纸页", timeout: 12, settle: 0.9), "S1: Return to 纸页")
 
         // Strict Date Wheel gate via Dossier (`＋ 核对农历`) with DYNAMIC future date (0 seeded draft_slips in youth pack!)
@@ -670,12 +674,18 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(firstButton(containing: "查看原文", timeout: 12).exists, "S3: Silver boundary log MUST be veiled by default")
         mark("s3_01_silver_fluted_veiled", hold: 1.1)
 
-        // Silver veil isolation across Season (`拾光`) and Dossier (`人物档案`) (`年轮` retired)
+        // Silver veil isolation across Season (`拾光`), Moments (`友圈近况`), and Dossier (`人物档案`) (`年轮` retired)
         XCTAssertTrue(tapButton(containing: "拾光", timeout: 10, settle: 0.8), "S3: Check Silver veil in 拾光")
         XCTAssertFalse(
             firstStaticText(containing: "书面邮件回复", timeout: 2).exists,
             "S3: Silver veiled text MUST NOT leak in 拾光"
         )
+        XCTAssertTrue(tapButton(containing: "友圈近况", timeout: 10, settle: 0.8), "S3: Check Silver exclusion in 友圈近况")
+        XCTAssertFalse(
+            firstStaticText(containing: "书面邮件回复", timeout: 2).exists,
+            "S3: Silver veiled text MUST NOT leak in 友圈近况"
+        )
+        XCTAssertTrue(tapButton(containing: "友圈近况", timeout: 10, settle: 0.7), "S3: Exit 友圈近况")
         XCTAssertTrue(tapButton(containing: "纸页", timeout: 10, settle: 0.8), "S3: Return to 纸页")
         XCTAssertTrue(tapButtonExpecting("人物档案", expectButton: "关闭人物档案面板", timeout: 10, expectTimeout: 6, settle: 0.8), "S3: Check Silver veil in Dossier")
         XCTAssertTrue(
@@ -690,12 +700,19 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(firstStaticText(containing: "书面邮件回复", timeout: 8).exists, "S3: Unveiled boundary log text MUST appear")
         mark("s3_02_silver_unveiled", hold: 1.0)
 
-        // Live 3D Arrow Pin tier transition Silver -> Gold -> Silver
+        // Live 3D Arrow Pin tier transition Silver -> Gold -> Silver (with mandatory confirmation dialog!)
         XCTAssertTrue(tapButtonExpecting("当前关系级别：银箭", expectButton: "金箭 · 记爱", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Open Arrow Pin popover")
         XCTAssertTrue(tapButton(containing: "金箭 · 记爱", timeout: 10, settle: 1.2), "S3: Switch 陆主管 to Gold")
         mark("s3_03_arrow_switched_gold", hold: 0.95)
         XCTAssertTrue(tapButtonExpecting("当前关系级别：金箭", expectButton: "银箭 · 边界", timeout: 10, expectTimeout: 5, settle: 0.75), "S3: Reopen Arrow Pin popover")
-        XCTAssertTrue(tapButton(containing: "银箭 · 边界", timeout: 10, settle: 1.15), "S3: Restore 陆主管 to Silver")
+        XCTAssertTrue(
+            tapButtonExpecting("银箭 · 边界", expectButton: "确认切入银箭", timeout: 10, expectTimeout: 5, settle: 0.65),
+            "S3: Selecting Silver tier MUST present confirmation dialog (确认切入银箭)"
+        )
+        XCTAssertTrue(
+            tapButton(containing: "确认切入银箭", timeout: 10, settle: 1.15),
+            "S3: Unconditionally confirm restoring 陆主管 to Silver (确认切入银箭)"
+        )
 
         // Cupid L1+L2 Life-Safety Crisis Card (`12356` / `110` / `12110`) + Reload Persistence across App Relaunch!
         XCTAssertTrue(tapButtonExpecting("打开丘比特关系伴侣", expectButton: "返回手帐", timeout: 12, expectTimeout: 6, settle: 1.0), "S3: Open Silver Ally Cupid")

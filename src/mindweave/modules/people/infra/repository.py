@@ -131,9 +131,9 @@ class PeopleRepository:
 
     def compute_alias_hmac(self, dek: bytes, *, scope: UserScope, alias: str) -> bytes:
         normalized = normalize_alias_for_index(alias)
-        return self._cipher.compute_blind_index(
-            dek,
+        return self._cipher.compute_user_blind_index(
             user_id=scope.user_id,
+            dek=dek,
             domain=ALIAS_BLIND_INDEX_DOMAIN,
             normalized_value=normalized,
         )

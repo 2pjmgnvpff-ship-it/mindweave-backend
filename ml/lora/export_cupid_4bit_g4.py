@@ -369,6 +369,74 @@ def _compute_safetensors_sha256(export_dir: Path) -> dict[str, str]:
     return digests
 
 
+_ATEM_EOS_STOP_MARKERS: Final[tuple[str, ...]] = (
+    *GLIMMER_REQUIRED_STOP_TOKENS,
+    "<|endoftext|>",
+)
+_ATEM_CLOSE_CALL_TAG: Final[str] = "</atem:function_calls>"
+_ATEM_USER_CHANNEL_HEADER: Final[str] = "<|channel|>user"
+
+
+def truncate_atem_first_turn_output(raw_out: str) -> str:
+    """Deterministically truncate a single ATEM assistant turn without cutting unclosed tags.
+
+    Halts cleanly at:
+    1. Earliest EOS turn marker (`GLIMMER_REQUIRED_STOP_TOKENS` + `<|endoftext|>`);
+    2. Immediately after the first closed `</atem:function_calls>` block (preventing greedy
+       eager `model.generate` from hallucinating a second unclosed `<atem...` continuation);
+    3. At `<|end|>` closing a `<|channel|>user` reply block.
+    """
+    if not raw_out:
+        return ""
+    clipped = raw_out
+    for stop_tok in _ATEM_EOS_STOP_MARKERS:
+        pos = clipped.find(stop_tok)
+        if pos != -1:
+            clipped = clipped[:pos]
+
+    close_call_idx = clipped.find(_ATEM_CLOSE_CALL_TAG)
+    user_chan_idx = clipped.find(_ATEM_USER_CHANNEL_HEADER)
+    if close_call_idx != -1 and (user_chan_idx == -1 or close_call_idx < user_chan_idx):
+        return clipped[: close_call_idx + len(_ATEM_CLOSE_CALL_TAG)]
+
+    if user_chan_idx != -1:
+        after_user = user_chan_idx + len(_ATEM_USER_CHANNEL_HEADER)
+        end_after_user = clipped.find("<|end|>", after_user)
+        if end_after_user != -1:
+            return clipped[:end_after_user]
+
+    return clipped
+
+
+def _has_completed_first_atem_turn(decoded_gen: str) -> bool:
+    if not decoded_gen:
+        return False
+    if any(tok in decoded_gen for tok in _ATEM_EOS_STOP_MARKERS):
+        return True
+    if _ATEM_CLOSE_CALL_TAG in decoded_gen:
+        return True
+    user_idx = decoded_gen.find(_ATEM_USER_CHANNEL_HEADER)
+    if user_idx != -1 and "<|end|>" in decoded_gen[user_idx + len(_ATEM_USER_CHANNEL_HEADER) :]:
+        return True
+    return False
+
+
+def _build_atem_stopping_criteria_list(tf_mod: Any, tokenizer: Any, prompt_len: int) -> Any:
+    """Build byte-fragment-safe decoded suffix `StoppingCriteriaList` (avoids HF #46519)."""
+    base_cls = getattr(tf_mod, "StoppingCriteria", object)
+    list_cls = getattr(tf_mod, "StoppingCriteriaList", list)
+
+    class _DecodedAtemTurnStop(base_cls):  # type: ignore[valid-type, misc]
+        def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
+            gen_slice = input_ids[0][prompt_len:]
+            if len(gen_slice) == 0:
+                return False
+            decoded = str(tokenizer.decode(gen_slice, skip_special_tokens=False))
+            return _has_completed_first_atem_turn(decoded)
+
+    return list_cls([_DecodedAtemTurnStop()])
+
+
 def _extract_expected_text_layers(cfg: Any) -> int:
     text_cfg = getattr(cfg, "text_config", cfg)
     for attr in ("num_hidden_layers", "num_layers", "n_layer", "depth"):
@@ -427,26 +495,20 @@ def run_isolated_20gb_l4_smoke_check(
             add_generation_prompt=True,
         )
         inputs = tokenizer(rendered, return_tensors="pt").to("cuda")
+        prompt_len = int(inputs["input_ids"].shape[1])
+        stop_criteria = _build_atem_stopping_criteria_list(tf_mod, tokenizer, prompt_len)
         with torch.inference_mode():
-            gen_kwargs: dict[str, Any] = {
-                "max_new_tokens": 512,
-                "do_sample": False,
-                "pad_token_id": tokenizer.pad_token_id or tokenizer.eos_token_id,
-            }
-            try:
-                gen_ids = model.generate(
-                    **inputs,
-                    **gen_kwargs,
-                    stop_strings=list(GLIMMER_REQUIRED_STOP_TOKENS),
-                    tokenizer=tokenizer,
-                )
-            except TypeError:
-                gen_ids = model.generate(**inputs, **gen_kwargs)
-        new_toks = gen_ids[0][inputs["input_ids"].shape[1] :]
-        raw_out = tokenizer.decode(new_toks, skip_special_tokens=False)
-        for stop_tok in (*GLIMMER_REQUIRED_STOP_TOKENS, "<|endoftext|>"):
-            if stop_tok in raw_out:
-                raw_out = raw_out.split(stop_tok, 1)[0]
+            gen_ids = model.generate(
+                **inputs,
+                max_new_tokens=512,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+                stopping_criteria=stop_criteria,
+            )
+        new_toks = gen_ids[0][prompt_len:]
+        raw_out = truncate_atem_first_turn_output(
+            tokenizer.decode(new_toks, skip_special_tokens=False)
+        )
 
         parser = AtemStreamingParser()
         parser.feed(raw_out)
