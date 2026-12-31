@@ -10136,7 +10136,7 @@ function openSettingsSheet() {
         logDebugError('settingsLogout.revoke', err);
       }
       await purgeAllNativeData();
-      resetAllAccountState();
+      resetAllAccountState({ skipNativePurge: true });
       openAuthGate();
     });
   }
@@ -10305,7 +10305,7 @@ async function handleLiveAccountDelete(statusEl) {
       headers: { 'X-Reauth-Token': reauthToken },
     });
     await purgeAllNativeData();
-    resetAllAccountState();
+    resetAllAccountState({ skipNativePurge: true });
     openAuthGate();
     showToast('✓ 账号已永久注销，加密主密钥与全部数据已粉碎');
   } catch (err) {
@@ -11861,7 +11861,7 @@ function resetAuthGateUi() {
   }
 }
 
-function resetAllAccountState() {
+function resetAllAccountState({ skipNativePurge = false } = {}) {
   bumpSessionEpoch();
   abortCupidStream('logout');
   saveSession(null);
@@ -11975,7 +11975,9 @@ function resetAllAccountState() {
   state.objectUrls.clear();
   stopVoicePlayback({ resetProgress: true });
   state.voiceProgressById.clear();
-  purgeAllNativeData().catch((err) => logDebugError('reset.purgeNative', err));
+  if (!skipNativePurge) {
+    purgeAllNativeData().catch((err) => logDebugError('reset.purgeNative', err));
+  }
   state.lighting = 'daylight';
   document.documentElement.setAttribute('data-lighting', 'daylight');
   document.documentElement.setAttribute('data-tier', 'gold');
@@ -12170,6 +12172,10 @@ async function loadAuthCapabilities() {
     logDebugError('loadAuthCapabilities', err);
   }
   if (epoch !== state.sessionEpoch) return state.authCapabilities;
+  if (state.authCapabilities?.loaded) {
+    applyAuthCapabilitiesToUi();
+    return state.authCapabilities;
+  }
   // Graceful fallback for older servers without `/v1/auth/capabilities`:
   // only expose quick local try on localhost/127.0.0.1, NEVER trap remote prod users!
   state.authCapabilities = {
