@@ -2015,7 +2015,8 @@ class CapturePipelineService:
             final_status = (
                 CaptureStatus.NEEDS_REVIEW if total_pending > 0 else CaptureStatus.COMPLETED
             )
-            undo_deadline = now + timedelta(seconds=gate_cfg.undo_window_seconds)
+            completed_at = self.container.clock.now()
+            undo_deadline = completed_at + timedelta(seconds=gate_cfg.undo_window_seconds)
             crisis_dto = (
                 CrisisCardDto.from_contract(safety_decision.crisis_card)
                 if safety_decision.crisis_card is not None
@@ -2039,7 +2040,7 @@ class CapturePipelineService:
             capture.prompt_version = prompt_version
             capture.model_profile = model_profile
             capture.undo_deadline = undo_deadline
-            capture.completed_at = now
+            capture.completed_at = completed_at
             capture.transcript_enc = self.container.cipher.encrypt_str(
                 dek,
                 effective_text,
@@ -2081,7 +2082,7 @@ class CapturePipelineService:
                 crisis_card=crisis_dto,
                 undo_deadline=undo_deadline,
                 created_at=capture.created_at,
-                completed_at=now,
+                completed_at=completed_at,
             )
             if idem_row_id is not None:
                 idem_row = await session.get(IdempotencyKeyRow, idem_row_id)
@@ -2380,7 +2381,8 @@ class CapturePipelineService:
                 fallback_text,
                 [resolved_person_name] if resolved_person_id is not None else [],
             )
-            undo_deadline = now + timedelta(seconds=gate_cfg.undo_window_seconds)
+            completed_at = self.container.clock.now()
+            undo_deadline = completed_at + timedelta(seconds=gate_cfg.undo_window_seconds)
             crisis_dto = (
                 CrisisCardDto.from_contract(safety_decision.crisis_card)
                 if safety_decision.crisis_card is not None
@@ -2402,7 +2404,7 @@ class CapturePipelineService:
             capture.duration_ms = duration_ms
             capture.safety_category = safety_decision.category.value
             capture.undo_deadline = undo_deadline
-            capture.completed_at = now
+            capture.completed_at = completed_at
             capture.transcript_enc = self.container.cipher.encrypt_str(
                 dek,
                 fallback_text,
@@ -2444,7 +2446,7 @@ class CapturePipelineService:
                 crisis_card=crisis_dto,
                 undo_deadline=undo_deadline,
                 created_at=capture.created_at,
-                completed_at=now,
+                completed_at=completed_at,
             )
             if idem_row_id is not None:
                 idem_row = await session.get(IdempotencyKeyRow, idem_row_id)

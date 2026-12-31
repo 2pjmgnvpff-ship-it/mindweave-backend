@@ -706,7 +706,11 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
 
         // Capture boundary log -> Verify Cult UI Fluted Privacy Glass Isolation across Folio, 拾光 & Dossier!
         XCTAssertTrue(tapButtonExpecting("记一笔", expectButton: "断弧分拣", timeout: 12, expectTimeout: 6, settle: 0.9), "S3: Open Quick Capture")
-        _ = tapButton(containing: "锁定当前人物", timeout: 4, settle: 0.35)
+        XCTAssertTrue(
+            tapButton(containing: "锁定：陆主管", timeout: 8, settle: 0.4)
+                || tapButton(containing: "锁定当前人物", timeout: 3, settle: 0.4),
+            "S3: Lock Quick Capture target to Silver person 陆主管"
+        )
         let s3Cap = app.textViews.firstMatch
         XCTAssertTrue(s3Cap.waitForExistence(timeout: 10), "S3: Silver Quick Capture textarea must appear")
         XCTAssertTrue(enterText("周五17点55分临时要求周末重写方案，我已书面邮件回复需周一评估排期。", into: s3Cap), "S3: Enter boundary log")
