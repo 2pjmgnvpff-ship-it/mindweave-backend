@@ -49,34 +49,59 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
                 && frame.midY <= (screenH - 16)
         }
 
+        func interactiveQueries(matching pred: NSPredicate) -> [XCUIElementQuery] {
+            // iOS 26 WKWebView maps `<button aria-pressed="...">` to `.switch`,
+            // `<button role="radio">` / `menuitemradio` to `.radioButton` / `.menuItem`,
+            // and `<button role="tab">` to `.tab` or `.button`.
+            return [
+                app.buttons.matching(pred),
+                app.switches.matching(pred),
+                app.descendants(matching: .toggle).matching(pred),
+                app.radioButtons.matching(pred),
+                app.menuItems.matching(pred),
+                app.tabs.matching(pred),
+                app.checkBoxes.matching(pred),
+                app.otherElements.matching(pred),
+            ]
+        }
+
+        func pickBestMatch(from query: XCUIElementQuery) -> (best: XCUIElement?, fallback: XCUIElement?) {
+            let first = query.firstMatch
+            guard first.exists else { return (nil, nil) }
+            if first.isHittable && isOnScreen(first.frame) {
+                return (first, first)
+            }
+            for i in 1..<4 {
+                let cand = query.element(boundBy: i)
+                if cand.exists && cand.isHittable && isOnScreen(cand.frame) {
+                    return (cand, first)
+                }
+            }
+            return (nil, first)
+        }
+
         func firstButton(containing text: String, timeout: TimeInterval = 18) -> XCUIElement {
             let pred = NSPredicate(format: "label CONTAINS[c] %@", text)
-            let matches = app.buttons.matching(pred)
-            let first = matches.firstMatch
-            if first.waitForExistence(timeout: min(3.5, timeout)) {
-                if first.isHittable && isOnScreen(first.frame) {
-                    return first
-                }
-                for i in 1..<4 {
-                    let cand = matches.element(boundBy: i)
-                    if cand.exists && cand.isHittable && isOnScreen(cand.frame) {
-                        return cand
+            let queries = interactiveQueries(matching: pred)
+            let deadline = Date().addingTimeInterval(timeout)
+            let pollInterval: TimeInterval = timeout > 20 ? 0.55 : 0.25
+            var bestFallback: XCUIElement?
+
+            while true {
+                for query in queries {
+                    let result = pickBestMatch(from: query)
+                    if let best = result.best {
+                        return best
+                    }
+                    if bestFallback == nil, let fb = result.fallback {
+                        bestFallback = fb
                     }
                 }
-                return first
+                if Date() >= deadline {
+                    return bestFallback ?? queries[0].firstMatch
+                }
+                Thread.sleep(forTimeInterval: pollInterval)
             }
-            let otherMatch = app.otherElements.matching(pred).firstMatch
-            if otherMatch.waitForExistence(timeout: max(1.0, min(3.0, timeout - 3.5))) {
-                return otherMatch
-            }
-            let menuItemMatch = app.menuItems.matching(pred).firstMatch
-            if menuItemMatch.waitForExistence(timeout: 1.0) {
-                return menuItemMatch
-            }
-            if timeout > 7.5, first.waitForExistence(timeout: timeout - 7.5) {
-                return first
-            }
-            return first
         }
 
         func waitForButtonToDisappear(containing text: String, timeout: TimeInterval = 15) -> Bool {
@@ -84,11 +109,12 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
             let deadline = Date().addingTimeInterval(timeout)
             while true {
                 let btn = app.buttons.matching(pred).firstMatch
-                if !btn.exists {
+                let sw = app.switches.matching(pred).firstMatch
+                if !btn.exists && !sw.exists {
                     return true
                 }
                 if Date() >= deadline {
-                    return !btn.exists
+                    return !btn.exists && !sw.exists
                 }
                 Thread.sleep(forTimeInterval: 0.35)
             }
@@ -150,12 +176,17 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         func tapButton(containing text: String, timeout: TimeInterval = 18, settle: TimeInterval = 0.85) -> Bool {
             let btn = firstButton(containing: text, timeout: timeout)
             guard btn.exists else {
-                print("MW_TAP_MISS|\(text)")
+                let anyPred = NSPredicate(format: "label CONTAINS[c] %@ OR title CONTAINS[c] %@ OR identifier CONTAINS[c] %@", text, text, text)
+                let anyMatch = app.descendants(matching: .any).matching(anyPred).firstMatch
+                let hint = anyMatch.exists
+                    ? "anyType=\(anyMatch.elementType.rawValue)|label=\(anyMatch.label)|frame=\(Int(anyMatch.frame.origin.x)),\(Int(anyMatch.frame.origin.y)),\(Int(anyMatch.frame.size.width)),\(Int(anyMatch.frame.size.height))"
+                    : "none"
+                print("MW_TAP_MISS|\(text)|hint=\(hint)")
                 fflush(stdout)
                 return false
             }
             let f = btn.frame
-            print("MW_TAP|\(text)|x=\(Int(f.origin.x))|y=\(Int(f.origin.y))|w=\(Int(f.size.width))|h=\(Int(f.size.height))|hittable=\(btn.isHittable)")
+            print("MW_TAP|\(text)|type=\(btn.elementType.rawValue)|x=\(Int(f.origin.x))|y=\(Int(f.origin.y))|w=\(Int(f.size.width))|h=\(Int(f.size.height))|hittable=\(btn.isHittable)")
             fflush(stdout)
             guard isOnScreen(f) else {
                 print("MW_TAP_OFFSCREEN|\(text)|y=\(Int(f.midY))")
@@ -362,7 +393,8 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
 
         func logoutCurrentAccount() {
             dismissKeyboardSafely()
-            XCTAssertTrue(tapButtonExpecting("设置与数据主权", expectButton: "退出当前账号", timeout: 15, expectTimeout: 6, settle: 0.95), "Should open Settings")
+            XCTAssertTrue(tapButtonExpecting("设置与数据主权", expectButton: "关闭设置面板", timeout: 15, expectTimeout: 6, settle: 0.95), "Should open Settings")
+            _ = scrollUntilButtonVisible(containing: "退出当前账号", maxSwipes: 4)
             XCTAssertTrue(tapButton(containing: "退出当前账号", timeout: 12, settle: 1.3), "Should tap 退出当前账号")
             XCTAssertTrue(firstButton(containing: "立即体验示范手帐", timeout: 20).exists, "Should return to Auth Gate")
         }
@@ -396,9 +428,12 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         let now = Date()
         let tomorrowDate = gregorian.date(byAdding: .day, value: 1, to: now) ?? now
         let targetFutureDate = gregorian.date(byAdding: .day, value: 3, to: now) ?? now
+        let tomorrowYear = gregorian.component(.year, from: tomorrowDate)
         let tomorrowMonth = gregorian.component(.month, from: tomorrowDate)
+        let targetFutureYear = gregorian.component(.year, from: targetFutureDate)
         let targetFutureMonth = gregorian.component(.month, from: targetFutureDate)
         let targetFutureDay = gregorian.component(.day, from: targetFutureDate)
+        let targetFutureYearLabel = "\(targetFutureYear)年"
         let targetFutureMonthLabel = "\(targetFutureMonth)月"
         let targetFutureDayLabel = "\(targetFutureDay)日"
 
@@ -448,6 +483,12 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         )
         mark("s1_07_lunar_wheel_open", hold: 0.9)
         XCTAssertEqual(app.keyboards.count, 0, "Opening Date Wheel sheet MUST NOT auto-pop software keyboard")
+        if targetFutureYear != tomorrowYear {
+            XCTAssertTrue(
+                tapButton(containing: targetFutureYearLabel, timeout: 8, settle: 0.45),
+                "S1: Must select dynamic future year \(targetFutureYearLabel)"
+            )
+        }
         if targetFutureMonth != tomorrowMonth {
             XCTAssertTrue(
                 tapButton(containing: targetFutureMonthLabel, timeout: 8, settle: 0.45),
@@ -741,7 +782,8 @@ final class MindWeaveSimulatorEvalTests: XCTestCase {
         XCTAssertTrue(tapButton(containing: "返回手帐", timeout: 12, settle: 0.95), "S3 Reload: Close Cupid")
 
         // Settings -> Real GB 45438-2025 PIPL Data Sovereignty Export (`实时导出`) + Step-Up Email OTP (`MW-007`/`MW-049`)
-        XCTAssertTrue(tapButtonExpecting("设置与数据主权", expectButton: "实时导出", timeout: 12, expectTimeout: 6, settle: 0.95), "S3: Open Settings for PIPL export")
+        XCTAssertTrue(tapButtonExpecting("设置与数据主权", expectButton: "关闭设置面板", timeout: 12, expectTimeout: 6, settle: 0.95), "S3: Open Settings for PIPL export")
+        _ = scrollUntilButtonVisible(containing: "实时导出", maxSwipes: 4)
         XCTAssertTrue(tapButton(containing: "实时导出", timeout: 12, settle: 1.2), "S3: Trigger real GB 45438-2025 ZIP export")
         XCTAssertTrue(firstButton(containing: "一键填入", timeout: 14).exists, "S3: Step-Up Email OTP modal MUST appear for PIPL export")
         XCTAssertTrue(tapButton(containing: "一键填入", timeout: 8, settle: 0.5), "S3: Fill dev Step-Up OTP")
