@@ -11,7 +11,9 @@ import asyncio
 import base64
 import json
 import re
+import subprocess
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -336,7 +338,7 @@ class GeminiAdapter:
         return chain or [request.model]
 
     def _build_contents(self, request: AdapterCallRequest, *, model: str) -> Any:
-        is_transcribe = "transcribe" in model.lower()
+        is_transcribe = request.task == "transcribe" or "transcribe" in model.lower()
         prompt_text = _build_transcribe_user_prompt(request) if is_transcribe else request.prompt
         if request.media_bytes is not None and request.media_mime_type:
             media_part = types.Part.from_bytes(
@@ -353,7 +355,8 @@ class GeminiAdapter:
         model: str,
     ) -> types.GenerateContentConfig:
         is_modern = _is_modern_gemini_model(model)
-        is_transcribe = "transcribe" in model.lower()
+        is_dedicated_transcribe = "transcribe" in model.lower()
+        is_transcribe = request.task == "transcribe" or is_dedicated_transcribe
         is_audio = bool(request.media_mime_type and request.media_mime_type.startswith("audio/"))
 
         kwargs: dict[str, Any] = {}
@@ -376,7 +379,7 @@ class GeminiAdapter:
                 thinking_level=resolved_level,
             )
 
-        if is_transcribe or (is_audio and request.custom_vocabulary):
+        if is_dedicated_transcribe or (is_audio and request.custom_vocabulary):
             vocab = _extract_custom_vocabulary(request)
             kwargs["audio_transcription_config"] = types.AudioTranscriptionConfig(
                 custom_vocabulary=vocab or None,
@@ -394,6 +397,62 @@ class GeminiAdapter:
 
         return types.GenerateContentConfig(**kwargs)
 
+    @staticmethod
+    def _normalize_openai_audio_request(request: AdapterCallRequest) -> AdapterCallRequest:
+        """Normalize non-WAV/MP3 audio containers (e.g. iOS `.m4a` `audio/mp4`) to 16kHz mono PCM WAV.
+
+        Google's `/v1beta/openai/chat/completions` rejects `input_audio.format` values outside
+        `[wav, mp3]` with HTTP 400 `INVALID_ARGUMENT`.
+        """
+        if request.media_bytes is None or not request.media_mime_type:
+            return request
+        mime = request.media_mime_type.strip().lower()
+        if not mime.startswith("audio/"):
+            return request
+        raw_fmt = mime.split("/", 1)[1].split(";", 1)[0].removeprefix("x-").strip()
+        if raw_fmt in ("wav", "wave"):
+            return (
+                request
+                if request.media_mime_type == "audio/wav"
+                else replace(request, media_mime_type="audio/wav")
+            )
+        if raw_fmt in ("mp3", "mpeg"):
+            return (
+                request
+                if request.media_mime_type == "audio/mp3"
+                else replace(request, media_mime_type="audio/mp3")
+            )
+        try:
+            proc = subprocess.run(
+                [  # noqa: S607
+                    "ffmpeg",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "wav",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    "16000",
+                    "-ac",
+                    "1",
+                    "pipe:1",
+                ],
+                input=request.media_bytes,
+                capture_output=True,
+                check=True,
+                timeout=15.0,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AdapterPermanentError(
+                f"Failed to normalize audio '{request.media_mime_type}' to WAV for Gemini OpenAI endpoint"
+            ) from exc
+        return replace(request, media_bytes=proc.stdout, media_mime_type="audio/wav")
+
     def _build_openai_body(
         self,
         request: AdapterCallRequest,
@@ -403,7 +462,8 @@ class GeminiAdapter:
     ) -> dict[str, Any]:
         clean_model = model.removeprefix("models/").strip()
         is_modern = _is_modern_gemini_model(clean_model)
-        is_transcribe = "transcribe" in clean_model.lower()
+        is_dedicated_transcribe = "transcribe" in clean_model.lower()
+        is_transcribe = request.task == "transcribe" or is_dedicated_transcribe
 
         messages: list[dict[str, Any]] = []
         if not is_transcribe and request.system_instruction and request.system_instruction.strip():
@@ -430,9 +490,8 @@ class GeminiAdapter:
                     }
                 )
             elif mime.startswith("audio/"):
-                audio_fmt = (
-                    mime.split("/", 1)[1].split(";", 1)[0].removeprefix("x-").strip() or "wav"
-                )
+                raw_sub = mime.split("/", 1)[1].split(";", 1)[0].removeprefix("x-").strip()
+                audio_fmt = "mp3" if raw_sub in ("mp3", "mpeg") else "wav"
                 parts: list[dict[str, Any]] = [
                     {
                         "type": "input_audio",
@@ -462,6 +521,8 @@ class GeminiAdapter:
                     clean_model, request.thinking_level
                 )
                 body["reasoning_effort"] = "low" if resolved_level == "minimal" else resolved_level
+            elif is_transcribe and not is_dedicated_transcribe:
+                body["reasoning_effort"] = "low"
         else:
             body["temperature"] = request.temperature
 
@@ -514,6 +575,7 @@ class GeminiAdapter:
         request: AdapterCallRequest,
         candidates: list[str],
     ) -> AdapterCallResponse:
+        normalized_req = await asyncio.to_thread(self._normalize_openai_audio_request, request)
         url = f"{self._openai_base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -524,11 +586,11 @@ class GeminiAdapter:
         for idx, candidate_model in enumerate(candidates):
             has_next = idx < len(candidates) - 1
             hop_timeout = _hop_timeout_seconds(
-                request.timeout_seconds,
+                normalized_req.timeout_seconds,
                 model=candidate_model,
                 has_next_hop=has_next,
             )
-            body = self._build_openai_body(request, model=candidate_model, stream=False)
+            body = self._build_openai_body(normalized_req, model=candidate_model, stream=False)
             try:
                 async with httpx.AsyncClient(
                     timeout=hop_timeout,
@@ -562,7 +624,7 @@ class GeminiAdapter:
                 raw_text = str(message.get("content") or "")
                 usage = data.get("usage") or {}
                 in_tokens = int(usage.get("prompt_tokens") or 0) or estimate_token_count(
-                    request.prompt
+                    normalized_req.prompt
                 )
                 out_tokens = int(usage.get("completion_tokens") or 0) or estimate_token_count(
                     raw_text
@@ -573,15 +635,18 @@ class GeminiAdapter:
                 raise AdapterPermanentError("Gemini OpenAI malformed response envelope") from exc
 
             clean_chosen = candidate_model.removeprefix("models/").strip()
-            is_transcribe = "transcribe" in clean_chosen.lower()
+            is_transcribe = (
+                normalized_req.task == "transcribe" or "transcribe" in clean_chosen.lower()
+            )
             is_audio = bool(
-                request.media_mime_type and request.media_mime_type.startswith("audio/")
+                normalized_req.media_mime_type
+                and normalized_req.media_mime_type.startswith("audio/")
             )
             segments = (
                 _parse_transcript_segments(None, raw_text) if (is_audio or is_transcribe) else ()
             )
             final_text = (
-                _coerce_transcribe_schema_output(raw_text, request.response_schema)
+                _coerce_transcribe_schema_output(raw_text, normalized_req.response_schema)
                 if is_transcribe
                 else raw_text
             )
@@ -647,7 +712,7 @@ class GeminiAdapter:
         if out_tokens <= 0 and raw_text:
             out_tokens = estimate_token_count(raw_text)
 
-        is_transcribe = "transcribe" in chosen_model.lower()
+        is_transcribe = request.task == "transcribe" or "transcribe" in chosen_model.lower()
         is_audio = bool(request.media_mime_type and request.media_mime_type.startswith("audio/"))
         segments = (
             _parse_transcript_segments(response, raw_text) if (is_audio or is_transcribe) else ()
@@ -672,6 +737,7 @@ class GeminiAdapter:
         request: AdapterCallRequest,
         candidates: list[str],
     ) -> AsyncIterator[str]:
+        normalized_req = await asyncio.to_thread(self._normalize_openai_audio_request, request)
         url = f"{self._openai_base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self._api_key}",
@@ -681,11 +747,11 @@ class GeminiAdapter:
         for idx, candidate_model in enumerate(candidates):
             has_next = idx < len(candidates) - 1
             hop_timeout = _hop_timeout_seconds(
-                request.timeout_seconds,
+                normalized_req.timeout_seconds,
                 model=candidate_model,
                 has_next_hop=has_next,
             )
-            body = self._build_openai_body(request, model=candidate_model, stream=True)
+            body = self._build_openai_body(normalized_req, model=candidate_model, stream=True)
             yielded_any = False
             try:
                 async with (

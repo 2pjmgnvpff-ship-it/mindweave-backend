@@ -163,6 +163,8 @@ class Settings(BaseSettings):
     )
     gemini_decision_model: str = "gemini-decision-2"
     gemini_transcribe_model: str = "gemini-transcribe-1"
+    gemini_vision_model: str = ""
+    gemini_max_thinking_level: Literal["auto", "minimal", "low", "medium", "high"] = "auto"
     gemini_paid_tier_acknowledged: bool = False
 
     dashscope_api_key: str = ""

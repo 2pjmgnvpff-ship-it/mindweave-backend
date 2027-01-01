@@ -928,9 +928,11 @@ class ModelGateway(ModelGatewayPort):
     ) -> SocialRadarAssessment:
         """Run Organ-0 `GeminiDecisionAdapter` (`0` output tokens) with offline `HeuristicSocialRadar` fallback."""
         masked_text = mask_hard_pii(text or "").masked_text
+        decision_model_norm = self._settings.gemini_decision_model.strip().lower()
         use_live_decision = (
             self._settings.environment != "prod_cn"
             and self._settings.ai_primary_provider == "gemini"
+            and decision_model_norm not in ("", "none", "heuristic", "disabled")
             and (
                 self._has_custom_decision_adapter
                 or (
@@ -1023,8 +1025,11 @@ class ModelGateway(ModelGatewayPort):
                 return s.gemini_model_chat
             if task == "transcribe":
                 return s.gemini_transcribe_model
-            if task == "parse_screenshot" and spec and "gemini" in spec.models:
-                return spec.models["gemini"]
+            if task == "parse_screenshot":
+                if s.gemini_vision_model.strip():
+                    return s.gemini_vision_model.strip()
+                if spec and "gemini" in spec.models:
+                    return spec.models["gemini"]
             return s.gemini_model_fast
         if provider == "dashscope":
             if task == "transcribe":
@@ -1499,6 +1504,11 @@ class ModelGateway(ModelGatewayPort):
             if (dir_thinking_level == "high" or radar.recommended_thinking_level == "high")
             else dir_thinking_level
         )
+        max_tl = self._settings.gemini_max_thinking_level
+        if max_tl != "auto" and self._settings.ai_primary_provider == "gemini":
+            rank_map: dict[ThinkingLevel, int] = {"minimal": 0, "low": 1, "medium": 2, "high": 3}
+            if rank_map[locked_thinking] > rank_map[max_tl]:
+                locked_thinking = max_tl
 
         rendered = self._render_companion_prompt(
             masked_payload,

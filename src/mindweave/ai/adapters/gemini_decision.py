@@ -268,6 +268,7 @@ class GeminiDecisionAdapter:
         self._timeout_seconds = timeout_seconds
         self._transport = transport
         self._heuristic = heuristic or HeuristicSocialRadar()
+        self._decisions_auth_unsupported = False
 
     @property
     def provider_name(self) -> str:
@@ -425,8 +426,13 @@ class GeminiDecisionAdapter:
             is_global=is_global,
         )
 
-        # Compliance & offline gate: never call external Gemini Decisions API in prod_cn or without key
-        if not self._api_key or self._environment == "prod_cn":
+        # Compliance & offline gate: never call external Gemini Decisions API in prod_cn, without key, or after 401/403
+        if (
+            not self._api_key
+            or self._environment == "prod_cn"
+            or self._model.lower() in ("none", "heuristic", "disabled")
+            or self._decisions_auth_unsupported
+        ):
             return fallback
 
         url = f"{self._base_url}/v1beta/decisions"
@@ -450,6 +456,8 @@ class GeminiDecisionAdapter:
                 transport=self._transport,
             ) as client:
                 resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code in (401, 403) and self._transport is None:
+                self._decisions_auth_unsupported = True
             if resp.status_code >= 400:
                 return fallback
             data = resp.json()
