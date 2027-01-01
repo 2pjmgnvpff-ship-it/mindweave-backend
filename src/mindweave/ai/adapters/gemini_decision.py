@@ -247,6 +247,9 @@ class HeuristicSocialRadar:
         )
 
 
+_MEMOIZED_DECISION_AUTH_REJECTIONS: set[tuple[int, str]] = set()
+
+
 class GeminiDecisionAdapter:
     """Organ-0 async client for `POST /v1beta/decisions` (`gemini-decision-2`, `0` output tokens)."""
 
@@ -261,6 +264,8 @@ class GeminiDecisionAdapter:
         transport: httpx.AsyncBaseTransport | None = None,
         heuristic: HeuristicSocialRadar | None = None,
     ) -> None:
+        import hashlib
+
         self._api_key = api_key.strip()
         self._model = model.strip() or "gemini-decision-2"
         self._base_url = base_url.rstrip("/")
@@ -268,7 +273,22 @@ class GeminiDecisionAdapter:
         self._timeout_seconds = timeout_seconds
         self._transport = transport
         self._heuristic = heuristic or HeuristicSocialRadar()
-        self._decisions_auth_unsupported = False
+        key_digest = (
+            hashlib.sha256(f"{self._base_url}|{self._api_key}".encode()).hexdigest()
+            if self._api_key
+            else ""
+        )
+        self._auth_memo_key: tuple[int, str] | None = (
+            (0 if transport is None else id(transport), key_digest) if key_digest else None
+        )
+        self._decisions_auth_unsupported = bool(
+            self._auth_memo_key is not None
+            and self._auth_memo_key in _MEMOIZED_DECISION_AUTH_REJECTIONS
+        )
+
+    @classmethod
+    def clear_auth_memo_cache(cls) -> None:
+        _MEMOIZED_DECISION_AUTH_REJECTIONS.clear()
 
     @property
     def provider_name(self) -> str:
@@ -411,6 +431,17 @@ class GeminiDecisionAdapter:
             recommended_thinking_level=thinking_level,
         )
 
+    def _is_auth_memoized_unsupported(self) -> bool:
+        if self._decisions_auth_unsupported:
+            return True
+        if (
+            self._auth_memo_key is not None
+            and self._auth_memo_key in _MEMOIZED_DECISION_AUTH_REJECTIONS
+        ):
+            self._decisions_auth_unsupported = True
+            return True
+        return False
+
     async def assess_turn(
         self,
         text: str,
@@ -431,7 +462,7 @@ class GeminiDecisionAdapter:
             not self._api_key
             or self._environment == "prod_cn"
             or self._model.lower() in ("none", "heuristic", "disabled")
-            or self._decisions_auth_unsupported
+            or self._is_auth_memoized_unsupported()
         ):
             return fallback
 
@@ -450,14 +481,19 @@ class GeminiDecisionAdapter:
 
         try:
             async with httpx.AsyncClient(
-                timeout=min(self._timeout_seconds, 2.5)
+                timeout=min(self._timeout_seconds, 1.5)
                 if is_proxy_bearer
                 else self._timeout_seconds,
                 transport=self._transport,
             ) as client:
                 resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code in (401, 403) and self._transport is None:
+            if resp.status_code in (401, 403):
                 self._decisions_auth_unsupported = True
+                if self._auth_memo_key is not None:
+                    if len(_MEMOIZED_DECISION_AUTH_REJECTIONS) >= 128:
+                        _MEMOIZED_DECISION_AUTH_REJECTIONS.clear()
+                    _MEMOIZED_DECISION_AUTH_REJECTIONS.add(self._auth_memo_key)
+                return fallback
             if resp.status_code >= 400:
                 return fallback
             data = resp.json()

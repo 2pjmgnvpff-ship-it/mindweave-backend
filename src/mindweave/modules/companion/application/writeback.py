@@ -29,6 +29,7 @@ from mindweave.core.orm import (
     RecordRow,
     UserPreferenceRow,
 )
+from mindweave.modules.companion.domain.citation_processor import is_phantom_citation_person
 from mindweave.modules.companion.domain.output_guard import sanitize_text
 from mindweave.modules.companion.domain.tier_policy import (
     decide_chat_writeback_gate,
@@ -125,6 +126,7 @@ async def writeback_facts_from_chat_message(
     scope: PersonScope,
     message_id: UUID,
     model_gateway: ModelGatewayPort | None = None,
+    is_global_chat: bool = False,
 ) -> WritebackResult:
     """Extract personal/relationship facts from a user's chat message into the scrapbook via GatePolicy.
 
@@ -133,7 +135,9 @@ async def writeback_facts_from_chat_message(
     external LLM calls. Strictly preserves Invariants I1, I2, I3, I6, I10, and I12.
     """
     gateway = _resolve_gateway(container, model_gateway)
-    idem_key = f"chat-writeback:{message_id}"
+    idem_key = (
+        f"global-chat-writeback:{message_id}" if is_global_chat else f"chat-writeback:{message_id}"
+    )
 
     # -------------------------------------------------------------------------
     # Phase 1: Short pre-LLM DB read/init transaction (committed before LLM!)
@@ -142,6 +146,7 @@ async def writeback_facts_from_chat_message(
     person_tiers_by_id: dict[UUID, Tier] = {}
     person_states_by_id: dict[UUID, PersonState] = {}
     name_to_person_ids: dict[str, list[UUID]] = defaultdict(list)
+    utterance_mentioned_pids: list[UUID] = []
 
     async with container.db.user_session(scope.user_scope) as session:
         if not await has_ai_processing_consent(session, scope.user_scope):
@@ -161,14 +166,22 @@ async def writeback_facts_from_chat_message(
             )
         )
 
-        person_row = await session.scalar(
-            select(PersonRow).where(
-                PersonRow.user_id == scope.user_id,
-                PersonRow.id == scope.person_id,
-                PersonRow.deleted_at.is_(None),
-                PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
+        if is_global_chat:
+            person_row = await session.scalar(
+                select(PersonRow).where(
+                    PersonRow.user_id == scope.user_id,
+                    PersonRow.id == scope.person_id,
+                )
             )
-        )
+        else:
+            person_row = await session.scalar(
+                select(PersonRow).where(
+                    PersonRow.user_id == scope.user_id,
+                    PersonRow.id == scope.person_id,
+                    PersonRow.deleted_at.is_(None),
+                    PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
+                )
+            )
         if person_row is None:
             raise NotFoundError("Person not found for chat fact write-back")
 
@@ -255,8 +268,8 @@ async def writeback_facts_from_chat_message(
             row_id=msg_row.id,
         )
 
-        # Defense-in-depth writeback gate (MW-054 / P0-10): skip questions, greetings, XSS/test strings,
-        # and non-declarative chat turns even if queued or invoked directly.
+        # Defense-in-depth writeback gate (MW-054 / P0-10 / Part II #36): skip questions, advice/planning
+        # turns, greetings, XSS/test strings, and non-declarative chat turns.
         if not should_writeback_chat_message(
             raw_user_text, SafetyCategory(msg_row.safety_category)
         ):
@@ -269,39 +282,15 @@ async def writeback_facts_from_chat_message(
                 status="skipped",
             )
 
-        # Persist CaptureRow(source='chat') FIRST (Invariant I2)
-        capture_id = existing_capture.id if existing_capture is not None else new_id()
-        if existing_capture is None:
-            raw_enc = container.cipher.encrypt_str(
-                dek,
-                raw_user_text,
-                user_id=scope.user_id,
-                table="captures",
-                column="raw_text_enc",
-                row_id=capture_id,
-            )
-            capture_row = CaptureRow(
-                id=capture_id,
-                user_id=scope.user_id,
-                source=CaptureSource.CHAT.value,
-                route_mode=RouteMode.CURRENT.value,
-                scoped_person_id=scope.person_id,
-                status=CaptureStatus.EXTRACTING.value,
-                raw_text_enc=raw_enc,
-                safety_category=msg_row.safety_category,
-                idempotency_key=idem_key,
-                created_at=now,
-            )
-            session.add(capture_row)
-            await session.flush()
-
-        # Load user's active/provisional persons (excluding unassigned holding bucket) + aliases
+        # Load user's active/provisional persons (excluding unassigned holding bucket & phantom descriptors)
         all_persons = list(
             (
                 await session.scalars(
                     select(PersonRow).where(
                         PersonRow.user_id == scope.user_id,
                         PersonRow.deleted_at.is_(None),
+                        PersonRow.archived_at.is_(None),
+                        PersonRow.state != PersonState.ARCHIVED.value,
                         PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
                     )
                 )
@@ -324,7 +313,8 @@ async def writeback_facts_from_chat_message(
                 column="alias_enc",
                 row_id=arow.id,
             )
-            aliases_by_person[arow.person_id].append(alias_str)
+            if not is_phantom_citation_person(alias_str):
+                aliases_by_person[arow.person_id].append(alias_str)
 
         known_refs: list[KnownPersonRef] = []
         for prow in all_persons:
@@ -336,6 +326,8 @@ async def writeback_facts_from_chat_message(
                 column="display_name_enc",
                 row_id=prow.id,
             )
+            if prow.id != scope.person_id and is_phantom_citation_person(pname):
+                continue
             person_names_by_id[prow.id] = pname
             person_tiers_by_id[prow.id] = Tier.from_any(prow.tier)
             person_states_by_id[prow.id] = PersonState(prow.state)
@@ -367,13 +359,75 @@ async def writeback_facts_from_chat_message(
                 )
             )
 
-        scoped_tier = Tier.from_any(person_row.tier)
+        lowered_msg = raw_user_text.lower()
+        for label_norm, pids in sorted(
+            name_to_person_ids.items(),
+            key=lambda kv: len(kv[0]),
+            reverse=True,
+        ):
+            if label_norm and label_norm in lowered_msg:
+                for m_pid in pids:
+                    if m_pid not in utterance_mentioned_pids:
+                        utterance_mentioned_pids.append(m_pid)
+
+        if is_global_chat and not utterance_mentioned_pids:
+            return WritebackResult(
+                capture_id=existing_capture.id if existing_capture is not None else new_id(),
+                record_ids=[],
+                confirmed_fact_ids=[],
+                pending_fact_ids=[],
+                inbox_item_ids=[],
+                status="skipped",
+            )
+
+        eff_route_mode = (
+            RouteMode.GLOBAL.value
+            if (is_global_chat and len(utterance_mentioned_pids) != 1)
+            else RouteMode.CURRENT.value
+        )
+        eff_scoped_pid = (
+            utterance_mentioned_pids[0]
+            if (is_global_chat and len(utterance_mentioned_pids) == 1)
+            else (None if is_global_chat else scope.person_id)
+        )
+        eff_scoped_tier = (
+            person_tiers_by_id.get(eff_scoped_pid)
+            if eff_scoped_pid is not None
+            else Tier.from_any(person_row.tier)
+        )
+
+        # Persist CaptureRow(source='chat') FIRST (Invariant I2)
+        capture_id = existing_capture.id if existing_capture is not None else new_id()
+        if existing_capture is None:
+            raw_enc = container.cipher.encrypt_str(
+                dek,
+                raw_user_text,
+                user_id=scope.user_id,
+                table="captures",
+                column="raw_text_enc",
+                row_id=capture_id,
+            )
+            capture_row = CaptureRow(
+                id=capture_id,
+                user_id=scope.user_id,
+                source=CaptureSource.CHAT.value,
+                route_mode=eff_route_mode,
+                scoped_person_id=eff_scoped_pid,
+                status=CaptureStatus.EXTRACTING.value,
+                raw_text_enc=raw_enc,
+                safety_category=msg_row.safety_category,
+                idempotency_key=idem_key,
+                created_at=now,
+            )
+            session.add(capture_row)
+            await session.flush()
+
         extract_input = ExtractRecordInput(
             text=mask_hard_pii(raw_user_text).masked_text,
             current_date=local_today.isoformat(),
-            route_mode=RouteMode.CURRENT.value,
-            scoped_person_id=scope.person_id,
-            scoped_person_tier=scoped_tier,
+            route_mode=eff_route_mode,
+            scoped_person_id=eff_scoped_pid,
+            scoped_person_tier=eff_scoped_tier,
             input_source=CaptureSource.CHAT.value,
             known_persons=known_refs,
         )
@@ -448,6 +502,16 @@ async def writeback_facts_from_chat_message(
 
         if extraction_failed or extract_out is None:
             # Invariant I2 graceful degradation: never lose user input on extraction failure
+            fallback_pid = (
+                utterance_mentioned_pids[0]
+                if (is_global_chat and utterance_mentioned_pids)
+                else scope.person_id
+            )
+            fallback_cands = (
+                list(utterance_mentioned_pids)
+                if (is_global_chat and len(utterance_mentioned_pids) > 1)
+                else [fallback_pid]
+            )
             rec_id = new_id()
             fallback_title = "聊天随手备忘"
             snippet_str = (
@@ -457,7 +521,7 @@ async def writeback_facts_from_chat_message(
             rec_row = RecordRow(
                 id=rec_id,
                 user_id=scope.user_id,
-                person_id=scope.person_id,
+                person_id=fallback_pid,
                 capture_id=capture_id,
                 kind=RecordKind.NOTE.value,
                 title_enc=container.cipher.encrypt_str(
@@ -497,7 +561,7 @@ async def writeback_facts_from_chat_message(
             frow = FactRow(
                 id=fid,
                 user_id=scope.user_id,
-                person_id=scope.person_id,
+                person_id=fallback_pid if len(fallback_cands) == 1 else None,
                 record_id=rec_id,
                 capture_id=capture_id,
                 type=FactType.NOTE.value,
@@ -524,17 +588,17 @@ async def writeback_facts_from_chat_message(
             session.add(frow)
 
             iid = new_id()
-            scoped_pname = person_names_by_id.get(scope.person_id, "")
+            scoped_pname = person_names_by_id.get(fallback_pid, "")
             irow = InboxItemRow(
                 id=iid,
                 user_id=scope.user_id,
-                person_id=scope.person_id,
+                person_id=fallback_pid if len(fallback_cands) == 1 else None,
                 capture_id=capture_id,
                 record_id=rec_id,
                 kind=InboxItemKind.FACT_CONFIRM.value,
                 status=InboxItemStatus.OPEN.value,
                 fact_ids=[fid],
-                candidate_person_ids=[scope.person_id],
+                candidate_person_ids=fallback_cands,
                 payload_enc=container.cipher.encrypt_json(
                     dek,
                     {
@@ -597,19 +661,45 @@ async def writeback_facts_from_chat_message(
                 status=capture_row.status,
             )
 
-        # Group extracted facts by resolved target person (current person locked by default;
-        # mentions of OTHER existing persons split out to their pending queue per Master Plan §3.1)
+        # Group extracted facts by resolved target person without misattributing multi-person turns!
         candidate_lookup = {c.mention.strip().lower(): c for c in extract_out.persons}
         distinct_targets: set[UUID] = set()
         resolved_items: list[tuple[UUID, list[UUID], bool, Any]] = []
 
+        sorted_label_entries = sorted(
+            name_to_person_ids.items(),
+            key=lambda kv: len(kv[0]),
+            reverse=True,
+        )
+
         for item in declarative_facts:
             mention_norm = item.person_mention.strip().lower()
             cand = candidate_lookup.get(mention_norm)
+            content_low = (item.content or "").lower()
+            content_hits: list[UUID] = []
+            for lbl_norm, lbl_pids in sorted_label_entries:
+                if lbl_norm and lbl_norm in content_low:
+                    for h_pid in lbl_pids:
+                        if h_pid in person_tiers_by_id and h_pid not in content_hits:
+                            content_hits.append(h_pid)
 
-            if item.person_id is not None and item.person_id in person_tiers_by_id:
-                target_pid = item.person_id
-                cands = [target_pid]
+            if mention_norm in name_to_person_ids:
+                matched_ids = [
+                    pid for pid in name_to_person_ids[mention_norm] if pid in person_tiers_by_id
+                ]
+                if len(matched_ids) == 1:
+                    target_pid = matched_ids[0]
+                    cands = [target_pid]
+                elif len(matched_ids) > 1:
+                    target_pid = matched_ids[0]
+                    cands = matched_ids
+                else:
+                    target_pid = (
+                        utterance_mentioned_pids[0]
+                        if (is_global_chat and utterance_mentioned_pids)
+                        else scope.person_id
+                    )
+                    cands = [target_pid]
             elif (
                 cand is not None
                 and cand.matched_person_id is not None
@@ -619,20 +709,45 @@ async def writeback_facts_from_chat_message(
                 cands = [cid for cid in cand.candidate_person_ids if cid in person_tiers_by_id] or [
                     target_pid
                 ]
-            elif mention_norm in name_to_person_ids:
-                matched_ids = name_to_person_ids[mention_norm]
-                target_pid = matched_ids[0] if len(matched_ids) == 1 else scope.person_id
-                cands = matched_ids
+            elif len(content_hits) == 1:
+                target_pid = content_hits[0]
+                cands = [target_pid]
+            elif item.person_id is not None and item.person_id in person_tiers_by_id:
+                if len(content_hits) > 1:
+                    target_pid = content_hits[0]
+                    cands = content_hits
+                else:
+                    target_pid = item.person_id
+                    cands = [target_pid]
+            elif is_global_chat:
+                if len(utterance_mentioned_pids) == 1:
+                    target_pid = utterance_mentioned_pids[0]
+                    cands = [target_pid]
+                else:
+                    target_pid = utterance_mentioned_pids[0]
+                    cands = list(utterance_mentioned_pids)
             else:
-                # Default to current scoped person in chat!
-                target_pid = scope.person_id
-                cands = [scope.person_id]
+                if len(content_hits) > 1:
+                    target_pid = scope.person_id
+                    cands = content_hits
+                else:
+                    target_pid = scope.person_id
+                    cands = [scope.person_id]
 
             distinct_targets.add(target_pid)
-            is_locked_to_current = target_pid == scope.person_id and len(cands) == 1
+            if is_global_chat:
+                is_locked_to_current = (
+                    len(utterance_mentioned_pids) == 1
+                    and target_pid == utterance_mentioned_pids[0]
+                    and len(cands) == 1
+                )
+            else:
+                is_locked_to_current = target_pid == scope.person_id and len(cands) == 1
             resolved_items.append((target_pid, cands, is_locked_to_current, item))
 
-        multi_person = len(distinct_targets) > 1
+        multi_person = (len(distinct_targets) > 1) or (
+            is_global_chat and len(utterance_mentioned_pids) > 1
+        )
         records_by_person: dict[UUID, RecordRow] = {}
         confirmed_persons: set[UUID] = set()
 

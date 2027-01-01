@@ -93,11 +93,89 @@ from mindweave.shared.enums import (
 from mindweave.shared.scopes import UserScope
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9-]+")
+_ROBOTIC_PERSON_ROLE_RE = re.compile(r"手[帐账]人物")
+_GENERIC_CARD_TITLE_PREFIX_RE = re.compile(
+    r"^(?:手[帐账]便签|历史素材|聊天随手备忘|随手备忘|日常备忘|记录)[：:]\s*"
+)
+_ARC_PAREN_EXAMPLE_RE = re.compile(r"（(如|最近)[：:]([^）]{1,160})）")
+_ARC_TAIL_EXAMPLE_RE = re.compile(r"(最近包括)[：:]([^。！？\n]{1,160})(?=[。！？]|$)")
 _SPARK_FEEDBACK_STATUS_MAP: dict[str, str] = {
     "engage": "engaged",
     "dismiss": "dismissed",
     "snooze": "snoozed",
 }
+
+
+def _clean_example_clause(inner: str) -> str:
+    cleaned = _ROBOTIC_PERSON_ROLE_RE.sub("朋友", inner.strip())
+    cleaned = _GENERIC_CARD_TITLE_PREFIX_RE.sub("", cleaned)
+    if "：" in cleaned:
+        head, tail = cleaned.split("：", 1)
+        if 1 <= len(head.strip()) <= 20 and tail.strip():
+            cleaned = tail.strip()
+    cleaned = cleaned.rstrip("；;，, ")
+    cleaned = re.sub(r"\s*[；;]+\s*", "，", cleaned)
+    return cleaned.rstrip("；;，, ")
+
+
+def _polish_consumer_prose(text: str) -> str:
+    if not text:
+        return text
+    polished = _ROBOTIC_PERSON_ROLE_RE.sub("朋友", text)
+    polished = _ARC_PAREN_EXAMPLE_RE.sub(
+        lambda m: f"（{m.group(1)}：{_clean_example_clause(m.group(2))}）",
+        polished,
+    )
+    polished = _ARC_TAIL_EXAMPLE_RE.sub(
+        lambda m: f"{m.group(1)}：{_clean_example_clause(m.group(2))}",
+        polished,
+    )
+    return polished
+
+
+def _polish_milestone_summary(summary: str) -> str:
+    cleaned = _ROBOTIC_PERSON_ROLE_RE.sub("朋友", summary.strip())
+    cleaned = _GENERIC_CARD_TITLE_PREFIX_RE.sub("", cleaned)
+    cleaned = cleaned.rstrip("；; ")
+    return cleaned or summary.strip()
+
+
+def polish_consumer_living_page(page: PersonPage) -> PersonPage:
+    """Polish robotic `'手帐人物'` and `'如：标题：正文；'` artifacts into warm consumer `'朋友'` prose."""
+    new_arc = _polish_consumer_prose(page.relationship_arc)
+    new_gaps = tuple(_polish_consumer_prose(g) for g in page.epistemic_gaps)
+    new_milestones = tuple(
+        ms.model_copy(update={"summary": _polish_milestone_summary(ms.summary)})
+        for ms in page.shared_milestones
+    )
+    if (
+        new_arc == page.relationship_arc
+        and new_gaps == page.epistemic_gaps
+        and new_milestones == page.shared_milestones
+    ):
+        return page
+    return page.model_copy(
+        update={
+            "relationship_arc": new_arc,
+            "epistemic_gaps": new_gaps,
+            "shared_milestones": new_milestones,
+        }
+    )
+
+
+def polish_consumer_circle_page(page: CirclePage) -> CirclePage:
+    """Polish robotic `'如：标题：正文；'` artifacts on `CirclePage` unless `circle_vibe` is user-locked."""
+    locked = set(page.user_locked_fields)
+    new_vibe = (
+        page.circle_vibe if "circle_vibe" in locked else _polish_consumer_prose(page.circle_vibe)
+    )
+    new_eps = tuple(
+        ep.model_copy(update={"summary": _polish_milestone_summary(ep.summary)})
+        for ep in page.shared_episodes
+    )
+    if new_vibe == page.circle_vibe and new_eps == page.shared_episodes:
+        return page
+    return page.model_copy(update={"circle_vibe": new_vibe, "shared_episodes": new_eps})
 
 
 def _normalize_circle_slug(raw_slug: str | None, *, fallback_id: UUID) -> str:
@@ -114,27 +192,30 @@ def _person_page_to_dto(
     person_name: str,
     page: PersonPage,
 ) -> PersonLivingPageDto:
+    polished = polish_consumer_living_page(page)
     return PersonLivingPageDto(
         person_id=person_row.id,
         person_name=person_name,
         tier=Tier.from_any(person_row.tier),
-        relationship_arc=page.relationship_arc,
+        relationship_arc=polished.relationship_arc,
         shared_milestones=[
             SharedMilestoneDto(
                 record_id=ms.record_id,
                 happened_on=ms.happened_on,
                 summary=ms.summary,
             )
-            for ms in page.shared_milestones
+            for ms in polished.shared_milestones
         ],
-        practical_notes=list(page.practical_notes),
-        epistemic_gaps=list(page.epistemic_gaps),
-        user_pinned_overrides=list(page.user_pinned_overrides),
-        peer_card=page.peer_card.model_dump(mode="json") if page.peer_card is not None else None,
-        markdown=format_person_page_markdown(page, include_practical_notes=False),
-        source_cursor_seq=page.source_cursor_seq,
+        practical_notes=list(polished.practical_notes),
+        epistemic_gaps=list(polished.epistemic_gaps),
+        user_pinned_overrides=list(polished.user_pinned_overrides),
+        peer_card=(
+            polished.peer_card.model_dump(mode="json") if polished.peer_card is not None else None
+        ),
+        markdown=format_person_page_markdown(polished, include_practical_notes=False),
+        source_cursor_seq=polished.source_cursor_seq,
         version=person_row.version,
-        updated_at=page.updated_at,
+        updated_at=polished.updated_at,
     )
 
 
@@ -144,8 +225,9 @@ def _circle_page_to_dto(
     page: CirclePage,
     member_names: Mapping[str, str],
 ) -> CircleLivingPageDto:
+    polished = polish_consumer_circle_page(page)
     member_uuids: list[UUID] = []
-    for pid_str in page.member_person_ids:
+    for pid_str in polished.member_person_ids:
         try:
             member_uuids.append(UUID(pid_str))
         except ValueError:
@@ -153,16 +235,16 @@ def _circle_page_to_dto(
     return CircleLivingPageDto(
         circle_id=circle_row.id,
         slug=circle_row.slug,
-        display_name=page.display_name,
+        display_name=polished.display_name,
         member_person_ids=member_uuids,
-        circle_vibe=page.circle_vibe,
+        circle_vibe=polished.circle_vibe,
         group_dynamics=[
             TraitClaimItemDto(
                 claim=item.claim,
                 evidence_record_ids=list(item.evidence_record_ids),
                 confidence=item.confidence,
             )
-            for item in page.group_dynamics
+            for item in polished.group_dynamics
         ],
         shared_episodes=[
             SharedMilestoneDto(
@@ -170,13 +252,13 @@ def _circle_page_to_dto(
                 happened_on=ep.happened_on,
                 summary=ep.summary,
             )
-            for ep in page.shared_episodes
+            for ep in polished.shared_episodes
         ],
-        user_locked_fields=list(page.user_locked_fields),
-        markdown=format_circle_page_markdown(page, member_names=member_names),
-        source_cursor_seq=page.source_cursor_seq,
+        user_locked_fields=list(polished.user_locked_fields),
+        markdown=format_circle_page_markdown(polished, member_names=member_names),
+        source_cursor_seq=polished.source_cursor_seq,
         version=circle_row.version,
-        updated_at=page.updated_at,
+        updated_at=polished.updated_at,
     )
 
 
@@ -202,7 +284,7 @@ class LivingPageService:
             now = self._container.clock.now()
             person_name = (
                 decrypt_person_display_name(self._container.cipher, dek, person_row).strip()
-                or "好友"
+                or "朋友"
             )
 
             existing = decrypt_person_page(self._container.cipher, dek, person_row)
@@ -266,7 +348,7 @@ class LivingPageService:
             now = self._container.clock.now()
             person_name = (
                 decrypt_person_display_name(self._container.cipher, dek, person_row).strip()
-                or "好友"
+                or "朋友"
             )
 
             base_page = decrypt_person_page(self._container.cipher, dek, person_row)

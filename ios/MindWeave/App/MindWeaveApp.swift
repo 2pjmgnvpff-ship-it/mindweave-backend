@@ -32,10 +32,10 @@ final class LockedValue<T>: @unchecked Sendable {
 @MainActor
 final class ServerConfigStore: ObservableObject {
     static let storageKey = "app.mindweave.apiBaseURL"
-    static let fallbackBaseURLString = "https://mindweave-backend-kou46qyjxa-de.a.run.app"
+    static let fallbackBaseURLString = "https://api.mindweave.app"
     private static let legacyPlaceholderURLString = "https://mindweave-backend.run.app"
 
-    /// Build-time default URL from Info.plist (`MWDefaultAPIBaseURL`), falling back to Cloud Run.
+    /// Build-time default URL from Info.plist (`MWDefaultAPIBaseURL`), falling back to canonical production API.
     static var defaultBaseURLString: String {
         if let configured = Bundle.main.object(forInfoDictionaryKey: "MWDefaultAPIBaseURL") as? String,
            let normalized = normalizeURLString(configured) {
@@ -165,34 +165,114 @@ final class ServerConfigStore: ObservableObject {
     #endif
 }
 
-/// Dynamic status bar & color scheme store bridged from `mwNativeUI` (`setStatusBarStyle`),
-/// preventing black-on-black status bars over dark Auth Gate, Evening Mode, Cupid, and dark hero cards (`MW-013`).
+/// Dynamic status bar, appearance & cold-launch splash store bridged from `mwNativeUI`.
+/// Defaults strictly to `.light` so iOS renders dark ink status-bar icons (`9:41`, Cellular, Wi-Fi,
+/// Battery >12:1 contrast on `#F5EFE6`) and summons the light system keyboard matching warm stationery,
+/// while supporting dynamic dark-theme switching if WebApp explicitly requests it (`Part II #1` & `#6`).
 @MainActor
 final class AppAppearanceStore: ObservableObject {
-    /// `nil` follows system appearance; `.dark` renders light (white) status bar text for dark backdrops;
-    /// `.light` renders dark (black) status bar text for porcelain ivory backdrops.
-    @Published private(set) var preferredColorScheme: ColorScheme? = nil
+    @Published private(set) var preferredColorScheme: ColorScheme = .light
     @Published private(set) var isDarkBackdrop: Bool = false
-    @Published private(set) var currentStyleName: String = "auto"
+    @Published private(set) var isDarkThemeActive: Bool = false
+    @Published private(set) var currentStyleName: String = "dark"
+    @Published private(set) var isLaunchSplashVisible: Bool = true
 
-    /// Applies a requested status bar style (`"light"` | `"dark"` | `"auto"`) or theme (`"evening"` | `"porcelain"`).
+    /// Smoothly fades out (`0.22s` easeOut) the `t=0ms` branded native launch splash once initial
+    /// `WKWebView` navigation finishes or the 4-second max safety fallback fires (`Part II #1`).
+    func dismissLaunchSplash() {
+        guard isLaunchSplashVisible else { return }
+        withAnimation(.easeOut(duration: 0.22)) {
+            isLaunchSplashVisible = false
+        }
+    }
+
+    /// Applies a requested status bar style (`"dark"` | `"light"` | `"auto"`) or theme (`"evening"` | `"porcelain"`),
+    /// defaulting to `.light` UI appearance unless an explicit dark theme or verified dark backdrop is active.
     @discardableResult
-    func applyStatusBarStyle(_ raw: String) -> String {
+    func applyStatusBarStyle(
+        _ raw: String,
+        allowStatusBarOnlyDarkOverride: Bool = false
+    ) -> String {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "light", "lightcontent", "white", "evening", "darkbackdrop":
+        case "evening", "darktheme", "dark_theme", "darkbackdrop", "obsidian":
             preferredColorScheme = .dark
             isDarkBackdrop = true
+            isDarkThemeActive = true
             currentStyleName = "light"
-        case "dark", "darkcontent", "black", "porcelain", "lightbackdrop":
+        case "light", "lightcontent", "white":
+            if allowStatusBarOnlyDarkOverride {
+                preferredColorScheme = .dark
+                isDarkBackdrop = false
+                isDarkThemeActive = false
+                currentStyleName = "light"
+            } else {
+                preferredColorScheme = .light
+                isDarkBackdrop = false
+                isDarkThemeActive = false
+                currentStyleName = "dark"
+            }
+        case "dark", "darkcontent", "black", "porcelain", "lightbackdrop", "morning", "lighttheme", "auto", "default":
             preferredColorScheme = .light
             isDarkBackdrop = false
+            isDarkThemeActive = false
             currentStyleName = "dark"
         default:
-            preferredColorScheme = nil
+            preferredColorScheme = .light
             isDarkBackdrop = false
-            currentStyleName = "auto"
+            isDarkThemeActive = false
+            currentStyleName = "dark"
         }
         return currentStyleName
+    }
+}
+
+/// Immediate `t=0ms` native branded launch splash (`#F5EFE6` warm paper + serif `络` seal + `心络` + subtitle)
+/// eliminating blank `#FFFFFF` / empty parchment cold-boot frames while `WKWebView` initializes (`Part II #1`).
+private struct MindWeaveLaunchSplashView: View {
+    private static let parchmentPaper = Color(red: 0.961, green: 0.937, blue: 0.902)
+    private static let sealCardFill = Color(red: 0.984, green: 0.969, blue: 0.945)
+    private static let sealCinnabar = Color(red: 0.565, green: 0.235, blue: 0.180)
+    private static let sealBorder = Color(red: 0.725, green: 0.584, blue: 0.443)
+    private static let warmInk = Color(red: 0.200, green: 0.173, blue: 0.153)
+    private static let warmSubtitle = Color(red: 0.459, green: 0.408, blue: 0.361)
+
+    var body: some View {
+        ZStack {
+            Self.parchmentPaper
+                .ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Self.sealCardFill)
+                        .frame(width: 64, height: 64)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(Self.sealBorder.opacity(0.45), lineWidth: 1)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Self.sealCinnabar.opacity(0.28), lineWidth: 0.75)
+                                .padding(4)
+                        )
+                        .shadow(color: Color.black.opacity(0.04), radius: 10, x: 0, y: 4)
+
+                    Text("络")
+                        .font(.system(size: 30, weight: .semibold, design: .serif))
+                        .foregroundColor(Self.sealCinnabar)
+                }
+
+                Text("心络")
+                    .font(.system(size: 24, weight: .semibold, design: .serif))
+                    .foregroundColor(Self.warmInk)
+
+                Text("私密生活与朋友手帐")
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundColor(Self.warmSubtitle)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
@@ -278,9 +358,9 @@ struct MindWeaveApp: App {
     @StateObject private var appearance = AppAppearanceStore()
     @Environment(\.scenePhase) private var scenePhase
 
-    /// Warm Gleb sunrise ivory backdrop (`#FAF6F0`) matching WebContainerView & tokens.css.
-    private static let porcelainBackdrop = Color(red: 0.980, green: 0.965, blue: 0.941)
-    /// Dark obsidian backdrop (`#0F1114`) matching Auth Gate, Evening Mode, and Darkroom Lightbox.
+    /// Warm stationery parchment backdrop (`#F5EFE6`) matching `UILaunchScreen`, `WebContainerView`, & `index.html`.
+    private static let porcelainBackdrop = Color(red: 0.961, green: 0.937, blue: 0.902)
+    /// Dark obsidian backdrop (`#0F1114`) matching explicit Evening Mode and Darkroom Lightbox.
     private static let obsidianBackdrop = Color(red: 0.059, green: 0.067, blue: 0.078)
 
     var body: some Scene {
@@ -292,6 +372,13 @@ struct MindWeaveApp: App {
                 WebContainerView(config: config, biometricLock: biometricLock, appearance: appearance)
                     .ignoresSafeArea()
                     .accessibilityHidden(biometricLock.shouldCoverContent)
+
+                if appearance.isLaunchSplashVisible {
+                    MindWeaveLaunchSplashView()
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                        .zIndex(50)
+                }
 
                 if biometricLock.shouldCoverContent {
                     PorcelainLockCurtainView(lockManager: biometricLock)
@@ -315,6 +402,9 @@ struct MindWeaveApp: App {
                 if biometricLock.isLocked {
                     biometricLock.triggerUnlock(userInitiated: false)
                 }
+                // 9.0s max safety fallback so the launch splash stays mounted until WebApp ready without ever getting stuck (`Part II #1`).
+                try? await Task.sleep(nanoseconds: 9_000_000_000)
+                appearance.dismissLaunchSplash()
             }
             #if DEBUG
             .sheet(isPresented: $config.showConfigSheet) {

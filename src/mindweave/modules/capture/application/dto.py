@@ -63,7 +63,16 @@ class CaptureCreateJsonRequest(CamelModel):
     record_kind: str | None = Field(default=None, max_length=32)
     evidence_kind: str | None = Field(default=None, max_length=64)
     card_meta: dict[str, Any] | None = None
+    user_edited_transcript: bool | None = None
     sync: bool | None = None
+
+
+class CaptureTranscribeResponse(CamelModel):
+    """Lightweight zero-DB-write voice transcription response (`POST /v1/captures/transcribe`)."""
+
+    transcript: str = ""
+    raw_transcript: str = ""
+    duration_ms: int | None = None
 
 
 class CaptureResponse(CamelModel):

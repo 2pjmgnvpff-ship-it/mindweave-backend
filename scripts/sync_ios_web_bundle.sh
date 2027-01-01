@@ -99,6 +99,8 @@ if [[ "${RELEASE_MODE}" -eq 1 ]]; then
   RSYNC_ARGS+=(
     --exclude 'assets/gleb/'
     --exclude 'assets/photos/'
+    --exclude 'assets/v16/seed_bundle.json'
+    --exclude 'assets/v16/yf_*.webp'
   )
 fi
 
@@ -119,9 +121,14 @@ REQUIRED_ARTIFACTS=(
   "assets/cupid/arrow_pin_gold.webp"
   "assets/cupid/arrow_pin_silver.webp"
   "assets/cupid/arrow_pin_crystal.webp"
-  "assets/v16/seed_bundle.json"
-  "assets/v16/yf_manzi_hero.webp"
 )
+
+if [[ "${RELEASE_MODE}" -eq 0 ]]; then
+  REQUIRED_ARTIFACTS+=(
+    "assets/v16/seed_bundle.json"
+    "assets/v16/yf_manzi_hero.webp"
+  )
+fi
 
 MISSING_COUNT=0
 for required in "${REQUIRED_ARTIFACTS[@]}"; do
@@ -143,6 +150,16 @@ fi
 if [[ "${RELEASE_MODE}" -eq 1 ]]; then
   if [[ -d "${STAGING_DIR}/assets/gleb" || -d "${STAGING_DIR}/assets/photos" ]]; then
     echo "error: unused demo asset directories (assets/gleb or assets/photos) leaked into --release bundle" >&2
+    exit 1
+  fi
+  if [[ -e "${STAGING_DIR}/assets/v16/seed_bundle.json" ]]; then
+    echo "error: demo seed_bundle.json leaked into --release bundle" >&2
+    exit 1
+  fi
+  LEAKED_DEMO_WEBP="$(find "${STAGING_DIR}/assets/v16" -maxdepth 1 -type f -name 'yf_*.webp' 2>/dev/null || true)"
+  if [[ -n "${LEAKED_DEMO_WEBP}" ]]; then
+    echo "error: demo yf_*.webp files leaked into --release bundle:" >&2
+    echo "${LEAKED_DEMO_WEBP}" >&2
     exit 1
   fi
 fi

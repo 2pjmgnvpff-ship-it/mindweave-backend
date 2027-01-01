@@ -343,6 +343,82 @@ def _resolve_date_anchor(
     return None
 
 
+_SPOKEN_TEMPORAL_CORRECTION_RE = re.compile(
+    r"(?:哦不对|噢不对|啊不对|不对不对|说错了|记错了|更正一下|更正为|改到了?|改成了?|其实是|应该是|不对|不是)"
+)
+_BARE_WEEKDAY_HEAD_RE = re.compile(
+    r"(?<!下)(?<!这)(?<!本)(?P<unit>周|星期|礼拜)(?P<wd>[一二三四五六日天末])"
+)
+_BARE_DAY_OF_MONTH_RE = re.compile(
+    r"(?<!月)(?<!\d)\s*(?P<day>[12]\d|3[01]|0?[1-9]|[一二三四五六七八九十]{1,3})\s*[日号]"
+)
+
+
+def _has_explicit_time_cue(text: str) -> bool:
+    if _CLOCK_SPOKEN_RE.search(text) is not None or _CLOCK_COLON_RE.search(text) is not None:
+        return True
+    return any(
+        tok in text
+        for tok in (
+            "凌晨",
+            "早上",
+            "早晨",
+            "今早",
+            "明早",
+            "上午",
+            "中午",
+            "午间",
+            "下午",
+            "午后",
+            "傍晚",
+            "晚上",
+            "今晚",
+            "明晚",
+            "夜里",
+            "半夜",
+            "深夜",
+        )
+    )
+
+
+def _enrich_post_correction_clause(pre_clause: str, post_clause: str) -> str:
+    """Inherit week qualifier (`下周`/`下下周`) or month (`M月`) when speaker only corrects the day."""
+    enriched = post_clause
+    if (
+        _REL_WEEKDAY_RE.search(post_clause) is not None
+        and not re.search(r"(?:下下|下|这|本)(?:周|星期|礼拜)[一二三四五六日天末]", post_clause)
+        and _BARE_WEEKDAY_HEAD_RE.search(post_clause) is not None
+    ):
+        pre_wds = list(_REL_WEEKDAY_RE.finditer(pre_clause))
+        if pre_wds:
+            last_prefix = pre_wds[-1].group("prefix")
+            week_mod = (
+                "下下"
+                if last_prefix.startswith("下下")
+                else ("下" if last_prefix.startswith("下") else "")
+            )
+            if week_mod:
+                enriched = _BARE_WEEKDAY_HEAD_RE.sub(
+                    lambda m: f"{week_mod}{m.group('unit')}{m.group('wd')}",
+                    enriched,
+                    count=1,
+                )
+
+    norm_pre = _safe_cn2an_transform(pre_clause)
+    norm_post = _safe_cn2an_transform(enriched)
+    if _EXPLICIT_MD_RE.search(norm_post) is None:
+        pre_mds = list(_EXPLICIT_MD_RE.finditer(norm_pre))
+        m_bare_day = _BARE_DAY_OF_MONTH_RE.search(enriched)
+        if pre_mds and m_bare_day is not None:
+            inherited_month = pre_mds[-1].group("m")
+            enriched = (
+                enriched[: m_bare_day.start()]
+                + f"{inherited_month}月{m_bare_day.group(0).lstrip()}"
+                + enriched[m_bare_day.end() :]
+            )
+    return enriched
+
+
 def resolve_chinese_colloquial_time(
     text: str,
     *,
@@ -350,6 +426,9 @@ def resolve_chinese_colloquial_time(
 ) -> datetime | None:
     """Resolve a Chinese colloquial temporal expression relative to `reference_now`.
 
+    Detects spoken self-correction markers (`哦不对`, `不对`, `不是`, `改到`, `改成`, `说错了`,
+    `其实是`, `应该是`, `更正一下`) and resolves from the corrected clause after the last
+    temporal correction marker first.
     Returns `None` when no concrete temporal anchor exists (e.g. `"改天请你吃饭哈"`, `"下次一定聚"`).
     Preserves `reference_now.tzinfo` on the returned `datetime`.
     """
@@ -358,16 +437,41 @@ def resolve_chinese_colloquial_time(
         return None
 
     ref_naive = reference_now.replace(tzinfo=None)
-    resolved_clock = _parse_time_of_day(cleaned)
+    full_clock = _parse_time_of_day(cleaned)
+
+    correction_matches = list(_SPOKEN_TEMPORAL_CORRECTION_RE.finditer(cleaned))
+    for corr_m in reversed(correction_matches):
+        pre_clause = cleaned[: corr_m.start()]
+        raw_post = cleaned[corr_m.end() :].strip(" ，,、：:；;")
+        if not raw_post:
+            continue
+        # Bound post-clause before any trailing non-temporal Correction marker we already tried
+        enriched_post = _enrich_post_correction_clause(pre_clause, raw_post)
+        cand_clock = (
+            _parse_time_of_day(enriched_post)
+            if _has_explicit_time_cue(enriched_post)
+            else full_clock
+        )
+        cand_date = _resolve_date_anchor(
+            enriched_post,
+            ref_naive=ref_naive,
+            resolved_clock=cand_clock,
+        )
+        if cand_date is not None:
+            combined = datetime.combine(cand_date, cand_clock)
+            if reference_now.tzinfo is not None:
+                return combined.replace(tzinfo=reference_now.tzinfo)
+            return combined
+
     anchor_date = _resolve_date_anchor(
         cleaned,
         ref_naive=ref_naive,
-        resolved_clock=resolved_clock,
+        resolved_clock=full_clock,
     )
     if anchor_date is None:
         return None
 
-    combined = datetime.combine(anchor_date, resolved_clock)
+    combined = datetime.combine(anchor_date, full_clock)
     if reference_now.tzinfo is not None:
         return combined.replace(tzinfo=reference_now.tzinfo)
     return combined

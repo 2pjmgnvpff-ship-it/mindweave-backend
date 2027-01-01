@@ -134,6 +134,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 function loadSavedLighting() {
   try {
+    if (typeof localStorage === 'undefined') return 'daylight';
     const saved = localStorage.getItem(STORAGE_LIGHTING_KEY);
     if (saved === 'evening' || saved === 'daylight') return saved;
   } catch (err) {
@@ -144,6 +145,7 @@ function loadSavedLighting() {
 
 function loadSavedFaceIdLock() {
   try {
+    if (typeof localStorage === 'undefined') return false;
     return localStorage.getItem(STORAGE_FACEID_KEY) === '1';
   } catch (err) {
     logDebugError('loadSavedFaceIdLock', err);
@@ -151,7 +153,19 @@ function loadSavedFaceIdLock() {
   }
 }
 
+function readConfiguredSilverPin() {
+  try {
+    if (typeof localStorage === 'undefined') return '';
+    const saved = localStorage.getItem(STORAGE_SILVER_PIN_KEY);
+    if (saved && /^\d{4,6}$/.test(saved)) return saved;
+  } catch (err) {
+    logDebugError('readConfiguredSilverPin', err);
+  }
+  return '';
+}
+
 const INITIAL_LIGHTING = loadSavedLighting();
+const INITIAL_CONFIGURED_SILVER_PIN = readConfiguredSilverPin();
 if (typeof document !== 'undefined' && document.documentElement) {
   document.documentElement.setAttribute('data-lighting', INITIAL_LIGHTING);
 }
@@ -164,16 +178,16 @@ const ARROW_PINS = {
 
 const TIER_META = {
   gold: { label: '金箭', full: '金箭 · 记爱' },
-  crystal: { label: '水晶箭', full: '水晶箭 · 记繁琐' },
+  crystal: { label: '水晶箭', full: '水晶箭 · 记友' },
   silver: { label: '银箭', full: '银箭 · 边界' },
 };
 
 const FACT_KIND_LABELS = {
   preference: '喜好',
   taboo: '忌口',
-  date: '日子',
+  date: '重要日子',
   wish: '心愿',
-  promise: '记挂',
+  promise: '约定',
   event: '往事',
   note: '小事',
 };
@@ -186,10 +200,44 @@ const FACT_CATEGORY_OPTIONS = [
   { key: 'boundary', label: '边界', type: 'taboo', polarity: 'negative' },
 ];
 
-const TABOO_KEYWORD_RE = /(过敏|忌口|不吃|不能吃|不能碰|讨厌|避开|反感|别送|不喜欢|戒糖|乳糖不耐|哮喘|忌|雷区|绝对不能)/;
+const EDIT_FACT_CATEGORY_OPTIONS = [
+  ...FACT_CATEGORY_OPTIONS,
+  { key: 'event', label: '往事', type: 'event', polarity: 'neutral' },
+  { key: 'wish', label: '心愿', type: 'wish', polarity: 'positive' },
+  { key: 'date', label: '重要日子', type: 'date', polarity: 'neutral' },
+  { key: 'promise', label: '约定', type: 'promise', polarity: 'positive' },
+  { key: 'note', label: '小事', type: 'note', polarity: 'neutral' },
+];
+
+const TABOO_KEYWORD_RE = /(过敏|忌口|不吃|不能吃|不能碰|讨厌|避开|反感|别送|不喜欢|戒糖|戒冰|乳糖不耐|哮喘|忌|雷区|绝对不能)/;
 const BOUNDARY_KEYWORD_RE = /(边界|底线|红线|绝不|别提|不要问|勿提|隐私|禁区)/;
 const HABIT_KEYWORD_RE = /(习惯|每天|总是|通常|一般|睡前|早上|晚上|作息|喜欢先)/;
 const RULE_KEYWORD_RE = /(心法|沟通|相处|哄|顺毛|策略|要点)/;
+
+const NON_PERSON_DESCRIPTOR_RE = /^(?:.+的(?:主人|老板|司机|店员|客服|老师傅|小哥|大叔|阿姨|姑娘|男生|女生|朋友|同事|对象|室友|同学)|未知|未知人物|新人物|某人|对方|路人|店老板|服务员|外卖员|司机|主唱|朋友)$/u;
+
+function isPhantomNonPersonDescriptor(rawName) {
+  const s = String(rawName || '').trim();
+  if (!s) return true;
+  if (NON_PERSON_DESCRIPTOR_RE.test(s)) return true;
+  if (s.length > 8 && s.includes('的')) return true;
+  return false;
+}
+
+function isGenuinePrefOrTabooFact(f) {
+  if (!f || f.faded) return false;
+  return f.type === 'preference' || f.type === 'taboo';
+}
+
+function isGenuineTabooFact(f) {
+  if (!f) return false;
+  if (f.type === 'taboo') return true;
+  if (f.type === 'preference') {
+    const content = String(f.content || f.text || '');
+    return f.polarity === 'negative' || TABOO_KEYWORD_RE.test(content);
+  }
+  return false;
+}
 
 function detectFactCategoryKey(text, tier = 'gold') {
   const s = String(text || '').trim();
@@ -202,7 +250,7 @@ function detectFactCategoryKey(text, tier = 'gold') {
 }
 
 function getFactCategorySpec(key) {
-  return FACT_CATEGORY_OPTIONS.find((opt) => opt.key === key) || FACT_CATEGORY_OPTIONS[0];
+  return EDIT_FACT_CATEGORY_OPTIONS.find((opt) => opt.key === key) || FACT_CATEGORY_OPTIONS[0];
 }
 
 function factCategoryFromFact(f, tier = 'gold') {
@@ -219,7 +267,12 @@ function factCategoryFromFact(f, tier = 'gold') {
     if (polarity === 'neutral') return 'habit';
     return 'preference';
   }
-  if (type === 'note' && polarity === 'positive') return 'rule';
+  if (type === 'event' || type === 'wish' || type === 'date' || type === 'promise') {
+    return type;
+  }
+  if (type === 'note') {
+    return polarity === 'positive' ? 'rule' : 'note';
+  }
   return 'preference';
 }
 
@@ -241,13 +294,243 @@ function factDisplayLabel(f, tier = 'gold') {
   return FACT_KIND_LABELS[type] || '小事';
 }
 
+const LEGACY_VOICE_CAPSULE_RE = /\u8bed\u97f3\u58f0\u56ca/g;
+const LEGACY_JOURNAL_PERSON_RE = /\u624b\u5e10\u4eba\u7269/g;
+
+function normalizeConsumerTag(rawTag, fallback = '') {
+  const s = String(rawTag || '').replace(LEGACY_VOICE_CAPSULE_RE, '语音随记').trim();
+  return s || fallback;
+}
+
+function normalizeConsumerRole(rawRole, fallback = '') {
+  const s = String(rawRole || '').replace(LEGACY_JOURNAL_PERSON_RE, '朋友').trim();
+  return s || fallback;
+}
+
+function cleanJournalBodyText(rawText) {
+  const base = stripMachinePrefixes(rawText || '')
+    .replace(LEGACY_VOICE_CAPSULE_RE, '语音随记')
+    .replace(/([\u4e00-\u9fff])[ \t]*\b[Mm]e\b[ \t]*(?=[\u4e00-\u9fff])/g, '$1我')
+    .replace(/([。！？!?])\s*[；;]+/g, '$1')
+    .replace(/[；;]{2,}/g, '；')
+    .trim();
+  const trimmedFiller = base.replace(/^(?:那个|呃|唔)[，,、]\s*(?=.{8,})/u, '').trim();
+  return trimmedFiller || base;
+}
+
+function cleanLivingPageArcText(rawArc) {
+  return cleanJournalBodyText(rawArc || '')
+    .replace(LEGACY_JOURNAL_PERSON_RE, '朋友')
+    .replace(/（?如：([^：；（）]{1,24})：/g, '（例如$1，');
+}
+
+function parseMmSsToSeconds(rawDur, fallbackSec = 0) {
+  if (typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur > 0) {
+    return Math.max(1, Math.round(rawDur));
+  }
+  const s = String(rawDur || '').trim();
+  if (!s) return fallbackSec;
+  const colonMatch = s.match(/^(\d+):(\d{1,2})$/);
+  if (colonMatch) {
+    const total = Number(colonMatch[1]) * 60 + Number(colonMatch[2]);
+    return total > 0 ? total : fallbackSec;
+  }
+  const num = Number(s.replace(/[^\d.]/g, ''));
+  if (Number.isFinite(num) && num > 0) return Math.max(1, Math.round(num));
+  return fallbackSec;
+}
+
+function clampVoicePlaybackClock({
+  recDuration = 0,
+  savedDuration = 0,
+  liveDuration = 0,
+  currentTime = 0,
+  progress = 0,
+} = {}) {
+  const bestTotal = Math.max(
+    0,
+    Math.round(Number(liveDuration) || 0),
+    Math.round(Number(savedDuration) || 0),
+    Math.round(Number(recDuration) || 0),
+  );
+  const rawCur = Number.isFinite(Number(currentTime)) && Number(currentTime) > 0
+    ? Math.round(Number(currentTime))
+    : Math.round(Math.max(0, Math.min(1, Number(progress) || 0)) * bestTotal);
+  const totalSec = bestTotal > 0 ? Math.max(bestTotal, rawCur) : (rawCur > 0 ? rawCur : 0);
+  const curSec = totalSec > 0 ? Math.max(0, Math.min(totalSec, rawCur)) : 0;
+  const label = totalSec > 0
+    ? ((Number(progress) > 0 || curSec > 0)
+      ? `${formatClockSeconds(curSec)} / ${formatClockSeconds(totalSec)}`
+      : formatClockSeconds(totalSec))
+    : '语音原声';
+  return { curSec, totalSec, label };
+}
+
+function deStutterReminderTitle(rawTitle, personName = '', dateLabel = '') {
+  let s = cleanJournalBodyText(rawTitle || '');
+  if (!s) return '近期记挂';
+  const escRe = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (personName) {
+    const leadNameRe = new RegExp(`^${escRe(personName)}(?:的)?\\s*`, 'u');
+    s = s.replace(leadNameRe, '').trim();
+  }
+  if (dateLabel) {
+    const moDay = String(dateLabel).match(/(\d{1,2})月(\d{1,2})[日号]?/);
+    if (moDay) {
+      const m = Number(moDay[1]);
+      const d = Number(moDay[2]);
+      const dtRe = new RegExp(`(?:\\d{4}年)?0?${m}月0?${d}[日号]?`, 'gu');
+      s = s.replace(dtRe, '').trim();
+    } else {
+      s = s.replace(new RegExp(escRe(dateLabel), 'gu'), '').trim();
+    }
+  }
+  s = s
+    .replace(/^(?:是|在|为|有|要)\s*/u, '')
+    .replace(/\s*(?:是|在|为)$/u, '')
+    .replace(/^[·，,、：:\-—\s]+|[·，,、：:。！？!?\-—\s]+$/gu, '')
+    .trim();
+  if (personName && s) {
+    const secondLeadRe = new RegExp(`^${escRe(personName)}(?:的)?\\s*`, 'u');
+    s = s.replace(secondLeadRe, '').trim();
+  }
+  return s || cleanJournalBodyText(rawTitle || '') || '重要日子';
+}
+
+function resolveInboxFactConfirmHeading(item, itemFacts = [], isConflict = false) {
+  if (isConflict) return '⚡ 档案变动核对';
+  const list = Array.isArray(itemFacts) ? itemFacts : [];
+  const types = new Set(list.map((f) => f?.type).filter(Boolean));
+  const summary = String(item?.summary || '');
+  if (types.has('date') && !types.has('taboo') && !types.has('preference')) return '待确认重要日子';
+  if (!types.size && /(生日|纪念日|周年|农历|公历\s*\d{1,2}\s*月)/u.test(summary)) return '待确认重要日子';
+  if (types.has('promise') && !types.has('taboo') && !types.has('preference')) return '待确认约定';
+  if (!types.size && /(约定|答应|借我|还给|约好)/u.test(summary)) return '待确认约定';
+  if (types.has('wish') && !types.has('taboo') && !types.has('preference')) return '待确认心愿';
+  if (types.has('event') && !types.has('taboo') && !types.has('preference')) return '待确认近期动态';
+  if (types.has('preference') || types.has('taboo')) return '待确认喜好与忌口';
+  return '待确认档案更新';
+}
+
+function formatFactMemoryChipText(fact, personName = '') {
+  let core = cleanJournalBodyText(fact?.text || fact?.content || '');
+  if (personName) {
+    const esc = personName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    core = core.replace(new RegExp(`^${esc}(?:的)?\\s*`, 'u'), '').trim();
+  }
+  core = core
+    .replace(/^(?:最近|打算|计划|准备|说是|提到|希望|想要|记着|记得)\s*/u, '')
+    .trim();
+  const shortCore = truncateBalancedText(core || fact?.kind || '小事', 12);
+  let dateSuffix = '';
+  if (fact?.triggerDate && /^\d{4}-\d{2}-\d{2}/.test(String(fact.triggerDate))) {
+    dateSuffix = ` · ${String(fact.triggerDate).slice(5, 10)}`;
+  } else if (fact?.isLunar && fact?.lunarMonth && fact?.lunarDay) {
+    dateSuffix = ` · ${formatLunarDisplay(fact.lunarMonth, fact.lunarDay, false).replace(/^农历/, '')}`;
+  }
+  return `✦ ${shortCore}${dateSuffix}`;
+}
+
+function matchStoryExtractedFacts(records = [], facts = [], personName = '') {
+  const chipsByRecId = new Map();
+  const standaloneFacts = [];
+  const storyRecs = (records || []).filter(
+    (r) => r && ['voice', 'note', 'photo', 'chat'].includes(r.type || r.rawKind),
+  );
+  if (!storyRecs.length) {
+    return { chipsByRecId, standaloneFacts: [...(facts || [])] };
+  }
+
+  const storyIndex = storyRecs.map((rec) => {
+    const combined = [
+      rec.card_title || '',
+      rec.text || '',
+      rec.summary || '',
+      rec.caption || '',
+      rec.backText || '',
+      Array.isArray(rec.segments) ? rec.segments.join('') : '',
+      Array.isArray(rec.messages) ? rec.messages.map((m) => m?.text || '').join('') : '',
+    ].join(' ');
+    return {
+      rec,
+      norm: normalizeDedupText(combined),
+    };
+  });
+
+  const stripFactLead = (txt) => {
+    let s = cleanJournalBodyText(txt);
+    if (personName) {
+      const esc = personName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      s = s.replace(new RegExp(`^${esc}(?:的)?`, 'u'), '');
+    }
+    return normalizeDedupText(
+      s.replace(/^(?:最近|打算|计划|准备|说是|提到|喜欢|不吃|不能吃|讨厌|对)/u, ''),
+    );
+  };
+
+  for (const f of (facts || [])) {
+    if (!f) continue;
+    let matchedRec = null;
+    if (f.sourceRecordId) {
+      matchedRec = storyRecs.find((r) => r.id === f.sourceRecordId) || null;
+    }
+    if (!matchedRec && f.sourceCaptureId) {
+      matchedRec = storyRecs.find((r) => r.sourceCaptureId && r.sourceCaptureId === f.sourceCaptureId) || null;
+    }
+    if (!matchedRec) {
+      const coreNorm = stripFactLead(f.text || f.content || '');
+      const fullNorm = normalizeDedupText(f.text || f.content || '');
+      if (coreNorm.length >= 2) {
+        let bestScore = 0;
+        for (const entry of storyIndex) {
+          if (!entry.norm) continue;
+          if (entry.norm.includes(coreNorm) || (fullNorm.length >= 3 && entry.norm.includes(fullNorm))) {
+            matchedRec = entry.rec;
+            bestScore = 1;
+            break;
+          }
+          if (coreNorm.length >= 3) {
+            let hits = 0;
+            const totalBigrams = coreNorm.length - 1;
+            for (let i = 0; i < totalBigrams; i += 1) {
+              if (entry.norm.includes(coreNorm.slice(i, i + 2))) hits += 1;
+            }
+            const score = hits / totalBigrams;
+            if (score >= 0.45 && score > bestScore) {
+              bestScore = score;
+              matchedRec = entry.rec;
+            }
+          }
+        }
+      }
+    }
+
+    if (matchedRec) {
+      const bucket = chipsByRecId.get(matchedRec.id) || [];
+      if (bucket.length < 3) {
+        const chipLabel = formatFactMemoryChipText(f, personName);
+        if (!bucket.includes(chipLabel)) bucket.push(chipLabel);
+      }
+      chipsByRecId.set(matchedRec.id, bucket);
+    } else {
+      standaloneFacts.push(f);
+    }
+  }
+
+  return { chipsByRecId, standaloneFacts };
+}
+
 const LABEL_TO_FACT_TYPE = {
   '喜好': { type: 'preference', polarity: 'positive' },
   '忌口': { type: 'taboo', polarity: 'negative' },
   '习惯': { type: 'preference', polarity: 'neutral' },
   '心法': { type: 'note', polarity: 'positive' },
+  '约定': { type: 'promise', polarity: 'positive' },
   '记挂': { type: 'promise', polarity: 'positive' },
+  '重要日子': { type: 'date', polarity: 'neutral' },
   '日期': { type: 'date', polarity: 'neutral' },
+  '往事': { type: 'event', polarity: 'neutral' },
+  '心愿': { type: 'wish', polarity: 'positive' },
   '规矩': { type: 'taboo', polarity: 'negative' },
   '底线': { type: 'taboo', polarity: 'negative' },
   '边界': { type: 'taboo', polarity: 'negative' },
@@ -277,6 +560,10 @@ const state = {
   },
   session: loadSavedSession(),
   otpChallenge: null,
+  otpRequesting: false,
+  otpVerifying: false,
+  otpCooldownUntil: 0,
+  otpCooldownTimer: null,
   preferences: {
     preferredEdition: 'lumina',
     appLockEnabled: loadSavedFaceIdLock(),
@@ -301,19 +588,24 @@ const state = {
   unveiledIds: new Set(),
   dossierRevealedIds: new Set(),
   silverVaultUnlocked: false,
-  silverPin: loadSilverPin(),
+  silverPin: INITIAL_CONFIGURED_SILVER_PIN,
+  silverPinConfigured: Boolean(INITIAL_CONFIGURED_SILVER_PIN),
   silverChangePinMode: false,
   pinModalState: null,
   playingVoiceId: null,
   voiceTimer: null,
   voiceRaf: null,
   voiceProgress: 0,
-  voiceProgressById: new Map(), // recId -> { progress, currentTime }
+  voiceProgressById: new Map(), // recId -> { progress, currentTime, duration }
   voicePlayStartedAt: 0,
   voicePlayBaseSec: 0,
   voiceArc: {
     open: false,
-    mode: 'idle', // idle | ios_native | web_asr | manual
+    preparing: false,
+    speechReady: false,
+    openedAt: 0,
+    orbHoldActive: false,
+    mode: 'idle', // idle | preparing | ios_native | web_asr | manual
     sessionId: null,
     startedAt: 0,
     pausedElapsedMs: 0,
@@ -340,6 +632,7 @@ const state = {
   dirFilter: 'all', // all | gold | crystal | recent
   dirSearchQuery: '',
   dirInboxExpanded: false,
+  inboxExpanded: false,
   showNewPersonForm: false,
   capMode: 'voice', // voice | wechat | photo | care
   capTargetMode: 'global', // global | current
@@ -353,10 +646,16 @@ const state = {
   capWechatPreviewUrl: null,
   capReminderDateManual: false,
   captureSubmitting: false,
+  captureTranscriptUserEdited: false,
   capVoice: {
+    preparing: false,
+    speechReady: false,
     recording: false,
     paused: false,
     pausedElapsedMs: 0,
+    hasDraft: false,
+    recordedDurationSec: 0,
+    previewPlaying: false,
     mode: 'idle', // idle | ios_native | web_asr | manual
     sessionId: null,
     startedAt: 0,
@@ -367,6 +666,7 @@ const state = {
     mediaStream: null,
     recordedChunks: [],
     recordedBlob: null,
+    audioBlob: null,
     nativeAudioUrl: null,
     nativeAudioMime: 'audio/mp4',
     finalResolver: null,
@@ -380,6 +680,9 @@ const state = {
   careRibbonExpanded: false,
   lastFadedFactByPerson: new Map(), // personId -> { id, version, kind, text }
   inboxTierDraftById: new Map(),
+  inboxRenameDraftById: new Map(),
+  inboxRenameOpenIds: new Set(),
+  inboxMergeOpenIds: new Set(),
   inboxRevealedIds: new Set(),
   spotFilter: 'all',
   cupidScope: 'person', // person | global
@@ -402,10 +705,14 @@ const state = {
   cupidEditingCardIds: new Set(),
   cupidAskedPromptsByPerson: new Map(), // personId -> Set<string>
   cupidVoice: {
+    preparing: false,
+    speechReady: false,
     recording: false,
     transcribing: false,
     mode: 'idle',
     sessionId: null,
+    startedAt: 0,
+    timerIv: null,
     baseText: '',
     speechRec: null,
     mediaRecorder: null,
@@ -560,23 +867,25 @@ function setScale(nextScale) {
   const normalized = nextScale === 'rings'
     ? 'folio'
     : (['folio', 'season', 'moments'].includes(nextScale) ? nextScale : 'folio');
-  if (state.scale !== normalized) {
+  if (state.scale !== normalized || state.playingVoiceId) {
     stopVoicePlayback({ resetProgress: false });
   }
   state.scale = normalized;
   renderApp();
 }
 
+function compareRecordsChronologically(a, b) {
+  const da = getRecordSortKey(a);
+  const db = getRecordSortKey(b);
+  if (db !== da) return db - da;
+  const ca = a?.createdAt ? Date.parse(a.createdAt) : NaN;
+  const cb = b?.createdAt ? Date.parse(b.createdAt) : NaN;
+  if (Number.isFinite(ca) && Number.isFinite(cb) && cb !== ca) return cb - ca;
+  return (a?.originalIndex ?? 0) - (b?.originalIndex ?? 0);
+}
+
 function sortRecordsChronologically(records) {
-  return [...(records || [])].sort((a, b) => {
-    const da = getRecordSortKey(a);
-    const db = getRecordSortKey(b);
-    if (db !== da) return db - da;
-    const ca = a.createdAt ? Date.parse(a.createdAt) : NaN;
-    const cb = b.createdAt ? Date.parse(b.createdAt) : NaN;
-    if (Number.isFinite(ca) && Number.isFinite(cb) && cb !== ca) return cb - ca;
-    return (a.originalIndex ?? 0) - (b.originalIndex ?? 0);
-  });
+  return [...(records || [])].sort(compareRecordsChronologically);
 }
 
 function getRecordMonthGroup(rec) {
@@ -1084,6 +1393,7 @@ async function loadFriendCircles({ discover = true, force = false } = {}) {
    ============================================================================ */
 function loadSavedSession() {
   try {
+    if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(STORAGE_SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
@@ -1351,24 +1661,29 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
       ? null
       : (kind === 'photo' ? mediaSigned : (m.thumb ? stabilizeSignedUrl(m.thumb) : null));
     const evidenceMediaUrl = isEvidence && mediaSigned ? mediaSigned : null;
-    const audioUrl = kind === 'voice' ? stabilizeSignedUrl(m.mediaUrl || meta.audioUrl || null) : null;
+    const mediaId = m.mediaId || meta.mediaId || meta.media_id || null;
+    const rawAudioDurationMs = Number(m.audioDurationMs ?? meta.audioDurationMs ?? meta.durationMs ?? 0);
+    const isVoiceMedia = kind === 'voice'
+      || Boolean(meta.audioUrl || rawAudioDurationMs > 0 || (isSilver && !isEvidence && (m.mediaUrl || mediaId)));
+    const audioUrl = isVoiceMedia
+      ? stabilizeSignedUrl(m.mediaUrl || meta.audioUrl || (mediaId ? `/v1/materials/${m.id}/media` : null))
+      : null;
     const videoUrl = !isSilver && (meta.videoUrl || meta.video_url)
       ? stabilizeSignedUrl(meta.videoUrl || meta.video_url)
       : null;
     const dateLabel = meta.dateLabel || formatShortDate(m.happenedOn || m.createdAt);
+    const cleanedBody = cleanJournalBodyText(rawBody);
     const segments =
       Array.isArray(meta.segments) && meta.segments.length
-        ? meta.segments
-        : rawBody
+        ? meta.segments.map((s) => cleanJournalBodyText(s)).filter(Boolean)
+        : (cleanedBody || rawBody)
             .split(/(?<=[。！？!?])\s*/)
-            .map((s) => s.trim())
+            .map((s) => cleanJournalBodyText(s))
             .filter(Boolean);
     const messages = Array.isArray(meta.messages) ? meta.messages : [];
-    const durationSec = Number(
-      m.audioDurationMs
-        ? Math.max(1, Math.round(Number(m.audioDurationMs) / 1000))
-        : (meta.duration || Math.max(8, Math.min(45, Math.round(rawBody.length / 3)))),
-    );
+    const durationSec = rawAudioDurationMs > 0
+      ? Math.max(1, Math.round(rawAudioDurationMs / 1000))
+      : parseMmSsToSeconds(m.dur ?? meta.duration ?? meta.dur, 0);
 
     const rawTicketMeta = meta.ticketMeta || meta.ticket_meta || null;
     const mediaType = !isSilver && kind === 'photo'
@@ -1389,6 +1704,7 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
       ? String(meta.backSource || meta.back_source || (mediaType === 'video_clip' ? '短视频配文' : '随手拍配文')).trim()
       : '';
     const location = String(rawTicketMeta?.location || meta.location || '').trim();
+    const rawMetaTag = normalizeConsumerTag(meta.tag);
 
     return {
       id: m.id,
@@ -1406,11 +1722,11 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
       angle: typeof meta.angle === 'number' ? meta.angle : ((idx * 58 + 38) % 340),
       tag: isEvidence
         ? '凭证留证'
-        : (meta.tag || (kind === 'voice' ? '语音声囊' : kind === 'chat' ? '微信归档' : kind === 'photo' ? (m.title || '相片') : kind === 'draft' ? '待核对日期' : '手帐')),
+        : (rawMetaTag || (kind === 'voice' ? '语音随记' : kind === 'chat' ? '微信归档' : kind === 'photo' ? (m.title || '相片') : kind === 'draft' ? '待核对日期' : '手帐')),
       card_title: m.title || meta.title || '',
       scene_label: meta.sceneLabel || m.title || '',
       location,
-      caption: rawBody,
+      caption: cleanedBody || rawBody,
       backText: resolvedBackText,
       backSource,
       mediaType,
@@ -1419,12 +1735,14 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
       ticketMeta: rawTicketMeta,
       sourceCaptureId: meta.sourceCaptureId || meta.source_capture_id || null,
       ingestionTrace: meta.ingestionTrace || meta.ingestion_trace || null,
-      text: rawBody,
-      summary: meta.summary || m.snippet || '',
-      segments: segments.length ? segments : [rawBody],
+      text: cleanedBody || rawBody,
+      summary: cleanJournalBodyText(meta.summary || m.snippet || ''),
+      segments: segments.length ? segments : [cleanedBody || rawBody],
       duration: durationSec,
+      audioDurationMs: rawAudioDurationMs > 0 ? rawAudioDurationMs : null,
+      mediaId,
       audioUrl,
-      hasAudio: Boolean(audioUrl),
+      hasAudio: Boolean(audioUrl || mediaId),
       messages,
       palette: !isSilver && Array.isArray(meta.palette) && meta.palette.length >= 3 ? meta.palette.map((c) => sanitizeCssColor(c)) : null,
       img: imgUrl,
@@ -1435,7 +1753,7 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
       version: m.version || 1,
       cardMeta: meta,
       happenedOn: m.happenedOn || null,
-      createdAt: m.createdAt || null,
+      createdAt: m.createdAt || meta.createdAt || null,
     };
   });
   const records = sortRecordsChronologically(rawRecords);
@@ -1454,6 +1772,8 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
     isLunar: Boolean(f.isLunar),
     lunarMonth: f.lunarMonth || null,
     lunarDay: f.lunarDay || null,
+    sourceRecordId: f.sourceRecordId || f.recordId || null,
+    sourceCaptureId: f.sourceCaptureId || null,
   }));
 
   const currentYear = new Date().getFullYear();
@@ -1507,6 +1827,7 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
   const backgroundHidden = !isSilver && Boolean(vt.backgroundHidden);
   const nameCn = dto.nameCn || '未命名';
   const isDemoSeed = Boolean(rawVt.isDemoSeed === true);
+  const cleanRoleTag = normalizeConsumerRole(dto.roleTag);
 
   return {
     id: dto.id,
@@ -1517,8 +1838,8 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
     tier,
     arrow: tier,
     shield: isSilver,
-    role: `${TIER_META[tier]?.label || '金箭'} · ${dto.roleTag || '手帐人物'}`,
-    roleTag: dto.roleTag || '',
+    role: `${TIER_META[tier]?.label || '金箭'} · ${cleanRoleTag || '朋友'}`,
+    roleTag: cleanRoleTag,
     contextSub: dto.contextSub || '',
     shortMemo: dto.shortMemo || '',
     traits: dto.traits || [],
@@ -1538,7 +1859,7 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
       : tier === 'silver'
         ? [`怎么稳妥地和「${dto.nameCn}」书面留痕对接？`, `帮我把刚才的边界记录理顺一下`]
         : tier === 'crystal'
-          ? [`和「${dto.nameCn}」对接时要注意哪些小规矩？`, `帮我拟一段干脆礼貌的沟通回复`]
+          ? [`和「${dto.nameCn}」约饭聚会要注意哪些喜好？`, `帮我想个自然熟络的约TA开场白`]
           : [`最近和「${dto.nameCn}」见面要注意哪些小细节？`, `结合手帐帮我准备一份贴心的小安排`],
   };
 }
@@ -1553,6 +1874,8 @@ function syncNativeStatusBar() {
   const voiceOpen = Boolean(document.getElementById('voiceArcStage')?.classList.contains('is-open'));
   const crisisOpen = Boolean(document.getElementById('crisisModalOverlay')?.classList.contains('is-open'));
   const stepUpOpen = Boolean(document.getElementById('stepUpOtpModal')?.classList.contains('is-open'));
+  const pinOpen = Boolean(document.getElementById('mwPinModal')?.classList.contains('is-open'));
+  const policyOpen = Boolean(document.getElementById('mwPolicyModal')?.classList.contains('is-open'));
   const confirmOpen = Boolean(
     document.getElementById('mwConfirmModal')?.classList.contains('is-open')
     || document.getElementById('mwForgetModal')?.classList.contains('is-open'),
@@ -1562,8 +1885,10 @@ function syncNativeStatusBar() {
   const isLightSurface = !p || isSilverPerson(p) || !p.mainPhotoUrl;
 
   let style = 'dark';
-  if (authOpen || lbOpen || voiceOpen || crisisOpen || stepUpOpen || confirmOpen) {
+  if (lbOpen || voiceOpen) {
     style = 'light';
+  } else if (authOpen || crisisOpen || stepUpOpen || confirmOpen || pinOpen || policyOpen) {
+    style = state.lighting === 'evening' ? 'light' : 'dark';
   } else if (cupidOpen) {
     style = (state.lighting === 'evening' || !isLightSurface) ? 'light' : 'dark';
   } else if (!isLightSurface || state.lighting === 'evening') {
@@ -2200,33 +2525,98 @@ async function computeSha256Hex(arrayBuffer) {
   return parts.join('');
 }
 
-function ensureSilverPinUnlocked({
-  title = '🔒 解锁银箭边界档案夹',
-  description = '请输入 4–6 位隐私保护密码以查看加密留痕。',
+function openSilverPinModalInternal({
+  mode = 'verify',
+  unlockOnSuccess = true,
+  title = '',
+  description = '',
+  confirmLabel = '',
 } = {}) {
-  if (state.silverVaultUnlocked) return Promise.resolve(true);
   const modal = document.getElementById('mwPinModal');
   if (!modal) {
-    state.silverVaultUnlocked = true;
+    if (unlockOnSuccess) state.silverVaultUnlocked = true;
     return Promise.resolve(true);
   }
   if (state.pinModalState && typeof state.pinModalState.resolve === 'function') {
     state.pinModalState.resolve(false);
   }
+  const isSetup = mode === 'setup' || !state.silverPinConfigured;
   const titleEl = document.getElementById('mwPinModalTitle');
   const descEl = document.getElementById('mwPinModalDesc');
   const inpEl = document.getElementById('mwPinModalInput');
   const statusEl = document.getElementById('mwPinModalStatus');
-  if (titleEl) titleEl.textContent = title;
-  if (descEl) descEl.textContent = description;
-  if (inpEl) inpEl.value = '';
+  const confirmBtn = document.getElementById('btnPinModalConfirm');
+
+  const resolvedTitle = title || (isSetup ? '🔒 设置银箭独立保护密码' : '🔒 解锁银箭边界档案夹');
+  const resolvedDesc = description || (
+    isSetup
+      ? '首次使用银箭边界保护，请先设置 4–6 位纯数字独立保护密码。后续查看原文或解锁边界档案夹均需验证此密码。'
+      : '请输入你设置的 4–6 位银箭隐私保护密码以查看加密留痕。'
+  );
+  const resolvedConfirm = confirmLabel || (
+    isSetup
+      ? (unlockOnSuccess ? '设置并解锁' : '确认设置')
+      : '验证解锁'
+  );
+
+  if (titleEl) titleEl.textContent = resolvedTitle;
+  if (descEl) descEl.textContent = resolvedDesc;
+  if (inpEl) {
+    inpEl.value = '';
+    inpEl.placeholder = isSetup ? '设置 4–6 位数字密码' : '输入 4–6 位隐私密码';
+  }
+  if (confirmBtn) confirmBtn.textContent = resolvedConfirm;
   if (statusEl) statusEl.textContent = '';
 
   return new Promise((resolve) => {
-    state.pinModalState = { resolve };
+    state.pinModalState = {
+      mode: isSetup ? 'setup' : 'verify',
+      unlockOnSuccess: Boolean(unlockOnSuccess),
+      resolve,
+    };
     modal.classList.add('is-open');
     syncModalAriaState();
     syncNativeStatusBar();
+  });
+}
+
+function openSilverPinSetupModal({ unlockAfterSetup = false } = {}) {
+  return openSilverPinModalInternal({
+    mode: 'setup',
+    unlockOnSuccess: Boolean(unlockAfterSetup),
+    title: '🔒 设置银箭独立保护密码',
+  });
+}
+
+function ensureSilverPinUnlocked({
+  title = '',
+  description = '',
+} = {}) {
+  if (state.silverVaultUnlocked && state.silverPinConfigured) return Promise.resolve(true);
+  const isSetup = !state.silverPinConfigured;
+  return openSilverPinModalInternal({
+    mode: isSetup ? 'setup' : 'verify',
+    unlockOnSuccess: true,
+    title: isSetup ? '🔒 设置银箭独立保护密码' : (title || '🔒 解锁银箭边界档案夹'),
+    description: isSetup
+      ? '首次查看银箭边界档案，请先设置 4–6 位纯数字独立保护密码。后续每次解锁查看均需验证此密码。'
+      : (description || '请输入 4–6 位隐私保护密码以查看加密留痕。'),
+  });
+}
+
+function persistConfiguredSilverPin(nextPin) {
+  const cleanPin = String(nextPin || '').trim();
+  if (!/^\d{4,6}$/.test(cleanPin)) return false;
+  state.silverPin = cleanPin;
+  state.silverPinConfigured = true;
+  saveSilverPin(cleanPin);
+  return true;
+}
+
+if (typeof window !== 'undefined') {
+  window.__mwSilverPinHook = Object.freeze({
+    isConfigured: () => Boolean(state.silverPinConfigured),
+    isUnlocked: () => Boolean(state.silverVaultUnlocked),
   });
 }
 
@@ -2274,6 +2664,9 @@ function markSilverVaultUnlocked() {
 
 function lockSilverVaultNow({ silent = false } = {}) {
   clearSilverVaultAutoRelock();
+  if (state.playingVoiceId) {
+    stopVoicePlayback({ resetProgress: false });
+  }
   state.silverVaultUnlocked = false;
   state.silverChangePinMode = false;
   state.shieldGlobalOpen = false;
@@ -2364,7 +2757,6 @@ async function uploadSilverEvidenceFiles(p, fileList) {
   }
 
   if (successCount > 0) {
-    markSilverVaultUnlocked();
     await refreshBootstrap({ keepPersonId: true });
     showToast(`✓ 已加密保存 ${successCount} 份凭证（已抹除拍摄位置并生成防篡改校验码）`);
   }
@@ -2876,31 +3268,32 @@ function renderPreMeetStrip(p) {
   }
 
   const activeFacts = (p.facts || []).filter((f) => !f.faded);
-  const taboos = activeFacts.filter(
-    (f) => f.type === 'taboo' || f.polarity === 'negative' || TABOO_KEYWORD_RE.test(f.text || ''),
-  );
+  const taboos = activeFacts.filter(isGenuineTabooFact);
   const firstCare = (p.care_days && p.care_days.find((c) => !c.done))
     || null;
-  const topLike = activeFacts.find((f) => f.type === 'preference');
+  const topLike = activeFacts.find((f) => f.type === 'preference' && !isGenuineTabooFact(f));
 
   // Show at most ONE crisp single-line glance chip so the friend's portrait breathes unobstructed
   let chipHtml = '';
   if (firstCare) {
-    const cleanTitle = truncateBalancedText(stripMachinePrefixes(firstCare.title), 18);
+    const cleanTitle = truncateBalancedText(
+      deStutterReminderTitle(firstCare.title, p.name, firstCare.date_label),
+      18,
+    );
     chipHtml = `
       <button class="mw-premeet-pill is-care" data-premeet-action="care" type="button" title="查看记挂日程">
         <span>🗓 ${escapeHtml(firstCare.date_label)} · ${escapeHtml(cleanTitle)}（${escapeHtml(firstCare.days_left)}）</span>
       </button>
     `;
   } else if (taboos.length) {
-    const tabooText = truncateBalancedText(stripMachinePrefixes(taboos[0].text), 20);
+    const tabooText = truncateBalancedText(cleanJournalBodyText(taboos[0].text), 20);
     chipHtml = `
       <button class="mw-premeet-pill is-taboo" data-premeet-action="taboo" type="button" title="打开档案查看全部忌口与偏好">
         <span>🚫 ${escapeHtml(tabooText)}</span>
       </button>
     `;
   } else if (topLike) {
-    const likeText = truncateBalancedText(stripMachinePrefixes(topLike.text), 20);
+    const likeText = truncateBalancedText(cleanJournalBodyText(topLike.text), 20);
     chipHtml = `
       <button class="mw-premeet-pill is-topic" data-premeet-action="dossier" type="button" title="打开人物档案">
         <span>✦ ${escapeHtml(likeText)}</span>
@@ -2961,10 +3354,14 @@ function renderTopAndMasthead() {
     } else {
       rightBtn.hidden = true;
     }
-  } else {
+  } else if (p.records.length > 0) {
     rightBtn.hidden = false;
     rightBtn.textContent = `${new Date().getFullYear()} · ${p.records.length} 页`;
     rightBtn.setAttribute('aria-label', `共 ${p.records.length} 页手帐，打开人物档案`);
+  } else {
+    rightBtn.hidden = false;
+    rightBtn.textContent = `${new Date().getFullYear()}`;
+    rightBtn.setAttribute('aria-label', '打开人物档案');
   }
 
   // Keep Care Ribbon hidden on person views to avoid stacking 4 bars over the friend portrait
@@ -3047,6 +3444,9 @@ function buildVoiceBarsHtml(rec) {
 
 function reveilSilverRecord(p, recId) {
   if (!p || !recId) return;
+  if (state.playingVoiceId === recId) {
+    stopVoicePlayback({ resetProgress: false });
+  }
   if (state.shieldGlobalOpen) {
     (p.records || []).forEach((r) => {
       if (r.id !== recId) state.unveiledIds.add(r.id);
@@ -3063,7 +3463,6 @@ function renderFolioFeed(vp, p) {
   vp.classList.toggle('is-folio-wings', hasPhoto);
 
   const recs = sortRecordsChronologically(p.records);
-  // UX-P0-08: NEVER deduplicate away `.kind-fact` (`喜好与忌口`) cards just because a short note had similar text!
   const seenFactNorms = new Set();
   const facts = (p.facts || []).filter((f) => {
     if (f.faded) return false;
@@ -3072,10 +3471,20 @@ function renderFolioFeed(vp, p) {
     seenFactNorms.add(norm);
     return true;
   });
+  const prefTabooFacts = facts.filter(isGenuinePrefOrTabooFact);
+
+  const allMatch = !isSilver
+    ? matchStoryExtractedFacts(recs, facts, p.name)
+    : { chipsByRecId: new Map(), standaloneFacts: [] };
+  const chipsByRecId = allMatch.chipsByRecId;
+  const standaloneFacts = allMatch.standaloneFacts;
 
   const activeFilter = isSilver ? 'all' : (state.folioFilter || 'all');
   const filteredRecs = recs.filter((r) => {
-    if (activeFilter === 'fact') return false;
+    if (activeFilter === 'fact') {
+      const attached = chipsByRecId.get(r.id) || [];
+      return attached.some(isGenuinePrefOrTabooFact);
+    }
     if (activeFilter === 'dialogue') return r.type === 'voice' || r.type === 'chat' || r.type === 'note';
     if (activeFilter === 'photo') return r.type === 'photo' && Boolean(r.img);
     return true;
@@ -3083,12 +3492,13 @@ function renderFolioFeed(vp, p) {
 
   const items = [];
   if (!isSilver && activeFilter === 'fact') {
-    facts.forEach((f) => items.push({ _kind: 'fact', data: f, id: f.id }));
+    filteredRecs.forEach((r) => items.push({ _kind: 'rec', data: r }));
+    standaloneFacts.filter(isGenuinePrefOrTabooFact).forEach((f) => items.push({ _kind: 'fact', data: f, id: f.id }));
   } else {
     filteredRecs.forEach((r) => items.push({ _kind: 'rec', data: r }));
     if (!isSilver && activeFilter === 'all') {
       const factsExpanded = state.folioFactsExpandedByPerson.has(p.id);
-      const visibleFacts = factsExpanded ? facts : facts.slice(0, 6);
+      const visibleFacts = factsExpanded ? standaloneFacts : standaloneFacts.slice(0, 6);
       visibleFacts.forEach((f) => items.push({ _kind: 'fact', data: f, id: f.id }));
     }
   }
@@ -3097,7 +3507,7 @@ function renderFolioFeed(vp, p) {
     <div class="mw-folio-filter-bar mw-folio-filters" role="tablist" aria-label="手帐类型筛选">
       ${[
         ['all', `全部 (${recs.length})`],
-        ['fact', `喜好忌口 (${facts.length})`],
+        ['fact', `喜好忌口 (${prefTabooFacts.length})`],
         ['dialogue', '对话语音'],
         ['photo', '票根留影'],
       ].map(([key, lbl]) => `
@@ -3109,6 +3519,7 @@ function renderFolioFeed(vp, p) {
       <button class="s-btn-primary mw-evidence-upload-btn" id="btnSilverAddEvidence" type="button">📎 添加凭证截图 (转账/水电单/聊天留证)</button>
       <div style="display:flex;gap:8px;width:100%;">
         <button class="s-btn-ghost mw-ledger-open-btn" id="btnSilverDisputeLedger" type="button" style="flex:1;">📄 导出维权时间线清单</button>
+        ${!state.silverPinConfigured ? `<button class="s-btn-ghost" id="btnSilverToolbarSetupPin" type="button">🔒 设密码</button>` : ''}
       </div>
     </div>
   `;
@@ -3117,23 +3528,35 @@ function renderFolioFeed(vp, p) {
     `<span class="mw-card-more-wrap"><button class="mw-card-more-btn" data-card-more="${escapeHtml(recId)}" type="button" aria-label="${escapeHtml(label)}" title="编辑 / 改归属 / 收藏 / 删除">⋯</button></span>`
   );
 
+  const renderStoryChipsHtml = (recId) => {
+    const chips = chipsByRecId.get(recId);
+    if (!chips || !chips.length) return '';
+    return `
+      <div class="story-memory-chips">
+        ${chips.map((lbl) => `<button class="story-memory-chip" data-open-dossier-fact="1" type="button" title="查看提取档案">${escapeHtml(lbl)}</button>`).join('')}
+      </div>
+    `;
+  };
+
+  const GENERIC_VOICE_TITLES = new Set(['语音随记', '随口速记', '随手记', '手帐', '边界留痕']);
+
   const renderItemCard = (item, idx) => {
     const staggerCls = idx % 2 === 0 ? 'is-stagger-left' : 'is-stagger-right';
     const phase = -(idx * 5 + 1);
 
     if (item._kind === 'fact') {
       const f = item.data;
-      const isTaboo = f.type === 'taboo' || f.polarity === 'negative' || TABOO_KEYWORD_RE.test(f.text || '');
+      const isTaboo = isGenuineTabooFact(f);
       return `
-        <article class="slip-shell kind-fact ${staggerCls}" data-open-dossier-fact="1" tabindex="0" role="button" aria-label="打开人物档案查看喜好与忌口：${escapeHtml(f.kind)}，${escapeHtml(f.text.slice(0, 40))}" style="cursor:pointer;">
+        <article class="slip-shell kind-fact ${staggerCls}" data-open-dossier-fact="1" tabindex="0" role="button" aria-label="打开人物档案查看记忆：${escapeHtml(f.kind)}，${escapeHtml(f.text.slice(0, 40))}" style="cursor:pointer;">
           <div class="slip-inner">
             ${amMeshHtml(phase)}
             <div class="slip-body">
               <div class="fact-pill-kicker ${isTaboo ? 'is-taboo-kicker' : ''}">
                 <span class="fact-pill-dot" aria-hidden="true"></span>
-                <span>${escapeHtml(f.kind)} · 喜好与忌口</span>
+                <span>${escapeHtml(f.kind)}</span>
               </div>
-              <div class="fact-pill-text">${escapeHtml(f.text)}</div>
+              <div class="fact-pill-text">${escapeHtml(cleanJournalBodyText(f.text))}</div>
             </div>
           </div>
         </article>
@@ -3143,20 +3566,48 @@ function renderFolioFeed(vp, p) {
     const rec = item.data;
     if (isSilver || rec.type === 'shield-log') {
       const veiled = isSilverRecordVeiled(p, rec.id);
-      const bodyTxt = stripMachinePrefixes(rec.text || rec.summary || (rec.segments && rec.segments.join('')) || rec.caption || '');
+      const bodyTxt = cleanJournalBodyText(rec.text || rec.summary || (rec.segments && rec.segments.join('')) || rec.caption || '');
+      const cleanSilverTitle = cleanJournalBodyText(rec.card_title || '');
+      const showSilverTitle = Boolean(
+        !veiled
+        && cleanSilverTitle
+        && !GENERIC_VOICE_TITLES.has(cleanSilverTitle)
+        && normalizeDedupText(cleanSilverTitle) !== normalizeDedupText(bodyTxt),
+      );
       const displayTxt = veiled ? '边界留痕已收起 · 长虹隐私玻璃保护中' : bodyTxt;
       const safeEvidenceUrl = rec.isEvidence && rec.evidenceMediaUrl ? sanitizeImageUrl(rec.evidenceMediaUrl) : '';
+      const hasSilverVoice = Boolean(rec.hasAudio || rec.audioUrl || rec.mediaId);
+      const playing = state.playingVoiceId === rec.id;
+      const saved = state.voiceProgressById.get(rec.id);
+      const prog = playing ? state.voiceProgress : (saved ? saved.progress : 0);
+      const silverClock = clampVoicePlaybackClock({
+        recDuration: rec.duration,
+        savedDuration: saved?.duration,
+        currentTime: saved?.currentTime,
+        progress: prog,
+      });
+      if (silverClock.totalSec > 0 && (!rec.duration || rec.duration < silverClock.totalSec)) {
+        rec.duration = silverClock.totalSec;
+      }
       return `
         <article class="slip-shell kind-silver" data-rec-id="${escapeHtml(rec.id)}">
           <div class="slip-inner">
             <div class="slip-body">
+              ${showSilverTitle ? `<div style="font-family:var(--font-serif);font-size:14.5px;font-weight:600;">${escapeHtml(cleanSilverTitle)}</div>` : ''}
               <div class="fluted-veil-box ${veiled ? 'is-veiled' : ''}">
                 <div class="fluted-raw-text">${escapeHtml(displayTxt)}</div>
                 <div class="fluted-glass-overlay">
-                  <span style="font-size:12px;color:#243445;font-weight:500;">${rec.isEvidence ? '加密电子凭证已收起' : '边界留痕已收起'}</span>
+                  <span style="font-size:12px;color:#243445;font-weight:500;">${rec.isEvidence ? '加密电子凭证已收起' : (hasSilverVoice ? '语音边界留痕已收起' : '边界留痕已收起')}</span>
                   <button class="fluted-unveil-btn" data-unveil-id="${escapeHtml(rec.id)}" type="button">查看原文</button>
                 </div>
               </div>
+              ${!veiled && hasSilverVoice ? `
+                <div class="voice-bar-row">
+                  <button class="voice-play-orb ${playing ? 'is-playing' : ''}" data-play-voice="${escapeHtml(rec.id)}" type="button" aria-label="${playing ? '暂停' : '播放原声留证'}">${playing ? '❚❚' : '▶'}</button>
+                  <div class="voice-bars" aria-hidden="true">${buildVoiceBarsHtml(rec)}</div>
+                  <span class="voice-dur">${escapeHtml(silverClock.label)}</span>
+                </div>
+              ` : ''}
               ${rec.isEvidence ? `
                 <div class="mw-evidence-grid">
                   <div class="mw-evidence-card mw-evidence-thumb ${veiled ? 'is-veiled' : ''}" data-evidence-toggle="${escapeHtml(rec.id)}">
@@ -3194,28 +3645,41 @@ function renderFolioFeed(vp, p) {
       const saved = state.voiceProgressById.get(rec.id);
       const prog = playing ? state.voiceProgress : (saved ? saved.progress : 0);
       const rawSegs = rec.segments || [rec.text || ''];
-      const segs = rawSegs.map((sg, i) => (i === 0 ? stripMachinePrefixes(sg) : sg));
+      const segs = rawSegs.map((sg) => cleanJournalBodyText(sg)).filter(Boolean);
       const fullTranscript = segs.join('');
-      const isLongVoice = fullTranscript.length > 72;
+      const cleanVoiceTitle = cleanJournalBodyText(rec.card_title || '');
+      const showVoiceTitle = Boolean(
+        cleanVoiceTitle
+        && !GENERIC_VOICE_TITLES.has(cleanVoiceTitle)
+        && normalizeDedupText(cleanVoiceTitle) !== normalizeDedupText(fullTranscript),
+      );
+      const isLongVoice = fullTranscript.length > 88;
       const isExpandedVoice = state.expandedRecordIds.has(rec.id) || playing;
       const activeSegIdx = rec.hasAudio && prog > 0 && (playing || prog < 1)
         ? Math.min(segs.length - 1, Math.floor(prog * segs.length))
         : -1;
-      const totalSec = Math.max(1, Number(rec.duration || 16));
-      const curSec = saved ? saved.currentTime : Math.round(prog * totalSec);
-      const durText = prog > 0 ? `${formatClockSeconds(curSec)} / ${formatClockSeconds(totalSec)}` : formatClockSeconds(totalSec);
+      const clock = clampVoicePlaybackClock({
+        recDuration: rec.duration,
+        savedDuration: saved?.duration,
+        currentTime: saved?.currentTime,
+        progress: prog,
+      });
+      if (clock.totalSec > 0 && (!rec.duration || rec.duration < clock.totalSec)) {
+        rec.duration = clock.totalSec;
+      }
       return `
         <article class="slip-shell kind-voice ${staggerCls}" data-rec-id="${escapeHtml(rec.id)}" data-voice-card="1">
           <div class="slip-inner">
             ${amMeshHtml(phase)}
             <div class="slip-body">
               <div class="chat-head-row">
-                <span class="chat-tag-pill">● ${escapeHtml(rec.date)} · ${rec.hasAudio ? '语音声囊' : '随口速记'}</span>
+                <span class="chat-tag-pill">● ${escapeHtml(rec.date)} · ${rec.hasAudio ? '语音随记' : '随口速记'}</span>
                 <div style="display:inline-flex;align-items:center;gap:4px;">
                   <button class="slip-fav-btn ${rec.fav ? 'is-fav' : ''}" data-fav-id="${escapeHtml(rec.id)}" type="button" aria-label="${rec.fav ? '取消珍藏此语音' : '珍藏此语音'}" aria-pressed="${rec.fav ? 'true' : 'false'}">${rec.fav ? '★' : '☆'}</button>
                   ${renderMoreMenuBtn(rec.id, '语音卡片更多操作')}
                 </div>
               </div>
+              ${showVoiceTitle ? `<div style="font-family:var(--font-serif);font-size:15px;font-weight:600;letter-spacing:0.02em;">${escapeHtml(cleanVoiceTitle)}</div>` : ''}
               <div class="voice-transcript ${isLongVoice && !isExpandedVoice ? 'is-clamped' : ''}">
                 ${segs.map((sg, si) => `<span class="voice-seg ${si === activeSegIdx ? 'is-spoken' : ''}">${escapeHtml(sg)}</span>`).join('')}
               </div>
@@ -3224,9 +3688,10 @@ function renderFolioFeed(vp, p) {
                 <div class="voice-bar-row">
                   <button class="voice-play-orb ${playing ? 'is-playing' : ''}" data-play-voice="${escapeHtml(rec.id)}" type="button" aria-label="${playing ? '暂停' : '播放语音'}">${playing ? '❚❚' : '▶'}</button>
                   <div class="voice-bars" aria-hidden="true">${buildVoiceBarsHtml(rec)}</div>
-                  <span class="voice-dur">${escapeHtml(durText)}</span>
+                  <span class="voice-dur">${escapeHtml(clock.label)}</span>
                 </div>
               ` : ''}
+              ${renderStoryChipsHtml(rec.id)}
             </div>
           </div>
         </article>
@@ -3237,10 +3702,10 @@ function renderFolioFeed(vp, p) {
       const allMsgs = Array.isArray(rec.messages) ? rec.messages : [];
       const isChatExpanded = state.expandedChatIds.has(rec.id);
       const msgs = isChatExpanded ? allMsgs : allMsgs.slice(0, 6);
-      const titleText = stripMachinePrefixes(rec.card_title || rec.tag || '微信对话');
+      const titleText = cleanJournalBodyText(rec.card_title || rec.tag || '微信对话');
       const titleNorm = normalizeDedupText(titleText);
       const firstBubbleNorm = allMsgs[0]?.text ? normalizeDedupText(allMsgs[0].text) : '';
-      const cleanSummary = stripMachinePrefixes(rec.summary || '');
+      const cleanSummary = cleanJournalBodyText(rec.summary || '');
       const summaryNorm = normalizeDedupText(cleanSummary);
       const showSummary = Boolean(
         cleanSummary
@@ -3275,7 +3740,8 @@ function renderFolioFeed(vp, p) {
                     ${isChatExpanded ? `收起部分对话（共 ${allMsgs.length} 条）▴` : `展开全部 ${allMsgs.length} 条对话 ▾`}
                   </button>
                 ` : ''}
-              ` : `<div class="voice-transcript">${escapeHtml(stripMachinePrefixes(rec.text))}</div>`}
+              ` : `<div class="voice-transcript">${escapeHtml(cleanJournalBodyText(rec.text))}</div>`}
+              ${renderStoryChipsHtml(rec.id)}
             </div>
           </div>
         </article>
@@ -3288,7 +3754,7 @@ function renderFolioFeed(vp, p) {
           <div class="slip-inner">
             ${amMeshHtml(phase)}
             <div class="slip-body">
-              <div class="voice-transcript">${escapeHtml(stripMachinePrefixes(rec.text))}</div>
+              <div class="voice-transcript">${escapeHtml(cleanJournalBodyText(rec.text))}</div>
               <button class="draft-pencil-hint" data-open-wheel="${escapeHtml(rec.id)}" type="button">
                 <span>${escapeHtml(rec.lunar_hint || '待核对日期 ✎ · 轻点选择')}</span>
               </button>
@@ -3305,8 +3771,8 @@ function renderFolioFeed(vp, p) {
       `;
     }
 
-    const noteTxt = stripMachinePrefixes(rec.text || rec.summary || '');
-    const cleanCardTitle = stripMachinePrefixes(rec.card_title || '');
+    const noteTxt = cleanJournalBodyText(rec.text || rec.summary || '');
+    const cleanCardTitle = cleanJournalBodyText(rec.card_title || '');
     const isLongNote = noteTxt.length > 96;
     const isExpandedNote = state.expandedRecordIds.has(rec.id);
     return `
@@ -3317,6 +3783,7 @@ function renderFolioFeed(vp, p) {
             ${cleanCardTitle && normalizeDedupText(cleanCardTitle) !== normalizeDedupText(noteTxt) ? `<div style="font-family:var(--font-serif);font-size:15px;font-weight:600;">${escapeHtml(cleanCardTitle)}</div>` : ''}
             <div class="voice-transcript ${isLongNote && !isExpandedNote ? 'is-clamped' : ''}">${escapeHtml(noteTxt)}</div>
             ${isLongNote ? `<button class="transcript-expand-btn" data-toggle-expand="${escapeHtml(rec.id)}" type="button" aria-expanded="${isExpandedNote ? 'true' : 'false'}">${isExpandedNote ? '收起全文 ▴' : '展开全文 ▾'}</button>` : ''}
+            ${renderStoryChipsHtml(rec.id)}
             <div class="slip-foot">
               <div style="display:inline-flex;align-items:center;gap:4px;">
                 <button class="slip-fav-btn ${rec.fav ? 'is-fav' : ''}" data-fav-id="${escapeHtml(rec.id)}" type="button" aria-label="${rec.fav ? '取消珍藏此记录' : '珍藏此记录'}" aria-pressed="${rec.fav ? 'true' : 'false'}">${rec.fav ? '★' : '☆'}</button>
@@ -3331,9 +3798,9 @@ function renderFolioFeed(vp, p) {
   };
 
   const factsExpanded = state.folioFactsExpandedByPerson.has(p.id);
-  const factsToggleHtml = !isSilver && activeFilter === 'all' && facts.length > 6
+  const factsToggleHtml = !isSilver && activeFilter === 'all' && standaloneFacts.length > 6
     ? `<button class="folio-facts-toggle-btn is-stagger-left" id="btnToggleFolioFacts" type="button" aria-expanded="${factsExpanded ? 'true' : 'false'}">
-         <span>${factsExpanded ? `收起部分喜好与忌口（共 ${facts.length} 项）▴` : `展开全部 ${facts.length} 项喜好与忌口 ▾`}</span>
+         <span>${factsExpanded ? `收起部分独立记忆（共 ${standaloneFacts.length} 项）▴` : `展开全部 ${standaloneFacts.length} 项独立记忆 ▾`}</span>
        </button>`
     : '';
 
@@ -3345,24 +3812,37 @@ function renderFolioFeed(vp, p) {
     'fact_conflict',
     'venting_hold',
   ]);
-  const openInboxList = (state.inboxItems || []).filter((it) => PENDING_INBOX_KINDS.has(it.kind));
-  const pendingPrimary = openInboxList.find((it) => it.kind !== 'venting_hold') || openInboxList[0] || null;
-  const unreadInboxTotal = Math.max(Number(state.inboxCount || 0), openInboxList.length);
+  const scopedOpenInboxList = (state.inboxItems || []).filter((it) => {
+    if (!it || !PENDING_INBOX_KINDS.has(it.kind)) return false;
+    const belongsToThisPerson = Boolean(
+      (it.personId && it.personId === p.id)
+      || (!it.personId && (it.personName === p.name || it.mention === p.name)),
+    );
+    if (isSilver) {
+      return Boolean(belongsToThisPerson && state.silverVaultUnlocked);
+    }
+    if (it.personId || it.personName) {
+      return belongsToThisPerson;
+    }
+    if (it.kind === 'new_person_confirm' || it.kind === 'provisional_person') {
+      return it.mention === p.name;
+    }
+    return false;
+  });
+  const pendingPrimary = scopedOpenInboxList.find((it) => it.kind !== 'venting_hold') || scopedOpenInboxList[0] || null;
   let whisperText = '';
   if (pendingPrimary) {
-    const countSuffix = unreadInboxTotal > 1 ? `（共 ${unreadInboxTotal} 条待处理）` : '';
+    const countSuffix = scopedOpenInboxList.length > 1 ? `（共 ${scopedOpenInboxList.length} 条待核对）` : '';
     if (pendingPrimary.kind === 'person_disambiguation') {
-      whisperText = `同名好友待确认「${escapeHtml(pendingPrimary.mention || pendingPrimary.personName || '人物')}」${countSuffix} · 轻点归属`;
+      whisperText = `同名好友待确认「${escapeHtml(p.name)}」${countSuffix} · 轻点归属`;
     } else if (pendingPrimary.kind === 'fact_confirm' || pendingPrimary.kind === 'fact_conflict') {
-      whisperText = `待确认档案更新「${escapeHtml(pendingPrimary.personName || pendingPrimary.mention || '档案')}」${countSuffix} · 轻点核对`;
+      whisperText = `待确认档案更新「${escapeHtml(p.name)}」${countSuffix} · 轻点核对`;
     } else if (pendingPrimary.kind === 'venting_hold') {
       const remLabel = formatCoolingRemaining(pendingPrimary.expiresAt, pendingPrimary.createdAt);
-      whisperText = `72 小时冷静区暂存 ${openInboxList.length} 条（${escapeHtml(remLabel)}）· 轻点查看`;
+      whisperText = `72 小时冷静区暂存 ${scopedOpenInboxList.length} 条（${escapeHtml(remLabel)}）· 轻点查看`;
     } else {
-      whisperText = `发现待确认新人物「${escapeHtml(pendingPrimary.mention || '新人物')}」${countSuffix} · 轻点归属`;
+      whisperText = `待确认新人物「${escapeHtml(p.name)}」${countSuffix} · 轻点归属`;
     }
-  } else if (unreadInboxTotal > 0) {
-    whisperText = `收件箱有 ${unreadInboxTotal} 条待审核记录 · 轻点前往名册处理`;
   }
   const whisperHtml = whisperText
     ? `<button class="question-whisper-btn" id="btnQuestionEntry" type="button" aria-label="打开人物名册处理待审核收件箱">
@@ -3415,6 +3895,13 @@ function renderFolioFeed(vp, p) {
     document.getElementById('silverEvidenceFileInput')?.click();
   });
   vp.querySelector('#btnSilverDisputeLedger')?.addEventListener('click', () => openDisputeLedgerModal(p));
+  vp.querySelector('#btnSilverToolbarSetupPin')?.addEventListener('click', async () => {
+    const ok = await openSilverPinSetupModal({ unlockAfterSetup: false });
+    if (ok) {
+      renderFeed();
+      showToast('✓ 已设置银箭独立保护密码');
+    }
+  });
 
   vp.querySelectorAll('[data-open-ticket], [data-open-lb]').forEach((el) => {
     const recId = el.dataset.openTicket || el.dataset.openLb;
@@ -3731,7 +4218,7 @@ function renderMomentsFeed(vp) {
   if (!crossMoments.length && fallbackFactMoments.length) {
     crossMoments.push(...fallbackFactMoments);
   }
-  crossMoments.sort((a, b) => b.sortKey - a.sortKey);
+  crossMoments.sort((a, b) => compareRecordsChronologically(a.rec, b.rec));
 
   const hasDemo = Boolean(state.authCapabilities?.devQuickLoginEnabled)
     && state.people.some((p) => p.isDemoSeed === true);
@@ -3752,12 +4239,15 @@ function renderMomentsFeed(vp) {
         <section class="s-card mw-moments-care-strip" aria-label="未来30天记挂日程">
           <div class="s-label"><span>🗓 未来 30 天近期记挂</span><span>${upcomingCares.length} 项</span></div>
           <div style="display:flex;flex-direction:column;gap:8px;">
-            ${upcomingCares.slice(0, 8).map((uc) => `
-              <button class="mw-premeet-pill is-care mw-moments-care-chip" data-moment-care-pid="${escapeHtml(uc.person.id)}" type="button">
-                <span class="mw-moments-care-main"><strong>${escapeHtml(uc.person.name)}</strong> · ${escapeHtml(uc.dateLabel)} ${escapeHtml(truncateBalancedText(uc.title, 20))}</span>
-                <span class="mw-moments-care-days">${escapeHtml(uc.daysLeft)}</span>
-              </button>
-            `).join('')}
+            ${upcomingCares.slice(0, 8).map((uc) => {
+              const cleanCareTitle = deStutterReminderTitle(uc.title, uc.person.name, uc.dateLabel);
+              return `
+                <button class="mw-premeet-pill is-care mw-moments-care-chip" data-moment-care-pid="${escapeHtml(uc.person.id)}" type="button">
+                  <span class="mw-moments-care-main"><strong>${escapeHtml(uc.person.name)}</strong> · ${escapeHtml(uc.dateLabel)} · ${escapeHtml(truncateBalancedText(cleanCareTitle, 20))}</span>
+                  <span class="mw-moments-care-days">${escapeHtml(uc.daysLeft)}</span>
+                </button>
+              `;
+            }).join('')}
           </div>
         </section>
       ` : ''}
@@ -3766,18 +4256,26 @@ function renderMomentsFeed(vp) {
         const imgUrl = person.mainPhotoUrl ? sanitizeImageUrl(person.mainPhotoUrl) : '';
         const recImg = rec.type === 'photo' && rec.img ? sanitizeImageUrl(rec.img) : '';
         const rawSnippet = rec.backText || rec.caption || (rec.messages && rec.messages[0]?.text) || rec.summary || rec.text || '';
-        const snippet = stripMachinePrefixes(rawSnippet);
+        const snippet = cleanJournalBodyText(rawSnippet);
+        const cleanTitle = cleanJournalBodyText(rec.card_title || '');
+        const cleanTag = normalizeConsumerTag(rec.tag, '手帐');
+        const showMomentTitle = Boolean(
+          cleanTitle
+          && !['语音随记', '手帐', '随手记', '随口速记'].includes(cleanTitle)
+          && normalizeDedupText(cleanTitle) !== normalizeDedupText(snippet),
+        );
         return `
           <article class="s-card mw-moments-card mw-moment-card" data-moment-pid="${escapeHtml(person.id)}" data-moment-rid="${escapeHtml(rec.id)}" data-moment-photo="${recImg ? '1' : ''}" tabindex="0" role="button" style="cursor:pointer;gap:8px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <span class="mw-moments-person-badge" style="display:inline-flex;align-items:center;gap:8px;">
                 <span class="dir-avatar" style="width:28px;height:28px;font-size:12px;">${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="" />` : escapeHtml(person.initial)}</span>
                 <strong style="font-size:14px;">${escapeHtml(person.name)}</strong>
-                <span style="font-size:11.5px;opacity:0.7;">${escapeHtml(rec.tag || '手帐')}</span>
+                <span style="font-size:11.5px;opacity:0.7;">${escapeHtml(cleanTag)}</span>
               </span>
               <span style="font-family:var(--font-mono);font-size:11.5px;opacity:0.72;">${escapeHtml(parseRecordIsoDate(rec) || rec.date || '')}</span>
             </div>
-            ${recImg ? `<img src="${escapeHtml(recImg)}" alt="${escapeHtml(rec.card_title || '留影')}" style="width:100%;max-height:190px;object-fit:cover;border-radius:12px;" />` : ''}
+            ${recImg ? `<img src="${escapeHtml(recImg)}" alt="${escapeHtml(cleanTitle || '留影')}" style="width:100%;max-height:190px;object-fit:cover;border-radius:12px;" />` : ''}
+            ${showMomentTitle ? `<div style="font-family:var(--font-serif);font-size:14.5px;font-weight:600;">${escapeHtml(cleanTitle)}</div>` : ''}
             <div style="font-size:13.5px;line-height:1.58;">${escapeHtml(truncateBalancedText(snippet, 110))}</div>
           </article>
         `;
@@ -3839,21 +4337,57 @@ function renderFeed() {
 let voiceAudioEl = null;
 let voiceAudioWired = false;
 
+function syncKnownAudioDuration(recId, rawDurationSec) {
+  if (!recId || !Number.isFinite(rawDurationSec) || rawDurationSec <= 0) return 0;
+  const rounded = Math.max(1, Math.round(rawDurationSec));
+  const rec = findVoiceRecordById(recId);
+  if (rec) {
+    rec.duration = Math.max(Number(rec.duration || 0), rounded);
+  }
+  const prev = state.voiceProgressById.get(recId);
+  if (prev) {
+    const nextTotal = Math.max(Number(prev.duration || 0), rounded);
+    const nextCur = Math.min(nextTotal, Math.max(0, Number(prev.currentTime || 0)));
+    state.voiceProgressById.set(recId, {
+      progress: nextTotal > 0 ? Math.max(0, Math.min(1, nextCur / nextTotal)) : prev.progress,
+      currentTime: nextCur,
+      duration: nextTotal,
+    });
+  }
+  return rounded;
+}
+
 function getVoiceAudioEl() {
   if (!voiceAudioEl) {
     voiceAudioEl = document.getElementById('mwVoicePlayer') || new Audio();
   }
   if (!voiceAudioWired && voiceAudioEl) {
     voiceAudioWired = true;
+    const onDurationMeta = () => {
+      const recId = voiceAudioEl.getAttribute('data-rec-id') || state.playingVoiceId;
+      if (!recId) return;
+      if (Number.isFinite(voiceAudioEl.duration) && voiceAudioEl.duration > 0) {
+        syncKnownAudioDuration(recId, voiceAudioEl.duration);
+        syncVoiceCardDomInPlace(recId);
+      }
+    };
+    voiceAudioEl.addEventListener('loadedmetadata', onDurationMeta);
+    voiceAudioEl.addEventListener('durationchange', onDurationMeta);
     voiceAudioEl.addEventListener('timeupdate', () => {
       const recId = state.playingVoiceId;
       if (!recId) return;
       const rec = findVoiceRecordById(recId);
       if (!rec || !rec.hasAudio) return;
-      const total = Number.isFinite(voiceAudioEl.duration) && voiceAudioEl.duration > 0
-        ? voiceAudioEl.duration
-        : Math.max(1, Number(rec.duration || 16));
-      const cur = Math.max(0, voiceAudioEl.currentTime || 0);
+      const liveDur = Number.isFinite(voiceAudioEl.duration) && voiceAudioEl.duration > 0
+        ? syncKnownAudioDuration(recId, voiceAudioEl.duration)
+        : 0;
+      const fallbackDur = Math.max(1, Number(rec.duration || liveDur || 1));
+      const rawCur = Math.max(0, voiceAudioEl.currentTime || 0);
+      const total = Math.max(liveDur || fallbackDur, Math.ceil(rawCur));
+      if (!rec.duration || rec.duration < total) {
+        rec.duration = total;
+      }
+      const cur = Math.min(total, rawCur);
       const prog = Math.max(0, Math.min(1, cur / total));
       state.voiceProgress = prog;
       state.voiceProgressById.set(recId, { progress: prog, currentTime: cur, duration: total });
@@ -3861,6 +4395,9 @@ function getVoiceAudioEl() {
     });
     voiceAudioEl.addEventListener('ended', () => {
       const recId = state.playingVoiceId;
+      if (recId && Number.isFinite(voiceAudioEl.duration) && voiceAudioEl.duration > 0) {
+        syncKnownAudioDuration(recId, voiceAudioEl.duration);
+      }
       stopVoicePlayback({ resetProgress: true });
       if (recId) syncVoiceCardDomInPlace(recId);
     });
@@ -3880,9 +4417,17 @@ function getVoiceAudioEl() {
 }
 
 function findVoiceRecordById(recId) {
+  if (!recId) return null;
   const p = currentPerson();
-  if (!p || !recId) return null;
-  return (p.records || []).find((r) => r.id === recId) || null;
+  if (p) {
+    const hit = (p.records || []).find((r) => r.id === recId);
+    if (hit) return hit;
+  }
+  for (const person of state.people) {
+    const hit = (person.records || []).find((r) => r.id === recId);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 function findVoiceCardElement(recId) {
@@ -3907,8 +4452,15 @@ function syncVoiceCardDomInPlace(recId) {
   const playing = state.playingVoiceId === recId;
   const saved = state.voiceProgressById.get(recId);
   const prog = playing ? state.voiceProgress : (saved ? saved.progress : 0);
-  const totalSec = Math.max(1, Number((saved && saved.duration) || rec?.duration || 16));
-  const curSec = saved ? saved.currentTime : prog * totalSec;
+  const clock = clampVoicePlaybackClock({
+    recDuration: rec?.duration,
+    savedDuration: saved?.duration,
+    currentTime: saved?.currentTime,
+    progress: prog,
+  });
+  if (rec && clock.totalSec > 0 && (!rec.duration || rec.duration < clock.totalSec)) {
+    rec.duration = clock.totalSec;
+  }
 
   const orb = card.querySelector('.voice-play-orb');
   if (orb) {
@@ -3933,9 +4485,7 @@ function syncVoiceCardDomInPlace(recId) {
 
   const durEl = card.querySelector('.voice-dur');
   if (durEl) {
-    durEl.textContent = prog > 0
-      ? `${formatClockSeconds(curSec)} / ${formatClockSeconds(totalSec)}`
-      : formatClockSeconds(totalSec);
+    durEl.textContent = clock.label;
   }
   return true;
 }
@@ -3977,7 +4527,7 @@ function stopVoicePlayback({ resetProgress = false } = {}) {
 function startTextOnlyVoiceTicker(rec) {
   clearVoicePlaybackTimers();
   const recId = rec.id;
-  const totalSec = Math.max(2, Number(rec.duration || 16));
+  const totalSec = Math.max(4, Number(rec.duration || 12));
   const prev = state.voiceProgressById.get(recId);
   const startSec = prev && prev.currentTime > 0 && prev.currentTime < totalSec - 0.15
     ? prev.currentTime
@@ -4018,14 +4568,17 @@ async function toggleVoicePlay(recId) {
   const rec = findVoiceRecordById(recId);
   if (!rec) return;
 
-  // Pause active card while preserving exact playback progress
+  // Pause active card while preserving exact clamped playback progress
   if (state.playingVoiceId === recId) {
     const saved = state.voiceProgressById.get(recId);
     if (rec.hasAudio && voiceAudioEl && Number.isFinite(voiceAudioEl.currentTime)) {
-      const total = Number.isFinite(voiceAudioEl.duration) && voiceAudioEl.duration > 0
-        ? voiceAudioEl.duration
-        : Math.max(1, Number(rec.duration || 16));
-      const cur = Math.max(0, voiceAudioEl.currentTime);
+      const liveDur = Number.isFinite(voiceAudioEl.duration) && voiceAudioEl.duration > 0
+        ? syncKnownAudioDuration(recId, voiceAudioEl.duration)
+        : 0;
+      const rawCur = Math.max(0, voiceAudioEl.currentTime);
+      const total = Math.max(liveDur || Number(rec.duration || 1), Math.ceil(rawCur), 1);
+      rec.duration = Math.max(Number(rec.duration || 0), total);
+      const cur = Math.min(total, rawCur);
       state.voiceProgressById.set(recId, {
         progress: Math.max(0, Math.min(1, cur / total)),
         currentTime: cur,
@@ -4500,7 +5053,6 @@ async function switchPersonTier(tier) {
         p.subPhotoUrl = null;
         p.activeHeroMaterialId = null;
         p.backgroundHidden = false;
-        markSilverVaultUnlocked();
         bumpPhotoCacheGen(p.id);
         syncChromaForPerson(p);
         renderTriDockSeals();
@@ -4531,7 +5083,7 @@ function autoResizeCupidInput(el = null) {
   const inp = el || document.getElementById('cupidChatInput');
   if (!inp) return;
   inp.style.height = 'auto';
-  const nextH = Math.min(120, Math.max(34, inp.scrollHeight || 34));
+  const nextH = Math.min(156, Math.max(34, inp.scrollHeight || 34));
   inp.style.height = `${nextH}px`;
 }
 
@@ -4541,13 +5093,21 @@ function formatCupidRefLabels(person, refIds) {
     let rec = person && Array.isArray(person.records)
       ? person.records.find((r) => r.id === rid)
       : null;
+    let ownerName = '';
     if (!rec) {
       for (const cand of state.people) {
         const hit = (cand.records || []).find((r) => r.id === rid);
-        if (hit) { rec = hit; break; }
+        if (hit) {
+          rec = hit;
+          if (!person && !isSilverPerson(cand)) ownerName = cand.name || '';
+          break;
+        }
       }
     }
-    if (rec) return `${rec.date} ${rec.tag || '手帐'}`;
+    if (rec) {
+      const cleanTag = normalizeConsumerTag(rec.tag, '手帐');
+      return ownerName ? `${ownerName} · ${rec.date} ${cleanTag}` : `${rec.date} ${cleanTag}`;
+    }
     return '手帐原件';
   });
   return [...new Set(labels)].join('、');
@@ -4620,10 +5180,11 @@ function syncCupidScopeHeaderUi() {
   if (isGlobal) {
     if (headTitle) headTitle.textContent = '丘比特 · 全局友圈';
     if (tierImg) tierImg.src = ARROW_PINS.gold;
-    const totalRecs = state.people.reduce((acc, x) => acc + (x.records?.length || 0), 0);
+    const nonSilverPeople = state.people.filter((x) => !isSilverPerson(x));
+    const totalRecs = nonSilverPeople.reduce((acc, x) => acc + (x.records?.length || 0), 0);
     if (matCount) matCount.textContent = `全库 ${totalRecs}`;
-    if (drawerBtn) drawerBtn.hidden = !p;
-    if (plusBtn) plusBtn.hidden = !p;
+    if (drawerBtn) drawerBtn.hidden = !nonSilverPeople.length && !p;
+    if (plusBtn) plusBtn.hidden = !nonSilverPeople.length && !p;
   } else if (p) {
     if (headTitle) headTitle.textContent = p.tier === 'silver' ? `${p.name} · 银箭` : `丘比特 · ${p.name}`;
     if (tierImg) tierImg.src = ARROW_PINS[p.tier] || ARROW_PINS.gold;
@@ -4738,8 +5299,10 @@ async function setCupidScope(nextScope) {
   abortCupidStream('scope_switch');
   closeCitePeekDrawer();
   state.cupidClearConfirmOpen = false;
+  state.cupidAttachedIds.clear();
   state.cupidScope = resolved;
   syncCupidScopeHeaderUi();
+  renderMatDrawer();
   renderCupidChat({ forceScroll: true });
   loadCompanionSparks({ force: false });
   await loadCupidThreadHistory(getActiveCupidThreadKey());
@@ -4777,7 +5340,7 @@ async function openCupid(requestedScope = null) {
   renderFluidOrbToCanvas(document.getElementById('cupidHeadCanvas'), 32);
   syncModalAriaState();
   syncNativeStatusBar();
-  if (p) renderMatDrawer();
+  renderMatDrawer();
   renderCupidChat({ forceScroll: true });
 
   if (state.aiConsent === null && state.session?.accessToken) {
@@ -4796,28 +5359,88 @@ async function openCupid(requestedScope = null) {
   await loadCupidThreadHistory(getActiveCupidThreadKey());
 }
 
+function populateCupidInputFromDictation(inp, nextText) {
+  if (!inp || !nextText) return;
+  inp.value = nextText;
+  autoResizeCupidInput(inp);
+  inp.scrollTop = inp.scrollHeight;
+}
+
 function syncCupidVoiceBtnUi() {
   const btn = document.getElementById('btnCupidVoice');
   if (!btn) return;
+  if (!btn._defaultMicHtml) {
+    btn._defaultMicHtml = btn.innerHTML;
+  }
   const cv = state.cupidVoice;
+  const preparing = Boolean(cv.preparing && !cv.recording);
   const recording = Boolean(cv.recording);
   const transcribing = Boolean(cv.transcribing);
   btn.disabled = transcribing;
   btn.classList.toggle('is-recording', recording);
   btn.classList.toggle('is-transcribing', transcribing);
-  btn.setAttribute('aria-pressed', recording ? 'true' : 'false');
+  btn.setAttribute('aria-pressed', (recording || preparing) ? 'true' : 'false');
   btn.setAttribute(
     'aria-label',
-    transcribing ? '正在转写语音' : (recording ? '结束语音提问' : '语音提问'),
+    transcribing
+      ? '正在转写语音'
+      : (recording || preparing ? '结束语音提问' : '语音提问'),
   );
-  btn.title = transcribing ? '正在识别语音…' : (recording ? '轻点结束语音提问' : '语音和丘比特说说');
+  btn.title = transcribing
+    ? '正在转写语音…'
+    : (preparing ? '正在准备麦克风…' : (recording ? '轻点结束语音提问' : '语音和丘比特说说'));
+
+  if (recording) {
+    const elapsedSec = cv.startedAt ? Math.max(0, Math.floor((Date.now() - cv.startedAt) / 1000)) : 0;
+    const label = `⏹ ${formatClockSeconds(elapsedSec)}`;
+    if (btn.textContent !== label) {
+      btn.textContent = label;
+    }
+  } else if (preparing) {
+    if (btn.textContent !== '⏳') {
+      btn.textContent = '⏳';
+    }
+  } else if (transcribing) {
+    if (btn.textContent !== '⏳') {
+      btn.textContent = '⏳';
+    }
+  } else if (btn.innerHTML !== btn._defaultMicHtml) {
+    btn.innerHTML = btn._defaultMicHtml;
+  }
+}
+
+function markCupidVoiceReady() {
+  const cv = state.cupidVoice;
+  cv.preparing = false;
+  cv.speechReady = true;
+  cv.recording = true;
+  if (!cv.startedAt) {
+    cv.startedAt = Date.now();
+  }
+  if (!cv.timerIv) {
+    cv.timerIv = setInterval(() => {
+      if (cv.recording) syncCupidVoiceBtnUi();
+    }, 1000);
+  }
+  const inp = document.getElementById('cupidChatInput');
+  if (inp && !inp.value.trim()) {
+    inp.placeholder = '正在聆听你的提问，说完再点一下右侧红钮…';
+  }
+  syncCupidVoiceBtnUi();
 }
 
 function stopCupidVoiceDictation({ skipCancelBridge = false } = {}) {
   const cv = state.cupidVoice;
   const prevSid = cv.sessionId;
   const wasNative = cv.mode === 'ios_native';
+  if (cv.timerIv) {
+    clearInterval(cv.timerIv);
+    cv.timerIv = null;
+  }
+  cv.preparing = false;
+  cv.speechReady = false;
   cv.recording = false;
+  cv.startedAt = 0;
   cv.mode = 'idle';
   cv.sessionId = null;
   cv.nativeAudioUrl = null;
@@ -4854,21 +5477,39 @@ async function transcribeCupidAudioBlob(audioBlob, filename = 'cupid_query.m4a',
   if (!audioBlob || audioBlob.size <= 64) return '';
   const cv = state.cupidVoice;
   const inp = document.getElementById('cupidChatInput');
-  const prevPlaceholder = inp?.placeholder || '和丘比特说说…';
+  const p = currentPerson();
+  const isGlobal = state.cupidScope === 'global' || !p;
+  const defaultPlaceholder = isGlobal
+    ? '问问友圈里的事…'
+    : (p?.tier === 'silver' ? '说说遇到的事，我站在你这边…' : `和丘比特聊聊「${p?.name || '朋友'}」…`);
   cv.transcribing = true;
   syncCupidVoiceBtnUi();
-  if (inp) inp.placeholder = '正在识别你刚说的话…';
+  if (inp) inp.placeholder = '正在转写语音…';
   try {
-    const fd = new FormData();
-    fd.append('audio', audioBlob, filename);
-    fd.append('source', 'voice');
-    fd.append('routeMode', 'global');
-    fd.append('keepOriginalMedia', 'false');
-    const res = await apiJson('/captures?sync=true', { method: 'POST', body: fd });
-    if (res?.captureId) {
-      await apiJson(`/captures/${res.captureId}:undo`, { method: 'POST', body: {} }).catch((err) => {
-        logDebugError('transcribeCupidAudioBlob.undo', err);
-      });
+    const fastFd = new FormData();
+    fastFd.append('audio', audioBlob, filename);
+    if (!isGlobal && p?.id && !isSilverPerson(p)) {
+      fastFd.append('person_id', p.id);
+    }
+    let res = null;
+    try {
+      res = await apiJson('/captures/transcribe', { method: 'POST', body: fastFd });
+    } catch (fastErr) {
+      if (fastErr && (fastErr.status === 404 || fastErr.status === 405)) {
+        const legacyFd = new FormData();
+        legacyFd.append('audio', audioBlob, filename);
+        legacyFd.append('source', 'voice');
+        legacyFd.append('routeMode', 'global');
+        legacyFd.append('keepOriginalMedia', 'false');
+        res = await apiJson('/captures?sync=true', { method: 'POST', body: legacyFd });
+        if (res?.captureId) {
+          await apiJson(`/captures/${res.captureId}:undo`, { method: 'POST', body: {} }).catch((undoErr) => {
+            logDebugError('transcribeCupidAudioBlob.undo', undoErr);
+          });
+        }
+      } else {
+        throw fastErr;
+      }
     }
     if (speechSessionId && isNativeIos()) {
       acknowledgeSpeechDraftUploaded(speechSessionId);
@@ -4880,8 +5521,8 @@ async function transcribeCupidAudioBlob(audioBlob, filename = 'cupid_query.m4a',
     return '';
   } finally {
     cv.transcribing = false;
-    if (inp && inp.placeholder === '正在识别你刚说的话…') {
-      inp.placeholder = prevPlaceholder;
+    if (inp && (inp.placeholder === '正在转写语音…' || inp.placeholder.startsWith('正在聆听') || inp.placeholder.startsWith('正在准备'))) {
+      inp.placeholder = defaultPlaceholder;
     }
     syncCupidVoiceBtnUi();
   }
@@ -4892,11 +5533,24 @@ async function toggleCupidVoiceDictation() {
   if (cv.transcribing) return;
   const inp = document.getElementById('cupidChatInput');
 
-  if (cv.recording) {
+  if (cv.recording || cv.preparing) {
     const sid = cv.sessionId;
     const basePrefix = cv.baseText ? `${cv.baseText} ` : '';
+    if (cv.timerIv) {
+      clearInterval(cv.timerIv);
+      cv.timerIv = null;
+    }
     if (cv.mode === 'ios_native' && sid) {
+      const wasOnlyPreparing = Boolean(cv.preparing && !cv.recording);
+      cv.preparing = false;
       cv.recording = false;
+      if (wasOnlyPreparing) {
+        stopCupidVoiceDictation({ skipCancelBridge: false });
+        return;
+      }
+      if (inp && !inp.value.trim()) {
+        inp.placeholder = '正在转写语音…';
+      }
       syncCupidVoiceBtnUi();
       const waitFinal = new Promise((resolve) => {
         if (cv.nativeAudioUrl) {
@@ -4921,11 +5575,10 @@ async function toggleCupidVoiceDictation() {
       stopCupidVoiceDictation({ skipCancelBridge: true });
 
       if (nativeTxt && inp) {
-        inp.value = `${basePrefix}${nativeTxt}`.trim();
-        autoResizeCupidInput(inp);
+        populateCupidInputFromDictation(inp, `${basePrefix}${nativeTxt}`.trim());
         return;
       }
-      if (!currentTxt && audioUrl) {
+      if ((!currentTxt || currentTxt === cv.baseText) && audioUrl) {
         try {
           const fetchUrl = withNativeAudioToken(audioUrl);
           const token = getNativeAudioToken();
@@ -4935,8 +5588,7 @@ async function toggleCupidVoiceDictation() {
             const blob = await audioResp.blob();
             const transcribed = await transcribeCupidAudioBlob(blob, `cupid_${sid.slice(0, 8)}.m4a`, sid);
             if (transcribed && inp) {
-              inp.value = `${basePrefix}${transcribed}`.trim();
-              autoResizeCupidInput(inp);
+              populateCupidInputFromDictation(inp, `${basePrefix}${transcribed}`.trim());
             }
           }
         } catch (err) {
@@ -4962,35 +5614,43 @@ async function toggleCupidVoiceDictation() {
       });
     }
     stopCupidVoiceDictation({ skipCancelBridge: true });
-    if (!(inp?.value || '').trim() && webBlob && webBlob.size > 256) {
+    const currentVal = String(inp?.value || '').trim();
+    if ((!currentVal || currentVal === cv.baseText) && webBlob && webBlob.size > 256) {
       const ext = String(webBlob.type || '').includes('mp4') ? 'm4a' : 'webm';
       const transcribed = await transcribeCupidAudioBlob(webBlob, `cupid.${ext}`);
       if (transcribed && inp) {
-        inp.value = `${basePrefix}${transcribed}`.trim();
-        autoResizeCupidInput(inp);
+        populateCupidInputFromDictation(inp, `${basePrefix}${transcribed}`.trim());
       }
     }
     return;
   }
 
   stopCupidVoiceDictation();
-  cv.recording = true;
+  cv.preparing = true;
+  cv.speechReady = false;
+  cv.recording = false;
+  cv.startedAt = 0;
   cv.sessionId = makeUuid();
   cv.baseText = (inp?.value || '').trim();
   cv.nativeAudioUrl = null;
   cv.recordedChunks = [];
-  triggerHaptic('voiceArm');
+  if (inp && !cv.baseText) {
+    inp.placeholder = '正在准备麦克风…';
+  }
+  syncCupidVoiceBtnUi();
 
   if (isNativeIos() && hasNativeChannel('mwSpeech')) {
     cv.mode = 'ios_native';
     setNativeIdleTimer(true);
-    const contextualStrings = ['丘比特', ...state.people.map((x) => x.name).filter(Boolean)].slice(0, 60);
+    const nonSilverNames = state.people.filter((x) => !isSilverPerson(x)).map((x) => x.name).filter(Boolean);
+    const contextualStrings = ['丘比特', ...nonSilverNames].slice(0, 60);
     const ok = startNativeSpeech({
       sessionId: cv.sessionId,
       mode: 'dictation',
       locale: 'zh-CN',
       contextualStrings,
       recordAudio: true,
+      liveSpeechRecognition: false,
       maxDurationSec: 90,
       preferOnDevice: true,
     });
@@ -5015,6 +5675,10 @@ async function toggleCupidVoiceDictation() {
       rec.interimResults = true;
       cv.speechRec = rec;
       let sessionFinal = '';
+      rec.onstart = () => {
+        if (!cv.sessionId) return;
+        markCupidVoiceReady();
+      };
       rec.onresult = (event) => {
         if (!cv.recording) return;
         let interim = '';
@@ -5026,8 +5690,7 @@ async function toggleCupidVoiceDictation() {
         const prefix = cv.baseText ? `${cv.baseText} ` : '';
         const combined = `${prefix}${sessionFinal}${interim}`.trim();
         if (inp && combined) {
-          inp.value = combined;
-          autoResizeCupidInput(inp);
+          populateCupidInputFromDictation(inp, combined);
         }
       };
       rec.start();
@@ -5040,7 +5703,7 @@ async function toggleCupidVoiceDictation() {
   }
   if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
     navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
-      if (!cv.recording) {
+      if (!cv.sessionId) {
         stream.getTracks().forEach((tr) => tr.stop());
         return;
       }
@@ -5052,7 +5715,8 @@ async function toggleCupidVoiceDictation() {
       };
       mr.start(250);
       cv.mode = 'web_asr';
-      syncCupidVoiceBtnUi();
+      triggerHaptic('voiceArm');
+      markCupidVoiceReady();
     }).catch((err) => {
       logDebugError('cupidVoice.getUserMedia', err);
       if (!startedAny) {
@@ -5153,7 +5817,8 @@ function closeCitePeekDrawer() {
 }
 
 function openMatDrawer() {
-  if (!currentPerson()) return;
+  const isGlobal = state.cupidScope === 'global' || !currentPerson();
+  if (!isGlobal && !currentPerson()) return;
   closeCitePeekDrawer();
   renderMatDrawer();
   document.getElementById('cupidMatScrim').classList.add('is-open');
@@ -5187,16 +5852,82 @@ function syncMatDrawerItemStates() {
 
 function renderMatDrawer() {
   const p = currentPerson();
-  if (!p) return;
-  document.getElementById('matDrawerTitle').textContent = `${p.name}的手帐素材`;
+  const isGlobal = state.cupidScope === 'global' || !p;
+  const titleEl = document.getElementById('matDrawerTitle');
   const list = document.getElementById('matDrawerList');
+  if (!list) return;
   const prevScrollTop = list.scrollTop;
+
+  if (isGlobal) {
+    const nonSilverPeople = state.people.filter((x) => !isSilverPerson(x));
+    const globalEntries = [];
+    nonSilverPeople.forEach((person) => {
+      (person.records || []).forEach((rec) => {
+        globalEntries.push({
+          person,
+          rec,
+          sortKey: getRecordSortKey(rec),
+        });
+      });
+    });
+    globalEntries.sort((a, b) => compareRecordsChronologically(a.rec, b.rec));
+
+    if (titleEl) {
+      titleEl.textContent = `全局友圈手帐素材 · ${globalEntries.length} 条`;
+    }
+    if (!globalEntries.length) {
+      list.innerHTML = `
+        <div class="cupid-drawer-empty">
+          <div class="cupid-drawer-empty-title">还没有友圈手帐原件</div>
+          <p class="cupid-drawer-empty-desc">随手记下朋友的一段小故事后，即可在这里勾选多条跨好友记忆一起和丘比特商量。</p>
+          <button class="s-pill is-active" id="btnDrawerGoCapture" type="button">回到主页记一笔</button>
+        </div>
+      `;
+      list.querySelector('#btnDrawerGoCapture')?.addEventListener('click', () => {
+        closeCupid();
+        openCaptureSheet();
+      });
+      return;
+    }
+
+    list.innerHTML = globalEntries.map(({ person, rec: r }) => {
+      const picked = state.cupidAttachedIds.has(r.id);
+      const rawTxt = r.caption || (r.segments && r.segments.join('')) || r.summary || r.text || '';
+      const preview = truncateBalancedText(cleanJournalBodyText(rawTxt), 52);
+      const cleanTag = normalizeConsumerTag(r.tag, '手帐');
+      const icon = r.type === 'voice' ? '🎙' : r.type === 'photo' ? '🖼' : r.type === 'chat' ? '💬' : r.type === 'draft' ? '✎' : '✦';
+      return `
+        <button class="drawer-item ${picked ? 'is-picked' : ''}" data-pick-mat="${escapeHtml(r.id)}" type="button" role="checkbox" aria-checked="${picked ? 'true' : 'false'}" aria-label="引用手帐：${escapeHtml(person.name)} ${escapeHtml(r.date)} ${escapeHtml(cleanTag)}，${escapeHtml(preview)}">
+          <div style="display:flex;justify-content:space-between;font-size:11px;opacity:0.82;gap:6px;">
+            <span>${icon} <strong>${escapeHtml(person.name)}</strong> · ${escapeHtml(r.date)} · ${escapeHtml(cleanTag)}</span>
+            <span class="drawer-pick-status">${picked ? '✓ 已引用' : '+ 引用'}</span>
+          </div>
+          <div>${escapeHtml(preview)}</div>
+        </button>
+      `;
+    }).join('');
+    list.scrollTop = prevScrollTop;
+    list.querySelectorAll('[data-pick-mat]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const id = b.dataset.pickMat;
+        if (state.cupidAttachedIds.has(id)) state.cupidAttachedIds.delete(id);
+        else state.cupidAttachedIds.add(id);
+        syncMatDrawerItemStates();
+        renderAttachedTray();
+      });
+    });
+    return;
+  }
+
+  if (titleEl) {
+    titleEl.textContent = `${p.name}的手帐素材 · ${p.records.length} 条`;
+  }
 
   if (!p.records.length) {
     list.innerHTML = `
       <div class="cupid-drawer-empty">
         <div class="cupid-drawer-empty-title">还没有手帐原件</div>
-        <p class="cupid-drawer-empty-desc">这位人物还没有手帐原件，回到主页随手记一笔吧。</p>
+        <p class="cupid-drawer-empty-desc">这位朋友还没有手帐原件，回到主页随手记一笔吧。</p>
         <button class="s-pill is-active" id="btnDrawerGoCapture" type="button">回到主页记一笔</button>
       </div>
     `;
@@ -5210,17 +5941,19 @@ function renderMatDrawer() {
   list.innerHTML = p.records.map((r) => {
     const picked = state.cupidAttachedIds.has(r.id);
     const veiled = isSilverRecordVeiled(p, r.id);
-    const txt = veiled
+    const rawTxt = r.caption || (r.segments && r.segments.join('')) || r.summary || r.text || '';
+    const preview = veiled
       ? `边界留痕已收起 · ${r.date}（点选引用）`
-      : (r.caption || (r.segments && r.segments.join('')) || r.summary || r.text || '');
+      : truncateBalancedText(cleanJournalBodyText(rawTxt), 52);
+    const cleanTag = veiled ? '银箭留痕' : normalizeConsumerTag(r.tag, '手帐');
     const icon = r.type === 'voice' ? '🎙' : r.type === 'photo' ? '🖼' : r.type === 'chat' ? '💬' : r.type === 'shield-log' ? '🛡' : r.type === 'draft' ? '✎' : '✦';
     return `
-      <button class="drawer-item ${picked ? 'is-picked' : ''}" data-pick-mat="${escapeHtml(r.id)}" type="button" role="checkbox" aria-checked="${picked ? 'true' : 'false'}" aria-label="引用手帐：${escapeHtml(r.date)} ${escapeHtml(veiled ? '银箭留痕' : (r.tag || '手帐'))}，${escapeHtml(txt.slice(0, 36))}">
+      <button class="drawer-item ${picked ? 'is-picked' : ''}" data-pick-mat="${escapeHtml(r.id)}" type="button" role="checkbox" aria-checked="${picked ? 'true' : 'false'}" aria-label="引用手帐：${escapeHtml(r.date)} ${escapeHtml(cleanTag)}，${escapeHtml(preview)}">
         <div style="display:flex;justify-content:space-between;font-size:11px;opacity:0.80;">
-          <span>${icon} ${escapeHtml(r.date)} · ${escapeHtml(veiled ? '银箭留痕' : (r.tag || '手帐'))}</span>
+          <span>${icon} ${escapeHtml(r.date)} · ${escapeHtml(cleanTag)}</span>
           <span class="drawer-pick-status">${picked ? '✓ 已引用' : '+ 引用'}</span>
         </div>
-        <div>${escapeHtml(txt.slice(0, 56))}</div>
+        <div>${escapeHtml(preview)}</div>
       </button>
     `;
   }).join('');
@@ -5240,16 +5973,25 @@ function renderAttachedTray() {
   const tray = document.getElementById('cupidAttachedTray');
   if (!tray) return;
   const p = currentPerson();
-  if (!p || state.cupidScope === 'global') {
-    tray.innerHTML = '';
-    return;
-  }
+  const isGlobal = state.cupidScope === 'global' || !p;
   const ids = [...state.cupidAttachedIds];
   if (!ids.length) { tray.innerHTML = ''; return; }
   tray.innerHTML = ids.map((id) => {
-    const r = p.records.find((x) => x.id === id);
+    if (isGlobal) {
+      for (const person of state.people) {
+        if (isSilverPerson(person)) continue;
+        const hit = (person.records || []).find((x) => x.id === id);
+        if (hit) {
+          const cleanTag = normalizeConsumerTag(hit.tag, '手帐');
+          return `<span class="cupid-attached-chip"><span>📎 ${escapeHtml(person.name)} · ${escapeHtml(hit.date)} ${escapeHtml(cleanTag)}</span><button type="button" data-rm-att="${escapeHtml(id)}" aria-label="移除引用：${escapeHtml(person.name)} ${escapeHtml(hit.date)} ${escapeHtml(cleanTag)}" style="opacity:0.82;">✕</button></span>`;
+        }
+      }
+      return '';
+    }
+    const r = p?.records?.find((x) => x.id === id);
     if (!r) return '';
-    return `<span class="cupid-attached-chip"><span>📎 ${escapeHtml(r.date)} ${escapeHtml(r.tag || '手帐')}</span><button type="button" data-rm-att="${escapeHtml(id)}" aria-label="移除引用：${escapeHtml(r.date)} ${escapeHtml(r.tag || '手帐')}" style="opacity:0.82;">✕</button></span>`;
+    const cleanTag = normalizeConsumerTag(r.tag, '手帐');
+    return `<span class="cupid-attached-chip"><span>📎 ${escapeHtml(r.date)} ${escapeHtml(cleanTag)}</span><button type="button" data-rm-att="${escapeHtml(id)}" aria-label="移除引用：${escapeHtml(r.date)} ${escapeHtml(cleanTag)}" style="opacity:0.82;">✕</button></span>`;
   }).join('');
   tray.querySelectorAll('[data-rm-att]').forEach((b) => b.addEventListener('click', () => {
     state.cupidAttachedIds.delete(b.dataset.rmAtt);
@@ -5306,9 +6048,10 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
   const prevScrollTop = body.scrollTop;
   const wasNearBottom = isCupidNearBottom(body, 80);
 
-  const totalFriends = state.people.length;
-  const totalRecords = state.people.reduce((acc, x) => acc + (x.records?.length || 0), 0);
-  const totalFacts = state.people.reduce((acc, x) => acc + (x.facts?.length || 0), 0);
+  // Part II #31: 100% Silver exclusion in Global Cupid friend & record counts!
+  const globalNonSilverPeople = state.people.filter((x) => !isSilverPerson(x));
+  const totalFriends = globalNonSilverPeople.length;
+  const totalRecords = globalNonSilverPeople.reduce((acc, x) => acc + (x.records?.length || 0), 0);
 
   let introLetter = '';
   let metaLine = '';
@@ -5354,7 +6097,8 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
   const actionTips = visibleSuggestions.filter((q) => !isCupidPromptQuestion(q));
 
   const chatInput = document.getElementById('cupidChatInput');
-  if (chatInput) {
+  const voiceBusy = Boolean(state.cupidVoice.preparing || state.cupidVoice.recording || state.cupidVoice.transcribing);
+  if (chatInput && !voiceBusy) {
     chatInput.placeholder = lastIsCrisis
       ? '请优先联系上方 24 小时专业援助热线…'
       : aiPaused
@@ -5438,7 +6182,7 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
         const lbl = `${pPrefix}${rawTitle}`;
         const cKey = `c_${citeSeq++}`;
         citeMap.set(cKey, ct);
-        return `<button class="cupid-cite-chip" data-cite-peek="${cKey}" type="button"><span>${citeIcon(mid)}</span><span>${escapeHtml(lbl.slice(0, 22))}</span><span>👁</span></button>`;
+        return `<button class="cupid-cite-chip" data-cite-peek="${cKey}" type="button" aria-label="查看引用原件：${escapeHtml(lbl)}"><span>${citeIcon(mid)}</span><span>${escapeHtml(lbl.slice(0, 22))}</span><span aria-hidden="true">👁️</span></button>`;
       }).join('');
 
       const wbList = Array.isArray(m.writebackFacts) ? m.writebackFacts : [];
@@ -5744,9 +6488,22 @@ async function sendCupidQuestion(qText) {
 
   const requestKey = isGlobal ? GLOBAL_CUPID_THREAD_KEY : p.id;
   const requestPersonTier = isGlobal ? 'gold' : p.tier;
-  const attachedRecs = !isGlobal && p
-    ? [...state.cupidAttachedIds].map((id) => p.records.find((r) => r.id === id)).filter(Boolean)
-    : [];
+  const attachedRecs = [];
+  for (const id of state.cupidAttachedIds) {
+    if (!isGlobal && p) {
+      const hit = (p.records || []).find((r) => r.id === id);
+      if (hit) attachedRecs.push({ rec: hit, ownerName: '' });
+    } else {
+      for (const cand of state.people) {
+        if (isSilverPerson(cand)) continue;
+        const hit = (cand.records || []).find((r) => r.id === id);
+        if (hit) {
+          attachedRecs.push({ rec: hit, ownerName: cand.name || '' });
+          break;
+        }
+      }
+    }
+  }
   const q = (qText || '').trim() || (attachedRecs.length ? `结合我引用的这${attachedRecs.length}条手帐，帮我出出主意吧？` : '');
   if (!q) return false;
 
@@ -5755,8 +6512,11 @@ async function sendCupidQuestion(qText) {
     ? state.globalCupidMessages
     : (state.cupidMessages[requestKey] || (state.cupidMessages[requestKey] = []));
 
-  const refStr = attachedRecs.map((r) => `${r.date} ${r.tag || '手帐'}`).join('、');
-  const validMaterialIds = attachedRecs.map((r) => r.id).filter((id) => UUID_RE.test(id));
+  const refStr = attachedRecs.map(({ rec: r, ownerName }) => {
+    const cleanTag = normalizeConsumerTag(r.tag, '手帐');
+    return ownerName ? `${ownerName} · ${r.date} ${cleanTag}` : `${r.date} ${cleanTag}`;
+  }).join('、');
+  const validMaterialIds = attachedRecs.map(({ rec: r }) => r.id).filter((id) => UUID_RE.test(id));
   const streamId = makeUuid();
   const controller = new AbortController();
 
@@ -6218,15 +6978,23 @@ function syncModalAriaState({ suppressReturnFocus = false } = {}) {
   }
 
   const modalOpen = Boolean(topModal);
+  const dockEl = document.getElementById('glebTriDock');
   const layers = [
     document.querySelector('.top-bar'),
     document.getElementById('mainScroller'),
-    document.getElementById('glebTriDock'),
+    dockEl,
     document.getElementById('offlineBanner'),
     document.getElementById('v15SimTopbar'),
   ];
   layers.forEach((el) => {
     if (!el) return;
+    // Part II #8: NEVER set inert on #glebTriDock while physical press-and-hold gesture is active on #dockVoiceOrb
+    // (setting inert on the active pointer target causes WebKit WKWebView to fire synthetic pointercancel!)
+    if (el === dockEl && topId === 'voiceArcStage' && state.voiceArc.orbHoldActive) {
+      el.removeAttribute('aria-hidden');
+      setElementInert(el, false);
+      return;
+    }
     if (modalOpen) {
       el.setAttribute('aria-hidden', 'true');
       setElementInert(el, true);
@@ -6262,6 +7030,9 @@ function syncModalAriaState({ suppressReturnFocus = false } = {}) {
 }
 
 function openSheet(id) {
+  if (state.playingVoiceId) {
+    stopVoicePlayback({ resetProgress: false });
+  }
   const opener = document.activeElement;
   closeArrowPopover();
   closeAllSheets({ suppressReturnFocus: true });
@@ -6305,7 +7076,7 @@ function buildDossierLivingPageInnerHtml(p, dossierVeiled) {
     .map(formatLivingGapDisplay)
     .filter(Boolean)
     .slice(0, 3);
-  const cleanArc = stripMachinePrefixes(livingPage?.relationshipArc || '');
+  const cleanArc = cleanLivingPageArcText(livingPage?.relationshipArc || '');
   return `
     <div class="s-label">
       <span>关系活页 · 自动沉淀</span>
@@ -6331,10 +7102,10 @@ function buildDossierLivingPageInnerHtml(p, dossierVeiled) {
         </div>
       </form>
     ` : livingPage ? `
-      <div class="living-page-arc">${escapeHtml(cleanArc || `已为「${p.name}」建立关系活页。`)}</div>
+      <div class="living-page-arc">${escapeHtml(cleanArc || `「${p.name}」的相处故事与偏好会随着日常手帐在这里温和沉淀。`)}</div>
       ${lpPins.length ? `
         <div class="living-page-pins">
-          ${lpPins.map((pin) => `<span class="living-page-pin-chip">📌 ${escapeHtml(stripMachinePrefixes(pin))}</span>`).join('')}
+          ${lpPins.map((pin) => `<span class="living-page-pin-chip">📌 ${escapeHtml(cleanJournalBodyText(pin))}</span>`).join('')}
         </div>
       ` : ''}
       ${lpMilestones.length ? `
@@ -6342,14 +7113,14 @@ function buildDossierLivingPageInnerHtml(p, dossierVeiled) {
           ${lpMilestones.map((ms) => `
             <div class="living-page-milestone-row">
               ${ms.happenedOn ? `<span class="living-page-date-tag">${escapeHtml(ms.happenedOn)}</span>` : ''}
-              <span>${escapeHtml(stripMachinePrefixes(ms.summary || ''))}</span>
+              <span>${escapeHtml(cleanJournalBodyText(ms.summary || ''))}</span>
             </div>
           `).join('')}
         </div>
       ` : ''}
       ${lpNotes.length ? `
         <div class="living-page-notes-row">
-          ${lpNotes.map((nt) => `<span class="living-page-note-chip">${escapeHtml(stripMachinePrefixes(nt))}</span>`).join('')}
+          ${lpNotes.map((nt) => `<span class="living-page-note-chip">${escapeHtml(cleanJournalBodyText(nt))}</span>`).join('')}
         </div>
       ` : ''}
       ${lpGaps.length ? `
@@ -6436,6 +7207,9 @@ function renderDossierLivingPageCard(p, onUnveil = null) {
 }
 
 function openDossierSheet() {
+  if (state.playingVoiceId) {
+    stopVoicePlayback({ resetProgress: false });
+  }
   const p = currentPerson();
   if (!p) return;
   const sheetEl = document.getElementById('dossierSheet');
@@ -6456,12 +7230,12 @@ function openDossierSheet() {
   const lastFadedFact = state.lastFadedFactByPerson.get(p.id) || null;
   const livingPage = state.livingPagesByPerson.get(p.id) || null;
   const livingLoading = state.livingPageLoadingIds.has(p.id);
-  const cleanShortMemo = stripMachinePrefixes(p.shortMemo || p.contextSub || '');
+  const cleanShortMemo = cleanJournalBodyText(p.shortMemo || p.contextSub || '');
   const tierLbl = TIER_META[p.tier]?.label || '';
-  const roleStr = String(p.role || '').trim();
+  const roleStr = normalizeConsumerRole(p.role);
   const dossierRoleLabel = roleStr
     ? (tierLbl && roleStr.includes(tierLbl) ? roleStr : (tierLbl ? `${tierLbl} · ${roleStr}` : roleStr))
-    : (tierLbl || '好友');
+    : (tierLbl || '朋友');
 
   body.innerHTML = `
     <div class="s-card">
@@ -6472,7 +7246,7 @@ function openDossierSheet() {
       ${state.dossierEditPersonOpen ? `
         <form class="dossier-inline-form" id="editPersonForm">
           <input class="dossier-inline-input" id="editPersonName" type="text" maxlength="40" required placeholder="姓名" value="${escapeHtml(p.name)}" aria-label="人物姓名" />
-          <input class="dossier-inline-input" id="editPersonRole" type="text" maxlength="40" placeholder="关系身份（如：好友 / 家人 / 同事）" value="${escapeHtml(p.roleTag || '')}" aria-label="关系身份" />
+          <input class="dossier-inline-input" id="editPersonRole" type="text" maxlength="40" placeholder="关系身份（如：朋友 / 家人 / 同事）" value="${escapeHtml(p.roleTag || '')}" aria-label="关系身份" />
           <textarea class="dossier-inline-textarea" id="editPersonMemo" maxlength="240" placeholder="写一句相处备注…" aria-label="相处备注">${escapeHtml(cleanShortMemo)}</textarea>
           <div style="display:flex;gap:8px;justify-content:flex-end;">
             <button class="s-pill" id="btnCancelPersonEdit" type="button">取消</button>
@@ -6582,13 +7356,16 @@ function openDossierSheet() {
         </div>
       ` : p.facts.map((f) => {
         const isEditingThis = state.dossierEditFactId === f.id;
-        const isTaboo = f.type === 'taboo' || f.polarity === 'negative';
+        const isTaboo = isGenuineTabooFact(f);
         if (isEditingThis) {
-          const curCat = f.categoryKey || factCategoryFromFact(f, p.tier);
+          const curCat = factCategoryFromFact(f, p.tier);
+          const editOpts = EDIT_FACT_CATEGORY_OPTIONS.filter(
+            (opt) => FACT_CATEGORY_OPTIONS.some((base) => base.key === opt.key) || opt.key === curCat || ['event', 'wish', 'date', 'promise'].includes(opt.key),
+          );
           return `
             <form class="dossier-inline-form dossier-fact-row" id="editFactForm" data-edit-fact-id="${escapeHtml(f.id)}" style="flex-direction:column;">
               <div class="fact-cat-picker" id="editFactCatRow" role="radiogroup" aria-label="玉签分类">
-                ${FACT_CATEGORY_OPTIONS.map((opt) => `
+                ${editOpts.map((opt) => `
                   <button class="fact-cat-pill ${opt.key === 'taboo' ? 'is-taboo-opt' : ''} ${opt.key === curCat ? 'is-active' : ''}" data-edit-fact-cat="${opt.key}" type="button" role="radio" aria-checked="${opt.key === curCat ? 'true' : 'false'}">${opt.label}</button>
                 `).join('')}
               </div>
@@ -6603,7 +7380,7 @@ function openDossierSheet() {
         return `
           <div class="dossier-fact-row">
             <div style="min-width:0;flex:1;font-size:13px;line-height:1.5;">
-              <span class="fact-kind-badge ${isTaboo ? 'is-taboo' : ''}">${escapeHtml(f.kind)}</span>${escapeHtml(f.text)}
+              <span class="fact-kind-badge ${isTaboo ? 'is-taboo' : ''}">${escapeHtml(f.kind)}</span>${escapeHtml(cleanJournalBodyText(f.text))}
             </div>
             <div class="dossier-item-actions">
               <button class="dossier-mini-btn" data-fact-edit="${escapeHtml(f.id)}" type="button" aria-label="编辑玉签">编辑</button>
@@ -6846,10 +7623,13 @@ function openDossierSheet() {
   const editFactForm = body.querySelector('#editFactForm');
   if (editFactForm) {
     const targetFact = p.facts.find((x) => x.id === editFactForm.dataset.editFactId);
-    let editCatKey = targetFact ? (targetFact.categoryKey || factCategoryFromFact(targetFact, p.tier)) : 'preference';
+    const initialCatKey = targetFact ? factCategoryFromFact(targetFact, p.tier) : 'preference';
+    let editCatKey = initialCatKey;
+    let userChangedCat = false;
     editFactForm.querySelectorAll('[data-edit-fact-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {
         editCatKey = btn.dataset.editFactCat;
+        userChangedCat = true;
         editFactForm.querySelectorAll('[data-edit-fact-cat]').forEach((x) => {
           const active = x === btn;
           x.classList.toggle('is-active', active);
@@ -6863,18 +7643,20 @@ function openDossierSheet() {
       const content = (editFactForm.querySelector('#editFactContentInput')?.value || '').trim();
       if (!content) return;
       const spec = getFactCategorySpec(editCatKey);
+      const nextType = (!userChangedCat && targetFact.type) ? targetFact.type : spec.type;
+      const nextPolarity = (!userChangedCat && targetFact.polarity) ? targetFact.polarity : spec.polarity;
       try {
         await apiJson(`/facts/${targetFact.id}`, {
           method: 'PATCH',
           headers: { 'If-Match': `"${targetFact.version}"` },
-          body: { type: spec.type, polarity: spec.polarity, content },
+          body: { type: nextType, polarity: nextPolarity, content },
         });
         state.dossierEditFactId = null;
         await refreshBootstrap({ keepPersonId: true });
         openDossierSheet();
         showToast(`✓ 已更新为「${spec.label}」`);
       } catch (err) {
-        showToast(err.message || '更新喜好忌口失败');
+        showToast(err.message || '更新记忆条目失败');
       }
     });
   }
@@ -7055,8 +7837,9 @@ function renderDirectoryPersonRowsHtml() {
 
   return filtered.map((p) => {
     const imgUrl = p.mainPhotoUrl ? sanitizeImageUrl(p.mainPhotoUrl) : '';
-    const previewTxt = p.shortMemo || p.contextSub || `${p.records.length} 条手帐记录`;
+    const previewTxt = p.shortMemo || p.contextSub || (p.records.length ? `${p.records.length} 条手帐记录` : '新添好友 · 轻点记下第一笔');
     const isCurrent = state.scale !== 'moments' && p.id === state.personId;
+    const pageCountLabel = p.records.length > 0 ? `${p.records.length} 页 ›` : '查看 ›';
     return `
       <button class="dir-person-row ${isCurrent ? 'is-active' : ''}" data-pick-person="${escapeHtml(p.id)}" type="button">
         <span class="dir-avatar">${imgUrl ? `<img src="${escapeHtml(imgUrl)}" alt="" />` : escapeHtml(p.initial || p.name.slice(0, 1))}</span>
@@ -7067,7 +7850,7 @@ function renderDirectoryPersonRowsHtml() {
           </div>
           <div style="font-size:11.5px;opacity:0.78;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${escapeHtml(previewTxt)}</div>
         </span>
-        <span style="font-size:11.5px;opacity:0.78;">${p.records.length} 页 ›</span>
+        <span style="font-size:11.5px;opacity:0.78;">${pageCountLabel}</span>
       </button>
     `;
   }).join('');
@@ -7090,17 +7873,22 @@ function renderDirectorySheet() {
 
   const nonSilverPeople = state.people.filter((p) => !isSilverPerson(p));
   const silverPeople = state.people.filter((p) => isSilverPerson(p));
+  const mergeablePeople = state.people.filter((p) => !isSilverPerson(p) || state.silverVaultUnlocked);
   const coolingItems = state.inboxItems.filter((it) => it.kind === 'venting_hold');
   const pendingItems = state.inboxItems.filter((it) => it.kind !== 'venting_hold');
   const totalInboxItems = pendingItems.length + coolingItems.length;
+  if (totalInboxItems === 0 && state.dirInboxExpanded) {
+    state.dirInboxExpanded = false;
+  }
+  state.inboxExpanded = Boolean(state.dirInboxExpanded);
   const hasDemo = Boolean(state.authCapabilities?.devQuickLoginEnabled)
     && state.people.some((p) => p.isDemoSeed === true);
 
   const renderTierPickerHtml = (itemId) => {
     const chosen = state.inboxTierDraftById.get(itemId) || 'crystal';
     const opts = [
-      { key: 'gold', label: '金箭' },
       { key: 'crystal', label: '水晶箭' },
+      { key: 'gold', label: '金箭' },
       { key: 'silver', label: '银箭' },
     ];
     return `
@@ -7110,6 +7898,35 @@ function renderDirectorySheet() {
           <button class="s-pill inbox-tier-opt ${chosen === opt.key ? 'is-active' : ''}" data-inbox-tier-for="${escapeHtml(itemId)}" data-tier-val="${opt.key}" type="button" role="radio" aria-checked="${chosen === opt.key ? 'true' : 'false'}">${opt.label}</button>
         `).join('')}
       </div>
+    `;
+  };
+
+  const renderInlineRenameAndMergeHtml = (it, defaultName) => {
+    const renameOpen = state.inboxRenameOpenIds.has(it.id);
+    const mergeOpen = state.inboxMergeOpenIds.has(it.id);
+    const draftName = state.inboxRenameDraftById.has(it.id)
+      ? state.inboxRenameDraftById.get(it.id)
+      : defaultName;
+    return `
+      <div class="inbox-inline-actions">
+        <button class="s-pill ${renameOpen ? 'is-active' : ''}" data-inbox-toggle-rename="${escapeHtml(it.id)}" type="button">${renameOpen ? '收起改名' : '✎ 改名'}</button>
+        ${mergeablePeople.length ? `
+          <button class="s-pill ${mergeOpen ? 'is-active' : ''}" data-inbox-toggle-merge="${escapeHtml(it.id)}" type="button">${mergeOpen ? '收起归并' : '↗ 归入已有好友'}</button>
+        ` : ''}
+      </div>
+      ${renameOpen ? `
+        <div style="display:flex;gap:6px;align-items:center;margin-top:6px;">
+          <input class="s-field-input" data-inbox-rename-input="${escapeHtml(it.id)}" type="text" maxlength="40" value="${escapeHtml(draftName)}" placeholder="修改好友称呼或真名…" aria-label="修改新人物姓名" style="flex:1;font-size:16px;" />
+        </div>
+      ` : ''}
+      ${mergeOpen && mergeablePeople.length ? `
+        <div class="s-pill-row" role="group" aria-label="选择归入的已有好友" style="margin-top:6px;">
+          ${mergeablePeople.slice(0, 8).map((mp) => {
+            const mpTier = TIER_META[mp.tier]?.label || '';
+            return `<button class="s-pill is-active" data-inbox-assign="${escapeHtml(it.id)}" data-target-pid="${escapeHtml(mp.id)}" data-target-name="${escapeHtml(mp.name)}" type="button">归入「${escapeHtml(mp.name)}」${mpTier ? ` · ${escapeHtml(mpTier)}` : ''}</button>`;
+          }).join('')}
+        </div>
+      ` : ''}
     `;
   };
 
@@ -7125,13 +7942,12 @@ function renderDirectorySheet() {
       || (Boolean(existingPerson) && it.kind !== 'new_person_confirm' && it.kind !== 'provisional_person' && it.kind !== 'person_disambiguation');
     const candidates = Array.isArray(it.candidatePersons) ? it.candidatePersons : [];
     const isDisambig = it.kind === 'person_disambiguation';
-    const labelTarget = it.personName || existingPerson?.name || it.mention || '新人物';
+    const labelTarget = it.personName || existingPerson?.name || it.mention || '新朋友';
     const hasNonSilverCand = candidates.some((c) => c.tier !== 'silver');
     const allCandsSilver = candidates.length > 0 && candidates.every((c) => c.tier === 'silver');
     const visibleCandidates = (isDisambig && !state.silverVaultUnlocked && hasNonSilverCand)
       ? candidates.filter((c) => c.tier !== 'silver')
       : candidates;
-    // UX-P0-06 (#L5977 fix): Never falsely veil a non-Silver disambiguation card just because one fallback candidate is Silver!
     const isSilverItem = Boolean(
       (existingPerson && isSilverPerson(existingPerson))
       || (!isDisambig && candidates.some((c) => c.tier === 'silver'))
@@ -7151,13 +7967,13 @@ function renderDirectorySheet() {
           </div>
         `;
       }
-      const rawSummary = String(it.summary || fallbackText || '');
+      const rawSummary = cleanJournalBodyText(it.summary || fallbackText || '');
       const isLongSummary = rawSummary.length > 56;
       const isSummaryExpanded = state.expandedInboxIds.has(it.id);
       const factsHtml = itemFacts.length
         ? `<div class="inbox-facts-preview">${itemFacts.map((f) => {
-            const isTaboo = f.type === 'taboo' || f.polarity === 'negative';
-            return `<div class="inbox-fact-line"><span class="fact-kind-badge ${isTaboo ? 'is-taboo' : ''}">${escapeHtml(factDisplayLabel(f))}</span><span>${escapeHtml(f.content || '')}</span></div>`;
+            const isTaboo = isGenuineTabooFact(f);
+            return `<div class="inbox-fact-line"><span class="fact-kind-badge ${isTaboo ? 'is-taboo' : ''}">${escapeHtml(factDisplayLabel(f))}</span><span>${escapeHtml(cleanJournalBodyText(f.content || ''))}</span></div>`;
           }).join('')}</div>`
         : '';
       const reveilBtn = isSilverItem
@@ -7171,13 +7987,14 @@ function renderDirectorySheet() {
     };
 
     if (isFactConfirm) {
+      const heading = resolveInboxFactConfirmHeading(it, itemFacts, isConflict);
       return `
         <div class="s-card inbox-card ${isConflict ? 'is-conflict-card' : ''}" data-inbox-kind="${escapeHtml(it.kind)}">
           <div class="s-label">
-            <span>${isConflict ? '⚡ 事实冲突核对' : '待确认喜好与忌口'}</span>
+            <span>${escapeHtml(heading)}</span>
             <span>${escapeHtml(labelTarget)}</span>
           </div>
-          ${renderInboxContentBlock(isConflict ? '新记录与既有档案存在相反偏好或变动，请确认是否更新覆盖。' : '请核对以下提取内容是否写入档案。')}
+          ${renderInboxContentBlock(isConflict ? '新记录与既有档案存在变动，请确认是否更新覆盖。' : '请核对以下提取内容是否记入档案。')}
           <div class="s-pill-row">
             <button class="s-pill is-active" data-inbox-confirm="${escapeHtml(it.id)}" data-inbox-person-id="${escapeHtml(it.personId || '')}" data-inbox-name="${escapeHtml(labelTarget)}" type="button">${isConflict ? '确认更新覆盖' : '确认入档'}</button>
             <button class="s-pill" data-inbox-keep="${escapeHtml(it.id)}" type="button">仅留作手帐</button>
@@ -7188,34 +8005,40 @@ function renderDirectorySheet() {
     }
 
     if (isDisambig) {
+      const rawMention = it.mention || labelTarget || '新朋友';
+      const displayDraft = state.inboxRenameDraftById.get(it.id) || rawMention;
       return `
         <div class="s-card inbox-card is-disambig-card" data-inbox-kind="person_disambiguation">
-          <div class="s-label"><span>同名好友 · 选择归属</span><span>${escapeHtml(it.mention || labelTarget)}</span></div>
-          ${renderInboxContentBlock('检测到多位同名或相近称呼人物，请选择本次记录归属对象。')}
+          <div class="s-label"><span>同名好友 · 选择归属</span><span>${escapeHtml(displayDraft)}</span></div>
+          ${renderInboxContentBlock('检测到多位同名或相近称呼朋友，请选择本次记录归属对象。')}
           ${visibleCandidates.length ? `
             <div class="s-pill-row" role="group" aria-label="候选人物列表">
               ${visibleCandidates.slice(0, 6).map((cand) => {
                 const candTier = TIER_META[cand.tier]?.label || '';
-                return `<button class="s-pill is-active" data-inbox-assign="${escapeHtml(it.id)}" data-target-pid="${escapeHtml(cand.personId)}" data-target-name="${escapeHtml(cand.displayName || '人物')}" type="button">归属「${escapeHtml(cand.displayName || '人物')}」${candTier ? ` · ${escapeHtml(candTier)}` : ''}</button>`;
+                return `<button class="s-pill is-active" data-inbox-assign="${escapeHtml(it.id)}" data-target-pid="${escapeHtml(cand.personId)}" data-target-name="${escapeHtml(cand.displayName || '朋友')}" type="button">归属「${escapeHtml(cand.displayName || '朋友')}」${candTier ? ` · ${escapeHtml(candTier)}` : ''}</button>`;
               }).join('')}
             </div>
           ` : ''}
+          ${renderInlineRenameAndMergeHtml(it, rawMention)}
           ${renderTierPickerHtml(it.id)}
           <div class="s-pill-row">
-            <button class="s-pill" data-inbox-create="${escapeHtml(it.id)}" data-inbox-name="${escapeHtml(it.mention || '新人物')}" type="button">新建人物并归档</button>
+            <button class="s-pill" data-inbox-create="${escapeHtml(it.id)}" data-inbox-name="${escapeHtml(rawMention)}" type="button">新建人物并归档</button>
             <button class="s-pill" data-inbox-discard="${escapeHtml(it.id)}" type="button">暂不归档</button>
           </div>
         </div>
       `;
     }
 
+    const rawNewName = it.mention || '新朋友';
+    const effectiveNewName = state.inboxRenameDraftById.get(it.id) || rawNewName;
     return `
       <div class="s-card inbox-card is-new-person-card" data-inbox-kind="${escapeHtml(it.kind || 'new_person_confirm')}">
-        <div class="s-label"><span>待确认新人物</span><span>${escapeHtml(it.mention || '新人物')}</span></div>
+        <div class="s-label"><span>待确认新朋友</span><span>${escapeHtml(effectiveNewName)}</span></div>
         ${renderInboxContentBlock('')}
+        ${renderInlineRenameAndMergeHtml(it, rawNewName)}
         ${renderTierPickerHtml(it.id)}
         <div class="s-pill-row">
-          <button class="s-pill is-active" data-inbox-create="${escapeHtml(it.id)}" data-inbox-name="${escapeHtml(it.mention || '新人物')}" type="button">新建人物并归档</button>
+          <button class="s-pill is-active" data-inbox-create="${escapeHtml(it.id)}" data-inbox-name="${escapeHtml(rawNewName)}" type="button">新建人物并归档</button>
           <button class="s-pill" data-inbox-discard="${escapeHtml(it.id)}" type="button">暂不归档</button>
         </div>
       </div>
@@ -7261,12 +8084,16 @@ function renderDirectorySheet() {
       <form class="s-card" id="newPersonForm">
         <div class="s-label"><span>新添一页手帐好友</span><button type="button" id="btnCancelNewP" aria-label="收起新建人物表单" style="opacity:0.78;">收起</button></div>
         <input class="s-field-input" id="newPName" type="text" aria-label="人物姓名" placeholder="输入朋友称呼或姓名…" required style="font-size:16px;" />
-        <input class="s-field-input" id="newPRole" type="text" aria-label="关系身份" placeholder="关系身份（选填，如：好友 / 家人 / 同事）" style="font-size:16px;" />
+        <input class="s-field-input" id="newPRole" type="text" aria-label="关系身份" placeholder="关系身份（选填，如：朋友 / 家人 / 同事）" style="font-size:16px;" />
         <input class="s-field-input" id="newPMemo" type="text" aria-label="初印象或小习惯" placeholder="一句初印象或小习惯（选填）" style="font-size:16px;" />
         <div class="s-pill-row" id="newPTierRow" role="radiogroup" aria-label="选择关系分层级别">
-          <button class="s-pill is-active" data-new-tier="gold" type="button" role="radio" aria-checked="true">金箭 · 记爱</button>
-          <button class="s-pill" data-new-tier="crystal" type="button" role="radio" aria-checked="false">水晶箭 · 记繁琐</button>
+          <button class="s-pill is-active" data-new-tier="crystal" type="button" role="radio" aria-checked="true">水晶箭 · 记友</button>
+          <button class="s-pill" data-new-tier="gold" type="button" role="radio" aria-checked="false">金箭 · 记爱</button>
           <button class="s-pill" data-new-tier="silver" type="button" role="radio" aria-checked="false">银箭 · 边界</button>
+        </div>
+        <div id="newPSilverPinWrap" hidden style="display:none;flex-direction:column;gap:4px;">
+          <label for="newPSilverPinInput" style="font-size:12px;opacity:0.84;">🔒 设置银箭独立保护密码（4–6 位纯数字）</label>
+          <input class="s-field-input dir-silver-pin-input" id="newPSilverPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="设置 4–6 位数字保护密码" aria-label="设置银箭独立保护密码" style="font-size:16px;letter-spacing:0.12em;" />
         </div>
         <button class="s-btn-primary" type="submit">添入名册并建页</button>
       </form>
@@ -7292,7 +8119,7 @@ function renderDirectorySheet() {
     ${totalInboxItems > 0 ? `
       <button class="dir-inbox-compact-banner ${state.dirInboxExpanded ? 'is-expanded' : ''}" id="btnToggleDirInboxBanner" type="button" aria-expanded="${state.dirInboxExpanded ? 'true' : 'false'}">
         <span>📬 待确认分拣 ${pendingItems.length} 项${coolingItems.length ? ` · 冷静区 ${coolingItems.length} 项` : ''}</span>
-        <span>${state.dirInboxExpanded ? '收起 ▴' : '轻触展开 ▾'}</span>
+        <span class="season-tile-toggle">${state.dirInboxExpanded ? '收起 ▴' : '展开 ▾'}</span>
       </button>
       <div class="dir-inbox-drawer" id="dirInboxDrawer" ${state.dirInboxExpanded ? '' : 'hidden'} style="display:${state.dirInboxExpanded ? 'flex' : 'none'};flex-direction:column;gap:10px;">
         ${pendingInboxHtml}
@@ -7313,7 +8140,7 @@ function renderDirectorySheet() {
           <strong style="font-size:13.5px;">友圈故事页${state.circlesLoaded ? ` (${state.circles.length})` : ''}</strong>
           <div style="font-size:11.5px;opacity:0.74;">多人聚会记忆与小圈子动态活页</div>
         </span>
-        <span style="font-size:12px;opacity:0.78;">${state.dirCirclesExpanded ? '收起 ▴' : '展开 ▾'}</span>
+        <span class="season-tile-toggle" style="font-size:12px;opacity:0.78;">${state.dirCirclesExpanded ? '收起 ▴' : '展开 ▾'}</span>
       </button>
       ${state.dirCirclesExpanded ? `
         <div class="dir-circles-drawer" id="dirCirclesDrawer">
@@ -7385,32 +8212,35 @@ function renderDirectorySheet() {
     <!-- Decision #3: Discreet Stealth Silver Vault 2.0 Folder at Very Bottom (Zero Plaintext Silver Names Until PIN Unlocked!) -->
     <div class="s-card dir-silver-vault-folder" id="dirSilverVaultFolder" style="margin-top:8px;">
       ${!state.silverVaultUnlocked ? `
-        <button class="dir-person-row" id="btnToggleSilverVault" type="button" aria-expanded="${_dirSilverPinPanelOpen ? 'true' : 'false'}" style="min-height:48px;">
-          <span class="dir-avatar" style="background:rgba(56,74,94,0.16);color:#33485E;">🔒</span>
-          <span style="flex:1;min-width:0;text-align:left;">
-            <strong style="font-size:13.5px;">边界档案夹 (${silverPeople.length})</strong>
-            <div style="font-size:11.5px;opacity:0.74;">隐身保护中 · 需输入 4 位隐私密码查看</div>
-          </span>
-          <span style="font-size:12px;opacity:0.78;">${_dirSilverPinPanelOpen ? '收起 ▴' : '解锁 ›'}</span>
-        </button>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="dir-person-row" id="btnToggleSilverVault" type="button" aria-expanded="${_dirSilverPinPanelOpen ? 'true' : 'false'}" style="flex:1;min-height:48px;">
+            <span class="dir-avatar" style="background:rgba(56,74,94,0.16);color:#33485E;">🔒</span>
+            <span style="flex:1;min-width:0;text-align:left;">
+              <strong style="font-size:13.5px;">银箭 · 边界档案夹 (${silverPeople.length})</strong>
+              <div style="font-size:11.5px;opacity:0.74;">${state.silverPinConfigured ? '隐身保护中 · 需输入密码展开' : '隐身保护中 · 首次查看需设密码'}</div>
+            </span>
+            <span class="dir-silver-folder-toggle" style="font-size:12px;opacity:0.82;">${_dirSilverPinPanelOpen ? '收起 ▴' : '展开 ▾'}</span>
+          </button>
+          ${!state.silverPinConfigured ? `<button class="s-pill" id="btnDirSetupSilverPin" type="button" style="flex-shrink:0;">设密码</button>` : ''}
+        </div>
         ${_dirSilverPinPanelOpen ? `
           <form class="dir-silver-pin-box silver-pin-box" id="dirSilverPinForm" style="display:flex;gap:8px;align-items:center;margin-top:8px;">
-            <input class="s-field-input dir-silver-pin-input silver-pin-input" id="dirSilverPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="输入 4–6 位隐私密码" aria-label="输入边界档案夹密码" style="flex:1;font-size:16px;letter-spacing:0.18em;font-variant-numeric:tabular-nums;" />
-            <button class="s-btn-primary" type="submit" style="min-height:44px;padding:0 16px;">解锁</button>
+            <input class="s-field-input dir-silver-pin-input silver-pin-input" id="dirSilverPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="${state.silverPinConfigured ? '输入 4–6 位隐私密码' : '设置 4–6 位银箭独立保护密码'}" aria-label="${state.silverPinConfigured ? '输入边界档案夹密码' : '设置银箭独立保护密码'}" style="flex:1;font-size:16px;letter-spacing:0.18em;font-variant-numeric:tabular-nums;" />
+            <button class="s-btn-primary" type="submit" style="min-height:44px;padding:0 16px;">${state.silverPinConfigured ? '解锁' : '设置并解锁'}</button>
           </form>
           <div id="dirSilverPinErr" role="status" style="font-size:12px;color:#D64844;"></div>
         ` : ''}
       ` : `
         <div class="s-label" style="align-items:center;">
-          <span>🔓 边界档案夹（已临时解锁 · 离开可一键锁定）</span>
+          <span>🔓 银箭 · 边界档案夹（已临时解锁 · 离开可一键锁定）</span>
           <div style="display:inline-flex;gap:6px;">
-            <button class="s-pill" id="btnToggleChangeSilverPin" type="button">${state.silverChangePinMode ? '取消改密' : '改密码'}</button>
+            <button class="s-pill" id="btnToggleChangeSilverPin" type="button">${state.silverChangePinMode ? '取消' : (state.silverPinConfigured ? '改密码' : '设密码')}</button>
             <button class="s-pill is-active dir-silver-lock-btn" id="btnLockSilverVault" type="button">🔒 立即隐身锁定</button>
           </div>
         </div>
         ${state.silverChangePinMode ? `
           <form id="dirChangeSilverPinForm" style="display:flex;gap:8px;align-items:center;margin:6px 0;">
-            <input class="s-field-input dir-silver-pin-input" id="dirNewSilverPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="设置新 4-6 位数字密码" aria-label="新隐私密码" style="flex:1;font-size:16px;" />
+            <input class="s-field-input dir-silver-pin-input" id="dirNewSilverPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="${state.silverPinConfigured ? '设置新 4–6 位数字密码' : '设置银箭独立保护密码（4–6 位数字）'}" aria-label="新隐私密码" style="flex:1;font-size:16px;" />
             <button class="s-btn-primary" type="submit" style="min-height:44px;padding:0 14px;">保存密码</button>
           </form>
         ` : ''}
@@ -7462,6 +8292,7 @@ function renderDirectorySheet() {
   }));
   body.querySelector('#btnToggleDirInboxBanner')?.addEventListener('click', () => {
     state.dirInboxExpanded = !state.dirInboxExpanded;
+    state.inboxExpanded = state.dirInboxExpanded;
     renderDirectorySheet();
   });
 
@@ -7557,6 +8388,13 @@ function renderDirectorySheet() {
     _dirSilverPinPanelOpen = !_dirSilverPinPanelOpen;
     renderDirectorySheet();
   });
+  body.querySelector('#btnDirSetupSilverPin')?.addEventListener('click', async () => {
+    const ok = await openSilverPinSetupModal({ unlockAfterSetup: false });
+    if (ok) {
+      renderDirectorySheet();
+      showToast('✓ 已设置银箭独立保护密码');
+    }
+  });
   const pinForm = body.querySelector('#dirSilverPinForm');
   if (pinForm) {
     const pinInp = pinForm.querySelector('#dirSilverPinInput');
@@ -7564,15 +8402,27 @@ function renderDirectorySheet() {
     pinForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const val = (pinInp?.value || '').trim();
+      const errEl = body.querySelector('#dirSilverPinErr');
+      if (!state.silverPinConfigured) {
+        if (!persistConfiguredSilverPin(val)) {
+          if (errEl) errEl.textContent = '请输入 4 至 6 位纯数字作为银箭独立保护密码';
+          return;
+        }
+        markSilverVaultUnlocked();
+        _dirSilverPinPanelOpen = false;
+        triggerHaptic('selection');
+        renderDirectorySheet();
+        showToast('🔓 已设置银箭保护密码并临时解锁边界档案夹');
+        return;
+      }
       if (val === state.silverPin) {
         markSilverVaultUnlocked();
         _dirSilverPinPanelOpen = false;
         triggerHaptic('selection');
         renderDirectorySheet();
-        showToast('🔓 已临时解锁边界档案夹');
-      } else {
-        const errEl = body.querySelector('#dirSilverPinErr');
-        if (errEl) errEl.textContent = '密码不正确，请核对后重试';
+        showToast('🔓 已临时解锁银箭边界档案夹');
+      } else if (errEl) {
+        errEl.textContent = '密码不正确，请核对后重试';
       }
     });
   }
@@ -7584,15 +8434,13 @@ function renderDirectorySheet() {
   body.querySelector('#dirChangeSilverPinForm')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const nextPin = (body.querySelector('#dirNewSilverPinInput')?.value || '').trim();
-    if (!/^\d{4,6}$/.test(nextPin)) {
+    if (!persistConfiguredSilverPin(nextPin)) {
       showToast('请输入 4 至 6 位纯数字密码');
       return;
     }
-    state.silverPin = nextPin;
-    saveSilverPin(nextPin);
     state.silverChangePinMode = false;
     renderDirectorySheet();
-    showToast('✓ 已更新边界档案夹隐私密码');
+    showToast('✓ 已保存银箭独立保护密码');
   });
   body.querySelector('#btnDirClearDemo')?.addEventListener('click', clearDemoDataFromBackend);
 
@@ -7602,6 +8450,32 @@ function renderDirectorySheet() {
     else state.expandedInboxIds.add(iid);
     renderDirectorySheet();
   }));
+  body.querySelectorAll('[data-inbox-toggle-rename]').forEach((b) => b.addEventListener('click', () => {
+    const iid = b.dataset.inboxToggleRename;
+    if (state.inboxRenameOpenIds.has(iid)) state.inboxRenameOpenIds.delete(iid);
+    else state.inboxRenameOpenIds.add(iid);
+    renderDirectorySheet();
+  }));
+  body.querySelectorAll('[data-inbox-toggle-merge]').forEach((b) => b.addEventListener('click', () => {
+    const iid = b.dataset.inboxToggleMerge;
+    if (state.inboxMergeOpenIds.has(iid)) state.inboxMergeOpenIds.delete(iid);
+    else state.inboxMergeOpenIds.add(iid);
+    renderDirectorySheet();
+  }));
+  body.querySelectorAll('[data-inbox-rename-input]').forEach((inp) => {
+    attachImeEnterGuard(inp, (e) => {
+      e.preventDefault();
+      const iid = inp.dataset.inboxRenameInput;
+      const val = (inp.value || '').trim();
+      if (val) state.inboxRenameDraftById.set(iid, val);
+      const safeId = CSS.escape ? CSS.escape(iid) : iid;
+      body.querySelector(`[data-inbox-create="${safeId}"]`)?.click();
+    });
+    inp.addEventListener('input', () => {
+      const iid = inp.dataset.inboxRenameInput;
+      state.inboxRenameDraftById.set(iid, inp.value || '');
+    });
+  });
   body.querySelectorAll('[data-inbox-unveil]').forEach((b) => b.addEventListener('click', async () => {
     if (!state.silverVaultUnlocked) {
       const ok = await ensureSilverPinUnlocked();
@@ -7625,18 +8499,26 @@ function renderDirectorySheet() {
     });
   }));
   body.querySelectorAll('[data-inbox-discard]').forEach((b) => b.addEventListener('click', async () => {
+    const iid = b.dataset.inboxDiscard;
     try {
-      await apiJson(`/inbox/${b.dataset.inboxDiscard}:resolve`, { method: 'POST', body: { action: 'discard' } });
-      state.inboxTierDraftById.delete(b.dataset.inboxDiscard);
+      await apiJson(`/inbox/${iid}:resolve`, { method: 'POST', body: { action: 'discard' } });
+      state.inboxTierDraftById.delete(iid);
+      state.inboxRenameDraftById.delete(iid);
+      state.inboxRenameOpenIds.delete(iid);
+      state.inboxMergeOpenIds.delete(iid);
       await refreshBootstrap({ keepPersonId: true });
       renderDirectorySheet();
       showToast('已释怀移除');
     } catch (err) { showToast(err.message || '操作失败'); }
   }));
   body.querySelectorAll('[data-inbox-keep]').forEach((b) => b.addEventListener('click', async () => {
+    const iid = b.dataset.inboxKeep;
     try {
-      await apiJson(`/inbox/${b.dataset.inboxKeep}:resolve`, { method: 'POST', body: { action: 'keep_as_note' } });
-      state.inboxTierDraftById.delete(b.dataset.inboxKeep);
+      await apiJson(`/inbox/${iid}:resolve`, { method: 'POST', body: { action: 'keep_as_note' } });
+      state.inboxTierDraftById.delete(iid);
+      state.inboxRenameDraftById.delete(iid);
+      state.inboxRenameOpenIds.delete(iid);
+      state.inboxMergeOpenIds.delete(iid);
       await refreshBootstrap({ keepPersonId: true });
       renderDirectorySheet();
       showToast('已转入正式手帐');
@@ -7656,39 +8538,59 @@ function renderDirectorySheet() {
     } catch (err) { showToast(err.message || '确认入档失败'); }
   }));
   body.querySelectorAll('[data-inbox-assign]').forEach((b) => b.addEventListener('click', async () => {
+    const iid = b.dataset.inboxAssign;
     try {
-      await apiJson(`/inbox/${b.dataset.inboxAssign}:resolve`, {
+      await apiJson(`/inbox/${iid}:resolve`, {
         method: 'POST',
         body: { action: 'assign_person', targetPersonId: b.dataset.targetPid },
       });
-      state.inboxTierDraftById.delete(b.dataset.inboxAssign);
+      state.inboxTierDraftById.delete(iid);
+      state.inboxRenameDraftById.delete(iid);
+      state.inboxRenameOpenIds.delete(iid);
+      state.inboxMergeOpenIds.delete(iid);
       await refreshBootstrap({ keepPersonId: true });
       renderDirectorySheet();
-      showToast(`已归属至「${b.dataset.targetName || '人物档案'}」`);
+      showToast(`✓ 已归入「${b.dataset.targetName || '好友手帐'}」`);
     } catch (err) { showToast(err.message || '归属失败'); }
   }));
   body.querySelectorAll('[data-inbox-create]').forEach((b) => b.addEventListener('click', async () => {
     const iid = b.dataset.inboxCreate;
     const chosenTier = state.inboxTierDraftById.get(iid) || 'crystal';
+    const safeId = CSS.escape ? CSS.escape(iid) : iid;
+    const renameInp = body.querySelector(`[data-inbox-rename-input="${safeId}"]`);
+    const editedName = (renameInp ? renameInp.value : (state.inboxRenameDraftById.get(iid) || '')).trim();
+    const finalDisplayName = editedName || b.dataset.inboxName || '新朋友';
     try {
       await apiJson(`/inbox/${iid}:resolve`, {
         method: 'POST',
-        body: { action: 'create_person', displayName: b.dataset.inboxName, tier: chosenTier },
+        body: { action: 'create_person', displayName: finalDisplayName, tier: chosenTier },
       });
       state.inboxTierDraftById.delete(iid);
-      if (chosenTier === 'silver') markSilverVaultUnlocked();
+      state.inboxRenameDraftById.delete(iid);
+      state.inboxRenameOpenIds.delete(iid);
+      state.inboxMergeOpenIds.delete(iid);
       await refreshBootstrap({ keepPersonId: false });
       renderDirectorySheet();
-      showToast(`已以「${TIER_META[chosenTier]?.label || '水晶箭'}」为「${b.dataset.inboxName}」建页并归档`);
+      showToast(`已以「${TIER_META[chosenTier]?.label || '水晶箭'}」为「${finalDisplayName}」建页并归档`);
     } catch (err) { showToast(err.message || '建页失败'); }
   }));
 
   const form = body.querySelector('#newPersonForm');
   if (form) {
-    let chosenTier = 'gold';
+    let chosenTier = 'crystal';
+    const silverPinWrap = form.querySelector('#newPSilverPinWrap');
+    const silverPinInp = form.querySelector('#newPSilverPinInput');
     attachImeEnterGuard(form.querySelector('#newPName'));
     attachImeEnterGuard(form.querySelector('#newPRole'));
     attachImeEnterGuard(form.querySelector('#newPMemo'));
+    attachImeEnterGuard(silverPinInp);
+    const syncNewPersonSilverPinUi = () => {
+      if (!silverPinWrap) return;
+      const showPinSetup = chosenTier === 'silver' && !state.silverPinConfigured;
+      silverPinWrap.hidden = !showPinSetup;
+      silverPinWrap.style.display = showPinSetup ? 'flex' : 'none';
+    };
+    syncNewPersonSilverPinUi();
     form.querySelector('#btnCancelNewP').addEventListener('click', () => { state.showNewPersonForm = false; renderDirectorySheet(); });
     form.querySelectorAll('[data-new-tier]').forEach((tb) => tb.addEventListener('click', () => {
       chosenTier = tb.dataset.newTier;
@@ -7697,24 +8599,41 @@ function renderDirectorySheet() {
         x.classList.toggle('is-active', act);
         x.setAttribute('aria-checked', act ? 'true' : 'false');
       });
+      syncNewPersonSilverPinUi();
     }));
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const nm = form.querySelector('#newPName').value.trim();
       const rl = form.querySelector('#newPRole').value.trim();
       const mm = form.querySelector('#newPMemo').value.trim();
+      const rawPin = (silverPinInp?.value || '').trim();
       if (!nm) return;
+      if (chosenTier === 'silver' && !state.silverPinConfigured && rawPin) {
+        if (!persistConfiguredSilverPin(rawPin)) {
+          showToast('请输入 4 至 6 位纯数字作为银箭独立保护密码');
+          return;
+        }
+      }
       try {
         const created = await apiJson('/persons', {
           method: 'POST',
-          body: { nameCn: nm, roleTag: rl || '手帐人物', shortMemo: mm, tier: chosenTier },
+          body: { nameCn: nm, roleTag: rl || '朋友', shortMemo: mm, tier: chosenTier },
         });
         state.showNewPersonForm = false;
-        if (chosenTier === 'silver') markSilverVaultUnlocked();
+        // Part II #30: NEVER auto-call markSilverVaultUnlocked() on Silver creation!
         await refreshBootstrap({ keepPersonId: false });
         if (created?.id) selectPerson(created.id);
         closeAllSheets();
-        showToast(`✦ 已为「${nm}」建好专属手帐页`);
+        if (chosenTier === 'silver' && !state.silverPinConfigured) {
+          const configured = await openSilverPinSetupModal({ unlockAfterSetup: false });
+          showToast(
+            configured
+              ? `🛡 已为「${nm}」建好银箭边界页并启用独立保护密码`
+              : `🛡 已为「${nm}」建好银箭边界页 · 首次查看原文前须先设密码`,
+          );
+        } else {
+          showToast(`✦ 已为「${nm}」建好专属手帐页`);
+        }
       } catch (err) {
         showToast(err.message || '新建人物失败');
       }
@@ -7793,38 +8712,207 @@ function startCaptureWave() {
   state.capWaveRaf = requestAnimationFrame(draw);
 }
 
+let capPreviewAudioEl = null;
+let capPreviewObjectUrl = null;
+
+function stopCaptureVoicePreviewAudio() {
+  state.capVoice.previewPlaying = false;
+  if (capPreviewAudioEl) {
+    try {
+      capPreviewAudioEl.pause();
+      capPreviewAudioEl.currentTime = 0;
+    } catch (err) {
+      logDebugError('stopCaptureVoicePreviewAudio', err);
+    }
+  }
+  if (capPreviewObjectUrl) {
+    try { URL.revokeObjectURL(capPreviewObjectUrl); } catch (_) {}
+    state.objectUrls.delete(capPreviewObjectUrl);
+    capPreviewObjectUrl = null;
+  }
+}
+
+function syncDockVoiceOrbRecordingClasses() {
+  const orb = document.getElementById('dockVoiceOrb');
+  if (!orb) return;
+  const cv = state.capVoice;
+  const va = state.voiceArc;
+  const activeRec = Boolean(
+    (cv.recording && cv.speechReady && !cv.paused)
+    || (va.open && va.speechReady && !va.paused && !va.submitting && (va.mode === 'ios_native' || va.mode === 'web_asr')),
+  );
+  const hasStoppedDraft = Boolean(
+    !activeRec && (cv.hasDraft || cv.recordedBlob || cv.audioBlob || cv.nativeAudioUrl),
+  );
+  orb.classList.toggle('is-recording', activeRec);
+  orb.classList.toggle('has-draft', hasStoppedDraft);
+}
+
+async function toggleCaptureVoicePreview() {
+  const cvState = state.capVoice;
+  if (cvState.previewPlaying) {
+    stopCaptureVoicePreviewAudio();
+    syncCaptureVoiceUi();
+    return;
+  }
+  let srcUrl = '';
+  if (cvState.nativeAudioUrl) {
+    srcUrl = withNativeAudioToken(cvState.nativeAudioUrl);
+  } else if (cvState.recordedBlob || cvState.audioBlob) {
+    const blob = cvState.recordedBlob || cvState.audioBlob;
+    try {
+      capPreviewObjectUrl = URL.createObjectURL(blob);
+      state.objectUrls.add(capPreviewObjectUrl);
+      srcUrl = capPreviewObjectUrl;
+    } catch (err) {
+      logDebugError('toggleCaptureVoicePreview.objectUrl', err);
+    }
+  }
+  if (!srcUrl) {
+    showToast('录音正在封存中，请稍候再试听');
+    return;
+  }
+  if (!capPreviewAudioEl) {
+    capPreviewAudioEl = new Audio();
+    capPreviewAudioEl.addEventListener('ended', () => {
+      state.capVoice.previewPlaying = false;
+      syncCaptureVoiceUi();
+    });
+    capPreviewAudioEl.addEventListener('error', () => {
+      state.capVoice.previewPlaying = false;
+      syncCaptureVoiceUi();
+      showToast('当前环境暂无法播放本地录音预览，可直接保存转写');
+    });
+  }
+  if (isNativeIos()) {
+    setNativeAudioMode('playback').catch((err) => logDebugError('capPreview.audioMode', err));
+  }
+  capPreviewAudioEl.src = srcUrl;
+  cvState.previewPlaying = true;
+  syncCaptureVoiceUi();
+  try {
+    await capPreviewAudioEl.play();
+  } catch (err) {
+    logDebugError('toggleCaptureVoicePreview.play', err);
+    cvState.previewPlaying = false;
+    syncCaptureVoiceUi();
+  }
+}
+
+function rerecordCaptureVoice() {
+  stopCaptureVoicePreviewAudio();
+  stopCaptureVoice({ keepBlob: false });
+  state.captureTranscriptUserEdited = false;
+  const ta = document.getElementById('capTextarea');
+  if (ta) ta.value = '';
+  startCaptureVoice();
+}
+
+function ensureCapVoicePreviewControlsDom(statusEl, showControls, submitting) {
+  if (!statusEl || !statusEl.parentElement) return;
+  let wrap = document.getElementById('capVoicePreviewActions');
+  if (!showControls) {
+    if (wrap) wrap.hidden = true;
+    return;
+  }
+  if (!wrap) {
+    wrap = document.createElement('div');
+    wrap.id = 'capVoicePreviewActions';
+    wrap.className = 'cap-voice-preview-actions';
+    wrap.innerHTML = `
+      <button class="s-pill" id="btnCapVoicePreview" type="button">▶ 试听</button>
+      <button class="s-pill" id="btnCapVoiceRerecord" type="button">重录</button>
+    `;
+    statusEl.insertAdjacentElement('afterend', wrap);
+    wrap.querySelector('#btnCapVoicePreview')?.addEventListener('click', () => {
+      toggleCaptureVoicePreview();
+    });
+    wrap.querySelector('#btnCapVoiceRerecord')?.addEventListener('click', () => {
+      rerecordCaptureVoice();
+    });
+  }
+  wrap.hidden = false;
+  const prevBtn = wrap.querySelector('#btnCapVoicePreview');
+  const rerecBtn = wrap.querySelector('#btnCapVoiceRerecord');
+  if (prevBtn) {
+    prevBtn.disabled = Boolean(submitting);
+    prevBtn.textContent = state.capVoice.previewPlaying ? '⏹ 停止试听' : '▶ 试听';
+    prevBtn.classList.toggle('is-active', Boolean(state.capVoice.previewPlaying));
+  }
+  if (rerecBtn) {
+    rerecBtn.disabled = Boolean(submitting);
+  }
+}
+
 function syncCaptureVoiceUi(customStatus = '') {
   const cvState = state.capVoice;
   const btn = document.getElementById('btnCapVoiceToggle');
   const pauseBtn = document.getElementById('btnCapVoicePause');
   const statusEl = document.getElementById('capVoiceStatus');
+  const isPreparing = Boolean(cvState.preparing && !cvState.recording);
+  const isRecording = Boolean(cvState.recording);
+  const hasDraft = Boolean(
+    !isPreparing
+    && !isRecording
+    && (cvState.hasDraft || cvState.recordedBlob || cvState.audioBlob || cvState.nativeAudioUrl),
+  );
+
   if (btn) {
-    btn.classList.toggle('is-active', Boolean(cvState.recording));
-    btn.classList.toggle('is-recording', Boolean(cvState.recording && !cvState.paused));
-    btn.textContent = cvState.recording ? '■ 结束录音' : '🎙 开始录音';
-    btn.setAttribute('aria-pressed', cvState.recording ? 'true' : 'false');
+    btn.disabled = Boolean(state.captureSubmitting);
+    btn.classList.toggle('is-active', isRecording || isPreparing);
+    btn.classList.toggle('is-recording', Boolean(isRecording && cvState.speechReady && !cvState.paused));
+    btn.textContent = isPreparing
+      ? '⏳ 正在准备…'
+      : (isRecording ? '■ 结束录音' : '🎙 开始录音');
+    btn.setAttribute('aria-pressed', (isRecording || isPreparing) ? 'true' : 'false');
   }
   if (pauseBtn) {
-    pauseBtn.hidden = !cvState.recording || cvState.mode === 'ios_native';
-    pauseBtn.textContent = cvState.paused ? '▶ 继续续录' : '⏸ 暂停';
+    pauseBtn.hidden = !isRecording || cvState.mode === 'ios_native' || isNativeIos();
+    pauseBtn.textContent = cvState.paused ? '▶ 继续' : '⏸ 暂停';
   }
   if (statusEl) {
     if (customStatus) {
       statusEl.textContent = customStatus;
-    } else if (cvState.recording) {
+    } else if (state.captureSubmitting && (hasDraft || cvState.recordedDurationSec > 0)) {
+      const durLabel = formatClockSeconds(Math.max(1, cvState.recordedDurationSec || 1));
+      statusEl.textContent = `已录好语音 ${durLabel} · 正在转写与整理手帐…`;
+    } else if (isPreparing) {
+      statusEl.textContent = '正在准备麦克风…';
+    } else if (isRecording) {
       const activeMs = cvState.paused
         ? cvState.pausedElapsedMs
         : (cvState.pausedElapsedMs + (cvState.startedAt ? Math.max(0, Date.now() - cvState.startedAt) : 0));
       const elapsed = Math.floor(activeMs / 1000);
       statusEl.textContent = cvState.paused
-        ? `已暂停 (${formatClockSeconds(elapsed)}) · 点「继续续录」无缝追加或下方直接入档`
-        : `正在录音转写 ${formatClockSeconds(elapsed)} · 可暂停续录或结束`;
-    } else if (cvState.recordedBlob || cvState.nativeAudioUrl) {
-      statusEl.textContent = '✓ 已录制语音声囊 · 点击下方按钮加密入账';
+        ? `已暂停 ${formatClockSeconds(elapsed)} · 点下方按钮即可记入手帐`
+        : `正在录音 ${formatClockSeconds(elapsed)} · 说完轻点结束，AI 自动转写分拣`;
+    } else if (hasDraft) {
+      const durLabel = formatClockSeconds(Math.max(1, cvState.recordedDurationSec || 1));
+      statusEl.textContent = `✓ 已录好语音 ${durLabel}`;
     } else {
-      statusEl.textContent = '点击开始实时录音转写，或直接下方手动键入';
+      statusEl.textContent = '轻点开始录音，说完由 AI 自动转写分拣；也可直接下方键入';
     }
+    ensureCapVoicePreviewControlsDom(statusEl, hasDraft, state.captureSubmitting);
   }
+  syncDockVoiceOrbRecordingClasses();
+}
+
+function markCaptureVoiceReady(mode = null) {
+  const cvState = state.capVoice;
+  if (mode) cvState.mode = mode;
+  cvState.preparing = false;
+  cvState.speechReady = true;
+  cvState.recording = true;
+  if (!cvState.startedAt) {
+    cvState.startedAt = Date.now();
+  }
+  if (!cvState.timerIv) {
+    cvState.timerIv = setInterval(() => {
+      if (cvState.recording) syncCaptureVoiceUi();
+    }, 500);
+  }
+  syncCaptureVoiceUi();
+  startCaptureWave();
 }
 
 function togglePauseCaptureVoice() {
@@ -7865,9 +8953,20 @@ function stopCaptureVoice({ keepBlob = false, skipCancelBridge = false } = {}) {
   const cvState = state.capVoice;
   const prevSessionId = cvState.sessionId;
   const wasNative = cvState.mode === 'ios_native';
+  const wasRecordingOrPaused = Boolean(cvState.recording || cvState.paused);
+  const elapsedMs = cvState.paused
+    ? cvState.pausedElapsedMs
+    : (cvState.pausedElapsedMs + (cvState.startedAt ? Math.max(0, Date.now() - cvState.startedAt) : 0));
+
+  if (!keepBlob) {
+    stopCaptureVoicePreviewAudio();
+  }
+  cvState.preparing = false;
+  cvState.speechReady = false;
   cvState.recording = false;
   cvState.paused = false;
   cvState.pausedElapsedMs = 0;
+  cvState.startedAt = 0;
   cvState.rms = 0;
   if (cvState.timerIv) {
     clearInterval(cvState.timerIv);
@@ -7902,12 +9001,19 @@ function stopCaptureVoice({ keepBlob = false, skipCancelBridge = false } = {}) {
   if (isNativeIos() && wasNative) {
     setNativeIdleTimer(false);
   }
-  if (!keepBlob) {
+  if (keepBlob) {
+    if (wasRecordingOrPaused || elapsedMs > 0) {
+      cvState.recordedDurationSec = Math.max(1, Math.round(elapsedMs / 1000));
+      cvState.hasDraft = true;
+    }
+  } else {
     cvState.mode = 'idle';
     cvState.sessionId = null;
-    cvState.startedAt = 0;
+    cvState.hasDraft = false;
+    cvState.recordedDurationSec = 0;
     cvState.recordedChunks = [];
     cvState.recordedBlob = null;
+    cvState.audioBlob = null;
     cvState.nativeAudioUrl = null;
     cvState.committedText = '';
     if (typeof cvState.finalResolver === 'function') {
@@ -7923,20 +9029,22 @@ function stopCaptureVoice({ keepBlob = false, skipCancelBridge = false } = {}) {
 
 function startCaptureVoice() {
   stopCaptureVoice({ keepBlob: false });
+  state.captureTranscriptUserEdited = false;
   const cvState = state.capVoice;
-  cvState.recording = true;
+  cvState.preparing = true;
+  cvState.speechReady = false;
+  cvState.recording = false;
   cvState.paused = false;
   cvState.pausedElapsedMs = 0;
-  cvState.startedAt = Date.now();
+  cvState.startedAt = 0;
+  cvState.hasDraft = false;
+  cvState.recordedDurationSec = 0;
   cvState.sessionId = makeUuid();
   cvState.committedText = (document.getElementById('capTextarea')?.value || '').trim();
   cvState.recordedChunks = [];
   cvState.recordedBlob = null;
+  cvState.audioBlob = null;
   cvState.nativeAudioUrl = null;
-
-  cvState.timerIv = setInterval(() => {
-    if (cvState.recording) syncCaptureVoiceUi();
-  }, 500);
 
   if (isNativeIos() && hasNativeChannel('mwSpeech')) {
     cvState.mode = 'ios_native';
@@ -7948,16 +9056,17 @@ function startCaptureVoice() {
       locale: 'zh-CN',
       contextualStrings,
       recordAudio: true,
+      liveSpeechRecognition: false,
       maxDurationSec: 120,
       preferOnDevice: true,
     });
     if (!ok) {
       stopCaptureVoice({ keepBlob: false });
-      syncCaptureVoiceUi('原生麦克风暂不可用，请直接下方键入文字速记');
+      syncCaptureVoiceUi('麦克风暂不可用，请直接在下方键入随记');
       return;
     }
+    // Part II #2: Stay in "正在准备麦克风…" with 0:00 until speech.ready fires!
     syncCaptureVoiceUi();
-    startCaptureWave();
     return;
   }
 
@@ -7974,6 +9083,10 @@ function startCaptureVoice() {
       rec.interimResults = true;
       cvState.speechRec = rec;
       let sessionFinal = '';
+      rec.onstart = () => {
+        if (!cvState.sessionId) return;
+        markCaptureVoiceReady('web_asr');
+      };
       rec.onresult = (event) => {
         if (!cvState.recording || cvState.paused) return;
         let interimSeg = '';
@@ -7985,17 +9098,17 @@ function startCaptureVoice() {
         const basePrefix = cvState.committedText ? `${cvState.committedText} ` : '';
         const ta = document.getElementById('capTextarea');
         const combined = `${basePrefix}${sessionFinal}${interimSeg}`.trim();
-        if (ta && combined) {
+        if (ta && combined && !state.captureTranscriptUserEdited) {
           ta.value = combined;
           updateCapturePreview();
         }
         cvState.rms = Math.min(1, 0.35 + (interimSeg ? 0.55 : 0.25));
       };
       rec.onerror = () => {
-        if (!cvState.recording || cvState.paused) return;
+        if ((!cvState.recording && !cvState.preparing) || cvState.paused) return;
         if (!cvState.mediaRecorder) {
           stopCaptureVoice({ keepBlob: false });
-          syncCaptureVoiceUi('当前浏览器未授权语音识别，已切回手动键入速记');
+          syncCaptureVoiceUi('当前浏览器未授权语音，已切回下方手动键入');
         }
       };
       rec.onend = () => {
@@ -8019,7 +9132,7 @@ function startCaptureVoice() {
 
   if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
     navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
-      if (!cvState.recording) {
+      if (!cvState.sessionId) {
         stream.getTracks().forEach((tr) => tr.stop());
         return;
       }
@@ -8036,38 +9149,46 @@ function startCaptureVoice() {
       };
       mr.onstop = () => {
         if (cvState.recordedChunks.length) {
-          cvState.recordedBlob = new Blob(cvState.recordedChunks, { type: mr.mimeType || chosenMime || 'audio/webm' });
+          const blob = new Blob(cvState.recordedChunks, { type: mr.mimeType || chosenMime || 'audio/webm' });
+          cvState.recordedBlob = blob;
+          cvState.audioBlob = blob;
+          cvState.hasDraft = true;
           updateCapturePreview();
           syncCaptureVoiceUi();
         }
       };
       mr.start(250);
-      cvState.mode = 'web_asr';
-      syncCaptureVoiceUi();
-      startCaptureWave();
+      markCaptureVoiceReady('web_asr');
     }).catch((err) => {
       logDebugError('startCaptureVoice.getUserMedia', err);
       if (!startedAny) {
         stopCaptureVoice({ keepBlob: false });
-        syncCaptureVoiceUi('当前环境无可用麦克风，可直接下方键入文字速记');
+        syncCaptureVoiceUi('当前环境无可用麦克风，请直接在下方键入随记');
       }
     });
   } else if (!startedAny) {
     stopCaptureVoice({ keepBlob: false });
-    syncCaptureVoiceUi('当前浏览器不支持录音转写，请直接下方键入文字速记');
+    syncCaptureVoiceUi('当前浏览器暂不支持录音，请直接在下方键入随记');
     return;
   }
 
   syncCaptureVoiceUi();
-  startCaptureWave();
 }
 
 function toggleCaptureVoice() {
-  if (state.capVoice.recording) {
+  const cv = state.capVoice;
+  if (cv.preparing && !cv.recording) {
+    stopCaptureVoice({ keepBlob: false });
+    return;
+  }
+  if (cv.recording) {
+    const sid = cv.sessionId;
+    const wasNative = cv.mode === 'ios_native';
     stopCaptureVoice({ keepBlob: true, skipCancelBridge: true });
-    if (state.capVoice.mode === 'ios_native' && state.capVoice.sessionId) {
-      stopNativeSpeech(state.capVoice.sessionId);
+    if (wasNative && sid) {
+      stopNativeSpeech(sid);
     }
+    updateCapturePreview();
   } else {
     startCaptureVoice();
   }
@@ -8231,8 +9352,8 @@ function resolveCaptureEffectiveRouting(rawText = '') {
   if (!p) {
     targetMode = 'global';
   } else if (!state.capTargetManualOverride) {
-    // UX-P0-01: Default to ✦ 智能识别人物 (`routeMode: "global"`, `activePersonId: null`) to guarantee zero cross-person pollution!
-    targetMode = 'global';
+    // Part II #32: When viewing a Silver Arrow boundary page, ALWAYS default to locked current Silver person (never global auto-route)!
+    targetMode = isSilverPerson(p) ? 'current' : 'global';
   }
   return {
     person: p,
@@ -8274,7 +9395,7 @@ function updateCapturePreview() {
   const photoDrop = document.getElementById('capPhotoDrop');
 
   if (state.capMode !== 'voice') {
-    if (state.capVoice.recording) stopCaptureVoice({ keepBlob: false });
+    if (state.capVoice.recording || state.capVoice.preparing) stopCaptureVoice({ keepBlob: false });
     stopCaptureWave();
   }
   if (voicePanel) voicePanel.hidden = state.capMode !== 'voice';
@@ -8283,7 +9404,7 @@ function updateCapturePreview() {
   if (photoDrop) photoDrop.classList.toggle('is-show', Boolean(p && !isSilver && state.capMode === 'photo'));
 
   if (state.capMode === 'voice') {
-    if (state.capVoice.recording && !state.capVoice.paused) startCaptureWave();
+    if (state.capVoice.recording && state.capVoice.speechReady && !state.capVoice.paused) startCaptureWave();
     else drawCaptureWaveIdle();
     syncCaptureVoiceUi();
   }
@@ -8292,9 +9413,11 @@ function updateCapturePreview() {
   if (capTa) {
     capTa.placeholder = state.capMode === 'photo'
       ? '为这组照片写一段背面文字（正面留白，翻转照片即可阅读）…'
-      : (!state.people.length
-        ? '随口说一段刚和朋友发生的小事，会自动为你识别姓名并建页…'
-        : '随口说一句、粘贴一段微信聊天，或记下多人聚会小事…');
+      : (isSilver
+        ? `记录与「${p.name}」沟通的时间、原话或书面留痕要点…`
+        : (!state.people.length
+          ? '随口说一段刚和朋友发生的小事，会自动为你识别姓名并建页…'
+          : '随口说一句、粘贴一段微信聊天，或记下多人聚会小事…'));
   }
 
   const txt = (capTa?.value || '').trim();
@@ -8329,12 +9452,21 @@ function updateCapturePreview() {
   }
 
   const pv = document.getElementById('capAiRoutePreview');
-  const hasRealVoice = Boolean(state.capVoice.recording || state.capVoice.recordedBlob || state.capVoice.nativeAudioUrl);
+  const cvState = state.capVoice;
+  const isVoiceActive = Boolean(
+    cvState.nativeAudioUrl
+    || cvState.audioBlob
+    || cvState.recordedBlob
+    || cvState.hasDraft
+    || cvState.recording
+    || cvState.preparing
+    || state.capMode === 'voice',
+  );
   const wechatInput = document.getElementById('capWechatFileInput');
   const hasWechatShot = Boolean(state.capWechatFiles.length || state.capWechatFile || (wechatInput && wechatInput.files && wechatInput.files[0]));
 
   const modeLbl =
-    state.capMode === 'voice' ? (hasRealVoice ? '语音声囊' : '文字速记')
+    isVoiceActive ? '语音随记'
       : state.capMode === 'wechat' ? (hasWechatShot ? '微信截图智能拆解' : '微信对话卡')
         : state.capMode === 'photo' ? '留影票根（文字存背面）'
           : `记挂提醒（${document.getElementById('capReminderDate')?.value || formatLocalIsoDate(getDefaultFutureSolarDate(1))}）`;
@@ -8344,13 +9476,13 @@ function updateCapturePreview() {
       if (routing.hits.length >= 2) {
         pv.textContent = `多人智能分拣 → 「${routing.hits.map((h) => h.name).join('」+「')}」· ${modeLbl}`;
       } else if (routing.hits.length === 1) {
-        pv.textContent = `智能识别归入 → 「${routing.hits[0].name}」· ${modeLbl}（不污染其他手帐）`;
+        pv.textContent = `智能识别归入 → 「${routing.hits[0].name}」· ${modeLbl}（不串入其他手帐）`;
       } else {
         pv.textContent = `全局智能识别 → 自动匹配或新建好友手帐 · ${modeLbl}`;
       }
     } else if (p) {
       pv.textContent = p.tier === 'silver'
-        ? `锁定归入 →「${p.name}」· 银箭加密边界留痕`
+        ? `锁定归入 →「${p.name}」· 银箭边界留痕 · ${modeLbl}`
         : `锁定归入 →「${p.name}」· ${modeLbl}`;
     }
   }
@@ -8366,15 +9498,16 @@ function openCaptureSheet(initialMode = null, { autoStartVoice = false, forceGlo
     state.capMode = 'voice';
   }
   state.capTargetManualOverride = false;
-  state.capTargetMode = 'global';
+  state.capTargetMode = (p && isSilverPerson(p)) ? 'current' : 'global';
   state.capReminderDateManual = false;
+  state.captureTranscriptUserEdited = false;
   const dateInp = document.getElementById('capReminderDate');
   if (dateInp) {
     dateInp.value = formatLocalIsoDate(getDefaultFutureSolarDate(1));
   }
   updateCapturePreview();
   openSheet('captureSheet');
-  if (autoStartVoice && state.capMode === 'voice' && !state.capVoice.recording) {
+  if (autoStartVoice && state.capMode === 'voice' && !state.capVoice.recording && !state.capVoice.preparing) {
     startCaptureVoice();
   }
 }
@@ -8385,11 +9518,19 @@ function setCaptureSubmittingUi(submitting) {
   const txt = (document.getElementById('capTextarea')?.value || '').trim();
   const routing = resolveCaptureEffectiveRouting(txt);
   const p = routing.person;
+  const cvState = state.capVoice;
+  const isVoiceCapture = Boolean(
+    state.capMode === 'voice'
+    || cvState.hasDraft
+    || cvState.recordedBlob
+    || cvState.audioBlob
+    || cvState.nativeAudioUrl,
+  );
 
   if (btnDirect) {
     btnDirect.disabled = state.captureSubmitting;
     if (state.captureSubmitting) {
-      btnDirect.textContent = '记录中…';
+      btnDirect.textContent = isVoiceCapture ? '正在转写与整理手帐…' : '正在整理手帐…';
     } else if (state.capMode === 'photo' && p) {
       const cnt = state.capPhotoFiles.length || (state.capNativePhotoFile ? 1 : 0);
       btnDirect.textContent = cnt > 1 ? `记下来 · 存 ${cnt} 张留影` : `记下来 · 存给「${p.name}」`;
@@ -8405,6 +9546,9 @@ function setCaptureSubmittingUi(submitting) {
       btnDirect.textContent = `记下来 · 存给「${p.name}」`;
     }
   }
+  if (state.capMode === 'voice') {
+    syncCaptureVoiceUi();
+  }
 }
 
 function inferColdStartFriendNames(rawText) {
@@ -8414,7 +9558,7 @@ function inferColdStartFriendNames(rawText) {
   const found = [];
   const addCand = (rawCand) => {
     const c = String(rawCand || '').trim();
-    if (!c || c.length > 6 || stopWords.has(c) || found.includes(c)) return;
+    if (!c || c.length > 6 || stopWords.has(c) || found.includes(c) || isPhantomNonPersonDescriptor(c)) return;
     found.push(c);
   };
 
@@ -8443,29 +9587,44 @@ function inferFirstFriendNameFromColdStartText(rawText) {
 }
 
 async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
-  // UX-P1-01: On a 0-person account, Stream-First capture (including pure-.m4a backend ASR) MUST auto-create mentioned friends!
+  // Part II #3 & UX-P1-01: On a 0-person account, Stream-First capture (including PROVISIONAL splits + pure-.m4a backend ASR)
+  // MUST auto-promote real named friends while rejecting phantom non-person descriptors (e.g. "复古胶片相机的主人")!
   const resolvedRaw = String(finalRaw || captureResp?.transcript || '').trim();
   const inboxPage = await apiJson('/inbox?status=open&limit=20', { skipClearOffline: true }).catch(() => ({ items: [] }));
   const openItems = Array.isArray(inboxPage?.items) ? inboxPage.items : [];
-  const newPersonItems = openItems.filter(
+  const allNewPersonItems = openItems.filter(
     (it) => it && (it.kind === 'new_person_confirm' || it.kind === 'provisional_person') && it.mention,
   );
+  const newPersonItems = allNewPersonItems.filter((it) => !isPhantomNonPersonDescriptor(it.mention));
+  const phantomPersonItems = allNewPersonItems.filter((it) => isPhantomNonPersonDescriptor(it.mention));
+
+  for (const ph of phantomPersonItems) {
+    try {
+      await apiJson(`/inbox/${ph.id}:resolve`, { method: 'POST', body: { action: 'discard' } });
+    } catch (err) {
+      logDebugError('autoPromoteColdStartFirstPerson.discardPhantom', err);
+    }
+  }
 
   const createdPersonIds = [];
   if (newPersonItems.length) {
     const summaryByMention = new Map();
     for (const it of newPersonItems) {
-      if (it.mention && it.summary) summaryByMention.set(String(it.mention).trim(), String(it.summary).trim());
-      const mentionText = `${it.mention || ''} ${it.summary || ''}`;
-      const inferredTier = /(总监|主管|老板|领导|房东|前任|催收|违约|推翻|留痕|抄送)/.test(mentionText)
+      const cleanName = String(it.mention).trim();
+      if (cleanName && it.summary) summaryByMention.set(cleanName, String(it.summary).trim());
+      const summaryText = String(it.summary || '');
+      const mentionText = `${cleanName} ${summaryText}`;
+      const isExplicitSilverAdversary = /(?:总监|主管|经理|科长|处长|老板|领导|房东|催收)$/.test(cleanName)
+        && /(?:违约|推翻|甩锅|抢功|欠款|催款|押金|留痕|抄送|维权)/.test(summaryText);
+      const inferredTier = isExplicitSilverAdversary
         ? 'silver'
-        : 'gold';
+        : (/(女朋友|男朋友|老婆|老公|伴侣|对象|喜欢的人|纪念日)/.test(mentionText) ? 'gold' : 'crystal');
       try {
         await apiJson(`/inbox/${it.id}:resolve`, {
           method: 'POST',
-          body: { action: 'create_person', displayName: it.mention, tier: inferredTier },
+          body: { action: 'create_person', displayName: cleanName, tier: inferredTier },
         });
-        if (inferredTier === 'silver') markSilverVaultUnlocked();
+        // Part II #30: NEVER call markSilverVaultUnlocked() on cold-start Silver creation!
       } catch (err) {
         logDebugError('autoPromoteColdStartFirstPerson.resolveInbox', err);
       }
@@ -8494,7 +9653,7 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
           personName: sp.name,
           tier: sp.tier,
           recordId: sp.records?.[0]?.id || null,
-          body: stripMachinePrefixes(
+          body: cleanJournalBodyText(
             sp.records?.[0]?.summary
             || sp.records?.[0]?.text
             || summaryByMention.get(sp.name)
@@ -8514,6 +9673,14 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
     }
   }
 
+  // If backend already created active confirmed splits directly (without pending new_person_confirm inbox items), avoid duplicate POST /persons!
+  if (Array.isArray(captureResp?.splits) && captureResp.splits.length > 0) {
+    await refreshBootstrap({ keepPersonId: false });
+    if (state.people.length > 0) {
+      return { promoted: false, splits: captureResp.splits, cleanupUndo: null };
+    }
+  }
+
   if (!resolvedRaw) {
     return { promoted: false, splits: [], cleanupUndo: null };
   }
@@ -8529,7 +9696,7 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
         nameCn: friendName,
         roleTag: '朋友',
         shortMemo: resolvedRaw.slice(0, 120),
-        tier: 'gold',
+        tier: 'crystal',
       },
     });
     if (createdPerson?.id) {
@@ -8544,7 +9711,7 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
         },
       });
       if (TABOO_KEYWORD_RE.test(resolvedRaw) || /(喜欢|爱吃|爱喝|偏好)/.test(resolvedRaw)) {
-        const catKey = detectFactCategoryKey(resolvedRaw, 'gold');
+        const catKey = detectFactCategoryKey(resolvedRaw, 'crystal');
         const spec = getFactCategorySpec(catKey);
         await apiJson(`/persons/${createdPerson.id}/facts`, {
           method: 'POST',
@@ -8558,7 +9725,7 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
       splits.push({
         personId: createdPerson.id,
         personName: friendName,
-        tier: 'gold',
+        tier: 'crystal',
         recordId: mat?.id || null,
         body: resolvedRaw,
       });
@@ -8592,6 +9759,9 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
   const autoMulti = explicitAutoMulti !== null
     ? Boolean(explicitAutoMulti)
     : (routing.targetMode === 'global' || !p);
+  const userEditedTranscript = Boolean(
+    options.fromVoiceArc ? state.voiceArc.userEdited : state.captureTranscriptUserEdited,
+  );
 
   const fileInput = document.getElementById('capPhotoFile');
   const chosenPhotoFiles = state.capPhotoFiles.length
@@ -8668,10 +9838,12 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       });
       await runWithConcurrency(tasks, 3);
 
+      await refreshBootstrap({ keepPersonId: true }).catch((err) => logDebugError('commitSmartCapture.photoRefresh', err));
       clearCapturePhotoBatch();
-      document.getElementById('capTextarea').value = '';
+      const taEl = document.getElementById('capTextarea');
+      if (taEl) taEl.value = '';
+      state.captureTranscriptUserEdited = false;
       closeAllSheets();
-      await refreshBootstrap({ keepPersonId: true });
       showDispatchReceipt({
         captureId: createdMatIds[0] || makeUuid(),
         receiptTitle: `✓ 已归档 ${createdMatIds.length} 张留影票根`,
@@ -8705,190 +9877,233 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
   let audioFilename = options.audioFilename || null;
   let speechSessionId = options.speechSessionId || null;
 
-  if (!options.fromVoiceArc && state.capMode === 'voice') {
-    const cvState = state.capVoice;
-    if (cvState.mode === 'ios_native' && (cvState.sessionId || cvState.nativeAudioUrl)) {
-      const sid = cvState.sessionId;
-      if (sid) speechSessionId = sid;
-      if (cvState.recording && sid) {
-        const waitFinal = new Promise((resolve) => {
-          if (cvState.nativeAudioUrl) { resolve({ audioUrl: cvState.nativeAudioUrl }); return; }
-          const t = setTimeout(() => { cvState.finalResolver = null; resolve(null); }, 3000);
-          cvState.finalResolver = (ev) => { clearTimeout(t); resolve(ev); };
-        });
-        stopNativeSpeech(sid);
-        setNativeIdleTimer(false);
-        await waitFinal;
-      } else if (!cvState.nativeAudioUrl && sid) {
-        // User tapped "结束录音" moments earlier; wait briefly if speech.final .m4a flush is still arriving
-        await new Promise((resolve) => {
-          if (cvState.nativeAudioUrl) { resolve({ audioUrl: cvState.nativeAudioUrl }); return; }
-          const t = setTimeout(() => { cvState.finalResolver = null; resolve(null); }, 2500);
-          cvState.finalResolver = (ev) => { clearTimeout(t); resolve(ev); };
-        });
-      }
-      if (cvState.nativeAudioUrl) {
-        try {
-          const fetchUrl = withNativeAudioToken(cvState.nativeAudioUrl);
-          const token = getNativeAudioToken();
-          const headers = token ? { 'X-MW-Audio-Token': token } : {};
-          const audioResp = await fetch(fetchUrl, { headers });
-          if (audioResp.ok) {
-            const b = await audioResp.blob();
-            if (b && b.size > 64) {
-              audioBlob = b;
-              audioFilename = `voice_${(sid || 'cap').slice(0, 8)}.m4a`;
-            }
-          }
-        } catch (err) {
-          logDebugError('commitSmartCapture.fetchNativeAudio', err);
-        }
-      }
-      stopCaptureVoice({ keepBlob: false, skipCancelBridge: true });
-    } else if (cvState.recording && cvState.mediaRecorder && cvState.mediaRecorder.state !== 'inactive') {
-      await new Promise((resolve) => {
-        const mr = cvState.mediaRecorder;
-        const t = setTimeout(resolve, 600);
-        const prevOnStop = mr.onstop;
-        mr.onstop = (...args) => {
-          clearTimeout(t);
-          if (typeof prevOnStop === 'function') prevOnStop.apply(mr, args);
-          resolve();
-        };
-        try { mr.stop(); } catch (err) { logDebugError('commitSmartCapture.stopMr', err); clearTimeout(t); resolve(); }
-      });
-      stopCaptureVoice({ keepBlob: true });
+  const cvState = state.capVoice;
+  const hasVoiceSessionInFlight = !options.fromVoiceArc
+    && state.capMode === 'voice'
+    && Boolean(
+      cvState.recording
+      || cvState.preparing
+      || cvState.hasDraft
+      || cvState.recordedBlob
+      || cvState.audioBlob
+      || cvState.nativeAudioUrl
+      || (cvState.mode === 'ios_native' && cvState.sessionId),
+    );
+
+  // Part II #9 & #29: Freeze recording timer immediately and display "正在转写与整理手帐…" before awaiting final flush/upload!
+  if (hasVoiceSessionInFlight) {
+    stopCaptureVoicePreviewAudio();
+    if (cvState.timerIv) {
+      clearInterval(cvState.timerIv);
+      cvState.timerIv = null;
     }
-    if (!audioBlob && cvState.recordedBlob && cvState.recordedBlob.size > 64) {
-      audioBlob = cvState.recordedBlob;
-      audioFilename = String(audioBlob.type || '').includes('mp4') ? 'voice.m4a' : 'voice.webm';
+    if (cvState.recording || cvState.paused) {
+      const elapsedMs = cvState.paused
+        ? cvState.pausedElapsedMs
+        : (cvState.pausedElapsedMs + (cvState.startedAt ? Math.max(0, Date.now() - cvState.startedAt) : 0));
+      cvState.recordedDurationSec = Math.max(1, Math.round(elapsedMs / 1000));
+      cvState.hasDraft = true;
     }
-  }
-
-  const finalRaw = ((document.getElementById('capTextarea')?.value || '') && !options.fromVoiceArc
-    ? document.getElementById('capTextarea').value
-    : raw).trim() || raw;
-  const hasAudioBlob = Boolean(audioBlob && audioBlob.size > 64);
-  const effectiveWechatFiles = (!options.fromVoiceArc && state.capMode === 'photo' && photoAsWechatOcr)
-    ? chosenPhotoFiles
-    : (!options.fromVoiceArc && state.capMode === 'wechat' ? chosenWechatFiles : []);
-  const hasWechatShot = effectiveWechatFiles.length > 0;
-
-  if (!finalRaw && !hasAudioBlob && !hasWechatShot) {
-    showToast('先说一句、选择截图或键入内容后再存入');
-    return false;
-  }
-
-  // Reminder mode (`记挂待办`)
-  if (state.capMode === 'care' && !options.fromVoiceArc) {
+    stopCaptureWave();
+    drawCaptureWaveIdle();
     setCaptureSubmittingUi(true);
-    try {
-      if (isNativeIos() && hasNativeChannel('mwNativeUI')) {
-        requestNativeNotificationPermission().catch((err) => logDebugError('captureCare.notifyPerm', err));
-      }
-      const dateInpVal = (document.getElementById('capReminderDate')?.value || '').trim();
-      const parsedFromText = parseChineseReminderDate(finalRaw);
-      const tomorrowIso = formatLocalIsoDate(getDefaultFutureSolarDate(1));
-      const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(dateInpVal)
-        ? dateInpVal
-        : (parsedFromText ? parsedFromText.iso : tomorrowIso);
-
-      const sortedByLen = [...state.people].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
-      const matched = sortedByLen.filter((x) => x.name && finalRaw.includes(x.name));
-      let targetPersons = [];
-      if (autoMulti && matched.length) {
-        targetPersons = matched;
-      } else if (p) {
-        targetPersons = [p];
-      } else if (matched.length) {
-        targetPersons = matched;
-      }
-
-      if (!targetPersons.length) {
-        // 0-person cold-start reminder: create friend first!
-        const fname = inferFirstFriendNameFromColdStartText(finalRaw);
-        const createdP = await apiJson('/persons', {
-          method: 'POST',
-          body: { nameCn: fname, roleTag: '朋友', shortMemo: finalRaw.slice(0, 120), tier: 'gold' },
-        });
-        if (createdP?.id) {
-          targetPersons = [{ id: createdP.id, name: fname, tier: 'gold' }];
-        }
-      }
-
-      const createdRemIds = [];
-      const createdMatIds = [];
-      const splits = [];
-      for (const tp of targetPersons) {
-        const rem = await apiJson('/reminders', {
-          method: 'POST',
-          body: {
-            personId: tp.id,
-            title: finalRaw.slice(0, 120),
-            rule: 'once',
-            isLunar: false,
-            onceDate: targetDate,
-            leadDays: [1, 0],
-          },
-        });
-        if (rem?.id) createdRemIds.push(rem.id);
-        const mat = await apiJson(`/persons/${tp.id}/materials`, {
-          method: 'POST',
-          body: {
-            kind: 'note',
-            title: `记挂待办 · ${targetDate.slice(5)}`,
-            body: finalRaw,
-            happenedOn: formatLocalIsoDate(new Date()),
-          },
-        });
-        if (mat?.id) createdMatIds.push(mat.id);
-        splits.push({
-          personId: tp.id,
-          personName: tp.name,
-          tier: tp.tier,
-          recordId: mat?.id || null,
-          body: `${targetDate} · ${finalRaw}`,
-        });
-      }
-
-      document.getElementById('capTextarea').value = '';
-      state.capReminderDateManual = false;
-      closeAllSheets();
-      showDispatchReceipt({
-        captureId: createdRemIds[0] || createdMatIds[0] || makeUuid(),
-        splits,
-        undoDeadline: new Date(Date.now() + 6000).toISOString(),
-        customUndo: async () => {
-          await Promise.allSettled([
-            ...createdRemIds.map((rid) => apiJson(`/reminders/${rid}`, { method: 'DELETE' })),
-            ...createdMatIds.map((mid) => apiJson(`/materials/${mid}`, { method: 'DELETE' })),
-          ]);
-        },
-      }, { draftText: finalRaw });
-      await refreshBootstrap({ keepPersonId: !hadZeroPeopleBefore });
-      return true;
-    } catch (err) {
-      showToast(err.message || '创建记挂失败');
-      return false;
-    } finally {
-      setCaptureSubmittingUi(false);
-    }
+    syncCaptureVoiceUi('正在转写与整理手帐…');
   }
 
-  // UX-P0-01: Eliminate activePersonId pollution!
-  // When global routing is active (default ✦ 智能识别人物, multi-person, mentions another friend, moments view, or 0-person account),
-  // NEVER pass currentPerson().id as activePersonId!
-  const finalRouting = resolveCaptureEffectiveRouting(finalRaw);
-  const useGlobalRoute = Boolean(
-    autoMulti
-    || !p
-    || (!state.capTargetManualOverride && finalRouting.mentionsOtherPerson),
-  );
-  const routeMode = useGlobalRoute ? 'global' : 'current';
-  const lockedActivePersonId = (!useGlobalRoute && p) ? p.id : null;
-
-  setCaptureSubmittingUi(true);
   try {
+    if (!options.fromVoiceArc && state.capMode === 'voice') {
+      if (cvState.mode === 'ios_native' && (cvState.sessionId || cvState.nativeAudioUrl)) {
+        const sid = cvState.sessionId;
+        if (sid) speechSessionId = sid;
+        if (cvState.recording && sid) {
+          cvState.recording = false;
+          cvState.preparing = false;
+          const waitFinal = new Promise((resolve) => {
+            if (cvState.nativeAudioUrl) { resolve({ audioUrl: cvState.nativeAudioUrl }); return; }
+            const t = setTimeout(() => { cvState.finalResolver = null; resolve(null); }, 3000);
+            cvState.finalResolver = (ev) => { clearTimeout(t); resolve(ev); };
+          });
+          stopNativeSpeech(sid);
+          setNativeIdleTimer(false);
+          await waitFinal;
+        } else if (!cvState.nativeAudioUrl && sid) {
+          // User tapped "结束录音" moments earlier; wait briefly if speech.final .m4a flush is still arriving
+          await new Promise((resolve) => {
+            if (cvState.nativeAudioUrl) { resolve({ audioUrl: cvState.nativeAudioUrl }); return; }
+            const t = setTimeout(() => { cvState.finalResolver = null; resolve(null); }, 2500);
+            cvState.finalResolver = (ev) => { clearTimeout(t); resolve(ev); };
+          });
+        }
+        if (cvState.nativeAudioUrl) {
+          try {
+            const fetchUrl = withNativeAudioToken(cvState.nativeAudioUrl);
+            const token = getNativeAudioToken();
+            const headers = token ? { 'X-MW-Audio-Token': token } : {};
+            const audioResp = await fetch(fetchUrl, { headers });
+            if (audioResp.ok) {
+              const b = await audioResp.blob();
+              if (b && b.size > 64) {
+                audioBlob = b;
+                audioFilename = `voice_${(sid || 'cap').slice(0, 8)}.m4a`;
+              }
+            }
+          } catch (err) {
+            logDebugError('commitSmartCapture.fetchNativeAudio', err);
+          }
+        }
+      } else if (cvState.recording && cvState.mediaRecorder && cvState.mediaRecorder.state !== 'inactive') {
+        cvState.recording = false;
+        await new Promise((resolve) => {
+          const mr = cvState.mediaRecorder;
+          const t = setTimeout(resolve, 600);
+          const prevOnStop = mr.onstop;
+          mr.onstop = (...args) => {
+            clearTimeout(t);
+            if (typeof prevOnStop === 'function') prevOnStop.apply(mr, args);
+            resolve();
+          };
+          try { mr.stop(); } catch (err) { logDebugError('commitSmartCapture.stopMr', err); clearTimeout(t); resolve(); }
+        });
+        stopCaptureVoice({ keepBlob: true });
+      }
+      const fallbackBlob = cvState.recordedBlob || cvState.audioBlob;
+      if (!audioBlob && fallbackBlob && fallbackBlob.size > 64) {
+        audioBlob = fallbackBlob;
+        audioFilename = String(audioBlob.type || '').includes('mp4') ? 'voice.m4a' : 'voice.webm';
+      }
+    }
+
+    const finalRaw = ((document.getElementById('capTextarea')?.value || '') && !options.fromVoiceArc
+      ? document.getElementById('capTextarea').value
+      : raw).trim() || raw;
+    const hasAudioBlob = Boolean(audioBlob && audioBlob.size > 64);
+    const effectiveWechatFiles = (!options.fromVoiceArc && state.capMode === 'photo' && photoAsWechatOcr)
+      ? chosenPhotoFiles
+      : (!options.fromVoiceArc && state.capMode === 'wechat' ? chosenWechatFiles : []);
+    const hasWechatShot = effectiveWechatFiles.length > 0;
+
+    if (!finalRaw && !hasAudioBlob && !hasWechatShot) {
+      setCaptureSubmittingUi(false);
+      showToast('先说一句、选择截图或键入内容后再存入');
+      return false;
+    }
+
+    // Reminder mode (`记挂待办`)
+    if (state.capMode === 'care' && !options.fromVoiceArc) {
+      setCaptureSubmittingUi(true);
+      try {
+        if (isNativeIos() && hasNativeChannel('mwNativeUI')) {
+          requestNativeNotificationPermission().catch((err) => logDebugError('captureCare.notifyPerm', err));
+        }
+        const dateInpVal = (document.getElementById('capReminderDate')?.value || '').trim();
+        const parsedFromText = parseChineseReminderDate(finalRaw);
+        const tomorrowIso = formatLocalIsoDate(getDefaultFutureSolarDate(1));
+        const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(dateInpVal)
+          ? dateInpVal
+          : (parsedFromText ? parsedFromText.iso : tomorrowIso);
+
+        const sortedByLen = [...state.people].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
+        const matched = sortedByLen.filter((x) => x.name && finalRaw.includes(x.name));
+        let targetPersons = [];
+        if (autoMulti && matched.length) {
+          targetPersons = matched;
+        } else if (p) {
+          targetPersons = [p];
+        } else if (matched.length) {
+          targetPersons = matched;
+        }
+
+        if (!targetPersons.length) {
+          const fname = inferFirstFriendNameFromColdStartText(finalRaw);
+          const createdP = await apiJson('/persons', {
+            method: 'POST',
+            body: { nameCn: fname, roleTag: '朋友', shortMemo: finalRaw.slice(0, 120), tier: 'crystal' },
+          });
+          if (createdP?.id) {
+            targetPersons = [{ id: createdP.id, name: fname, tier: 'crystal' }];
+          }
+        }
+
+        const createdRemIds = [];
+        const createdMatIds = [];
+        const splits = [];
+        for (const tp of targetPersons) {
+          const rem = await apiJson('/reminders', {
+            method: 'POST',
+            body: {
+              personId: tp.id,
+              title: finalRaw.slice(0, 120),
+              rule: 'once',
+              isLunar: false,
+              onceDate: targetDate,
+              leadDays: [1, 0],
+            },
+          });
+          if (rem?.id) createdRemIds.push(rem.id);
+          const mat = await apiJson(`/persons/${tp.id}/materials`, {
+            method: 'POST',
+            body: {
+              kind: 'note',
+              title: `记挂待办 · ${targetDate.slice(5)}`,
+              body: finalRaw,
+              happenedOn: formatLocalIsoDate(new Date()),
+            },
+          });
+          if (mat?.id) createdMatIds.push(mat.id);
+          splits.push({
+            personId: tp.id,
+            personName: tp.name,
+            tier: tp.tier,
+            recordId: mat?.id || null,
+            body: `${targetDate} · ${finalRaw}`,
+          });
+        }
+
+        await refreshBootstrap({ keepPersonId: !hadZeroPeopleBefore }).catch((err) => logDebugError('commitSmartCapture.careRefresh', err));
+        const taEl = document.getElementById('capTextarea');
+        if (taEl) taEl.value = '';
+        state.capReminderDateManual = false;
+        state.captureTranscriptUserEdited = false;
+        closeAllSheets();
+        showDispatchReceipt({
+          captureId: createdRemIds[0] || createdMatIds[0] || makeUuid(),
+          splits,
+          undoDeadline: new Date(Date.now() + 6000).toISOString(),
+          customUndo: async () => {
+            await Promise.allSettled([
+              ...createdRemIds.map((rid) => apiJson(`/reminders/${rid}`, { method: 'DELETE' })),
+              ...createdMatIds.map((mid) => apiJson(`/materials/${mid}`, { method: 'DELETE' })),
+            ]);
+          },
+        }, { draftText: finalRaw });
+        return true;
+      } catch (err) {
+        showToast(err.message || '创建记挂失败');
+        return false;
+      } finally {
+        setCaptureSubmittingUi(false);
+      }
+    }
+
+    // UX-P0-01 & Part II #32: Eliminate activePersonId pollution while honoring Silver locked default!
+    const finalRouting = resolveCaptureEffectiveRouting(finalRaw);
+    const isSilverLocked = Boolean(p && isSilverPerson(p) && !state.capTargetManualOverride && explicitAutoMulti !== true);
+    const useGlobalRoute = Boolean(
+      !isSilverLocked
+      && (
+        autoMulti
+        || !p
+        || (!state.capTargetManualOverride && finalRouting.mentionsOtherPerson)
+      ),
+    );
+    const routeMode = useGlobalRoute ? 'global' : 'current';
+    const lockedActivePersonId = (!useGlobalRoute && p) ? p.id : null;
+
+    setCaptureSubmittingUi(true);
+    if (hasAudioBlob && !options.fromVoiceArc) {
+      syncCaptureVoiceUi('正在转写与整理手帐…');
+    }
+
     let res = null;
     if (hasWechatShot) {
       const keepOrig = photoAsWechatOcr
@@ -8903,6 +10118,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
         fd.append('routeMode', routeMode);
         if (lockedActivePersonId) fd.append('activePersonId', lockedActivePersonId);
         fd.append('keepOriginalMedia', keepOrig ? 'true' : 'false');
+        fd.append('userEditedTranscript', userEditedTranscript ? 'true' : 'false');
         if (finalRaw) fd.append('text', finalRaw);
         lastResp = await apiJson('/captures?sync=true', { method: 'POST', body: fd });
         if (Array.isArray(lastResp?.splits)) combinedSplits = combinedSplits.concat(lastResp.splits);
@@ -8918,20 +10134,22 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       fd.append('routeMode', routeMode);
       if (lockedActivePersonId) fd.append('activePersonId', lockedActivePersonId);
       fd.append('keepOriginalMedia', 'true');
-      if (finalRaw) fd.append('text', finalRaw);
+      fd.append('userEditedTranscript', userEditedTranscript ? 'true' : 'false');
+      if (finalRaw && userEditedTranscript) {
+        fd.append('text', finalRaw);
+      }
       try {
         res = await apiJson('/captures?sync=true', { method: 'POST', body: fd });
       } catch (audioErr) {
         logDebugError('commitSmartCapture.audioFallback', audioErr);
         if (!finalRaw) throw audioErr;
-        const jsonBody = { source: 'text', routeMode, text: finalRaw };
+        const jsonBody = { source: 'text', routeMode, text: finalRaw, userEditedTranscript };
         if (lockedActivePersonId) jsonBody.activePersonId = lockedActivePersonId;
         res = await apiJson('/captures?sync=true', { method: 'POST', body: jsonBody });
       }
-      stopCaptureVoice({ keepBlob: false, skipCancelBridge: Boolean(speechSessionId) });
     } else {
       const source = !options.fromVoiceArc && state.capMode === 'wechat' ? 'chat' : 'text';
-      const jsonBody = { source, routeMode, text: finalRaw };
+      const jsonBody = { source, routeMode, text: finalRaw, userEditedTranscript };
       if (lockedActivePersonId) jsonBody.activePersonId = lockedActivePersonId;
       res = await apiJson('/captures?sync=true', {
         method: 'POST',
@@ -8945,14 +10163,15 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       || Number(res?.pendingCount || 0) > 0,
     );
 
-    // UX-P1-01: Stream-First 0-Person Cold-Start Auto-Create (works for both text & pure-.m4a backend ASR)!
+    // Part II #3: On 0-friend cold-start, ALWAYS run autoPromoteColdStartFirstPerson even when res.splits has PROVISIONAL splits!
+    let alreadyRefreshedInPromotion = false;
     if (
       hadZeroPeopleBefore
       && (resolvedCaptureText || hasPendingColdStartInbox)
-      && (!res || !Array.isArray(res.splits) || res.splits.length === 0)
     ) {
       const promoted = await autoPromoteColdStartFirstPerson(resolvedCaptureText, res);
       if (promoted.promoted) {
+        alreadyRefreshedInPromotion = true;
         res = {
           ...(res || {}),
           captureId: res?.captureId || makeUuid(),
@@ -8965,23 +10184,24 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
     if (speechSessionId && isNativeIos()) {
       acknowledgeSpeechDraftUploaded(speechSessionId);
     }
+
+    // Part II #22: Await refreshBootstrap BEFORE closing capture sheet/stage so the new card/friend is ALREADY painted (zero stale 0 页 flash)!
+    const keepCurrent = !hadZeroPeopleBefore;
+    if (!alreadyRefreshedInPromotion) {
+      await refreshBootstrap({ keepPersonId: keepCurrent }).catch((err) => logDebugError('commitSmartCapture.refresh', err));
+    }
+
+    if (!options.fromVoiceArc && state.capMode === 'voice') {
+      stopCaptureVoice({ keepBlob: false, skipCancelBridge: Boolean(speechSessionId) });
+    }
     const hapticTier = p?.tier || 'gold';
     triggerHaptic(hapticTier === 'silver' ? 'memorySealSilver' : 'memorySeal', { tier: hapticTier });
     const taEl = document.getElementById('capTextarea');
     if (taEl) taEl.value = '';
+    state.captureTranscriptUserEdited = false;
     closeAllSheets();
     closeVoiceArc({ clearDraft: true, skipCancelBridge: Boolean(speechSessionId) });
     showDispatchReceipt(res, { draftText: resolvedCaptureText });
-    const keepCurrent = !hadZeroPeopleBefore;
-    const receiptEl = document.getElementById('dispatchReceipt');
-    if (receiptEl) {
-      clearTimeout(receiptEl._refreshT);
-      receiptEl._refreshT = setTimeout(() => {
-        refreshBootstrap({ keepPersonId: keepCurrent }).catch((err) => logDebugError('commitSmartCapture.refresh', err));
-      }, 220);
-    } else {
-      refreshBootstrap({ keepPersonId: keepCurrent }).catch((err) => logDebugError('commitSmartCapture.refreshDirect', err));
-    }
     return true;
   } catch (err) {
     const isAiConsentBlocked = Boolean(
@@ -9134,7 +10354,7 @@ function showDispatchReceipt(captureResp, { draftText = '' } = {}) {
     </div>
     ${isInboxFallback ? `
       <div class="receipt-row mw-sonner-row">
-        <div style="min-width:0;flex:1;font-size:12px;opacity:0.82;">${escapeHtml((draftText || '新人物或待核对内容已进入收件箱').slice(0, 46))}</div>
+        <div style="min-width:0;flex:1;font-size:12px;opacity:0.82;">${escapeHtml((draftText || '新朋友或待核对内容已进入收件箱').slice(0, 46))}</div>
         <button class="s-pill" data-open-inbox-from-receipt="1" type="button">去确认 ›</button>
       </div>
     ` : splits.map((sp, spIdx) => {
@@ -9143,7 +10363,7 @@ function showDispatchReceipt(captureResp, { draftText = '' } = {}) {
       const tLabel = target ? TIER_META[target.tier]?.label || '' : (sp.tier ? TIER_META[sp.tier]?.label || '' : '');
       const snippet = isTargetSilver
         ? '边界留痕已收起 · 银箭隐私加密归档'
-        : (sp.body || sp.summary || '已加密归档');
+        : cleanJournalBodyText(sp.body || sp.summary || '已记入手帐');
       const matId = sp.recordId || sp.materialId || '';
       const canReassign = Boolean(matId && UUID_RE.test(String(matId)) && reassignCandidates.length > 1);
       return `
@@ -9191,10 +10411,10 @@ function showDispatchReceipt(captureResp, { draftText = '' } = {}) {
       if (remMs <= 0) {
         clearInterval(entry.undoIv);
         entry.undoIv = null;
-        // iOS Redline #5: NEVER .remove() undo button mid-countdown — disable + '已入账' at 0s!
+        // iOS Redline #5: NEVER .remove() undo button mid-countdown — disable + '已记入' at 0s!
         undoBtn.disabled = true;
-        if (undoBtn.textContent !== '已入账') undoBtn.textContent = '已入账';
-        undoBtn.setAttribute('aria-label', '已入账');
+        if (undoBtn.textContent !== '已记入') undoBtn.textContent = '已记入';
+        undoBtn.setAttribute('aria-label', '已记入');
         undoBtn.style.opacity = '0.48';
         return;
       }
@@ -9223,7 +10443,7 @@ function showDispatchReceipt(captureResp, { draftText = '' } = {}) {
         showToast(draftText ? '✓ 已撤销归档，原草稿文字已无损恢复至输入框' : '已撤回刚刚的分拣记录');
       } catch (err) {
         undoBtn.disabled = true;
-        undoBtn.textContent = '已入账';
+        undoBtn.textContent = '已记入';
         undoBtn.style.opacity = '0.48';
         showToast(err.message || '撤销窗口已过');
       }
@@ -9233,6 +10453,7 @@ function showDispatchReceipt(captureResp, { draftText = '' } = {}) {
   cardEl.querySelector('[data-open-inbox-from-receipt]')?.addEventListener('click', () => {
     removeReceiptSlot(entry);
     state.dirInboxExpanded = true;
+    state.inboxExpanded = true;
     openDirectorySheet(false);
   });
 
@@ -9307,11 +10528,15 @@ function updateVoiceArcTimerText() {
     : (va.pausedElapsedMs + (va.startedAt ? Math.max(0, Date.now() - va.startedAt) : 0));
   const elapsedSec = Math.floor(activeMs / 1000);
   const clock = formatClockSeconds(elapsedSec);
-  let nextText = `准备中 ${clock}`;
-  if (va.paused) {
+  let nextText = '正在准备麦克风…';
+  if (va.submitting) {
+    nextText = '正在转写与整理手帐…';
+  } else if (va.preparing && !va.speechReady && va.mode !== 'manual') {
+    nextText = '正在准备麦克风…';
+  } else if (va.paused) {
     nextText = `已暂停 ${clock}`;
   } else if (va.mode === 'ios_native' || va.mode === 'web_asr') {
-    nextText = va.lockedHandsFree ? `🔒 免提录音中 ${clock}` : `正在聆听 ${clock}`;
+    nextText = va.lockedHandsFree ? `🔒 免提录音中 ${clock}` : `正在录音 ${clock}`;
   } else if (va.mode === 'manual') {
     nextText = `手动速记 · 可直接输入或粘贴 ${clock}`;
   }
@@ -9319,35 +10544,57 @@ function updateVoiceArcTimerText() {
     timerEl.textContent = nextText;
   }
   if (pauseBtn) {
-    pauseBtn.hidden = va.mode === 'manual' || va.mode === 'ios_native';
+    pauseBtn.hidden = Boolean(va.submitting || va.preparing || va.mode === 'manual' || va.mode === 'ios_native' || isNativeIos());
     pauseBtn.textContent = va.paused ? '▶ 继续' : '⏸ 暂停';
   }
   if (hintEl) {
-    hintEl.textContent = va.lockedHandsFree
-      ? '🔒 已锁定免提 · 说完点下方按钮分拣'
-      : '上滑免提锁定 · 左滑取消';
+    if (va.submitting) {
+      hintEl.textContent = '请稍候，正在识别语音并整理归档…';
+    } else if (va.lockedHandsFree) {
+      hintEl.textContent = '🔒 已锁定免提 · 说完点下方按钮分拣';
+    } else {
+      hintEl.textContent = '松手自动分拣 · 上滑免提锁定 · 左滑取消';
+    }
   }
   if (dotEl) {
-    const isManual = va.mode === 'manual' || va.paused;
-    dotEl.classList.toggle('is-manual', isManual);
-    const scale = isManual || state.reduceMotion ? 1 : (1 + Math.min(0.6, va.rms * 0.6));
+    const isInactiveDot = Boolean(va.submitting || va.preparing || !va.speechReady || va.mode === 'manual' || va.paused);
+    dotEl.classList.toggle('is-manual', isInactiveDot);
+    const scale = isInactiveDot || state.reduceMotion ? 1 : (1 + Math.min(0.6, va.rms * 0.6));
     const nextTransform = `scale(${scale.toFixed(2)})`;
     if (dotEl.style.transform !== nextTransform) {
       dotEl.style.transform = nextTransform;
     }
   }
   if (levelEl) {
-    const pct = (va.mode === 'manual' || va.paused) ? 10 : Math.max(8, Math.min(100, Math.round(10 + va.rms * 90)));
+    const pct = (va.submitting || va.preparing || !va.speechReady || va.mode === 'manual' || va.paused)
+      ? 10
+      : Math.max(8, Math.min(100, Math.round(10 + va.rms * 90)));
     const nextWidth = `${pct}%`;
     if (levelEl.style.width !== nextWidth) {
       levelEl.style.width = nextWidth;
     }
   }
+  syncDockVoiceOrbRecordingClasses();
+}
+
+function markVoiceArcReady(mode = null) {
+  const va = state.voiceArc;
+  if (!va.open) return;
+  if (mode) va.mode = mode;
+  va.preparing = false;
+  va.speechReady = true;
+  if (!va.startedAt) {
+    va.startedAt = Date.now();
+  }
+  if (!va.timerIv) {
+    va.timerIv = setInterval(updateVoiceArcTimerText, 250);
+  }
+  updateVoiceArcTimerText();
 }
 
 function togglePauseVoiceArc() {
   const va = state.voiceArc;
-  if (!va.open) return;
+  if (!va.open || va.submitting) return;
   if (!va.paused) {
     va.paused = true;
     if (va.startedAt) {
@@ -9404,8 +10651,12 @@ function setVoiceArcRouteHighlight(route) {
 function enterVoiceArcManualMode(hintMessage = '') {
   const va = state.voiceArc;
   if (!va.open) return;
+  va.preparing = false;
+  va.speechReady = false;
   va.mode = 'manual';
   va.rms = 0;
+  if (!va.startedAt) va.startedAt = Date.now();
+  if (!va.timerIv) va.timerIv = setInterval(updateVoiceArcTimerText, 500);
   updateVoiceArcTimerText();
   const inp = document.getElementById('voiceArcInput');
   if (inp) {
@@ -9461,8 +10712,7 @@ function startWebVoiceCapture() {
       va.committedText = '';
       rec.onstart = () => {
         if (!va.open) return;
-        va.mode = 'web_asr';
-        updateVoiceArcTimerText();
+        markVoiceArcReady('web_asr');
       };
       rec.onresult = (event) => {
         if (!va.open || va.userEdited || va.paused) return;
@@ -9484,7 +10734,9 @@ function startWebVoiceCapture() {
       };
       rec.onerror = () => {
         if (!va.open || va.paused) return;
-        enterVoiceArcManualMode('语音识别不可用或未授权，可直接键入或粘贴随记…');
+        if (!va.mediaRecorder) {
+          enterVoiceArcManualMode('语音通道未授权，可直接键入或粘贴随记…');
+        }
       };
       rec.onend = () => {
         if (!va.open) return;
@@ -9523,10 +10775,7 @@ function startWebVoiceCapture() {
         }
       };
       mr.start(250);
-      if (va.mode !== 'web_asr') {
-        va.mode = 'web_asr';
-        updateVoiceArcTimerText();
-      }
+      markVoiceArcReady('web_asr');
     }).catch((err) => {
       logDebugError('startWebVoiceCapture.getUserMedia', err);
       if (!startedAny && va.open) {
@@ -9534,7 +10783,7 @@ function startWebVoiceCapture() {
       }
     });
   } else if (!startedAny) {
-    enterVoiceArcManualMode('当前浏览器不支持语音转写，已切换为手动速记，可直接键入或粘贴…');
+    enterVoiceArcManualMode('当前浏览器暂不支持录音，已切换为手动速记，可直接键入或粘贴…');
   }
   updateVoiceArcTimerText();
 }
@@ -9546,7 +10795,8 @@ function handleNativeSpeechEvent(ev) {
   if (cupV.sessionId && ev.sessionId && ev.sessionId === cupV.sessionId) {
     if (ev.type === 'speech.ready') {
       cupV.mode = 'ios_native';
-      syncCupidVoiceBtnUi();
+      triggerHaptic('voiceArm');
+      markCupidVoiceReady();
       return;
     }
     if (ev.type === 'speech.level') {
@@ -9558,8 +10808,7 @@ function handleNativeSpeechEvent(ev) {
       const inp = document.getElementById('cupidChatInput');
       if (inp && text) {
         const prefix = cupV.baseText ? `${cupV.baseText} ` : '';
-        inp.value = `${prefix}${text}`.trim();
-        autoResizeCupidInput(inp);
+        populateCupidInputFromDictation(inp, `${prefix}${text}`.trim());
       }
       return;
     }
@@ -9569,8 +10818,7 @@ function handleNativeSpeechEvent(ev) {
       const inp = document.getElementById('cupidChatInput');
       if (inp && finalTranscript) {
         const prefix = cupV.baseText ? `${cupV.baseText} ` : '';
-        inp.value = `${prefix}${finalTranscript}`.trim();
-        autoResizeCupidInput(inp);
+        populateCupidInputFromDictation(inp, `${prefix}${finalTranscript}`.trim());
       }
       if (typeof cupV.finalResolver === 'function') {
         const done = cupV.finalResolver;
@@ -9581,7 +10829,7 @@ function handleNativeSpeechEvent(ev) {
     }
     if (ev.type === 'speech.error' || ev.type === 'audio.interrupted') {
       const fatalAudio = ev.type === 'audio.interrupted' || ev.fatal === true || ev.audioStopped === true;
-      if (!fatalAudio && cupV.recording) {
+      if (!fatalAudio && (cupV.recording || cupV.preparing)) {
         return;
       }
       setNativeIdleTimer(false);
@@ -9598,10 +10846,9 @@ function handleNativeSpeechEvent(ev) {
   const cv = state.capVoice;
   if (cv.sessionId && ev.sessionId && ev.sessionId === cv.sessionId) {
     if (ev.type === 'speech.ready') {
-      if (!cv.recording) return;
-      cv.mode = 'ios_native';
+      if (!cv.preparing && !cv.recording) return;
       triggerHaptic('voiceArm');
-      syncCaptureVoiceUi();
+      markCaptureVoiceReady('ios_native');
       return;
     }
     if (ev.type === 'speech.level') {
@@ -9610,7 +10857,7 @@ function handleNativeSpeechEvent(ev) {
       return;
     }
     if (ev.type === 'speech.partial') {
-      if (!cv.recording) return;
+      if (!cv.recording || state.captureTranscriptUserEdited) return;
       const text = [ev.transcript || '', ev.volatileTail || ''].filter(Boolean).join('').trim();
       const ta = document.getElementById('capTextarea');
       if (ta && text) {
@@ -9623,9 +10870,15 @@ function handleNativeSpeechEvent(ev) {
     if (ev.type === 'speech.final') {
       cv.nativeAudioUrl = ev.audioUrl || null;
       cv.nativeAudioMime = ev.audioMimeType || 'audio/mp4';
+      if (Number(ev.durationMs || 0) > 0) {
+        cv.recordedDurationSec = Math.max(1, Math.round(Number(ev.durationMs) / 1000));
+      }
+      if (cv.nativeAudioUrl) {
+        cv.hasDraft = true;
+      }
       const finalTranscript = String(ev.transcript || '').trim();
       const ta = document.getElementById('capTextarea');
-      if (ta && finalTranscript) {
+      if (ta && finalTranscript && !state.captureTranscriptUserEdited) {
         const prefix = cv.committedText ? `${cv.committedText} ` : '';
         ta.value = `${prefix}${finalTranscript}`.trim();
         updateCapturePreview();
@@ -9640,8 +10893,7 @@ function handleNativeSpeechEvent(ev) {
     }
     if (ev.type === 'speech.error' || ev.type === 'audio.interrupted') {
       const fatalAudio = ev.type === 'audio.interrupted' || ev.fatal === true || ev.audioStopped === true;
-      if (!fatalAudio && cv.recording) {
-        syncCaptureVoiceUi('正在录制原声语音 · 结束后自动智能转写');
+      if (!fatalAudio && (cv.recording || cv.preparing)) {
         return;
       }
       setNativeIdleTimer(false);
@@ -9651,7 +10903,7 @@ function handleNativeSpeechEvent(ev) {
         done(null);
       }
       stopCaptureVoice({ keepBlob: false, skipCancelBridge: true });
-      syncCaptureVoiceUi(ev.message || '语音识别已中断，可直接键入或编辑文字');
+      syncCaptureVoiceUi(ev.message || '录音已中断，请重试或直接下方键入');
       return;
     }
   }
@@ -9661,14 +10913,13 @@ function handleNativeSpeechEvent(ev) {
 
   if (ev.type === 'speech.ready') {
     if (!va.open) return;
-    va.mode = 'ios_native';
     va.isIosNativeSession = true;
     triggerHaptic('voiceArm');
-    updateVoiceArcTimerText();
+    markVoiceArcReady('ios_native');
     return;
   }
   if (ev.type === 'speech.level') {
-    if (!va.open) return;
+    if (!va.open || va.submitting) return;
     va.rms = Math.max(0, Math.min(1, Number(ev.rms) || 0));
     updateVoiceArcTimerText();
     return;
@@ -9706,9 +10957,6 @@ function handleNativeSpeechEvent(ev) {
     }
     const fatalAudio = ev.type === 'audio.interrupted' || ev.fatal === true || ev.audioStopped === true;
     if (!fatalAudio && va.open && va.isIosNativeSession) {
-      if (inp && !inp.value.trim()) {
-        inp.placeholder = '正在录制原声语音，说完点下方按钮自动智能识别…';
-      }
       return;
     }
     setNativeIdleTimer(false);
@@ -9719,13 +10967,14 @@ function handleNativeSpeechEvent(ev) {
       done(null);
     }
     if (va.open) {
-      enterVoiceArcManualMode(ev.message || '语音识别已中断，可直接编辑或键入随记…');
+      enterVoiceArcManualMode(ev.message || '录音已中断，可直接编辑或键入随记…');
     }
   }
 }
 
-function openVoiceArc() {
+function openVoiceArc({ fromOrbHold = false } = {}) {
   const p = (state.scale === 'moments') ? null : currentPerson();
+  const isSilver = Boolean(p && isSilverPerson(p));
   stopVoicePlayback({ resetProgress: true });
   closeArrowPopover();
   closeAllSheets();
@@ -9739,6 +10988,10 @@ function openVoiceArc() {
   stopWebVoiceCaptureResources({ keepRecordedBlob: false });
 
   va.open = true;
+  va.orbHoldActive = Boolean(fromOrbHold);
+  va.openedAt = Date.now();
+  va.preparing = true;
+  va.speechReady = false;
   va.submitting = false;
   va.paused = false;
   va.pausedElapsedMs = 0;
@@ -9754,28 +11007,33 @@ function openVoiceArc() {
   va.isIosNativeSession = false;
   va.finalResolver = null;
   va.sessionId = makeUuid();
-  va.startedAt = Date.now();
-  va.mode = 'idle';
+  va.startedAt = 0;
+  va.mode = 'preparing';
 
   const inp = document.getElementById('voiceArcInput');
   if (inp) {
     inp.value = '';
-    inp.placeholder = '开始说话后将实时转写，也可直接键入或粘贴随记…';
+    inp.placeholder = '直接开口说即可，松手或点下方按钮后由 AI 自动转写分拣…';
   }
+  const autoBtn = document.getElementById('btnRouteAuto');
   const curBtn = document.getElementById('btnRouteCurrent');
   const curLbl = document.getElementById('routeCurrentLabel');
-  if (curBtn) curBtn.hidden = !p;
-  if (curLbl && p) curLbl.textContent = `→ 默认此人（${p.name}）`;
-  setVoiceArcRouteHighlight(null);
+  if (curBtn) {
+    curBtn.hidden = !p;
+    curBtn.classList.toggle('is-primary', isSilver);
+  }
+  if (autoBtn) {
+    autoBtn.classList.toggle('is-primary', !isSilver);
+  }
+  if (curLbl && p) curLbl.textContent = isSilver ? `📌 锁定归入「${p.name}」` : `→ 默认此人（${p.name}）`;
+  setVoiceArcRouteHighlight(isSilver ? 'current' : null);
 
   document.getElementById('voiceArcStage').classList.add('is-open');
   syncModalAriaState();
   syncNativeStatusBar();
-
-  va.timerIv = setInterval(updateVoiceArcTimerText, 250);
+  updateVoiceArcTimerText();
 
   if (isNativeIos() && hasNativeChannel('mwSpeech')) {
-    va.mode = 'ios_native';
     va.isIosNativeSession = true;
     setNativeIdleTimer(true);
     const contextualStrings = state.people.map((x) => x.name).filter(Boolean).slice(0, 60);
@@ -9785,13 +11043,14 @@ function openVoiceArc() {
       locale: 'zh-CN',
       contextualStrings,
       recordAudio: true,
+      liveSpeechRecognition: false,
       maxDurationSec: 120,
       preferOnDevice: true,
     });
     if (!started) {
       va.isIosNativeSession = false;
       setNativeIdleTimer(false);
-      enterVoiceArcManualMode('原生语音通道暂不可用，可直接键入或粘贴随记…');
+      enterVoiceArcManualMode('原生麦克风暂不可用，可直接键入或粘贴随记…');
     }
     updateVoiceArcTimerText();
   } else {
@@ -9805,6 +11064,10 @@ function closeVoiceArc({ clearDraft = true, skipCancelBridge = false } = {}) {
   const wasIosNative = va.mode === 'ios_native' || va.isIosNativeSession;
 
   va.open = false;
+  va.orbHoldActive = false;
+  va.openedAt = 0;
+  va.preparing = false;
+  va.speechReady = false;
   va.mode = 'idle';
   va.isIosNativeSession = false;
   va.submitting = false;
@@ -9841,9 +11104,10 @@ function closeVoiceArc({ clearDraft = true, skipCancelBridge = false } = {}) {
     if (inp) inp.value = '';
   }
   const timerEl = document.getElementById('voiceArcTimer');
-  if (timerEl) timerEl.textContent = '准备中 0:00';
+  if (timerEl) timerEl.textContent = '正在准备麦克风…';
 
   document.getElementById('voiceArcStage')?.classList.remove('is-open');
+  syncDockVoiceOrbRecordingClasses();
   syncModalAriaState();
   syncNativeStatusBar();
 }
@@ -9857,6 +11121,12 @@ async function submitVoiceArc(autoMulti) {
   const va = state.voiceArc;
   if (!va.open || va.submitting) return;
   va.submitting = true;
+  va.orbHoldActive = false;
+  if (va.timerIv) {
+    clearInterval(va.timerIv);
+    va.timerIv = null;
+  }
+  updateVoiceArcTimerText();
   triggerHaptic('voiceRelease');
 
   const btnAuto = document.getElementById('btnRouteAuto');
@@ -9935,6 +11205,7 @@ async function submitVoiceArc(autoMulti) {
     if (!finalText && !audioBlob) {
       showToast('尚未录入语音或文字，请说话或键入后再保存');
       va.submitting = false;
+      updateVoiceArcTimerText();
       return;
     }
 
@@ -9946,6 +11217,7 @@ async function submitVoiceArc(autoMulti) {
     });
     if (!saved) {
       va.submitting = false;
+      updateVoiceArcTimerText();
     }
   } finally {
     if (btnAuto) btnAuto.disabled = false;
@@ -10129,6 +11401,7 @@ function renderSettingsConsentsList(container, items) {
     const granted = Boolean(rec && rec.granted && !rec.revokedAt);
     const tsStr = rec ? formatShortDate(rec.revokedAt || rec.grantedAt) : '';
     const statusLabel = rec ? (granted ? `已同意 · ${tsStr}` : `已撤回 · ${tsStr}`) : '尚未授权';
+    const badgeCls = granted ? 'is-readonly-badge' : 'is-active';
     return `
       <div class="consent-row">
         <div style="min-width:0;flex:1;">
@@ -10136,7 +11409,7 @@ function renderSettingsConsentsList(container, items) {
           <div style="font-size:11.5px;opacity:0.74;margin-top:2px;">${escapeHtml(spec.desc)}</div>
           <div style="font-size:11px;opacity:0.62;margin-top:2px;">${escapeHtml(statusLabel)}</div>
         </div>
-        <button class="s-pill ${granted ? 'is-active' : ''}" data-consent-kind="${escapeHtml(spec.kind)}" data-consent-granted="${granted ? '1' : '0'}" type="button" aria-pressed="${granted ? 'true' : 'false'}">${granted ? '已同意' : '重新同意'}</button>
+        <button class="s-pill ${badgeCls}" data-consent-kind="${escapeHtml(spec.kind)}" data-consent-granted="${granted ? '1' : '0'}" type="button" aria-pressed="${granted ? 'true' : 'false'}">${granted ? '已同意' : '重新同意'}</button>
       </div>
     `;
   }).join('');
@@ -10187,14 +11460,14 @@ function renderSettingsAiConsentBox(container, consentsContainer, aiConsent) {
   container.innerHTML = `
     <div class="settings-ai-consent-box ${granted ? '' : 'is-paused'}" id="settingsAiConsentBox">
       <div style="min-width:0;flex:1;">
-        <div style="font-size:13.5px;font-weight:600;">${granted ? '已开启 AI 陪伴与整理' : '已暂停 AI 处理'}</div>
+        <div style="font-size:13.5px;font-weight:600;">${granted ? 'AI 陪伴与智能整理' : 'AI 陪伴与整理已暂停'}</div>
         <div style="font-size:11.5px;opacity:0.80;margin-top:3px;line-height:1.5;">
           ${granted
             ? `丘比特陪伴与智能整理仅在你主动使用时开启，${noTrain ? '默认永不用于任何 AI 模型训练' : '严格遵守隐私协议保护'}。`
             : '已暂停丘比特对话与智能整理；你的私人手帐仍可正常浏览与手动记录，随时可重新开启。'}
         </div>
       </div>
-      <button class="s-pill ${granted ? 'is-active' : ''}" id="btnToggleAiConsent" type="button" aria-pressed="${granted ? 'true' : 'false'}">${granted ? '已开启 AI 陪伴与整理' : '已暂停 AI 处理'}</button>
+      <button class="s-pill ${granted ? 'is-active' : ''}" id="btnToggleAiConsent" type="button" aria-pressed="${granted ? 'true' : 'false'}">${granted ? '已开启' : '已暂停'}</button>
     </div>
   `;
   const toggleBtn = container.querySelector('#btnToggleAiConsent');
@@ -10392,6 +11665,9 @@ async function handleBiometricsToggleClick(rootEl) {
 
 /* Sheet 4: 设置与隐私安全 */
 function openSettingsSheet() {
+  if (state.playingVoiceId) {
+    stopVoicePlayback({ resetProgress: false });
+  }
   const body = document.getElementById('settingsSheetBody');
   const email = state.session?.email || '当前私密会话';
   const nativeBio = isNativeIos() && hasNativeChannel('mwBiometrics');
@@ -10417,7 +11693,7 @@ function openSettingsSheet() {
     <div class="s-card">
       <div class="s-label"><span>光影与琉璃氛围</span><span>实时切换</span></div>
       <div class="s-pill-row">
-        <button class="s-pill ${state.lighting === 'daylight' ? 'is-active' : ''}" data-set-light="daylight" type="button">晨光通透（原图不虚化）</button>
+        <button class="s-pill ${state.lighting === 'daylight' ? 'is-active' : ''}" data-set-light="daylight" type="button">晨光通透（浅色特调）</button>
         <button class="s-pill ${state.lighting === 'evening' ? 'is-active' : ''}" data-set-light="evening" type="button">暮色深琉璃</button>
       </div>
     </div>
@@ -11603,6 +12879,9 @@ function stepTicketModal(delta) {
 }
 
 function openTicketModalById(recId) {
+  if (state.playingVoiceId) {
+    stopVoicePlayback({ resetProgress: false });
+  }
   const p = currentPerson();
   if (!p || isSilverPerson(p)) return;
   const photos = sortRecordsChronologically(p.records || []).filter((r) => r.type === 'photo' && r.img);
@@ -11923,7 +13202,7 @@ async function seedDemoPackIntoBackend() {
         method: 'POST',
         body: {
           nameCn: src.name,
-          roleTag: (src.role || '').split('·').pop().trim() || '手帐人物',
+          roleTag: (src.role || '').split('·').pop().trim() || '朋友',
           contextSub: String(contextSub).slice(0, 120),
           shortMemo: String(shortMemo).slice(0, 240),
           traits: rawFacts.slice(0, 4).map((f) => String(f.text || '').slice(0, 180)).filter(Boolean),
@@ -12246,29 +13525,102 @@ function resetSeedProgressUi() {
   if (btn) btn.disabled = false;
 }
 
+function clearAuthOtpResendCooldown() {
+  if (state.otpCooldownTimer) {
+    clearInterval(state.otpCooldownTimer);
+    state.otpCooldownTimer = null;
+  }
+  state.otpCooldownUntil = 0;
+}
+
+function getAuthOtpCooldownRemainingSec() {
+  if (!state.otpCooldownUntil) return 0;
+  const rem = Math.ceil((state.otpCooldownUntil - Date.now()) / 1000);
+  return rem > 0 ? rem : 0;
+}
+
+function isAuthOtpRowVisible() {
+  const otpRow = document.getElementById('authOtpRow');
+  return Boolean(otpRow && otpRow.style.display !== 'none' && !otpRow.hidden);
+}
+
+function syncAuthOtpCtaStates() {
+  const emailVal = (document.getElementById('authEmailInput')?.value || '').trim();
+  const otpVal = (document.getElementById('authOtpInput')?.value || '').trim();
+  const consentChecked = Boolean(document.getElementById('authConsentCheckbox')?.checked ?? true);
+  const otpVisible = isAuthOtpRowVisible();
+  const remSec = getAuthOtpCooldownRemainingSec();
+  const emailValid = Boolean(emailVal && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailVal));
+  const codeReady = /^\d{6}$/.test(otpVal);
+
+  const reqBtns = [
+    document.getElementById('btnRequestOtp'),
+    document.getElementById('btnAuthRequestOtp'),
+    document.getElementById('btnAuthOtpResend'),
+  ].filter(Boolean);
+  reqBtns.forEach((b) => {
+    const cooling = otpVisible && remSec > 0;
+    b.disabled = Boolean(state.otpRequesting || cooling);
+    b.classList.toggle('is-ready', Boolean(emailValid && consentChecked && !cooling && !state.otpRequesting));
+  });
+
+  const verifyBtns = [
+    document.getElementById('btnVerifyOtp'),
+    document.getElementById('btnAuthVerifyOtp'),
+  ].filter(Boolean);
+  verifyBtns.forEach((vb) => {
+    vb.disabled = Boolean(state.otpVerifying || (otpVisible && !codeReady));
+    vb.classList.toggle('is-ready', Boolean(codeReady && consentChecked && !state.otpVerifying));
+  });
+}
+
 function syncAuthOtpRequestBtnUi(otpRowVisible) {
   const reqBtn = document.getElementById('btnRequestOtp');
-  if (!reqBtn) return;
-  if (otpRowVisible) {
-    reqBtn.textContent = '重新发送';
-    reqBtn.classList.remove('s-btn-primary');
-    reqBtn.classList.add('s-btn-ghost', 'is-secondary');
-  } else {
-    reqBtn.textContent = '发送验证码';
-    reqBtn.classList.remove('s-btn-ghost');
-    reqBtn.classList.add('s-btn-primary');
-    const caps = state.authCapabilities || {};
-    const hasPrimaryAbove = Boolean(
-      caps.devQuickLoginEnabled
-      || (caps.appleSignInEnabled && isNativeIos() && hasNativeChannel('mwAuth')),
-    );
-    reqBtn.classList.toggle('is-secondary', hasPrimaryAbove);
+  const resendAlias = document.getElementById('btnAuthOtpResend');
+  const remSec = getAuthOtpCooldownRemainingSec();
+  if (reqBtn) {
+    if (otpRowVisible) {
+      reqBtn.textContent = remSec > 0 ? `重新发送 (${remSec}s)` : '重新发送';
+      reqBtn.classList.remove('s-btn-primary');
+      reqBtn.classList.add('s-btn-ghost', 'is-secondary');
+    } else {
+      reqBtn.textContent = '发送验证码';
+      reqBtn.classList.remove('s-btn-ghost');
+      reqBtn.classList.add('s-btn-primary');
+      const caps = state.authCapabilities || {};
+      const hasPrimaryAbove = Boolean(
+        caps.devQuickLoginEnabled
+        || (caps.appleSignInEnabled && isNativeIos() && hasNativeChannel('mwAuth')),
+      );
+      reqBtn.classList.toggle('is-secondary', hasPrimaryAbove);
+    }
   }
+  if (resendAlias) {
+    resendAlias.textContent = remSec > 0 ? `重新发送 (${remSec}s)` : '重新发送';
+  }
+  syncAuthOtpCtaStates();
+}
+
+function startAuthOtpResendCooldown(seconds = 60) {
+  clearAuthOtpResendCooldown();
+  state.otpCooldownUntil = Date.now() + Math.max(1, Number(seconds) || 60) * 1000;
+  syncAuthOtpRequestBtnUi(true);
+  state.otpCooldownTimer = setInterval(() => {
+    const rem = getAuthOtpCooldownRemainingSec();
+    if (rem <= 0) {
+      clearAuthOtpResendCooldown();
+      syncAuthOtpRequestBtnUi(isAuthOtpRowVisible());
+      return;
+    }
+    syncAuthOtpRequestBtnUi(isAuthOtpRowVisible());
+  }, 1000);
 }
 
 function resetAuthGateUi() {
+  clearAuthOtpResendCooldown();
   state.otpChallenge = null;
   state.otpRequesting = false;
+  state.otpVerifying = false;
   const emailEl = document.getElementById('authEmailInput');
   const otpEl = document.getElementById('authOtpInput');
   const otpRow = document.getElementById('authOtpRow');
@@ -12289,10 +13641,12 @@ function resetAuthGateUi() {
     briefBtn.setAttribute('aria-expanded', 'false');
     briefBtn.textContent = '查看隐私要点 ▾';
   }
+  syncAuthOtpCtaStates();
 }
 
 function resetAllAccountState({ skipNativePurge = false } = {}) {
   bumpSessionEpoch();
+  clearAuthOtpResendCooldown();
   abortCupidStream('logout');
   saveSession(null);
   clearAccountStorage(
@@ -12321,6 +13675,7 @@ function resetAllAccountState({ skipNativePurge = false } = {}) {
   state.dirFilter = 'all';
   state.dirSearchQuery = '';
   state.dirInboxExpanded = false;
+  state.inboxExpanded = false;
   state.showNewPersonForm = false;
   state.capMode = 'voice';
   state.capTargetMode = 'global';
@@ -12328,7 +13683,8 @@ function resetAllAccountState({ skipNativePurge = false } = {}) {
   state.shieldGlobalOpen = false;
   clearSilverVaultAutoRelock();
   state.silverVaultUnlocked = false;
-  state.silverPin = loadSilverPin();
+  state.silverPin = '';
+  state.silverPinConfigured = false;
   state.silverChangePinMode = false;
   state.unveiledIds.clear();
   state.dossierRevealedIds.clear();
@@ -12380,6 +13736,7 @@ function resetAllAccountState({ skipNativePurge = false } = {}) {
   state.faceIdLock = false;
   state.capNativePhotoFile = null;
   state.captureSubmitting = false;
+  state.captureTranscriptUserEdited = false;
   state.capReminderDateManual = false;
   state.folioFactsExpandedByPerson.clear();
   state.expandedRecordIds.clear();
@@ -12388,6 +13745,9 @@ function resetAllAccountState({ skipNativePurge = false } = {}) {
   state.careRibbonExpanded = false;
   state.lastFadedFactByPerson.clear();
   state.inboxTierDraftById.clear();
+  state.inboxRenameDraftById.clear();
+  state.inboxRenameOpenIds.clear();
+  state.inboxMergeOpenIds.clear();
   state.inboxRevealedIds.clear();
   stopCaptureVoice({ keepBlob: false, skipCancelBridge: false });
   stopCupidVoiceDictation();
@@ -12582,9 +13942,10 @@ function applyAuthCapabilitiesToUi() {
   if (appleBtn) appleBtn.hidden = !showApple;
   if (otpForm) otpForm.hidden = !showEmail;
   if (divider) divider.hidden = !((showQuick || showApple) && showEmail);
-  if (reqBtn) {
+  if (reqBtn && !isAuthOtpRowVisible()) {
     reqBtn.classList.toggle('is-secondary', showQuick || showApple);
   }
+  syncAuthOtpCtaStates();
 }
 
 async function loadAuthCapabilities() {
@@ -12657,9 +14018,13 @@ async function recordInitialAuthConsents() {
 
 function openAuthGate() {
   stopVoicePlayback({ resetProgress: true });
-  resetAuthGateUi();
+  const gateEl = document.getElementById('authGateOverlay');
+  const alreadyOpen = Boolean(gateEl?.classList.contains('is-open'));
+  if (!alreadyOpen) {
+    resetAuthGateUi();
+  }
   applyAuthCapabilitiesToUi();
-  document.getElementById('authGateOverlay').classList.add('is-open');
+  if (gateEl) gateEl.classList.add('is-open');
   syncModalAriaState();
   syncNativeStatusBar();
   loadAuthCapabilities().catch((err) => logDebugError('openAuthGate.capabilities', err));
@@ -12759,6 +14124,13 @@ async function handleQuickGuestLogin() {
 async function handleManualRequestOtp() {
   if (!ensureAuthConsentChecked()) return;
   if (state.otpRequesting) return;
+  const otpVisible = isAuthOtpRowVisible();
+  const remCooldown = getAuthOtpCooldownRemainingSec();
+  if (otpVisible && remCooldown > 0) {
+    const hint = document.getElementById('authHint');
+    if (hint) hint.textContent = `验证码已发出，请 ${remCooldown} 秒后再重新发送`;
+    return;
+  }
   const email = (document.getElementById('authEmailInput').value || '').trim().toLowerCase();
   const hint = document.getElementById('authHint');
   if (!email || !email.includes('@')) {
@@ -12766,6 +14138,7 @@ async function handleManualRequestOtp() {
     return;
   }
   state.otpRequesting = true;
+  syncAuthOtpCtaStates();
   hint.textContent = '正在发送验证码…';
   try {
     const ch = await apiJson('/auth/email/otp:request', {
@@ -12774,23 +14147,26 @@ async function handleManualRequestOtp() {
     });
     state.otpChallenge = { challengeId: ch.challengeId, email };
     document.getElementById('authOtpRow').style.display = 'flex';
-    syncAuthOtpRequestBtnUi(true);
+    startAuthOtpResendCooldown(60);
     if (ch.devOtpCode && state.authCapabilities?.devQuickLoginEnabled) {
       document.getElementById('authOtpInput').value = ch.devOtpCode;
       hint.textContent = '测试验证码已自动填入，轻点登录即可';
     } else {
-      hint.textContent = '验证码已发送，请查收邮箱';
+      hint.textContent = '验证码已发送，请查收邮箱并输入 6 位验证码';
       document.getElementById('authOtpInput').focus();
     }
+    syncAuthOtpCtaStates();
   } catch (err) {
     hint.textContent = err.message || '发送失败';
   } finally {
     state.otpRequesting = false;
+    syncAuthOtpCtaStates();
   }
 }
 
 async function handleManualVerifyOtp(e) {
-  e.preventDefault();
+  if (e && typeof e.preventDefault === 'function') e.preventDefault();
+  if (state.otpVerifying) return;
   const hint = document.getElementById('authHint');
   const currentEmail = (document.getElementById('authEmailInput')?.value || '').trim().toLowerCase();
   const otpInput = document.getElementById('authOtpInput');
@@ -12803,6 +14179,7 @@ async function handleManualVerifyOtp(e) {
   }
   // Never silently log into a stale cached email if the user edited the email field (MW-079)
   if (state.otpChallenge && state.otpChallenge.email !== currentEmail) {
+    clearAuthOtpResendCooldown();
     state.otpChallenge = null;
     if (otpInput) otpInput.value = '';
     if (otpRow) otpRow.style.display = 'none';
@@ -12815,12 +14192,15 @@ async function handleManualVerifyOtp(e) {
     return;
   }
   if (!ensureAuthConsentChecked()) return;
+  state.otpVerifying = true;
+  syncAuthOtpCtaStates();
   hint.textContent = '正在核验并开启你的手帐…';
   try {
     const verified = await apiJson('/auth/email/otp:verify', {
       method: 'POST',
       body: { challengeId: state.otpChallenge.challengeId, email: currentEmail, code },
     });
+    clearAuthOtpResendCooldown();
     saveSession({
       userId: verified.userId,
       email: currentEmail,
@@ -12832,6 +14212,9 @@ async function handleManualVerifyOtp(e) {
     closeAuthGate();
   } catch (err) {
     hint.textContent = err.message || '验证码无效或已过期';
+  } finally {
+    state.otpVerifying = false;
+    syncAuthOtpCtaStates();
   }
 }
 
@@ -12975,10 +14358,15 @@ function wireEvents() {
     logDebugError('wireEvents.reducedMotion', err);
   }
 
-  // MW-114 & Decision #3: Hibernate orb animation & auto-relock Silver Stealth Vault on app/tab hide
+  // MW-114 & Decision #3: Hibernate orb animation, stop audio & auto-relock Silver Stealth Vault on app/tab hide
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && state.silverVaultUnlocked) {
-      lockSilverVaultNow({ silent: true });
+    if (document.hidden) {
+      if (state.playingVoiceId) {
+        stopVoicePlayback({ resetProgress: false });
+      }
+      if (state.silverVaultUnlocked) {
+        lockSilverVaultNow({ silent: true });
+      }
     }
     syncOrbAnimationLifecycle({ paintStatic: true });
   });
@@ -13024,10 +14412,13 @@ function wireEvents() {
     syncChromaForPerson(currentPerson());
   });
 
-  // Auth Gate, Apple Sign-In, Policy Modals & PIPL Consent + IME guards (MW-096)
+  // Auth Gate, Apple Sign-In, Policy Modals & PIPL Consent + IME guards (MW-096 & Part II #5/#7)
   document.getElementById('btnQuickGuestLogin')?.addEventListener('click', handleQuickGuestLogin);
   document.getElementById('btnAppleSignIn')?.addEventListener('click', handleAppleSignIn);
   document.getElementById('btnRequestOtp')?.addEventListener('click', handleManualRequestOtp);
+  document.getElementById('btnAuthRequestOtp')?.addEventListener('click', handleManualRequestOtp);
+  document.getElementById('btnAuthOtpResend')?.addEventListener('click', handleManualRequestOtp);
+  document.getElementById('btnAuthVerifyOtp')?.addEventListener('click', handleManualVerifyOtp);
   document.getElementById('authOtpForm')?.addEventListener('submit', handleManualVerifyOtp);
   document.querySelectorAll('[data-open-policy]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
@@ -13042,23 +14433,33 @@ function wireEvents() {
     if (e.target === e.currentTarget) closePolicyModal();
   });
   const authEmailEl = document.getElementById('authEmailInput');
+  const authOtpEl = document.getElementById('authOtpInput');
   attachImeEnterGuard(authEmailEl);
-  attachImeEnterGuard(document.getElementById('authOtpInput'));
+  attachImeEnterGuard(authOtpEl, (e) => {
+    e.preventDefault();
+    handleManualVerifyOtp(e);
+  });
   attachImeEnterGuard(document.getElementById('stepUpOtpInput'));
   if (authEmailEl) {
     authEmailEl.addEventListener('input', () => {
+      syncAuthOtpCtaStates();
       if (!state.otpChallenge) return;
       const cur = (authEmailEl.value || '').trim().toLowerCase();
       if (cur !== state.otpChallenge.email) {
+        clearAuthOtpResendCooldown();
         state.otpChallenge = null;
-        const otpEl = document.getElementById('authOtpInput');
         const otpRow = document.getElementById('authOtpRow');
         const hint = document.getElementById('authHint');
-        if (otpEl) otpEl.value = '';
+        if (authOtpEl) authOtpEl.value = '';
         if (otpRow) otpRow.style.display = 'none';
         syncAuthOtpRequestBtnUi(false);
         if (hint) hint.textContent = '邮箱已更改，请重新点击「发送验证码」';
       }
+    });
+  }
+  if (authOtpEl) {
+    authOtpEl.addEventListener('input', () => {
+      syncAuthOtpCtaStates();
     });
   }
   const consentCb = document.getElementById('authConsentCheckbox');
@@ -13067,6 +14468,7 @@ function wireEvents() {
       if (consentCb.checked) {
         document.getElementById('authConsentBox')?.classList.remove('is-error');
       }
+      syncAuthOtpCtaStates();
     });
   }
   const toggleBriefBtn = document.getElementById('btnTogglePrivacyBrief');
@@ -13130,20 +14532,36 @@ function wireEvents() {
     if (e.target === e.currentTarget) closeForgetModal();
   });
 
-  // Reusable Silver Vault 4-Digit PIN Modal
+  // Reusable Silver Vault 4–6 Digit PIN Setup & Verification Modal (Part II #30)
   const pinForm = document.getElementById('mwPinModalForm');
   const pinInputEl = document.getElementById('mwPinModalInput');
   attachImeEnterGuard(pinInputEl);
   pinForm?.addEventListener('submit', (e) => {
     e.preventDefault();
     const val = (pinInputEl?.value || '').trim();
-    if (val === state.silverPin) {
-      markSilverVaultUnlocked();
+    const st = document.getElementById('mwPinModalStatus');
+    const modalMode = state.pinModalState?.mode || (state.silverPinConfigured ? 'verify' : 'setup');
+    const shouldUnlock = state.pinModalState ? state.pinModalState.unlockOnSuccess !== false : true;
+    if (modalMode === 'setup' || !state.silverPinConfigured) {
+      if (!persistConfiguredSilverPin(val)) {
+        if (st) st.textContent = '请输入 4 至 6 位纯数字作为银箭独立保护密码';
+        return;
+      }
+      if (shouldUnlock) {
+        markSilverVaultUnlocked();
+      }
       triggerHaptic('selection');
       closeSilverPinModal(true);
-    } else {
-      const st = document.getElementById('mwPinModalStatus');
-      if (st) st.textContent = '密码不正确，请核对后重试';
+      return;
+    }
+    if (val === state.silverPin) {
+      if (shouldUnlock) {
+        markSilverVaultUnlocked();
+      }
+      triggerHaptic('selection');
+      closeSilverPinModal(true);
+    } else if (st) {
+      st.textContent = '密码不正确，请核对后重试';
     }
   });
   document.getElementById('btnPinModalCancel')?.addEventListener('click', () => closeSilverPinModal(false));
@@ -13200,7 +14618,10 @@ function wireEvents() {
 
   // Top bar & Hero Expand/Collapse Toggle
   document.getElementById('btnOpenSettings').addEventListener('click', openSettingsSheet);
-  document.getElementById('btnOpenSpotlight').addEventListener('click', openSpotlight);
+  document.getElementById('btnOpenSpotlight').addEventListener('click', () => {
+    if (state.playingVoiceId) stopVoicePlayback({ resetProgress: false });
+    openSpotlight();
+  });
   document.getElementById('btnHeroExpandToggle')?.addEventListener('click', () => {
     state.heroManualExpanded = !state.heroManualExpanded;
     if (state.heroManualExpanded) state.heroCollapseMode = 'expanded';
@@ -13287,9 +14708,15 @@ function wireEvents() {
     }
   });
 
-  // Hybrid Dock Voice Orb (UX-P1-03: Hold -> Split-Arc with Slide-Left Cancel, Slide-Up Hands-Free Lock, Slide-Right Current; Quick Tap -> 1-tap immediate listening!)
+  // Hybrid Dock Voice Orb (Part II #8 & UX-P1-03: Bulletproof iOS Press-and-Hold-to-Release + Slide-Left Cancel + Slide-Up Lock + Quick Tap)
   const voiceOrb = document.getElementById('dockVoiceOrb');
-  let holdTimer = null, didHold = false, orbGestureActive = false, startX = 0, startY = 0;
+  let holdTimer = null;
+  let didHold = false;
+  let orbGestureActive = false;
+  let activeOrbTouchId = null;
+  let orbPressStartedAt = 0;
+  let startX = 0;
+  let startY = 0;
   const clearHold = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
   const resolveSlideRoute = (dx, dy) => {
     if (dx < -52 && Math.abs(dx) >= Math.abs(dy) * 0.75) return 'cancel';
@@ -13297,18 +14724,35 @@ function wireEvents() {
     if (dx > 52 && dx >= Math.abs(dy) * 0.75) return 'current';
     return null;
   };
-  const onOrbWindowMove = (e) => {
+  const updateOrbSlideCoordinates = (clientX, clientY) => {
     if (!orbGestureActive || !state.voiceArc.open) return;
-    const dx = (e.clientX || 0) - startX;
-    const dy = (e.clientY || 0) - startY;
+    const dx = (clientX || 0) - startX;
+    const dy = (clientY || 0) - startY;
     setVoiceArcRouteHighlight(resolveSlideRoute(dx, dy));
   };
-  const onOrbWindowUp = () => {
+  const onOrbWindowMove = (e) => {
+    updateOrbSlideCoordinates(e.clientX, e.clientY);
+  };
+  const onOrbWindowTouchMove = (e) => {
+    if (!orbGestureActive || activeOrbTouchId === null) return;
+    const touch = Array.from(e.touches || []).find((t) => t.identifier === activeOrbTouchId);
+    if (touch) {
+      updateOrbSlideCoordinates(touch.clientX, touch.clientY);
+    }
+  };
+  const finishOrbHoldRelease = () => {
     if (!orbGestureActive) return;
     orbGestureActive = false;
+    activeOrbTouchId = null;
     window.removeEventListener('pointermove', onOrbWindowMove);
-    window.removeEventListener('pointerup', onOrbWindowUp);
-    window.removeEventListener('pointercancel', onOrbWindowUp);
+    window.removeEventListener('pointerup', onOrbPointerFinish);
+    window.removeEventListener('pointercancel', onOrbPointerFinish);
+    window.removeEventListener('touchmove', onOrbWindowTouchMove);
+    window.removeEventListener('touchend', onOrbTouchFinish);
+    window.removeEventListener('touchcancel', onOrbTouchFinish);
+    state.voiceArc.orbHoldActive = false;
+    syncModalAriaState();
+
     const chosenRoute = state.voiceArc.activeRoute;
     setVoiceArcRouteHighlight(null);
     if (!state.voiceArc.open) return;
@@ -13326,48 +14770,134 @@ function wireEvents() {
     const hasRec = Boolean(
       state.voiceArc.nativeAudioUrl
       || state.voiceArc.recordedChunks.length
+      || state.voiceArc.mediaRecorder
       || state.voiceArc.mode === 'ios_native'
       || state.voiceArc.isIosNativeSession,
     );
-    const holdOpenMs = state.voiceArc.startedAt ? Math.max(0, Date.now() - state.voiceArc.startedAt) : 0;
+    const holdElapsedMs = Math.max(
+      state.voiceArc.openedAt ? (Date.now() - state.voiceArc.openedAt) : 0,
+      orbPressStartedAt ? (Date.now() - orbPressStartedAt) : 0,
+    );
+    const activeP = state.scale === 'moments' ? null : currentPerson();
+    const defaultAutoMulti = !(activeP && isSilverPerson(activeP));
+
     if (chosenRoute === 'current' && (txt || hasRec)) {
       submitVoiceArc(false);
     } else if (!state.voiceArc.lockedHandsFree && (chosenRoute === 'auto' || chosenRoute === null)) {
-      if (txt || (hasRec && holdOpenMs >= 1500)) {
-        submitVoiceArc(true);
+      if (txt || (hasRec && holdElapsedMs >= 1200)) {
+        submitVoiceArc(chosenRoute === 'auto' ? true : defaultAutoMulti);
       } else {
         state.voiceArc.lockedHandsFree = true;
         updateVoiceArcTimerText();
       }
     }
   };
+  function onOrbPointerFinish(e) {
+    // Part II #8: Ignore synthetic WebKit pointercancel while physical touch finger is still pressed!
+    if (e && e.type === 'pointercancel' && activeOrbTouchId !== null) {
+      return;
+    }
+    finishOrbHoldRelease();
+  }
+  function onOrbTouchFinish(e) {
+    if (activeOrbTouchId !== null && e && e.changedTouches) {
+      const ended = Array.from(e.changedTouches).some((t) => t.identifier === activeOrbTouchId);
+      if (!ended) return;
+    }
+    activeOrbTouchId = null;
+    clearHold();
+    finishOrbHoldRelease();
+  }
+
+  voiceOrb.addEventListener('touchstart', (e) => {
+    // Prevent iOS Safari long-press text selection / callout / synthetic pointercancel!
+    if (e.cancelable) e.preventDefault();
+    if (e.changedTouches && e.changedTouches[0]) {
+      activeOrbTouchId = e.changedTouches[0].identifier;
+      startX = e.changedTouches[0].clientX || 0;
+      startY = e.changedTouches[0].clientY || 0;
+    }
+    if (!orbPressStartedAt) orbPressStartedAt = Date.now();
+    if (!didHold && !holdTimer && !orbGestureActive) {
+      holdTimer = setTimeout(() => {
+        didHold = true;
+        holdTimer = null;
+        orbGestureActive = true;
+        openVoiceArc({ fromOrbHold: true });
+        window.addEventListener('pointermove', onOrbWindowMove);
+        window.addEventListener('pointerup', onOrbPointerFinish);
+        window.addEventListener('pointercancel', onOrbPointerFinish);
+        window.addEventListener('touchmove', onOrbWindowTouchMove, { passive: true });
+        window.addEventListener('touchend', onOrbTouchFinish);
+        window.addEventListener('touchcancel', onOrbTouchFinish);
+      }, 320);
+    }
+  }, { passive: false });
+  voiceOrb.addEventListener('touchend', (e) => {
+    if (activeOrbTouchId !== null && e.changedTouches) {
+      const ended = Array.from(e.changedTouches).some((t) => t.identifier === activeOrbTouchId);
+      if (!ended) return;
+    }
+    const wasQuickTouchTap = Boolean(!didHold && !orbGestureActive);
+    activeOrbTouchId = null;
+    orbPressStartedAt = 0;
+    clearHold();
+    if (orbGestureActive) {
+      finishOrbHoldRelease();
+    } else if (wasQuickTouchTap) {
+      if (e.cancelable) e.preventDefault();
+      openCaptureSheet('voice', { autoStartVoice: true });
+    }
+  });
+  voiceOrb.addEventListener('touchcancel', () => {
+    activeOrbTouchId = null;
+    orbPressStartedAt = 0;
+    clearHold();
+    if (orbGestureActive) finishOrbHoldRelease();
+  });
   voiceOrb.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     didHold = false;
     orbGestureActive = false;
+    orbPressStartedAt = Date.now();
     startX = e.clientX || 0;
     startY = e.clientY || 0;
+    if (typeof voiceOrb.setPointerCapture === 'function' && e.pointerId !== undefined) {
+      try { voiceOrb.setPointerCapture(e.pointerId); } catch (_) {}
+    }
     clearHold();
     holdTimer = setTimeout(() => {
       didHold = true;
       holdTimer = null;
       orbGestureActive = true;
-      triggerHaptic('voiceArm');
-      openVoiceArc();
+      openVoiceArc({ fromOrbHold: true });
       window.addEventListener('pointermove', onOrbWindowMove);
-      window.addEventListener('pointerup', onOrbWindowUp);
-      window.addEventListener('pointercancel', onOrbWindowUp);
-    }, 340);
+      window.addEventListener('pointerup', onOrbPointerFinish);
+      window.addEventListener('pointercancel', onOrbPointerFinish);
+      window.addEventListener('touchmove', onOrbWindowTouchMove, { passive: true });
+      window.addEventListener('touchend', onOrbTouchFinish);
+      window.addEventListener('touchcancel', onOrbTouchFinish);
+    }, 320);
   });
   voiceOrb.addEventListener('pointermove', (e) => {
-    if (holdTimer && Math.hypot((e.clientX || 0) - startX, (e.clientY || 0) - startY) > 14) {
+    if (holdTimer && Math.hypot((e.clientX || 0) - startX, (e.clientY || 0) - startY) > 16) {
       clearHold();
     }
   });
-  voiceOrb.addEventListener('pointerup', clearHold);
-  voiceOrb.addEventListener('pointercancel', clearHold);
+  voiceOrb.addEventListener('pointerup', () => {
+    orbPressStartedAt = 0;
+    clearHold();
+  });
+  voiceOrb.addEventListener('pointercancel', (e) => {
+    if (activeOrbTouchId !== null && e.pointerType === 'touch') return;
+    orbPressStartedAt = 0;
+    clearHold();
+  });
   voiceOrb.addEventListener('contextmenu', (e) => e.preventDefault());
+  voiceOrb.addEventListener('selectstart', (e) => e.preventDefault());
   voiceOrb.addEventListener('click', (e) => {
     clearHold();
+    orbPressStartedAt = 0;
     if (didHold) {
       e.preventDefault();
       e.stopPropagation();
@@ -13407,6 +14937,12 @@ function wireEvents() {
     });
   }
   if (voiceStage) {
+    voiceStage.addEventListener('contextmenu', (e) => {
+      if (!e.target?.closest?.('textarea, input')) e.preventDefault();
+    });
+    voiceStage.addEventListener('selectstart', (e) => {
+      if (!e.target?.closest?.('textarea, input')) e.preventDefault();
+    });
     let stageSwipeActive = false;
     let stageStartX = 0;
     let stageStartY = 0;
@@ -13449,7 +14985,7 @@ function wireEvents() {
   }
 
   document.getElementById('btnVoiceArcPause')?.addEventListener('click', togglePauseVoiceArc);
-  document.getElementById('btnLaunchSplitArc')?.addEventListener('click', openVoiceArc);
+  document.getElementById('btnLaunchSplitArc')?.addEventListener('click', () => openVoiceArc({ fromOrbHold: false }));
   document.getElementById('btnRouteAuto')?.addEventListener('click', () => submitVoiceArc(true));
   document.getElementById('btnRouteCurrent')?.addEventListener('click', () => submitVoiceArc(false));
   document.getElementById('btnRouteCancel')?.addEventListener('click', cancelVoiceArc);
@@ -13497,7 +15033,7 @@ function wireEvents() {
   }
   document.getElementById('cupidChatForm').addEventListener('submit', (e) => {
     e.preventDefault();
-    if (state.cupidVoice.recording) {
+    if (state.cupidVoice.recording || state.cupidVoice.preparing) {
       stopCupidVoiceDictation();
     }
     const inp = document.getElementById('cupidChatInput');
@@ -13506,7 +15042,7 @@ function wireEvents() {
       return;
     }
     const q = inp ? inp.value : '';
-    const hasPayload = Boolean((q || '').trim() || (state.cupidScope !== 'global' && state.cupidAttachedIds.size > 0));
+    const hasPayload = Boolean((q || '').trim() || state.cupidAttachedIds.size > 0);
     if (!hasPayload) return;
     if (inp) {
       inp.value = '';
@@ -13602,7 +15138,13 @@ function wireEvents() {
 
   const capTextareaEl = document.getElementById('capTextarea');
   attachImeEnterGuard(capTextareaEl);
-  capTextareaEl.addEventListener('input', updateCapturePreview);
+  capTextareaEl.addEventListener('input', () => {
+    state.captureTranscriptUserEdited = true;
+    updateCapturePreview();
+  });
+  capTextareaEl.addEventListener('paste', () => {
+    state.captureTranscriptUserEdited = true;
+  });
   document.getElementById('btnCapSaveDirect')?.addEventListener('click', () => commitSmartCapture(document.getElementById('capTextarea').value, null));
 
   // Sheets close (debounced against iOS touch ghost-clicks right after openSheet)
@@ -14103,30 +15645,37 @@ async function boot() {
   }
 
   applyAuthCapabilitiesToUi();
+
+  // Part II #1: Frame-0 immediate Auth Gate reveal when no saved session token exists (NEVER wait on network!)
+  if (!state.session || !state.session.accessToken) {
+    openAuthGate();
+    document.documentElement.classList.remove('mw-booting');
+    syncNativeStatusBar();
+    syncOrbAnimationLifecycle({ paintStatic: true });
+    return;
+  }
+
   try {
-    if (state.session && state.session.accessToken) {
-      loadAuthCapabilities().catch((err) => logDebugError('boot.capabilities', err));
-      try {
-        await refreshBootstrap({ keepPersonId: false });
-        closeAuthGate();
-        return;
-      } catch (err) {
-        // MW-043: ONLY wipe session & open Auth Gate on verified 401 auth rejection (post-refresh)!
-        // Network errors, offline/airplane mode, timeouts, and 502/503/504 cold starts MUST preserve the session!
-        const isConfirmedAuthRejection = Boolean(
-          err && (err.authRejected || (err.status === 401 && !err.isTransient && !state.session?.accessToken)),
-        );
-        if (isConfirmedAuthRejection) {
-          saveSession(null);
-          openAuthGate();
-          return;
-        }
-        closeAuthGate();
-        setOfflineState(true, '当前网络离线或服务唤醒中 · 登录态已安全保留');
+    loadAuthCapabilities().catch((err) => logDebugError('boot.capabilities', err));
+    try {
+      await refreshBootstrap({ keepPersonId: false });
+      closeAuthGate();
+      return;
+    } catch (err) {
+      // MW-043: ONLY wipe session & open Auth Gate on verified 401 auth rejection (post-refresh)!
+      // Network errors, offline/airplane mode, timeouts, and 502/503/504 cold starts MUST preserve the session!
+      const isConfirmedAuthRejection = Boolean(
+        err && (err.authRejected || (err.status === 401 && !err.isTransient && !state.session?.accessToken)),
+      );
+      if (isConfirmedAuthRejection) {
+        saveSession(null);
+        openAuthGate();
         return;
       }
+      closeAuthGate();
+      setOfflineState(true, '当前网络离线或服务唤醒中 · 登录态已安全保留');
+      return;
     }
-    openAuthGate();
   } finally {
     document.documentElement.classList.remove('mw-booting');
     syncNativeStatusBar();
@@ -14134,4 +15683,23 @@ async function boot() {
   }
 }
 
-boot();
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  boot();
+}
+
+export {
+  cleanJournalBodyText,
+  cleanLivingPageArcText,
+  clampVoicePlaybackClock,
+  deStutterReminderTitle,
+  factCategoryFromFact,
+  factDisplayLabel,
+  isGenuinePrefOrTabooFact,
+  isGenuineTabooFact,
+  isPhantomNonPersonDescriptor,
+  mapBootstrapPerson,
+  matchStoryExtractedFacts,
+  parseMmSsToSeconds,
+  resolveInboxFactConfirmHeading,
+};
+

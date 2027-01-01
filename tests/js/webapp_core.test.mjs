@@ -681,3 +681,164 @@ test('Launch consumer purity, spoken date self-correction, and 0-friend/iOS voic
   assert.match(js, /autoPromoteColdStartFirstPerson\(resolvedCaptureText,\s*res\)/);
 });
 
+test('52-Defect Remediation Track 6A: exported pure helpers (taxonomy, durations, story dedup, reminder de-stutter, phantom guard)', async () => {
+  const appMod = await import('../../src/mindweave/webapp/scripts/app.mjs?v=26');
+
+  // 1. Real audio duration & impossible 0:40 / 0:20 prevention (Part II #13 & #20)
+  assert.equal(appMod.parseMmSsToSeconds('0:26'), 26);
+  assert.equal(appMod.parseMmSsToSeconds('1:05'), 65);
+  assert.equal(appMod.parseMmSsToSeconds(''), 0);
+
+  const mapped = appMod.mapBootstrapPerson({
+    id: '11111111-1111-4111-8111-111111111111',
+    nameCn: '小鹿',
+    tier: 'crystal',
+    materials: [
+      {
+        id: '22222222-2222-4222-8222-222222222222',
+        type: 'voice',
+        title: '毕业旅行去大理',
+        body: '今天跟小鹿在街角一家Bistro聊毕业旅行，她打算去大理待一周。；',
+        mediaUrl: '/v1/materials/22222222-2222-4222-8222-222222222222/media',
+        audioDurationMs: 41200,
+        happenedOn: '2027-01-01',
+        createdAt: '2027-01-01T04:19:55Z',
+      },
+      {
+        id: '33333333-3333-4333-8333-333333333333',
+        type: 'voice',
+        title: '借胶片相机',
+        body: '一段很长很长的语音正文，绝不能再用字数除以三伪造二十秒时长！'.repeat(4),
+        dur: '0:09',
+        happenedOn: '2027-01-01',
+        createdAt: '2027-01-01T04:16:30Z',
+      },
+    ],
+    facts: [
+      { id: 'f1', type: 'event', polarity: 'negative', content: '前阵子赶论文很焦虑', status: 'confirmed' },
+      { id: 'f2', type: 'wish', polarity: 'positive', content: '小鹿打算去大理待一周', triggerDate: '2027-01-09', status: 'confirmed' },
+      { id: 'f3', type: 'taboo', polarity: 'negative', content: '一点香菜都不吃', status: 'confirmed' },
+      { id: 'f4', type: 'date', polarity: 'neutral', content: '公历生日 1月15日', status: 'confirmed' },
+      { id: 'f5', type: 'promise', polarity: 'positive', content: '下周把胶片相机还给阿哲', status: 'confirmed' },
+    ],
+  });
+
+  // Newer createdAt on same happenedOn sorts first; real duration from audioDurationMs / dur
+  assert.equal(mapped.records[0].id, '22222222-2222-4222-8222-222222222222');
+  assert.equal(mapped.records[0].duration, 41);
+  assert.equal(mapped.records[0].createdAt, '2027-01-01T04:19:55Z');
+  assert.equal(mapped.records[0].tag, '语音随记');
+  assert.equal(mapped.records[1].duration, 9);
+  assert.match(mapped.role, /朋友$/);
+
+  const clamped = appMod.clampVoicePlaybackClock({ recDuration: 20, savedDuration: 20, currentTime: 40, progress: 1 });
+  assert.ok(clamped.curSec <= clamped.totalSec, `Numerator ${clamped.curSec} exceeded denominator ${clamped.totalSec}`);
+  assert.notEqual(clamped.label, '0:40 / 0:20');
+
+  // 2. Clean journal body punctuation & taxonomy (Part II #19 & #21)
+  assert.equal(appMod.cleanJournalBodyText('已发正式邮件抄送项目组留痕。；明确按原定排期走。'), '已发正式邮件抄送项目组留痕。明确按原定排期走。');
+
+  const [evFact, wishFact, tabooFact, dateFact, promiseFact] = mapped.facts;
+  assert.equal(evFact.kind, '往事');
+  assert.equal(wishFact.kind, '心愿');
+  assert.equal(tabooFact.kind, '忌口');
+  assert.equal(dateFact.kind, '重要日子');
+  assert.equal(promiseFact.kind, '约定');
+
+  // Only genuine preference/taboo count in 喜好忌口 (N); negative event is NEVER styled as red allergy taboo
+  assert.equal(appMod.isGenuinePrefOrTabooFact(evFact), false);
+  assert.equal(appMod.isGenuinePrefOrTabooFact(wishFact), false);
+  assert.equal(appMod.isGenuinePrefOrTabooFact(dateFact), false);
+  assert.equal(appMod.isGenuinePrefOrTabooFact(promiseFact), false);
+  assert.equal(appMod.isGenuinePrefOrTabooFact(tabooFact), true);
+  assert.equal(appMod.isGenuineTabooFact(evFact), false);
+  assert.equal(appMod.isGenuineTabooFact(tabooFact), true);
+
+  // Dossier fact edit preserves event / wish / date / promise category & type!
+  assert.equal(appMod.factCategoryFromFact({ type: 'event', content: '毕业旅行' }), 'event');
+  assert.equal(appMod.factCategoryFromFact({ type: 'wish', content: '去大理待一周' }), 'wish');
+  assert.equal(appMod.factCategoryFromFact({ type: 'date', content: '1月15日生日' }), 'date');
+  assert.equal(appMod.factCategoryFromFact({ type: 'promise', content: '还相机' }), 'promise');
+
+  // Story-extracted fact deduplication on 纸页 (`all` filter): Dali wish attaches as chip on Dali voice card; standalone manual cilantro taboo stays standalone
+  const dedup = appMod.matchStoryExtractedFacts(mapped.records, [wishFact, tabooFact], '小鹿');
+  const storyChips = dedup.chipsByRecId.get('22222222-2222-4222-8222-222222222222') || [];
+  assert.equal(storyChips.length, 1);
+  assert.match(storyChips[0], /01-09/);
+  assert.deepEqual(dedup.standaloneFacts.map((f) => f.id), ['f3']);
+
+  // 3. De-stutter reminder copy & Inbox pending heading & Phantom descriptor guard (Part II #3, #23, #24)
+  assert.equal(
+    appMod.deStutterReminderTitle('阿哲的公历生日是1月15日', '阿哲', '1月15日'),
+    '公历生日',
+  );
+  assert.equal(
+    appMod.resolveInboxFactConfirmHeading({ kind: 'fact_confirm' }, [{ type: 'date', content: '1月15日生日' }], false),
+    '待确认重要日子',
+  );
+  assert.equal(
+    appMod.resolveInboxFactConfirmHeading({ kind: 'fact_confirm' }, [{ type: 'promise', content: '改天洗胶卷' }], false),
+    '待确认约定',
+  );
+  assert.equal(appMod.isPhantomNonPersonDescriptor('复古胶片相机的主人'), true);
+  assert.equal(appMod.isPhantomNonPersonDescriptor('小鹿'), false);
+  assert.equal(appMod.isPhantomNonPersonDescriptor('周总监'), false);
+});
+
+test('52-Defect Remediation Track 6B: boot frame-0 Auth Gate, speech.ready handshake, iOS orb hold-release, Cupid transcribe, Silver PIN & consumer copy contracts', () => {
+  const js = fs.readFileSync(path.join(WEBAPP_DIR, 'scripts/app.mjs'), 'utf-8');
+
+  // 1. Part II #1 & #5/#7: Frame-0 unblocked Auth Gate + 60s OTP resend countdown
+  assert.match(js, /startAuthOtpResendCooldown/);
+  assert.match(js, /重新发送 \(\$\{/);
+
+  // 2. Part II #2: liveSpeechRecognition: false across all 3 native speech call sites & "正在准备麦克风…" pre-ready state
+  const liveSpeechFalseMatches = js.match(/liveSpeechRecognition:\s*false/g) || [];
+  assert.ok(liveSpeechFalseMatches.length >= 3, `Expected >= 3 liveSpeechRecognition: false call sites, got ${liveSpeechFalseMatches.length}`);
+  assert.match(js, /正在准备麦克风…/);
+
+  // 3. Part II #8: #dockVoiceOrb touchstart/selectstart preventDefault, activeTouchId synthetic pointercancel shield, >= 1200ms auto-submit
+  assert.match(js, /activeOrbTouchId/);
+  assert.match(js, /1200/);
+  assert.match(js, /selectstart/);
+
+  // 4. Part II #9 & #29: Honest recording copy, stopped voice draft duration + ▶ 试听 + 重录, · 语音随记, post-submit "正在转写与整理手帐…"
+  assert.equal(js.includes('开始说话后将实时转写'), false, 'False live-ASR promise must be removed');
+  assert.equal(js.includes('可暂停续录或结束'), false, 'Non-existent pause copy must be removed');
+  assert.match(js, /说完轻点结束，AI 自动转写分拣/);
+  assert.match(js, /已录好语音/);
+  assert.match(js, /▶ 试听/);
+  assert.match(js, /重录/);
+  assert.match(js, /正在转写与整理手帐…/);
+  assert.equal(js.includes("hasRealVoice ? '语音声囊' : '文字速记'"), false);
+
+  // 5. Part II #10 & #12: #btnCupidVoice live timer + POST /v1/captures/transcribe + scrollTop = scrollHeight + userEditedTranscript
+  assert.match(js, /正在聆听你的提问，说完再点一下右侧红钮…/);
+  assert.match(js, /正在转写语音…/);
+  assert.match(js, /\/captures\/transcribe/);
+  assert.match(js, /\.scrollTop\s*=\s*\w+\.scrollHeight/);
+  assert.match(js, /captureTranscriptUserEdited/);
+  assert.match(js, /userEditedTranscript/);
+
+  // 6. Part II #3 & #4: Inbox inline 改名 & 归入已有好友 + default crystal tier (水晶箭 · 记友) in + 新添好友
+  assert.match(js, /data-inbox-toggle-rename/);
+  assert.match(js, /data-inbox-toggle-merge/);
+  assert.match(js, /水晶箭 · 记友/);
+  assert.match(js, /let chosenTier = 'crystal'/);
+
+  // 7. Part II #20, #22 & #28: Zero rawBody.length / 3 duration fabrication, await refreshBootstrap before close/receipt, zero robotic micro-copy
+  assert.equal(js.includes('rawBody.length / 3'), false, 'Fabricated rawBody.length / 3 duration must be removed');
+  for (const robotic of ['语音声囊', '加密入账', '已入帐', '已入账', '手帐人物', '晨光通透（原图不虚化）', '晨光通透 (原图不虚化)']) {
+    assert.equal(js.includes(robotic), false, `Robotic micro-copy must be removed from app.mjs: ${robotic}`);
+  }
+
+  // 8. Part II #30, #31, #32 & #37: Silver mandatory first-time PIN, 0 auto-unlock on creation, Global Cupid Silver exclusion & Global MatDrawer, Silver voice player, Silver locked capture & Directory cue
+  assert.match(js, /silverPinConfigured/);
+  assert.match(js, /设置银箭独立保护密码/);
+  assert.match(js, /设密码/);
+  assert.equal(/if\s*\(\s*chosenTier\s*===\s*'silver'\s*\)\s*markSilverVaultUnlocked\(\)/.test(js), false);
+  assert.match(js, /全局友圈手帐素材 · \$\{/);
+  assert.match(js, /银箭 · 边界档案夹/);
+});
+
+

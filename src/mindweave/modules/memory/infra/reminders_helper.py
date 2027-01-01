@@ -170,9 +170,25 @@ def compute_next_fire_slot(
     return None, None
 
 
-def fact_has_schedulable_date(fact: FactRow) -> bool:
-    if fact.type not in (FactType.DATE.value, FactType.PROMISE.value):
+_REMINDER_ELIGIBLE_FACT_TYPES: frozenset[str] = frozenset(
+    {
+        FactType.DATE.value,
+        FactType.PROMISE.value,
+        FactType.EVENT.value,
+        FactType.WISH.value,
+    }
+)
+
+
+def fact_has_schedulable_date(fact: FactRow, *, local_today: date | None = None) -> bool:
+    if fact.type not in _REMINDER_ELIGIBLE_FACT_TYPES:
         return False
+    if fact.type in (FactType.EVENT.value, FactType.WISH.value):
+        if fact.trigger_date is None:
+            return False
+        if local_today is not None and fact.trigger_date < local_today:
+            return False
+        return True
     if fact.trigger_date is not None:
         return True
     return bool(fact.is_lunar and fact.lunar_month is not None and fact.lunar_day is not None)
@@ -190,10 +206,10 @@ async def upsert_reminder_for_fact(
     now: datetime,
     tz_name: str = "Asia/Shanghai",
 ) -> ReminderRow | None:
-    """Create or update a `ReminderRow` derived from a `date` or `promise` fact."""
+    """Create or update a `ReminderRow` derived from a dated `date`/`promise` or future-dated `event`/`wish` fact."""
     if fact.person_id is None:
         return None
-    if fact.type not in (FactType.DATE.value, FactType.PROMISE.value):
+    if fact.type not in _REMINDER_ELIGIBLE_FACT_TYPES:
         return None
 
     person = await session.scalar(
@@ -207,22 +223,19 @@ async def upsert_reminder_for_fact(
     if person.archived_at is not None or person.state == PersonState.ARCHIVED.value:
         desired_status = ReminderStatus.PAUSED
 
-    has_date = fact_has_schedulable_date(fact)
+    local_today = now.astimezone(ZoneInfo(tz_name)).date()
+    has_date = fact_has_schedulable_date(fact, local_today=local_today)
+    if not has_date:
+        # Never fabricate a bogus `local_today + 1 day 09:00` reminder when no date/lunar anchor exists!
+        return None
+
     existing = await session.scalar(
         select(ReminderRow).where(
             ReminderRow.user_id == scope.user_id,
             ReminderRow.fact_id == fact.id,
         )
     )
-    local_today = now.astimezone(ZoneInfo(tz_name)).date()
-    # When capture is unconfirmed (`proposed`), only create reminder when date/lunar is present;
-    # when confirmed (`active`), create/update if date/lunar is present (or fallback +1 day for promise without explicit date).
     effective_trigger_date = fact.trigger_date
-    if not has_date:
-        if desired_status is ReminderStatus.PROPOSED:
-            return existing
-        # Confirmed promise/date without explicit date defaults to tomorrow 09:00 so user gets reminded
-        effective_trigger_date = local_today + timedelta(days=1)
 
     rule = infer_reminder_rule(fact.type, fact_content, is_lunar=fact.is_lunar)
     target_month: int | None = None
@@ -240,7 +253,7 @@ async def upsert_reminder_for_fact(
                 today_local=local_today,
             )
             if once_date is None:
-                once_date = local_today + timedelta(days=1)
+                return None
     elif effective_trigger_date is not None:
         if rule is ReminderRule.YEARLY:
             target_month = effective_trigger_date.month
@@ -250,7 +263,11 @@ async def upsert_reminder_for_fact(
             target_month = effective_trigger_date.month
             target_day = effective_trigger_date.day
 
-    lead_days = [7, 1, 0] if fact.type == FactType.DATE.value else [1, 0]
+    lead_days = (
+        [7, 1, 0]
+        if fact.type in (FactType.DATE.value, FactType.EVENT.value, FactType.WISH.value)
+        else [1, 0]
+    )
     next_fire_at, next_lead_day = compute_next_fire_slot(
         rule=rule,
         once_date=once_date,

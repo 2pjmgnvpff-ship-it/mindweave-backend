@@ -170,3 +170,29 @@ def test_organ2_css_mobile_ios_redlines_and_cache_version_bump() -> None:
     # Standalone Organ-2 WebKit E2E test exists alongside static wiring checks
     organ2_e2e = REPO_ROOT / "tests" / "e2e" / "verify_organ2_webkit_e2e.py"
     assert organ2_e2e.is_file()
+
+
+def test_launch_52_defect_webapp_js_remediation_contracts() -> None:
+    """Verify Launch 52-Defect JS logic remediation: Silver PIN gate, Global Cupid exclusion, transcribe endpoint, and consumer micro-copy."""
+    js = _read(APP_MJS)
+
+    # 1. Silver Arrow mandatory first-time PIN setup & zero auto-unlock on creation
+    assert "silverPinConfigured" in js
+    assert "设置银箭独立保护密码" in js
+    assert "if (chosenTier === 'silver') markSilverVaultUnlocked();" not in js
+    assert "if (inferredTier === 'silver') markSilverVaultUnlocked();" not in js
+
+    # 2. Global Cupid 100% Silver exclusion & Global Material Drawer
+    assert "全局友圈手帐素材" in js
+    assert "银箭 · 边界档案夹" in js
+
+    # 3. Fast Cupid voice transcription endpoint & explicit userEditedTranscript flag
+    assert "/captures/transcribe" in js
+    assert "userEditedTranscript" in js
+    assert "liveSpeechRecognition: false" in js
+    assert "正在准备麦克风…" in js
+
+    # 4. Warm consumer micro-copy sweep & zero fabricated text-length audio duration
+    assert "rawBody.length / 3" not in js
+    for banned_copy in ("语音声囊", "加密入账", "已入帐", "已入账", "手帐人物"):
+        assert banned_copy not in js, f"Robotic micro-copy still present in app.mjs: {banned_copy}"

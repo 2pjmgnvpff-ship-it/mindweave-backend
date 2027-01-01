@@ -657,7 +657,10 @@ final class MindWeaveLaunchVoiceEvalTests: XCTestCase {
         let inboxBannerB = firstButton(containing: "待确认分拣", timeout: 2.5)
         let hadInboxAfterClip1 = inboxBannerB.exists && isOnScreen(inboxBannerB.frame)
         if hadInboxAfterClip1 {
-            _ = tapElement(inboxBannerB, label: "expand_inbox_after_clip1", settle: 0.85)
+            let preVisibleConfirmB = firstButtonMatchingAny(["新建人物并归档", "确认入档", "确认更新覆盖", "确认建档", "建档"], timeout: 0.8)
+            if !(preVisibleConfirmB.exists && isOnScreen(preVisibleConfirmB.frame)) {
+                _ = tapElement(inboxBannerB, label: "expand_inbox_after_clip1", settle: 0.85)
+            }
             markAndSnap("stepB_06_inbox_expanded_after_clip1", hold: 0.85)
             // Confirm up to 4 pending new-person / fact confirm items if remaining in Inbox
             for idx in 0..<4 {
@@ -806,10 +809,13 @@ final class MindWeaveLaunchVoiceEvalTests: XCTestCase {
         waitUntilClipPlaybackFinishes(timeout: 10.0)
         pause(0.8)
 
-        let neededExplicitSplitTapOnRelease = firstButton(containing: "智能识别分拣", timeout: 1.5).exists
+        let splitBtnAfterHold = firstButton(containing: "智能识别分拣", timeout: 1.5)
+        let neededExplicitSplitTapOnRelease = splitBtnAfterHold.exists
+            && isOnScreen(splitBtnAfterHold.frame)
+            && splitBtnAfterHold.isEnabled
         if neededExplicitSplitTapOnRelease {
             markAndSnap("stepC_10b_clip3_hold_release_stage_state", hold: 0.4)
-            _ = tapButton(containing: "智能识别分拣", timeout: 6, settle: 1.2)
+            _ = tapElement(splitBtnAfterHold, label: "智能识别分拣", settle: 1.2)
         }
         recordObservation("stepC_clip3_press_and_hold_release", [
             "autoSubmittedOnFingerRelease": !neededExplicitSplitTapOnRelease,
@@ -834,7 +840,10 @@ final class MindWeaveLaunchVoiceEvalTests: XCTestCase {
             markAndSnap("stepC_14_directory_after_clip3", hold: 0.8)
             let inboxBannerC = firstButton(containing: "待确认分拣", timeout: 2.0)
             if inboxBannerC.exists && isOnScreen(inboxBannerC.frame) {
-                _ = tapElement(inboxBannerC, label: "expand_inbox_after_clip3", settle: 0.8)
+                let preVisibleConfirmC = firstButtonMatchingAny(["新建人物并归档", "确认入档", "确认更新覆盖", "确认建档", "建档"], timeout: 0.8)
+                if !(preVisibleConfirmC.exists && isOnScreen(preVisibleConfirmC.frame)) {
+                    _ = tapElement(inboxBannerC, label: "expand_inbox_after_clip3", settle: 0.8)
+                }
                 markAndSnap("stepC_15_inbox_chenmo_after_clip3", hold: 0.85)
                 for idx in 0..<4 {
                     let confirmItem = firstButtonMatchingAny(["新建人物并归档", "确认入档", "确认更新覆盖", "确认建档", "建档"], timeout: 1.8)
@@ -868,6 +877,15 @@ final class MindWeaveLaunchVoiceEvalTests: XCTestCase {
         dismissKeyboardSafely()
         XCTAssertTrue(tapButton(containing: "银箭 · 边界", timeout: 10, settle: 0.6), "Step D: Select 银箭 · 边界 tier")
         XCTAssertTrue(tapAnyButton(["添入名册并建页", "创建"], timeout: 12, settle: 1.4), "Step D: Create Silver person 周总监")
+        // Handle mandatory first-time Silver PIN setup if prompted immediately upon creating Silver person
+        let earlyPinField = app.secureTextFields.firstMatch
+        var silverPinPrompted = false
+        if earlyPinField.waitForExistence(timeout: 2.0) {
+            silverPinPrompted = true
+            XCTAssertTrue(typeOnRealIOSKeyboard("0000", into: earlyPinField, clearFirst: true), "Step D: Set first-time Silver PIN 0000")
+            dismissKeyboardSafely()
+            _ = tapAnyButton(["设置并解锁", "确认设置", "验证解锁", "确认"], timeout: 6, settle: 1.0)
+        }
         XCTAssertTrue(firstStaticText(containing: "周总监", timeout: 14).exists, "Step D: 周总监 Silver page MUST load")
         markAndSnap("stepD_01_zhou_silver_page", hold: 0.85)
 
@@ -918,17 +936,20 @@ final class MindWeaveLaunchVoiceEvalTests: XCTestCase {
         _ = tapButton(containing: "友圈近况", timeout: 10, settle: 0.75)
         _ = tapButton(containing: "纸页", timeout: 10, settle: 0.8)
 
-        // Tap 查看原文 -> unlock Stealth Silver Vault `#mwPinModal` with PIN `0000`
+        // Tap 查看原文 -> mandatory first-time setup or PIN verify on Stealth Silver Vault `#mwPinModal` with PIN `0000`
         XCTAssertTrue(tapButton(containing: "查看原文", timeout: 12, settle: 0.95), "Step D: Tap 查看原文 on Silver card")
         let pinField = app.secureTextFields.firstMatch
-        if pinField.waitForExistence(timeout: 4.0) {
+        if pinField.waitForExistence(timeout: 4.5) {
+            silverPinPrompted = true
             XCTAssertTrue(typeOnRealIOSKeyboard("0000", into: pinField, clearFirst: true), "Step D: Type PIN 0000 on iOS keyboard")
             dismissKeyboardSafely()
             XCTAssertTrue(
-                tapAnyButton(["设置并解锁", "验证解锁", "确认"], timeout: 8, settle: 1.0),
+                tapAnyButton(["设置并解锁", "确认设置", "验证解锁", "解锁", "确认"], timeout: 8, settle: 1.0),
                 "Step D: Confirm Stealth Silver Vault PIN 0000"
             )
         }
+        recordObservation("stepD_silver_pin_gate", ["silverPinPrompted": silverPinPrompted])
+        XCTAssertTrue(silverPinPrompted, "Step D Security: Silver Arrow MUST prompt for first-time PIN setup / unlock instead of unveiling with zero PIN!")
         markAndSnap("stepD_06_zhou_silver_unveiled_after_pin", hold: 1.0)
 
         // =====================================================================
@@ -979,7 +1000,7 @@ final class MindWeaveLaunchVoiceEvalTests: XCTestCase {
             if cupidMicStop.exists {
                 _ = tapElement(cupidMicStop, label: "cupid_voice_stop", settle: 1.2)
             }
-            // Allow up to 45s for real backend Gemini ASR .m4a dictation transcription fallback
+            // Allow up to 45s for real backend Gemini ASR .m4a dictation transcription
             _ = waitForButtonToDisappear(containing: "正在转写语音", timeout: 45)
             let waitTranscribeDeadline = Date().addingTimeInterval(10.0)
             while Date() < waitTranscribeDeadline {
@@ -998,8 +1019,6 @@ final class MindWeaveLaunchVoiceEvalTests: XCTestCase {
             "cupidVoicePopulatedText": cupidVoicePopulatedText,
         ])
 
-        // If Cupid lacks a voice button or SFSpeechRecognizer had 0 Siri assets without backend dictation fallback,
-        // populate Clip 5's exact spoken utterance so live Gemini Cupid cross-friend synthesis & citations are still audited!
         if !cupidVoicePopulatedText {
             let clip5SpokenQuery = "诶丘比特，呃我下周想约小鹿和阿哲一块儿出来聚一下，顺便把那台胶片相机还给阿哲，你帮我想想吃什么、喝点啥，或者安排个什么地方待会儿比较合适呀？"
             XCTAssertTrue(
@@ -1026,17 +1045,17 @@ final class MindWeaveLaunchVoiceEvalTests: XCTestCase {
         scrollFeed(up: true)
         markAndSnap("stepE_06_cupid_live_gemini_reply_bottom", hold: 1.0)
 
-        // Check Citation Source Peek Drawer (`引用原件速览`) & Right-Edge Material Drawer (`手帐素材`)
-        let citeBtn = firstButtonMatchingAny(["引用", "[1]", "依据", "原件"], timeout: 3.0)
+        // Check Citation Source Peek Drawer (`引用原件速览` via inline citation pill `👁️`, NOT bottom-left `+`!) & Right-Edge Material Drawer (`全库`)
+        let citeBtn = firstButtonMatchingAny(["查看引用原件", "👁️", "👁", "查看引用", "引用原件", "[1]"], timeout: 4.0)
         if citeBtn.exists && isOnScreen(citeBtn.frame) {
             _ = tapElement(citeBtn, label: "open_cupid_citation_peek", settle: 0.9)
             markAndSnap("stepE_07_cupid_citation_peek_drawer", hold: 0.85)
-            _ = tapAnyButton(["关闭引用预览", "关闭"], timeout: 5, settle: 0.6)
+            _ = tapAnyButton(["关闭引用预览", "关闭手帐抽屉", "关闭"], timeout: 5, settle: 0.6)
         }
 
-        if tapButton(containing: "打开手帐抽屉", timeout: 8, settle: 0.9) {
+        if tapAnyButton(["打开手帐抽屉", "全库"], timeout: 8, settle: 0.9) {
             markAndSnap("stepE_08_cupid_material_drawer", hold: 0.85)
-            _ = tapButton(containing: "关闭手帐抽屉", timeout: 6, settle: 0.65)
+            _ = tapAnyButton(["关闭手帐抽屉", "关闭"], timeout: 6, settle: 0.65)
         }
         XCTAssertTrue(tapButton(containing: "返回手帐", timeout: 12, settle: 0.95), "Step E: Close Cupid back to Journal")
 

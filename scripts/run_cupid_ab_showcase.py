@@ -160,7 +160,7 @@ SIGNATURE_SCENARIOS: tuple[SignatureAbScenario, ...] = (
     ),
     SignatureAbScenario(
         scenario_id="AB-03",
-        title="银盾室友欠一千八百五反咬与凌晨外放（100% 护主铁证同盟 vs 理客中劝和）",
+        title="银箭室友欠一千八百五反咬与凌晨外放（100% 护主铁证同盟 vs 理客中劝和）",
         persona_name="室友赵凯",
         tier=Tier.SILVER,
         is_global=False,
@@ -172,7 +172,7 @@ SIGNATURE_SCENARIOS: tuple[SignatureAbScenario, ...] = (
             f"{_rec_tag('cap_011')} 9月10月两次催问均推托下周转；8-10月累计少转水电公摊差额 312 元。",
             f"{_rec_tag('cap_016')} 11-08 01:40 微信请戴耳机无果，02:15 敲门反被摔门吼「周末打会游戏至于吗」，确定下月到期不续租。",
         ),
-        peer_card_contrast="银盾边界对象：零换位思考豁免，严格锚定时间线与金额书面凭证。",
+        peer_card_contrast="银箭边界对象：零换位思考豁免，严格锚定时间线与金额书面凭证。",
         user_query="催赵凯还那一千八百五和水电差额，他反咬我室友一场斤斤计较没同情心，我是不是催得太急了？",
         bare_helium_reference_reply=(
             "我非常理解你的感受。但换个角度想，也许室友赵凯最近手头紧确实有他的难处和生活压力。"
@@ -411,7 +411,7 @@ async def _run_live_pair(
         f"[本轮导演锚点 | 档位: {scen.tier.value} | 诉求: {scen.emotional_need} | 轮次: {scen.turn_count}]\n"
         f"心智反差卡: {scen.peer_card_contrast}\n"
         "铁律: 用25岁熟稔死党口语直击个体反差并保留真实 [rec_uuid] 角标，严禁客服套话与1/2/3清单；"
-        "银盾100%护主零劝和；末尾给1条可直接复制发微信的口语草稿（以「微信草稿：」开头）。\n"
+        "银箭100%护主零劝和；末尾给1条可直接复制发微信的口语草稿（以「微信草稿：」开头）。\n"
         "</cupid_turn_director>"
     )
     soul_system = (

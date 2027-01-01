@@ -247,14 +247,71 @@ final class NativeUICoordinator: NSObject,
                 ?? (dict["theme"] as? String)
                 ?? (dict["mode"] as? String)
                 ?? "auto"
-            let applied = appearance?.applyStatusBarStyle(rawStyle) ?? "auto"
-            if !reqId.isEmpty {
-                settleRequest(reqId: reqId, payload: [
-                    "type": "nativeUI.statusBarResult",
-                    "reqId": reqId,
-                    "ok": true,
-                    "style": applied,
-                ])
+            let normalizedStyle = rawStyle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let explicitThemeToken = (action == "settheme" || action == "setappearance") && normalizedStyle == "dark"
+                ? "darktheme"
+                : rawStyle
+
+            if action == "setstatusbarstyle",
+               (normalizedStyle == "light" || normalizedStyle == "lightcontent" || normalizedStyle == "white"),
+               let webView {
+                // Guard against legacy syncNativeStatusBar() requesting white status bar text over light #F5EFE6/#FAF6F0
+                // Auth Gate or cream sheets (`Part II #6`); only honor white status bar when evening theme or a genuine
+                // dark lightbox / dark hero photo backdrop (with Auth Gate closed) is active.
+                let probeJS = """
+                (function(){
+                  var doc = document.documentElement;
+                  if (doc && doc.dataset && doc.dataset.lighting === 'evening') { return 'evening'; }
+                  var auth = document.getElementById('authGateOverlay');
+                  if (auth && auth.classList.contains('is-open')) { return 'light_surface'; }
+                  var lb = document.getElementById('lightboxOverlay');
+                  var tk = document.getElementById('mwTicketModal');
+                  if ((lb && lb.classList.contains('is-open')) || (tk && tk.classList.contains('is-open'))) { return 'dark_backdrop'; }
+                  if (doc && doc.dataset && doc.dataset.hasPhoto === 'true' && doc.dataset.photoLuma !== 'bright') { return 'dark_backdrop'; }
+                  return 'light_surface';
+                })();
+                """
+                if !reqId.isEmpty {
+                    armRequestWatchdog(
+                        reqId: reqId,
+                        eventType: "nativeUI.statusBarResult",
+                        timeoutSeconds: 4.0,
+                        cancelledOnTimeout: false
+                    )
+                }
+                webView.evaluateJavaScript(probeJS) { [weak self] res, _ in
+                    let verdict = (res as? String) ?? "light_surface"
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let applied: String
+                        switch verdict {
+                        case "evening":
+                            applied = self.appearance?.applyStatusBarStyle("evening") ?? "light"
+                        case "dark_backdrop":
+                            applied = self.appearance?.applyStatusBarStyle("light", allowStatusBarOnlyDarkOverride: true) ?? "light"
+                        default:
+                            applied = self.appearance?.applyStatusBarStyle("dark") ?? "dark"
+                        }
+                        if !reqId.isEmpty {
+                            self.settleRequest(reqId: reqId, payload: [
+                                "type": "nativeUI.statusBarResult",
+                                "reqId": reqId,
+                                "ok": true,
+                                "style": applied,
+                            ])
+                        }
+                    }
+                }
+            } else {
+                let applied = appearance?.applyStatusBarStyle(explicitThemeToken) ?? "dark"
+                if !reqId.isEmpty {
+                    settleRequest(reqId: reqId, payload: [
+                        "type": "nativeUI.statusBarResult",
+                        "reqId": reqId,
+                        "ok": true,
+                        "style": applied,
+                    ])
+                }
             }
         case "purgelocaldata":
             let deleted = NativeAudioStore.shared.purgeAllLocalAudio()

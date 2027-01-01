@@ -424,10 +424,9 @@ async def test_gemini_429_waterfall_end_to_end_through_gateway_with_medium_think
 
     waterfall_client = _MockWaterfallGenAIClient(
         {
-            "gemini-helium": _genai_429("helium RPM exhausted"),
-            "gemini-4-helium": _genai_429("4-helium RPM exhausted"),
-            "gemini-4-hydrogen": _genai_429("hydrogen RPM exhausted"),
-            "gemini-3.8-flash": [valid_json[:70], valid_json[70:]],
+            "gemini-3-flash-preview": _genai_429("flash-preview RPM exhausted"),
+            "gemini-3.5-flash-lite": _genai_429("3.5-flash-lite RPM exhausted"),
+            "gemini-3.1-flash-lite": [valid_json[:70], valid_json[70:]],
         }
     )
     gemini_adapter = GeminiAdapter(api_key="test-gemini-key", client=waterfall_client)
@@ -507,38 +506,37 @@ async def test_gemini_429_waterfall_end_to_end_through_gateway_with_medium_think
         user_message="老周刚分手嘴硬说翻篇了，半夜十一点喊我下楼撸串咋想的？",
     )
 
-    # 1. Non-streaming generate_companion_reply hops helium -> 4-helium -> hydrogen -> 3.8-flash
+    # 1. Non-streaming generate_companion_reply hops 3-flash-preview -> 3.5-flash-lite -> 3.1-flash-lite
     out, prompt_ver, model_profile = await gw.generate_companion_reply(
         scope=scope,
         payload=gold_payload,
     )
     assert prompt_ver == "ask_relationship@1.1.0"
-    assert model_profile == "gemini:gemini-3.8-flash"
+    assert model_profile == "gemini:gemini-3.1-flash-lite"
     assert out.safety_flag is SafetyCategory.NORMAL
     assert out.cited_record_ids == [rec_1, rec_2]
 
     attempted_models = [call["model"] for call in waterfall_client.models.calls]
     assert attempted_models == [
-        "gemini-helium",
-        "gemini-4-helium",
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
     ]
 
     enc = tiktoken.get_encoding("o200k_base")
     for call in waterfall_client.models.calls:
         cfg = call["config"]
-        # Physical contract on modern Gemini 3.5+/4/Helium: no temperature/top_p/top_k/google_search
+        # Physical contract on modern Gemini 3+: no temperature/top_p/top_k/google_search
         assert getattr(cfg, "temperature", None) is None
         assert getattr(cfg, "top_p", None) is None
         assert getattr(cfg, "top_k", None) is None
         assert getattr(cfg, "tools", None) is None
         assert int(getattr(cfg, "max_output_tokens", 0) or 0) >= 16384
 
-        # Locked `thinking_level == "medium"`
+        # Default Settings.gemini_max_thinking_level="low" clamps companion latency to "low"
         thinking_cfg = getattr(cfg, "thinking_config", None)
         assert thinking_cfg is not None
-        assert str(getattr(thinking_cfg, "thinking_level", "")).lower().endswith("medium")
+        assert str(getattr(thinking_cfg, "thinking_level", "")).lower().endswith("low")
 
         # Static prefix `>= 4,096` tokens for Gemini implicit KV-cache
         sys_inst = str(getattr(cfg, "system_instruction", "") or "")
@@ -546,23 +544,22 @@ async def test_gemini_429_waterfall_end_to_end_through_gateway_with_medium_think
         assert estimate_token_count(sys_inst) >= 4096
         assert len(enc.encode(sys_inst)) >= 4096
 
-    # 2. Streaming stream_companion_reply ALSO waterfalls helium -> 4-helium -> hydrogen -> 3.8-flash cleanly
+    # 2. Streaming stream_companion_reply ALSO waterfalls 3-flash-preview -> 3.5-flash-lite -> 3.1-flash-lite cleanly
     waterfall_client.models.calls.clear()
     stream_iter = gw.stream_companion_reply(scope=scope, payload=gold_payload)
     streamed = "".join([c async for c in stream_iter])
     assert "死撑面子" in streamed
     assert [c["model"] for c in waterfall_client.models.calls] == [
-        "gemini-helium",
-        "gemini-4-helium",
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
     ]
 
 
 async def test_gemini_proxy_bearer_openai_route_readtimeout_waterfall_and_transcribe_plain_text() -> (
     None
 ):
-    """Verify proxy-swapped Bearer token `/v1beta/openai` route, ReadTimeout failover, and `gemini-transcribe-1` contract."""
+    """Verify proxy-swapped Bearer token `/v1beta/openai` route, ReadTimeout failover, and `gemini-3-flash-preview` ASR contract."""
     proxy_standin_token = "proxy_standin_" + ("b" * 206)  # 220-char non-AIza http_secret token
     rec_id = new_id()
     captured_http: list[dict[str, Any]] = []
@@ -593,13 +590,11 @@ async def test_gemini_proxy_bearer_openai_route_readtimeout_waterfall_and_transc
         body = json.loads(request.content.decode("utf-8"))
         captured_http.append({"path": request.url.path, "auth": auth, "body": body})
 
-        model = body["model"]
-        if model == "gemini-helium":
-            raise httpx.ReadTimeout("gemini-helium high-demand ReadTimeout")
-        if model == "gemini-4-helium":
-            return httpx.Response(503, json={"error": "UNAVAILABLE: high demand"})
-        if model == "gemini-transcribe-1":
-            # Live AI Studio contract: returns HTTP 400 if system role or response_format is sent!
+        first_msg_content = body["messages"][0].get("content")
+        is_audio_req = isinstance(first_msg_content, list) and any(
+            isinstance(p, dict) and p.get("type") == "input_audio" for p in first_msg_content
+        )
+        if is_audio_req:
             assert all(m["role"] != "system" for m in body["messages"])
             assert "response_format" not in body
             return httpx.Response(
@@ -611,6 +606,12 @@ async def test_gemini_proxy_bearer_openai_route_readtimeout_waterfall_and_transc
                     "usage": {"prompt_tokens": 76, "completion_tokens": 20},
                 },
             )
+
+        model = body["model"]
+        if model == "gemini-3-flash-preview":
+            raise httpx.ReadTimeout("gemini-3-flash-preview high-demand ReadTimeout")
+        if model == "gemini-3.5-flash-lite":
+            return httpx.Response(503, json={"error": "UNAVAILABLE: high demand"})
 
         if body.get("stream") is True:
             sse = (
@@ -639,7 +640,7 @@ async def test_gemini_proxy_bearer_openai_route_readtimeout_waterfall_and_transc
     mock_transport = httpx.MockTransport(_openai_compat_handler)
     bearer_gemini = GeminiAdapter(
         api_key=proxy_standin_token,
-        fallback_models=("gemini-4-helium", "gemini-4-hydrogen", "gemini-3.8-flash"),
+        fallback_models=("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
         transport=mock_transport,
     )
     bearer_decision = GeminiDecisionAdapter(
@@ -664,7 +665,7 @@ async def test_gemini_proxy_bearer_openai_route_readtimeout_waterfall_and_transc
     assert radar.recommended_thinking_level == "medium"
     assert captured_http[0]["auth"] == f"Bearer {proxy_standin_token}"
 
-    # 2. Complete & Stream hop ReadTimeout (gemini-helium) -> 503 (gemini-4-helium) -> 200 (gemini-4-hydrogen)
+    # 2. Complete & Stream hop ReadTimeout (gemini-3-flash-preview) -> 503 (gemini-3.5-flash-lite) -> 200 (gemini-3.1-flash-lite)
     payload = CompanionChatInput(
         person_id=new_id(),
         person_name="老周",
@@ -680,25 +681,25 @@ async def test_gemini_proxy_bearer_openai_route_readtimeout_waterfall_and_transc
         user_message="老周刚分手半夜喊我撸串咋回？",
     )
     out, _, model_prof = await gw.generate_companion_reply(scope=scope, payload=payload)
-    assert model_prof == "gemini:gemini-4-hydrogen"
+    assert model_prof == "gemini:gemini-3.1-flash-lite"
     assert out.cited_record_ids == [rec_id]
 
     chat_bodies = [c["body"] for c in captured_http if "body" in c]
     assert [b["model"] for b in chat_bodies] == [
-        "gemini-helium",
-        "gemini-4-helium",
-        "gemini-4-hydrogen",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
     ]
     for b in chat_bodies:
         assert "temperature" not in b
         assert b["max_tokens"] >= 16384
-        assert b["reasoning_effort"] == "medium"
+        assert b["reasoning_effort"] == "low"
         assert b["response_format"]["type"] == "json_schema"
 
     streamed = "".join([c async for c in gw.stream_companion_reply(scope=scope, payload=payload)])
     assert "冰可乐" in streamed
 
-    # 3. Organ-3 `gemini-transcribe-1` omits system role & response_format and wraps plain text into TranscribeOutput!
+    # 3. `gemini-3-flash-preview` task="transcribe" omits system role & response_format and wraps plain text into TranscribeOutput!
     asr_out = await gw.transcribe(
         scope=scope,
         payload=TranscribeInput(
@@ -711,15 +712,15 @@ async def test_gemini_proxy_bearer_openai_route_readtimeout_waterfall_and_transc
     assert asr_out.corrected_transcript == "陈屿和满子周五晚八点在静安寺吃潮汕牛肉火锅"
     assert len(asr_out.segments) == 1
     transcribe_body = captured_http[-1]["body"]
-    assert transcribe_body["model"] == "gemini-transcribe-1"
+    assert transcribe_body["model"] == "gemini-3-flash-preview"
     assert all(m["role"] != "system" for m in transcribe_body["messages"])
     assert "response_format" not in transcribe_body
     user_parts = transcribe_body["messages"][0]["content"]
     assert user_parts[0]["type"] == "input_audio"
     assert "陈屿" in user_parts[1]["text"] and "满子" in user_parts[1]["text"]
 
-    # Also verify google.genai.Client path on `gemini-transcribe-1` omits system_instruction & response_mime_type
-    sdk_asr_client = _MockWaterfallGenAIClient({"gemini-transcribe-1": "陈屿说下周二见"})
+    # Also verify google.genai.Client path on `gemini-3-flash-preview` omits system_instruction & response_mime_type
+    sdk_asr_client = _MockWaterfallGenAIClient({"gemini-3-flash-preview": "陈屿说下周二见"})
     sdk_gw = ModelGateway(
         Settings(_env_file=None, environment="test", ai_primary_provider="gemini"),
         adapters={"gemini": GeminiAdapter(api_key="AIzaSyFakeUnitKey", client=sdk_asr_client)},

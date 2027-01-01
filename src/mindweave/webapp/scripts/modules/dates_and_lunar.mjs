@@ -176,10 +176,31 @@ function parseChineseReminderDate(text, _allowCorrection = true) {
   const s = String(text || '').trim();
   if (!s) return null;
   if (_allowCorrection) {
-    const corrMatches = [...s.matchAll(/(?:哦不对|啊不对|不对|不是|说错了|记错了|改到|改成|换成|推迟到|提前到|应该是|其实是)([^。！？!?\n]{1,28})/g)];
-    if (corrMatches.length) {
-      const lastTail = corrMatches[corrMatches.length - 1][1];
-      const corrected = parseChineseReminderDate(lastTail, false);
+    const markerRe = /(?:哦不对|啊不对|不对|不是|说错了|记错了|改到|改成|换成|推迟到|提前到|应该是|其实是)/g;
+    const markers = [...s.matchAll(markerRe)];
+    for (let i = markers.length - 1; i >= 0; i -= 1) {
+      const mk = markers[i];
+      const markerWord = mk[0];
+      const afterRaw = s.slice((mk.index || 0) + markerWord.length);
+      if (markerWord === '不是') {
+        // Distinguish "下周五？不是，是下周六" (pause right after 不是) vs "不是1月15日，是1月16日" (negated X, affirmed Y)
+        if (/^[，,、。！？!?\s]+/.test(afterRaw)) {
+          const postPause = afterRaw.replace(/^[，,、：:\s。！？!?]+/, '').split(/[。！？!?\n]/, 1)[0].slice(0, 48);
+          const corrected = parseChineseReminderDate(postPause, false);
+          if (corrected) return corrected;
+        } else {
+          const clausePair = afterRaw.split(/[。！？!?\n]/, 1)[0];
+          const contrastMatch = clausePair.match(/^[^，,；;]{1,24}[，,；;]\s*(?:而是|其实是|应该是|改到|改成|换成|是)\s*(.{1,36})/);
+          if (contrastMatch && contrastMatch[1]) {
+            const corrected = parseChineseReminderDate(contrastMatch[1], false);
+            if (corrected) return corrected;
+          }
+        }
+        continue;
+      }
+      const tailClause = afterRaw.replace(/^[，,、：:\s。！？!?]+/, '').split(/[。！？!?\n]/, 1)[0].slice(0, 48);
+      if (!tailClause) continue;
+      const corrected = parseChineseReminderDate(tailClause, false);
       if (corrected) return corrected;
     }
   }

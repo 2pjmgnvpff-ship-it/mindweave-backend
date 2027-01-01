@@ -218,6 +218,13 @@ async def revert_capture_graph(
             rec.version += 1
             reverted_records.append(rec)
 
+    from mindweave.modules.memory.infra.media_cache import invalidate_decrypted_media_cache
+
+    for rec in reverted_records:
+        invalidate_decrypted_media_cache(user_id=scope.user_id, material_id=rec.id)
+    for mkey in dict.fromkeys(media_keys):
+        invalidate_decrypted_media_cache(user_id=scope.user_id, object_key=mkey)
+
     if collected_media_keys is not None and media_keys:
         collected_media_keys.extend(dict.fromkeys(media_keys))
 

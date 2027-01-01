@@ -95,10 +95,57 @@ _NON_PERSON_STOPWORDS = frozenset(
         "她不喜欢",
         "他讨厌",
         "她讨厌",
+        "未知",
+        "未知人物",
+        "未命名",
+        "未命名角色",
+        "匿名",
+        "某某",
+        "路人",
+        "陌生人",
+        "此人",
+        "那个人",
+        "当前人物",
+        "待归档",
+        "__unassigned__",
+        "unknown",
+        "none",
+        "null",
+        "朋友",
+        "好朋友",
+        "老朋友",
+        "新朋友",
+        "某位朋友",
+        "一位朋友",
+        "一个朋友",
+        "同事",
+        "同学",
+        "室友",
+        "老板",
+        "店老板",
+        "店主",
+        "店长",
+        "司机",
+        "服务员",
+        "店员",
+        "客服",
+        "外卖员",
+        "快递员",
+        "小哥",
+        "老师傅",
+        "主唱",
+        "家人",
+        "家里人",
     }
 )
 
 _PRONOUN_STARTERS = ("他", "她", "它", "我", "你")
+_DESCRIPTIVE_PREFIXES = ("某个", "某位", "某样", "不知名", "陌生的", "未知的")
+_DESCRIPTIVE_NON_NAME_RE = re.compile(
+    r"^.+的(?:主人|老板|店主|店长|司机|师傅|店员|服务员|客服|老师傅|小哥|外卖员|快递员|"
+    r"大叔|阿姨|大爷|大妈|姑娘|小姐姐|小哥哥|男生|女生|男人|女人|朋友|同事|同学|室友|对象|"
+    r"前任|男朋友|女朋友|搭子|主唱|乐手|摄影师|博主|网友|陌生人|路人|邻居|房东|买家|卖家|客户|人)$"
+)
 _TEMPORAL_MENTION_RE = re.compile(
     r"^(?:(?:周|星期|礼拜)[一二三四五六日天末].*|(?:上|下|本|这)(?:周|星期|礼拜|个月).*|\d{1,2}月(?:\d{1,2}[日号]?)?)$"
 )
@@ -108,10 +155,23 @@ def normalize_mention(text: str) -> str:
     return "".join(text.strip().lower().split())
 
 
+def is_descriptive_non_name_phrase(name: str) -> bool:
+    """Return True if `name` is a descriptive noun phrase (`复古胶片相机的主人`), placeholder, or non-person term."""
+    cleaned = (name or "").strip()
+    norm = normalize_mention(cleaned)
+    if not norm or norm in _NON_PERSON_STOPWORDS:
+        return True
+    if _DESCRIPTIVE_NON_NAME_RE.match(norm):
+        return True
+    if len(cleaned) > 8 and "的" in cleaned:
+        return True
+    return norm.startswith(_DESCRIPTIVE_PREFIXES)
+
+
 def is_non_person_stopword_mention(mention: str) -> bool:
-    """Return True if `mention` is a pronoun, temporal word, or pronoun+predicate clause."""
+    """Return True if `mention` is a pronoun, descriptor phrase, temporal word, or pronoun+predicate clause."""
     norm = normalize_mention(mention)
-    if norm in _NON_PERSON_STOPWORDS:
+    if is_descriptive_non_name_phrase(mention):
         return True
     if norm.startswith(_PRONOUN_STARTERS):
         return True
@@ -444,9 +504,10 @@ def resolve_mention_for_fact(
                 scoped_locked=False,
                 clause_person_unambiguous=not entangled_clause,
             )
+        clean_pronoun_mention = "" if is_descriptive_non_name_phrase(mention) else mention
         if len(mentioned_in_transcript) >= 2:
             return MentionResolution(
-                mention=mention,
+                mention=clean_pronoun_mention,
                 matched_person_id=None,
                 candidate_person_ids=tuple(p.person_id for p in mentioned_in_transcript),
                 is_new_person=False,
@@ -466,7 +527,7 @@ def resolve_mention_for_fact(
         non_silver_ids = tuple(p.person_id for p in known_people if p.tier is not Tier.SILVER)
         fallback_cands = non_silver_ids or tuple(p.person_id for p in known_people)
         return MentionResolution(
-            mention=mention,
+            mention=clean_pronoun_mention,
             matched_person_id=None,
             candidate_person_ids=fallback_cands,
             is_new_person=False,

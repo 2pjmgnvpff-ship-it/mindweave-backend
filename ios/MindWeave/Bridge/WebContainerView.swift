@@ -136,15 +136,15 @@ struct WebContainerView: UIViewRepresentable {
     @ObservedObject var biometricLock: BiometricLockManager
     @ObservedObject var appearance: AppAppearanceStore
 
-    /// Warm Gleb sunrise ivory backdrop (`#FAF6F0`) eliminating transparent compositing & FOUC.
+    /// Warm stationery parchment backdrop (`#F5EFE6`) eliminating `#FFFFFF` cold-boot flash & FOUC (`Part II #1`).
     private static let porcelainUIColor = UIColor(
-        red: 0.980,
-        green: 0.965,
-        blue: 0.941,
+        red: 0.961,
+        green: 0.937,
+        blue: 0.902,
         alpha: 1.0
     )
 
-    /// Dark obsidian backdrop (`#0F1114`) matching Auth Gate, Evening Mode, and Darkroom Lightbox.
+    /// Dark obsidian backdrop (`#0F1114`) matching explicit Evening Mode and Darkroom Lightbox.
     private static let obsidianUIColor = UIColor(
         red: 0.059,
         green: 0.067,
@@ -241,10 +241,13 @@ struct WebContainerView: UIViewRepresentable {
         let webView = MindWeaveWKWebView(frame: .zero, configuration: configuration)
         webView.uiDelegate = coordinator
         webView.navigationDelegate = coordinator
-        webView.isOpaque = true
+        // Set non-opaque + warm #F5EFE6 backdrop BEFORE initial load so WKWebView NEVER flashes #FFFFFF (`Part II #1` & `#6`).
+        webView.isOpaque = false
         let initialBg = appearance.isDarkBackdrop ? Self.obsidianUIColor : Self.porcelainUIColor
         webView.backgroundColor = initialBg
         webView.scrollView.backgroundColor = initialBg
+        webView.underPageBackgroundColor = initialBg
+        webView.overrideUserInterfaceStyle = appearance.isDarkThemeActive ? .dark : .light
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.bounces = false
@@ -292,6 +295,13 @@ struct WebContainerView: UIViewRepresentable {
         if uiView.backgroundColor != targetBg {
             uiView.backgroundColor = targetBg
             uiView.scrollView.backgroundColor = targetBg
+        }
+        if uiView.underPageBackgroundColor != targetBg {
+            uiView.underPageBackgroundColor = targetBg
+        }
+        let targetStyle: UIUserInterfaceStyle = appearance.isDarkThemeActive ? .dark : .light
+        if uiView.overrideUserInterfaceStyle != targetStyle {
+            uiView.overrideUserInterfaceStyle = targetStyle
         }
 
         #if DEBUG
@@ -441,6 +451,7 @@ struct WebContainerView: UIViewRepresentable {
 
         private func handleWebAppReady() {
             isWebAppReady = true
+            appearance.dismissLaunchSplash()
             flushPendingShortcutIfNeeded()
         }
 
@@ -1431,6 +1442,14 @@ struct WebContainerView: UIViewRepresentable {
             syncAccessibilityTraits()
             if let mwWebView = webView as? MindWeaveWKWebView {
                 mwWebView.enforceUniqueStatusBarScrollProxy()
+            }
+            if !isWebAppReady {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    self?.appearance.dismissLaunchSplash()
+                }
+            } else {
+                appearance.dismissLaunchSplash()
             }
             if let liftCurtain = pendingPasscodeFallbackLift {
                 pendingPasscodeFallbackLift = nil

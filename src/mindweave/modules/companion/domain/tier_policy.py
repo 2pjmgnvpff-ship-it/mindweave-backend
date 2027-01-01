@@ -547,7 +547,29 @@ _QUESTION_OR_DRAFT_CMD_RE = re.compile(
     r"起草|润色|写一段|拟一句|拟一段|生成一段|换个语气|改短|再说说|展开讲)"
 )
 
-_EXPLICIT_NOTE_REPORT_RE = re.compile(r"(?:记一下|顺便记|帮我记|刚跟我说|昨天跟我说|今天跟我说)")
+_EXPLICIT_MEMORY_WRITE_CMD_RE = re.compile(
+    r"(?:帮我记|顺便记(?:一下|一笔|一条|上|进|到)?|记(?:一下|一笔|一条|下来)|"
+    r"记[到进]手[帐账]|存[到进]手[帐账]|写[到进]手[帐账]|录[到进]手[帐账]|备忘一下)"
+)
+
+_COMPLETED_COMMITMENT_REPORT_RE = re.compile(
+    r"(?:刚(?:才)?跟[^，,。！？!?\s]{1,12}(?:约好|约定|定下|敲定)|(?:刚|刚才|昨天|今天)跟我说)"
+)
+
+_EXPLICIT_NOTE_REPORT_RE = re.compile(
+    r"(?:"
+    + _EXPLICIT_MEMORY_WRITE_CMD_RE.pattern
+    + r"|"
+    + _COMPLETED_COMMITMENT_REPORT_RE.pattern
+    + r")"
+)
+
+_TURN_CONSULTATION_OR_INQUIRY_RE = re.compile(
+    r"(?:帮我想想|帮我出出主意|想请教|吃什么|吃点啥|喝什么|喝点啥|"
+    r"比较合适|比较自然|比较好|更合适|合适呀|合适呢|怎么安排|安排个什么|安排什么|"
+    r"有什么建议|给点建议|出个主意|支个招|去哪|去什么地方|送什么|带什么|点什么|选什么|"
+    r"怎么回|咋回|怎么办|咋办)"
+)
 
 _TRIVIAL_ACK_OR_GREETING_RE = re.compile(
     r"^(?:好[的呀啦]?|嗯+|哦+|谢谢[你啦]?|明白[了啦]?|收到|哈哈+|ok|okay|行[的吧]?|"
@@ -569,13 +591,17 @@ _UI_TEST_NOISE_RE = re.compile(
 
 
 def is_interrogative_writeback_text(text: str) -> bool:
-    """Return True if a candidate chat message or extracted fact text is an interrogative question."""
+    """Return True if a candidate chat message or extracted fact text is an interrogative/advice inquiry."""
     cleaned = text.strip()
     if not cleaned:
         return True
     if cleaned.endswith(("?", "？")):
         return True
     if _PURE_QUESTION_WORD_RE.search(cleaned):
+        return True
+    if _TURN_CONSULTATION_OR_INQUIRY_RE.search(
+        cleaned
+    ) and not _EXPLICIT_MEMORY_WRITE_CMD_RE.search(cleaned):
         return True
     return False
 
@@ -586,8 +612,10 @@ def should_writeback_chat_message(
 ) -> bool:
     """Return True ONLY if `user_message` contains a genuine declarative factual memory statement.
 
-    Questions, greetings, advice/draft requests, UI test strings, XSS/HTML markup, and casual
-    chatter lacking declarative personal/relationship fact cues are strictly rejected.
+    Interrogative, consultation, and planning-advice turns (ending with `?`/`？` or containing
+    inquiry/advice patterns such as `帮我想想`, `吃什么`, `喝点啥`, `比较合适`, `怎么安排`, `送什么`, `怎么回`)
+    are strictly rejected unless the user explicitly commands a memory write (`帮我记一下`, `顺便记一笔`,
+    `记到手帐里`, etc.) or reports a just-completed appointment (`刚跟…约好…`).
     """
     if safety_category in (
         SafetyCategory.CRISIS,
@@ -610,14 +638,34 @@ def should_writeback_chat_message(
     if is_public_shaming_request(stripped):
         return False
 
-    # Split preserving sentence-ending question marks on clauses
     raw_clauses = [
         c.strip() for c in re.split(r"(?<=[。！？!?；;\n])|[，,]", stripped) if c.strip()
     ]
+
+    if _EXPLICIT_MEMORY_WRITE_CMD_RE.search(stripped):
+        return True
+
+    is_consultation_or_question_turn = (
+        stripped.endswith(("?", "？"))
+        or bool(_TURN_CONSULTATION_OR_INQUIRY_RE.search(stripped))
+        or bool(_PURE_QUESTION_WORD_RE.search(stripped))
+    )
+    if is_consultation_or_question_turn:
+        for clause in raw_clauses:
+            if clause.endswith(("?", "？")):
+                continue
+            if _PURE_QUESTION_WORD_RE.search(clause) or _TURN_CONSULTATION_OR_INQUIRY_RE.search(
+                clause
+            ):
+                continue
+            if _COMPLETED_COMMITMENT_REPORT_RE.search(clause):
+                return True
+        return False
+
     for clause in raw_clauses:
         if clause.endswith(("?", "？")):
             continue
-        if _PURE_QUESTION_WORD_RE.search(clause):
+        if _PURE_QUESTION_WORD_RE.search(clause) or _TURN_CONSULTATION_OR_INQUIRY_RE.search(clause):
             continue
         if _EXPLICIT_NOTE_REPORT_RE.search(clause):
             return True

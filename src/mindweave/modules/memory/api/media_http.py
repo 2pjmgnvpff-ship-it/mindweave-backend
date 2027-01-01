@@ -10,10 +10,33 @@ from fastapi.responses import StreamingResponse
 from starlette.datastructures import UploadFile
 
 from mindweave.core.errors import PayloadTooLargeError
+from mindweave.modules.memory.infra.media_cache import (
+    DecryptedMediaCache,
+    clear_decrypted_media_cache,
+    get_shared_decrypted_media_cache,
+    invalidate_decrypted_media_cache,
+)
+
+__all__ = [
+    "MEDIA_STREAM_CHUNK_BYTES",
+    "MULTIPART_FORM_OVERHEAD_BYTES",
+    "RANGE_206_CACHE_CONTROL",
+    "UPLOAD_READ_CHUNK_BYTES",
+    "DecryptedMediaCache",
+    "build_range_media_response",
+    "check_content_length_bounded",
+    "clear_decrypted_media_cache",
+    "get_shared_decrypted_media_cache",
+    "invalidate_decrypted_media_cache",
+    "parse_byte_ranges",
+    "read_request_body_bounded",
+    "read_upload_bounded",
+]
 
 UPLOAD_READ_CHUNK_BYTES = 64 * 1024
 MEDIA_STREAM_CHUNK_BYTES = 64 * 1024
 MULTIPART_FORM_OVERHEAD_BYTES = 512 * 1024
+RANGE_206_CACHE_CONTROL = "private, max-age=60"
 
 _SINGLE_BYTE_RANGE_RE = re.compile(r"^(\d*)-(\d*)$")
 
@@ -157,6 +180,7 @@ def build_range_media_response(
     *,
     data: bytes,
     content_type: str,
+    range_cache_control: str = RANGE_206_CACHE_CONTROL,
 ) -> StreamingResponse:
     """Build an RFC 9110 StreamingResponse supporting `Accept-Ranges: bytes`, `206`, and `416`."""
     total = len(data)
@@ -208,7 +232,8 @@ def build_range_media_response(
         status_code=206,
         media_type=content_type,
         headers={
-            **base_headers,
+            "Cache-Control": range_cache_control,
+            "Accept-Ranges": "bytes",
             "Content-Range": f"bytes {start}-{end}/{total}",
             "Content-Length": str(len(chunk)),
         },

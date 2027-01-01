@@ -20,6 +20,7 @@ struct NativeSpeechStartConfig: Sendable {
     let recordAudio: Bool
     let maxDurationSec: Double
     let preferOnDevice: Bool
+    let useOnDeviceSpeech: Bool
 }
 
 /// Sole-ownership wrapper transferring an independently allocated `AVAudioPCMBuffer`
@@ -413,21 +414,29 @@ final class NativeSpeechEngine {
             let reqId = (dict["reqId"] as? String) ?? ""
             checkPermissions(reqId: reqId)
         case "warm":
-            let locale = (dict["locale"] as? String) ?? "zh-CN"
-            let hints = (dict["contextualStrings"] as? [String]) ?? []
-            pipeline.warm(localeIdentifier: locale, contextualStrings: hints)
+            let options = dict
+            let locale = (options["locale"] as? String) ?? "zh-CN"
+            let hints = (options["contextualStrings"] as? [String]) ?? []
+            let useOnDeviceSpeech = (options["liveSpeechRecognition"] as? Bool) ?? false
+            pipeline.warm(
+                localeIdentifier: locale,
+                contextualStrings: hints,
+                useOnDeviceSpeech: useOnDeviceSpeech
+            )
         case "start":
-            let sessionId = (dict["sessionId"] as? String) ?? UUID().uuidString
+            let options = dict
+            let sessionId = (options["sessionId"] as? String) ?? UUID().uuidString
             cancelledBeforeStart.remove(sessionId)
             let startEpoch = cancelAllEpoch
-            let modeRaw = (dict["mode"] as? String)?.lowercased() ?? "capture"
+            let modeRaw = (options["mode"] as? String)?.lowercased() ?? "capture"
             let mode = NativeSpeechMode(rawValue: modeRaw) ?? .capture
-            let locale = (dict["locale"] as? String) ?? "zh-CN"
-            let hints = (dict["contextualStrings"] as? [String]) ?? []
+            let locale = (options["locale"] as? String) ?? "zh-CN"
+            let hints = (options["contextualStrings"] as? [String]) ?? []
             let defaultRecord = true
-            let recordAudio = (dict["recordAudio"] as? Bool) ?? (dict["saveAudio"] as? Bool) ?? defaultRecord
-            let maxDurationSec = (dict["maxDurationSec"] as? NSNumber)?.doubleValue ?? 120.0
-            let preferOnDevice = (dict["preferOnDevice"] as? Bool) ?? true
+            let recordAudio = (options["recordAudio"] as? Bool) ?? (options["saveAudio"] as? Bool) ?? defaultRecord
+            let maxDurationSec = (options["maxDurationSec"] as? NSNumber)?.doubleValue ?? 120.0
+            let preferOnDevice = (options["preferOnDevice"] as? Bool) ?? true
+            let useOnDeviceSpeech = (options["liveSpeechRecognition"] as? Bool) ?? false
             let cfg = NativeSpeechStartConfig(
                 sessionId: sessionId,
                 mode: mode,
@@ -435,7 +444,8 @@ final class NativeSpeechEngine {
                 contextualStrings: Array(hints.prefix(100)),
                 recordAudio: recordAudio,
                 maxDurationSec: max(5.0, min(180.0, maxDurationSec)),
-                preferOnDevice: preferOnDevice
+                preferOnDevice: preferOnDevice,
+                useOnDeviceSpeech: useOnDeviceSpeech
             )
             Task { @MainActor [weak self] in
                 await self?.startWithPermissions(cfg, startEpoch: startEpoch)
@@ -528,6 +538,7 @@ final class NativeSpeechEngine {
             "type": "speech.permission",
             "ok": true,
             "granted": granted,
+            "micGranted": (micStatus == "granted"),
             "mic": micStatus,
             "speech": speechStatus,
             "onDeviceAvailable": onDevice,
@@ -540,7 +551,7 @@ final class NativeSpeechEngine {
     }
 
     private func startWithPermissions(_ config: NativeSpeechStartConfig, startEpoch: UInt64) async {
-        // 1. Microphone permission
+        // 1. Microphone permission (`requestRecordPermission`)
         let micGranted = await Self.ensureMicPermission()
         if cancelAllEpoch != startEpoch || cancelledBeforeStart.remove(config.sessionId) != nil {
             return
@@ -557,24 +568,29 @@ final class NativeSpeechEngine {
             return
         }
 
-        // 2. Speech recognition permission (if denied, still allow .m4a audio capture when recordAudio == true!)
-        let speechGranted = await Self.ensureSpeechPermission()
-        if cancelAllEpoch != startEpoch || cancelledBeforeStart.remove(config.sessionId) != nil {
-            return
-        }
-        if !speechGranted && !config.recordAudio {
-            emitDict([
-                "type": "speech.error",
-                "sessionId": config.sessionId,
-                "mode": config.mode.rawValue,
-                "code": "speech_denied",
-                "message": "语音识别未开启，先打字记下吧",
-                "partialTranscript": "",
-            ])
-            return
+        // 2. Speech recognition permission ONLY when caller explicitly opts into `liveSpeechRecognition: true` (`Part II #2`).
+        // Default (`useOnDeviceSpeech == false`) skips `SFSpeechRecognizer.requestAuthorization` completely so users never hit
+        // the blocking English Speech Recognition TCC popup or lose 21s of opening audio.
+        var speechGranted = false
+        if config.useOnDeviceSpeech {
+            speechGranted = await Self.ensureSpeechPermission()
+            if cancelAllEpoch != startEpoch || cancelledBeforeStart.remove(config.sessionId) != nil {
+                return
+            }
+            if !speechGranted && !config.recordAudio {
+                emitDict([
+                    "type": "speech.error",
+                    "sessionId": config.sessionId,
+                    "mode": config.mode.rawValue,
+                    "code": "speech_denied",
+                    "message": "语音识别未开启，先打字记下吧",
+                    "partialTranscript": "",
+                ])
+                return
+            }
         }
 
-        await pipeline.start(config: config, speechAuthorized: speechGranted)
+        await pipeline.start(config: config, speechAuthorized: config.useOnDeviceSpeech && speechGranted)
     }
 
     private static func currentMicStatusString() -> String {
@@ -663,13 +679,14 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
     private struct RuntimeState: Sendable {
         var activeSessionId: String?
         var activeMode: NativeSpeechMode = .capture
+        var bootRequestUptime: TimeInterval = 0
         var startUptime: TimeInterval = 0
         var lastRmsEmitUptime: TimeInterval = 0
         var committedSegments: [String] = []
         var currentSegmentText: String = ""
         var segmentCount: Int = 1
         var recognitionGeneration: UInt64 = 0
-        var engineName: String = "ios_sf_speech"
+        var engineName: String = "ios_audio_only"
         var onDevice: Bool = false
         var contextualStrings: [String] = []
         var localeIdentifier: String = "zh-CN"
@@ -677,6 +694,8 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         var retriedCloudFallback: Bool = false
         var recordingFileURL: URL?
         var recordAudio: Bool = true
+        var engineStarted: Bool = false
+        var speechReadyEmitted: Bool = false
         var isStopping: Bool = false
     }
 
@@ -715,6 +734,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
     private var audioEngine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var readyFallbackTimer: DispatchSourceTimer?
     private var rolloverTimer: DispatchSourceTimer?
     private var maxDurationTimer: DispatchSourceTimer?
     private var keepAliveTimer: DispatchSourceTimer?
@@ -747,15 +767,21 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         }
     }
 
-    func warm(localeIdentifier: String, contextualStrings: [String]) {
+    func warm(
+        localeIdentifier: String,
+        contextualStrings: [String],
+        useOnDeviceSpeech: Bool = false
+    ) {
         controlQueue.async { [weak self] in
             guard let self else { return }
             self.stateLock.withLock { st in
                 st.localeIdentifier = localeIdentifier
                 st.contextualStrings = Array(contextualStrings.prefix(100))
             }
-            if self.recognizer == nil || self.recognizer?.locale.identifier != localeIdentifier {
-                self.recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier))
+            if useOnDeviceSpeech {
+                if self.recognizer == nil || self.recognizer?.locale.identifier != localeIdentifier {
+                    self.recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeIdentifier))
+                }
             }
             // Do NOT mutate global AVAudioSession category during warm() so Bluetooth A2DP playback stays intact.
             self.audioEngine.prepare()
@@ -786,11 +812,12 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         cancel(sessionId: nil)
 
         let startedAt = ProcessInfo.processInfo.systemUptime
+        let allowLiveSpeech = config.useOnDeviceSpeech && speechAuthorized
 
-        // Opportunistically probe iOS 26 SpeechAnalyzer when installed (0ms fallback to SFSpeechRecognizer).
+        // Opportunistically probe iOS 26 SpeechAnalyzer ONLY when caller explicitly opted into liveSpeechRecognition (`Part II #2`).
         #if compiler(>=6.2)
         let readyHandoff: IOS26DriverHandoff?
-        if speechAuthorized, #available(iOS 26.0, *) {
+        if allowLiveSpeech, #available(iOS 26.0, *) {
             let sid = config.sessionId
             let modeStr = config.mode.rawValue
             if let drv = await IOS26SpeechAnalyzerDriver.makeIfReady(
@@ -820,6 +847,8 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 defer { cont.resume() }
                 guard let self else { return }
 
+                self.readyFallbackTimer?.cancel()
+                self.readyFallbackTimer = nil
                 self.keepAliveTimer?.cancel()
                 self.keepAliveTimer = nil
                 NativeAudioSession.setSpeechEngineHoldingSession(true)
@@ -866,14 +895,14 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     ) ? outURL : nil
                 }
 
-                var engineName = speechAuthorized ? "ios_sf_speech" : "ios_audio_only"
+                var engineName = allowLiveSpeech ? "ios_sf_speech" : "ios_audio_only"
                 var usingOnDevice = false
                 var initialTargets = TapTargets()
                 initialTargets.sessionId = config.sessionId
                 initialTargets.recordAudio = (recordingURL != nil)
 
                 #if compiler(>=6.2)
-                if let handoff = readyHandoff {
+                if allowLiveSpeech, let handoff = readyHandoff {
                     initialTargets.ios26DriverBox = handoff.driver
                     initialTargets.speechTargetFormat = handoff.format
                     if handoff.format != hwFormat {
@@ -892,6 +921,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 self.stateLock.withLock { st in
                     st.activeSessionId = config.sessionId
                     st.activeMode = config.mode
+                    st.bootRequestUptime = startedAt
                     st.startUptime = startedAt
                     st.lastRmsEmitUptime = 0
                     st.committedSegments = []
@@ -906,6 +936,8 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     st.retriedCloudFallback = false
                     st.recordingFileURL = finalRecordingURL
                     st.recordAudio = (finalRecordingURL != nil)
+                    st.engineStarted = false
+                    st.speechReadyEmitted = false
                     st.isStopping = false
                 }
 
@@ -915,7 +947,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     box.acceptingSessionId = config.sessionId
                 }
 
-                if engineName == "ios_sf_speech" {
+                if allowLiveSpeech && engineName == "ios_sf_speech" {
                     let startedOnDevice = self.startLegacySFSpeechSegment(
                         sessionId: config.sessionId,
                         mode: config.mode,
@@ -963,6 +995,8 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     self.stateLock.withLock { st in
                         st.activeSessionId = nil
                         st.recordingFileURL = nil
+                        st.engineStarted = false
+                        st.speechReadyEmitted = false
                     }
                     NativeAudioSession.setSpeechEngineHoldingSession(false)
                     self.emitDict([
@@ -976,38 +1010,90 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     return
                 }
 
+                self.stateLock.withLock { st in
+                    if st.activeSessionId == config.sessionId {
+                        st.engineStarted = true
+                    }
+                }
+
                 self.scheduleMaxDurationTimer(
                     sessionId: config.sessionId,
                     maxDurationSec: config.maxDurationSec
                 )
 
-                let latencyMs = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0)
-                self.emitDict([
-                    "type": "speech.ready",
-                    "sessionId": config.sessionId,
-                    "mode": config.mode.rawValue,
-                    "engine": engineName,
-                    "onDevice": usingOnDevice,
-                    "startLatencyMs": latencyMs,
-                ])
+                // Emit `speech.ready` ONLY AFTER `audioEngine.start()` succeeds and the audio tap is actively writing
+                // frames (`processBufferedAudioItem`), with a 250ms post-start safety timer so silent/mock input units
+                // still settle deterministically (`Part II #2`).
+                self.scheduleReadyFallbackTimer(sessionId: config.sessionId)
             }
         }
     }
 
-    func stop(sessionId: String?) async {
-        let shouldStop: Bool = stateLock.withLock { st in
-            guard let active = st.activeSessionId, !st.isStopping else { return false }
-            if let sessionId, !sessionId.isEmpty, sessionId != active { return false }
-            st.isStopping = true
-            return true
+    private func scheduleReadyFallbackTimer(sessionId: String) {
+        readyFallbackTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+        timer.schedule(deadline: .now() + 0.25)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.readyFallbackTimer?.cancel()
+            self.readyFallbackTimer = nil
+            self.emitSpeechReadyIfNeeded(
+                sessionId: sessionId,
+                triggerUptime: ProcessInfo.processInfo.systemUptime
+            )
         }
-        guard shouldStop else { return }
+        readyFallbackTimer = timer
+        timer.resume()
+    }
+
+    private func emitSpeechReadyIfNeeded(sessionId: String, triggerUptime: TimeInterval) {
+        let readySnapshot: (String, String, Bool, Int)? = stateLock.withLock { st in
+            guard st.activeSessionId == sessionId,
+                  st.engineStarted,
+                  !st.isStopping,
+                  !st.speechReadyEmitted else {
+                return nil
+            }
+            st.speechReadyEmitted = true
+            st.startUptime = triggerUptime
+            let latencyMs = max(0, Int((triggerUptime - st.bootRequestUptime) * 1000.0))
+            return (st.activeMode.rawValue, st.engineName, st.onDevice, latencyMs)
+        }
+        guard let readySnapshot else { return }
+        controlQueue.async { [weak self] in
+            self?.readyFallbackTimer?.cancel()
+            self?.readyFallbackTimer = nil
+        }
+        emitDict([
+            "type": "speech.ready",
+            "sessionId": sessionId,
+            "mode": readySnapshot.0,
+            "engine": readySnapshot.1,
+            "onDevice": readySnapshot.2,
+            "startLatencyMs": readySnapshot.3,
+        ])
+    }
+
+    func stop(sessionId: String?) async {
+        let stopDecision: (Bool, Bool) = stateLock.withLock { st in
+            guard let active = st.activeSessionId, !st.isStopping else { return (false, false) }
+            if let sessionId, !sessionId.isEmpty, sessionId != active { return (false, false) }
+            st.isStopping = true
+            return (true, st.engineName != "ios_audio_only")
+        }
+        guard stopDecision.0 else { return }
+        let wasUsingLiveSpeech = stopDecision.1
+
+        // Allow trailing ~90ms CoreAudio buffer to flush before removing tap so final spoken syllable is preserved.
+        try? await Task.sleep(nanoseconds: 90_000_000)
 
         // 1. Stop timers and CoreAudio tap first so no new frames enter the ring buffer.
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             controlQueue.async { [weak self] in
                 defer { cont.resume() }
                 guard let self else { return }
+                self.readyFallbackTimer?.cancel()
+                self.readyFallbackTimer = nil
                 self.rolloverTimer?.cancel()
                 self.rolloverTimer = nil
                 self.maxDurationTimer?.cancel()
@@ -1054,17 +1140,21 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         }
         #endif
 
-        // Wait briefly (<= 650ms) for trailing Chinese syllables to finalize.
+        // Wait briefly for trailing Chinese syllables ONLY when live on-device ASR was enabled.
         let finalIOS26Result: (String, Int)?
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *), let drv = activeIOS26Box?.value as? IOS26SpeechAnalyzerDriver {
+        if wasUsingLiveSpeech, #available(iOS 26.0, *), let drv = activeIOS26Box?.value as? IOS26SpeechAnalyzerDriver {
             finalIOS26Result = await drv.finalizeAndCollect(timeoutMs: 650)
         } else {
-            try? await Task.sleep(nanoseconds: 280_000_000)
+            if wasUsingLiveSpeech {
+                try? await Task.sleep(nanoseconds: 280_000_000)
+            }
             finalIOS26Result = nil
         }
         #else
-        try? await Task.sleep(nanoseconds: 280_000_000)
+        if wasUsingLiveSpeech {
+            try? await Task.sleep(nanoseconds: 280_000_000)
+        }
         finalIOS26Result = nil
         #endif
 
@@ -1104,6 +1194,8 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                     let recURL = st.recordingFileURL
                     let duration = max(0.0, ProcessInfo.processInfo.systemUptime - st.startUptime)
                     st.activeSessionId = nil
+                    st.engineStarted = false
+                    st.speechReadyEmitted = false
                     st.isStopping = false
                     st.recordingFileURL = nil
                     return (sid, mode, finalText, segCount, engineName, onDevice, recURL, duration)
@@ -1159,12 +1251,16 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 if let sessionId, !sessionId.isEmpty, sessionId != active { return nil }
                 let url = st.recordingFileURL
                 st.activeSessionId = nil
+                st.engineStarted = false
+                st.speechReadyEmitted = false
                 st.isStopping = false
                 st.recordingFileURL = nil
                 return (active, url)
             }
             guard let targetURL else { return }
 
+            self.readyFallbackTimer?.cancel()
+            self.readyFallbackTimer = nil
             self.rolloverTimer?.cancel()
             self.rolloverTimer = nil
             self.maxDurationTimer?.cancel()
@@ -1200,6 +1296,8 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         cancel(sessionId: nil)
         controlQueue.async { [weak self] in
             guard let self else { return }
+            self.readyFallbackTimer?.cancel()
+            self.readyFallbackTimer = nil
             self.keepAliveTimer?.cancel()
             self.keepAliveTimer = nil
             self.clearTapTargets()
@@ -1273,6 +1371,9 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         let targets = targetsLock.withLock { $0 }
         guard targets.sessionId == item.sessionId else { return }
 
+        // Signal `speech.ready` on the very first active audio tap frame once `audioEngine.start()` succeeded (`Part II #2`).
+        emitSpeechReadyIfNeeded(sessionId: item.sessionId, triggerUptime: item.uptime)
+
         // Tee 1: Feed Speech Recognizer (off CoreAudio thread, using strong lock-captured refs!)
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), let drv = targets.ios26DriverBox as? IOS26SpeechAnalyzerDriver {
@@ -1307,6 +1408,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 "sessionId": item.sessionId,
                 "mode": item.mode,
                 "rms": item.rms,
+                "audioLevel": item.rms,
                 "elapsedMs": shouldEmitLevel.1,
             ])
         }
@@ -1725,12 +1827,16 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
     private func handleExternalInterruption(reason: String, userMessage: String) {
         controlQueue.async { [weak self] in
             guard let self else { return }
+            self.readyFallbackTimer?.cancel()
+            self.readyFallbackTimer = nil
             self.keepAliveTimer?.cancel()
             self.keepAliveTimer = nil
 
             let snapshot: (String, String, String, URL?)? = self.stateLock.withLock { st in
                 guard let sid = st.activeSessionId, !st.isStopping else { return nil }
                 st.activeSessionId = nil
+                st.engineStarted = false
+                st.speechReadyEmitted = false
                 st.isStopping = false
                 let recURL = st.recordingFileURL
                 st.recordingFileURL = nil

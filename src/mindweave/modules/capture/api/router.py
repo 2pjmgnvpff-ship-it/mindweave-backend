@@ -26,6 +26,7 @@ from mindweave.core.errors import ValidationFailedError
 from mindweave.modules.capture.application.dto import (
     CaptureCreateJsonRequest,
     CaptureResponse,
+    CaptureTranscribeResponse,
     CaptureUndoResponse,
     VoiceIngestResponse,
 )
@@ -413,6 +414,56 @@ async def ingest_voice(
     return JSONResponse(
         status_code=http_status,
         content=resp.model_dump(mode="json", by_alias=True),
+    )
+
+
+@router.post("/captures/transcribe", response_model=CaptureTranscribeResponse, status_code=200)
+async def transcribe_capture_audio(
+    request: Request,
+    scope: UserScope = Depends(require_ai_processing_consent),
+    container: AppContainer = Depends(get_container),
+) -> CaptureTranscribeResponse:
+    enforce_route_rate_limit(
+        container,
+        bucket="captures_transcribe",
+        user_id=scope.user_id,
+        client_ip=extract_client_ip(request),
+        prod_capacity=30,
+        dev_capacity=300,
+        window_seconds=60.0,
+        extras_override_key="captures_transcribe_rate_limit",
+    )
+    check_content_length_bounded(
+        request,
+        max_bytes=container.settings.max_audio_bytes + MULTIPART_FORM_OVERHEAD_BYTES,
+        label="Audio transcription upload",
+    )
+    form = await request.form()
+    _reject_null_bytes_in_form(form)
+
+    audio_bytes: bytes | None = None
+    for field_name in ("audio", "voice", "file"):
+        upload = form.get(field_name)
+        if isinstance(upload, UploadFile):
+            audio_bytes = await read_upload_bounded(
+                upload,
+                max_bytes=container.settings.max_audio_bytes,
+                label="Uploaded audio file",
+            )
+            break
+    if not audio_bytes:
+        raise ValidationFailedError("Uploaded audio file is required")
+
+    raw_pid = form.get("person_id") or form.get("personId") or form.get("activePersonId")
+    pinned_pid: UUID | None = None
+    if raw_pid is not None and str(raw_pid).strip():
+        pinned_pid = parse_uuid_param(str(raw_pid).strip(), field_name="person_id")
+
+    svc = CapturePipelineService(container)
+    return await svc.transcribe_ephemeral_audio(
+        scope=scope,
+        audio_bytes=audio_bytes,
+        person_id=pinned_pid,
     )
 
 

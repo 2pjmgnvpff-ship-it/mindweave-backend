@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 from uuid import UUID
 
@@ -25,12 +26,14 @@ from mindweave.core.orm import (
     ChatMessageRow,
     ChatThreadRow,
     FactRow,
+    InboxItemRow,
     PersonAliasRow,
     PersonRow,
     RecordRow,
     ReminderRow,
     UserPreferenceRow,
 )
+from mindweave.modules.companion.domain.citation_processor import is_phantom_citation_person
 from mindweave.modules.companion.domain.cupid_lorebook import (
     build_cupid_static_system_instruction,
     select_situational_exemplars,
@@ -53,6 +56,9 @@ from mindweave.shared.enums import (
     UNASSIGNED_PERSON_SLUG,
     FactStatus,
     FactType,
+    InboxItemKind,
+    InboxItemStatus,
+    PendingReason,
     PersonState,
     RecordReviewState,
     ReminderStatus,
@@ -61,6 +67,140 @@ from mindweave.shared.enums import (
 )
 from mindweave.shared.pii import mask_hard_pii
 from mindweave.shared.scopes import PersonScope, UserScope
+
+PENDING_FACT_CONTEXT_TAG = "[新记待核对]"
+SURPRISE_CONFIDENTIALITY_GUARDRAIL_TAG = (
+    "[⚠️保密惊喜：向当事人起草群发/邀约微信话术时严禁剧透此惊喜或提及秘密筹备细节]"
+)
+_SURPRISE_CONFIDENTIAL_CUE_RE = re.compile(
+    r"(?:偷偷|惊喜|别说漏嘴|说漏嘴|保密|背着|瞒着|暗中筹备|秘密准备|秘密筹备)"
+)
+_EXCLUDED_PENDING_REASONS: tuple[str, ...] = (
+    PendingReason.EXTRACTION_FAILED.value,
+    PendingReason.VENTING.value,
+    PendingReason.AMBIGUOUS_PERSON.value,
+    PendingReason.SPEAKER_UNKNOWN.value,
+)
+_PENDING_MIN_CONFIDENCE = 0.70
+
+
+def _normalize_consumer_role_tag(raw_role: str) -> str:
+    cleaned = raw_role.strip()
+    if cleaned in ("手帐人物", "手账人物"):
+        return "朋友"
+    return cleaned
+
+
+def _append_surprise_confidentiality_guardrail(text: str, *, extra_probe: str = "") -> str:
+    if not text:
+        return text
+    if SURPRISE_CONFIDENTIALITY_GUARDRAIL_TAG in text:
+        return text
+    if _SURPRISE_CONFIDENTIAL_CUE_RE.search(text) or (
+        extra_probe and _SURPRISE_CONFIDENTIAL_CUE_RE.search(extra_probe)
+    ):
+        return f"{text} {SURPRISE_CONFIDENTIALITY_GUARDRAIL_TAG}"
+    return text
+
+
+def _format_fact_temporal_anchor(
+    rec_happened_on: date | None,
+    fact_trigger_date: date | None,
+) -> str | None:
+    """Surface `FactRow.trigger_date` alongside `RecordRow.happened_on` instead of shadowing it."""
+    if rec_happened_on is not None and fact_trigger_date is not None:
+        rec_iso = rec_happened_on.isoformat()
+        trig_iso = fact_trigger_date.isoformat()
+        if rec_iso != trig_iso:
+            return f"记录于 {rec_iso} | 计划/目标日期: {trig_iso}"
+        return f"{rec_iso} (计划/目标日期: {trig_iso})"
+    if fact_trigger_date is not None:
+        return f"计划/目标日期: {fact_trigger_date.isoformat()}"
+    if rec_happened_on is not None:
+        return rec_happened_on.isoformat()
+    return None
+
+
+def _eligible_pending_fact_clause(user_id: UUID) -> Any:
+    """SQLAlchemy predicate for GatePolicy/open-Inbox pending facts (excluding orphans, dismissed items, and noisy holds)."""
+    linked_inbox_match = or_(
+        and_(FactRow.record_id.is_not(None), InboxItemRow.record_id == FactRow.record_id),
+        and_(
+            FactRow.capture_id.is_not(None),
+            InboxItemRow.capture_id == FactRow.capture_id,
+        ),
+    )
+    has_open_inbox = exists(
+        select(InboxItemRow.id).where(
+            InboxItemRow.user_id == user_id,
+            InboxItemRow.status == InboxItemStatus.OPEN.value,
+            InboxItemRow.kind != InboxItemKind.VENTING_HOLD.value,
+            linked_inbox_match,
+        )
+    )
+    has_any_inbox = exists(
+        select(InboxItemRow.id).where(
+            InboxItemRow.user_id == user_id,
+            linked_inbox_match,
+        )
+    )
+    return and_(
+        FactRow.status == FactStatus.PENDING.value,
+        FactRow.invalid_at.is_(None),
+        or_(
+            FactRow.pending_reason.is_(None),
+            FactRow.pending_reason.notin_(_EXCLUDED_PENDING_REASONS),
+        ),
+        or_(
+            has_open_inbox,
+            and_(
+                FactRow.pending_reason.is_not(None),
+                ~has_any_inbox,
+                FactRow.confidence.is_not(None),
+                FactRow.confidence >= _PENDING_MIN_CONFIDENCE,
+            ),
+        ),
+    )
+
+
+def _eligible_pending_record_clause(user_id: UUID) -> Any:
+    """SQLAlchemy predicate for newly captured records backed by eligible pending facts or open Inbox."""
+    has_eligible_pending_fact = exists(
+        select(FactRow.id).where(
+            FactRow.user_id == user_id,
+            FactRow.record_id == RecordRow.id,
+            _eligible_pending_fact_clause(user_id),
+        )
+    )
+    has_open_record_inbox = exists(
+        select(InboxItemRow.id).where(
+            InboxItemRow.user_id == user_id,
+            InboxItemRow.record_id == RecordRow.id,
+            InboxItemRow.status == InboxItemStatus.OPEN.value,
+            InboxItemRow.kind != InboxItemKind.VENTING_HOLD.value,
+        )
+    )
+    return or_(has_eligible_pending_fact, has_open_record_inbox)
+
+
+def _eligible_proposed_reminder_clause(user_id: UUID) -> Any:
+    """SQLAlchemy predicate for proposed reminders linked to an active confirmed or eligible pending fact."""
+    has_backing_fact = exists(
+        select(FactRow.id).where(
+            FactRow.user_id == user_id,
+            FactRow.id == ReminderRow.fact_id,
+            FactRow.invalid_at.is_(None),
+            or_(
+                FactRow.status == FactStatus.CONFIRMED.value,
+                _eligible_pending_fact_clause(user_id),
+            ),
+        )
+    )
+    return and_(
+        ReminderRow.status == ReminderStatus.PROPOSED.value,
+        ReminderRow.fact_id.is_not(None),
+        has_backing_fact,
+    )
 
 
 def _make_snippet(body: str, max_len: int = 80) -> str:
@@ -413,7 +553,7 @@ class ContextBuilder:
             column="display_name_enc",
             row_id=person_row.id,
         )
-        role_tag = (
+        role_tag = _normalize_consumer_role_tag(
             self._cipher.decrypt_str(
                 dek,
                 person_row.role_tag_enc,
@@ -479,11 +619,21 @@ class ContextBuilder:
         )
         masked_soul_hint = mask_hard_pii(raw_soul_hint).masked_text if raw_soul_hint else ""
 
+        is_phantom_or_archived = is_phantom_citation_person(
+            person_name,
+            person_deleted=(person_row.deleted_at is not None),
+            person_archived=(
+                person_row.archived_at is not None or person_state is PersonState.ARCHIVED
+            ),
+        )
+        allow_pending_for_person = (tier is not Tier.SILVER) and (not is_phantom_or_archived)
+
         # 2. Verify EVERY requested referenced_material_id belongs to (scope.user_id, scope.person_id)
         #    and is neither soft-deleted nor held in venting quarantine (blocks cross-person injection!)
         dedup_ref_ids = list(dict.fromkeys(referenced_material_ids))
         referenced_materials: list[ContextMaterialItem] = []
         record_catalog: dict[UUID, CitationRecordMeta] = {}
+        decrypted_rec_text_by_id: dict[UUID, str] = {}
         used_material_chars = 0
 
         if dedup_ref_ids:
@@ -509,18 +659,24 @@ class ContextBuilder:
                 clean_title, body, clean_snippet = self._decrypt_record_meta(
                     scope=scope, dek=dek, rec=rec
                 )
+                decrypted_rec_text_by_id[rec.id] = f"{clean_title} {body}"
                 happened_str = rec.happened_on.isoformat() if rec.happened_on is not None else None
-                record_catalog[rec.id] = CitationRecordMeta(
-                    record_id=rec.id,
-                    kind=rec.kind,
-                    title=clean_title,
-                    snippet=clean_snippet,
-                    happened_on=happened_str,
-                    person_id=scope.person_id,
-                    person_name=person_name,
+                if not is_phantom_or_archived:
+                    record_catalog[rec.id] = CitationRecordMeta(
+                        record_id=rec.id,
+                        kind=rec.kind,
+                        title=clean_title,
+                        snippet=clean_snippet,
+                        happened_on=happened_str,
+                        person_id=scope.person_id,
+                        person_name=person_name,
+                    )
+                guarded_body = _append_surprise_confidentiality_guardrail(
+                    body,
+                    extra_probe=clean_title,
                 )
                 masked_title = mask_hard_pii(clean_title).masked_text
-                masked_body = mask_hard_pii(body).masked_text
+                masked_body = mask_hard_pii(guarded_body).masked_text
                 referenced_materials.append(
                     ContextMaterialItem(
                         record_id=rec.id,
@@ -532,9 +688,7 @@ class ContextBuilder:
                 )
                 used_material_chars += len(masked_title) + len(masked_body)
 
-        # 2b. Auto-fill recent & favorited confirmed/active scrapbook materials up to budget
-        #     (prioritizing manually attached `referenced_material_ids` above; strictly excluding
-        #     soft-deleted, held venting, and pending/rejected/superseded-only capture records!).
+        # 2b. Auto-fill recent & favorited confirmed/eligible-pending scrapbook materials up to budget
         if self._max_auto_materials > 0:
             has_any_fact = exists(
                 select(FactRow.id).where(
@@ -551,12 +705,21 @@ class ContextBuilder:
                     FactRow.invalid_at.is_(None),
                 )
             )
+            rec_fact_gate = (
+                or_(
+                    ~has_any_fact,
+                    has_active_confirmed_fact,
+                    _eligible_pending_record_clause(scope.user_id),
+                )
+                if allow_pending_for_person
+                else or_(~has_any_fact, has_active_confirmed_fact)
+            )
             auto_rec_stmt = select(RecordRow).where(
                 RecordRow.user_id == scope.user_id,
                 RecordRow.person_id == scope.person_id,
                 RecordRow.deleted_at.is_(None),
                 RecordRow.review_state != RecordReviewState.HELD.value,
-                or_(~has_any_fact, has_active_confirmed_fact),
+                rec_fact_gate,
             )
             if dedup_ref_ids:
                 auto_rec_stmt = auto_rec_stmt.where(RecordRow.id.notin_(dedup_ref_ids))
@@ -579,7 +742,11 @@ class ContextBuilder:
                 clean_title, body, clean_snippet = self._decrypt_record_meta(
                     scope=scope, dek=dek, rec=rec
                 )
-                body_excerpt = _make_snippet(body, max_len=500)
+                decrypted_rec_text_by_id[rec.id] = f"{clean_title} {body}"
+                body_excerpt = _append_surprise_confidentiality_guardrail(
+                    _make_snippet(body, max_len=500),
+                    extra_probe=clean_title,
+                )
                 masked_title = mask_hard_pii(clean_title).masked_text
                 masked_body = mask_hard_pii(body_excerpt).masked_text
                 item_chars = len(masked_title) + len(masked_body)
@@ -589,15 +756,16 @@ class ContextBuilder:
                 ):
                     continue
                 happened_str = rec.happened_on.isoformat() if rec.happened_on is not None else None
-                record_catalog[rec.id] = CitationRecordMeta(
-                    record_id=rec.id,
-                    kind=rec.kind,
-                    title=clean_title,
-                    snippet=clean_snippet,
-                    happened_on=happened_str,
-                    person_id=scope.person_id,
-                    person_name=person_name,
-                )
+                if not is_phantom_or_archived:
+                    record_catalog[rec.id] = CitationRecordMeta(
+                        record_id=rec.id,
+                        kind=rec.kind,
+                        title=clean_title,
+                        snippet=clean_snippet,
+                        happened_on=happened_str,
+                        person_id=scope.person_id,
+                        person_name=person_name,
+                    )
                 referenced_materials.append(
                     ContextMaterialItem(
                         record_id=rec.id,
@@ -609,8 +777,15 @@ class ContextBuilder:
                 )
                 used_material_chars += item_chars
 
-        # 3. Query ONLY confirmed, active (`invalid_at IS NULL`) facts for (scope.user_id, scope.person_id),
-        #    physically excluding pending/rejected/superseded facts and held/deleted records!
+        # 3. Query confirmed + (for non-Silver active/provisional contacts) eligible pending facts!
+        fact_status_cond = (
+            or_(
+                FactRow.status == FactStatus.CONFIRMED.value,
+                _eligible_pending_fact_clause(scope.user_id),
+            )
+            if allow_pending_for_person
+            else (FactRow.status == FactStatus.CONFIRMED.value)
+        )
         fact_stmt = (
             select(FactRow, RecordRow)
             .outerjoin(
@@ -624,7 +799,7 @@ class ContextBuilder:
             .where(
                 FactRow.user_id == scope.user_id,
                 FactRow.person_id == scope.person_id,
-                FactRow.status == FactStatus.CONFIRMED.value,
+                fact_status_cond,
                 FactRow.invalid_at.is_(None),
                 or_(
                     FactRow.record_id.is_(None),
@@ -641,9 +816,10 @@ class ContextBuilder:
 
         candidate_facts: list[BudgetCandidateFact] = []
         fact_backing_records: dict[UUID, RecordRow] = {}
+        fact_raw_dates: dict[UUID, str | None] = {}
 
         for fact_row, rec_row in fact_pairs:
-            content = self._cipher.decrypt_str(
+            raw_content = self._cipher.decrypt_str(
                 dek,
                 fact_row.content_enc,
                 user_id=scope.user_id,
@@ -651,11 +827,33 @@ class ContextBuilder:
                 column="content_enc",
                 row_id=fact_row.id,
             )
-            fact_happened_str: str | None = None
-            if rec_row is not None and rec_row.happened_on is not None:
-                fact_happened_str = rec_row.happened_on.isoformat()
-            elif fact_row.trigger_date is not None:
-                fact_happened_str = fact_row.trigger_date.isoformat()
+            if (
+                fact_row.status == FactStatus.PENDING.value
+                and PENDING_FACT_CONTEXT_TAG not in raw_content
+            ):
+                content = f"{PENDING_FACT_CONTEXT_TAG} {raw_content}"
+            else:
+                content = raw_content
+
+            rec_probe = ""
+            if rec_row is not None:
+                if rec_row.id not in decrypted_rec_text_by_id:
+                    ct, cb, _cs = self._decrypt_record_meta(scope=scope, dek=dek, rec=rec_row)
+                    decrypted_rec_text_by_id[rec_row.id] = f"{ct} {cb}"
+                rec_probe = decrypted_rec_text_by_id.get(rec_row.id, "")
+            content = _append_surprise_confidentiality_guardrail(content, extra_probe=rec_probe)
+
+            fact_happened_str = _format_fact_temporal_anchor(
+                rec_row.happened_on if rec_row is not None else None,
+                fact_row.trigger_date,
+            )
+            fact_raw_dates[fact_row.id] = (
+                rec_row.happened_on.isoformat()
+                if rec_row is not None and rec_row.happened_on is not None
+                else (
+                    fact_row.trigger_date.isoformat() if fact_row.trigger_date is not None else None
+                )
+            )
 
             effective_rec_id = rec_row.id if rec_row is not None else fact_row.id
             if rec_row is not None:
@@ -690,7 +888,11 @@ class ContextBuilder:
                 )
             )
             backing_rec = fact_backing_records.get(tf.record_id)
-            if backing_rec is not None and backing_rec.id not in record_catalog:
+            if (
+                not is_phantom_or_archived
+                and backing_rec is not None
+                and backing_rec.id not in record_catalog
+            ):
                 clean_title, _body, clean_snippet = self._decrypt_record_meta(
                     scope=scope, dek=dek, rec=backing_rec
                 )
@@ -702,22 +904,30 @@ class ContextBuilder:
                     happened_on=(
                         backing_rec.happened_on.isoformat()
                         if backing_rec.happened_on is not None
-                        else tf.happened_on
+                        else fact_raw_dates.get(tf.fact_id)
                     ),
                     person_id=scope.person_id,
                     person_name=person_name,
                 )
 
-        # 4b. Load active upcoming reminders strictly scoped to (scope.user_id, scope.person_id)
+        # 4b. Load active (+ eligible fact-backed proposed) upcoming reminders scoped to person
         active_reminders: list[str] = []
         if self._max_active_reminders > 0:
+            rem_status_cond = (
+                or_(
+                    ReminderRow.status == ReminderStatus.ACTIVE.value,
+                    _eligible_proposed_reminder_clause(scope.user_id),
+                )
+                if allow_pending_for_person
+                else (ReminderRow.status == ReminderStatus.ACTIVE.value)
+            )
             rem_rows = (
                 await session.scalars(
                     select(ReminderRow)
                     .where(
                         ReminderRow.user_id == scope.user_id,
                         ReminderRow.person_id == scope.person_id,
-                        ReminderRow.status == ReminderStatus.ACTIVE.value,
+                        rem_status_cond,
                     )
                     .order_by(
                         ReminderRow.next_fire_at.asc().nulls_last(),
@@ -739,8 +949,10 @@ class ContextBuilder:
                 clean_rem_title = sanitize_text(raw_rem_title, allow_empty=True).cleaned_text
                 if not clean_rem_title:
                     continue
+                if rem_row.status == ReminderStatus.PROPOSED.value:
+                    clean_rem_title = f"{PENDING_FACT_CONTEXT_TAG} {clean_rem_title}"
                 schedule_label = _format_reminder_schedule(rem_row, tz_name)
-                entry = (
+                entry = _append_surprise_confidentiality_guardrail(
                     f"{clean_rem_title}（{schedule_label}）" if schedule_label else clean_rem_title
                 )
                 if entry not in active_reminders:
@@ -807,7 +1019,8 @@ class ContextBuilder:
             if ctx_entry not in prompt_traits:
                 prompt_traits.append(ctx_entry)
         if short_memo:
-            memo_entry = f"人物备注：{mask_hard_pii(short_memo).masked_text}"
+            guarded_memo = _append_surprise_confidentiality_guardrail(short_memo)
+            memo_entry = f"人物备注：{mask_hard_pii(guarded_memo).masked_text}"
             if memo_entry not in prompt_traits:
                 prompt_traits.append(memo_entry)
         for rem_entry in active_reminders:
@@ -927,6 +1140,9 @@ class ContextBuilder:
             mask_hard_pii(raw_global_soul_hint).masked_text if raw_global_soul_hint else ""
         )
 
+        vault_locked = bool(pref_row is not None and pref_row.app_lock_enabled)
+        effective_include_silver = bool(include_silver and not vault_locked)
+
         person_rows = list(
             (
                 await session.scalars(
@@ -942,7 +1158,7 @@ class ContextBuilder:
                 )
             ).all()
         )
-        person_by_id: dict[UUID, PersonRow] = {p.id: p for p in person_rows}
+        person_by_id: dict[UUID, PersonRow] = {}
         person_names: dict[UUID, str] = {}
         person_roles: dict[UUID, str] = {}
         person_tiers: dict[UUID, Tier] = {}
@@ -959,7 +1175,16 @@ class ContextBuilder:
                 column="display_name_enc",
                 row_id=prow.id,
             ).strip()
-            prole = (
+            if is_phantom_citation_person(
+                pname,
+                person_deleted=(prow.deleted_at is not None),
+                person_archived=(
+                    prow.archived_at is not None or prow.state == PersonState.ARCHIVED.value
+                ),
+            ):
+                continue
+
+            prole = _normalize_consumer_role_tag(
                 self._cipher.decrypt_str(
                     dek,
                     prow.role_tag_enc,
@@ -1000,6 +1225,7 @@ class ContextBuilder:
                     ptraits = [str(x).strip() for x in raw_tr if isinstance(x, str) and x.strip()]
 
             ptier = Tier.from_any(prow.tier)
+            person_by_id[prow.id] = prow
             person_names[prow.id] = pname
             person_roles[prow.id] = prole
             person_tiers[prow.id] = ptier
@@ -1007,9 +1233,9 @@ class ContextBuilder:
                 person_aliases[pname.lower()] = (prow.id, pname)
 
             # P0-03 (2B): Never pre-load Tier.SILVER profiles into Round-1 global prompt context
-            # unless explicitly unlocked (`include_silver=True`); force on-demand ATEM tool reads
-            # so SentinelTaintTracker deterministically records Silver taint.
-            if ptier is Tier.SILVER and not include_silver:
+            # unless explicitly unlocked (`effective_include_silver=True`); locked Silver vault
+            # (`app_lock_enabled=True`) also enforces 100% Silver exclusion!
+            if ptier is Tier.SILVER and not effective_include_silver:
                 continue
             if ptier is Tier.SILVER:
                 contains_silver_context = True
@@ -1020,7 +1246,11 @@ class ContextBuilder:
             if ptraits:
                 summary_bits.append("、".join(ptraits[:4]))
             if pmemo:
-                summary_bits.append(_enrich_global_search_cues(pmemo[:80]))
+                summary_bits.append(
+                    _append_surprise_confidentiality_guardrail(
+                        _enrich_global_search_cues(pmemo[:80])
+                    )
+                )
             if summary_bits:
                 tier_tag = " · 边界留痕" if ptier is Tier.SILVER else ""
                 line = f"人物档案：{pname}{tier_tag}（{'；'.join(summary_bits)}）"
@@ -1045,16 +1275,24 @@ class ContextBuilder:
                     row_id=arow.id,
                 ).strip()
                 pname = person_names.get(arow.person_id, "")
-                if atext and pname and atext.lower() not in person_aliases:
+                if (
+                    atext
+                    and pname
+                    and not is_phantom_citation_person(atext)
+                    and atext.lower() not in person_aliases
+                ):
                     person_aliases[atext.lower()] = (arow.person_id, pname)
 
         active_person_ids = list(person_by_id.keys())
-        preload_person_ids = [
-            pid
-            for pid in active_person_ids
-            if include_silver or person_tiers.get(pid) is not Tier.SILVER
+        non_silver_person_ids = [
+            pid for pid in active_person_ids if person_tiers.get(pid) is not Tier.SILVER
         ]
+        preload_person_ids = (
+            active_person_ids if effective_include_silver else non_silver_person_ids
+        )
+        ref_allowed_person_ids = non_silver_person_ids if vault_locked else active_person_ids
         record_catalog: dict[UUID, CitationRecordMeta] = {}
+        decrypted_global_rec_probe: dict[UUID, str] = {}
         referenced_materials: list[ContextMaterialItem] = []
         confirmed_fact_items: list[ContextFactItem] = []
         active_reminders: list[str] = []
@@ -1108,13 +1346,13 @@ class ContextBuilder:
         dedup_ref_ids = list(dict.fromkeys(referenced_material_ids))
         used_material_chars = 0
         if dedup_ref_ids:
-            if not active_person_ids:
+            if not ref_allowed_person_ids:
                 raise NotFoundError("Referenced material not found")
             ref_rows = (
                 await session.scalars(
                     select(RecordRow).where(
                         RecordRow.user_id == user_scope.user_id,
-                        RecordRow.person_id.in_(active_person_ids),
+                        RecordRow.person_id.in_(ref_allowed_person_ids),
                         RecordRow.id.in_(dedup_ref_ids),
                         RecordRow.deleted_at.is_(None),
                         RecordRow.review_state != RecordReviewState.HELD.value,
@@ -1128,8 +1366,9 @@ class ContextBuilder:
                 rec = ref_by_id[mid]
                 if person_tiers.get(rec.person_id) is Tier.SILVER:
                     contains_silver_context = True
-                pname = person_names.get(rec.person_id, "好友")
+                pname = person_names.get(rec.person_id, "朋友")
                 cat_title, body, clean_snip = _decrypt_global_record(rec, pname)
+                decrypted_global_rec_probe[rec.id] = f"{cat_title} {body}"
                 happened_str = rec.happened_on.isoformat() if rec.happened_on is not None else None
                 record_catalog[rec.id] = CitationRecordMeta(
                     record_id=rec.id,
@@ -1140,7 +1379,10 @@ class ContextBuilder:
                     person_id=rec.person_id,
                     person_name=pname,
                 )
-                enriched_body = _enrich_global_search_cues(_prefix_with_person(pname, body))
+                enriched_body = _append_surprise_confidentiality_guardrail(
+                    _enrich_global_search_cues(_prefix_with_person(pname, body)),
+                    extra_probe=cat_title,
+                )
                 masked_t = mask_hard_pii(cat_title).masked_text
                 masked_b = mask_hard_pii(enriched_body).masked_text
                 referenced_materials.append(
@@ -1154,8 +1396,19 @@ class ContextBuilder:
                 )
                 used_material_chars += len(masked_t) + len(masked_b)
 
-        # 2. Load & rank confirmed active facts across non-Silver contacts (unless include_silver=True)
+        # 2. Load & rank confirmed facts (+ eligible pending facts STRICTLY for non-Silver contacts!)
         if preload_person_ids:
+            global_fact_status_cond = (
+                or_(
+                    FactRow.status == FactStatus.CONFIRMED.value,
+                    and_(
+                        FactRow.person_id.in_(non_silver_person_ids),
+                        _eligible_pending_fact_clause(user_scope.user_id),
+                    ),
+                )
+                if non_silver_person_ids
+                else (FactRow.status == FactStatus.CONFIRMED.value)
+            )
             fact_stmt = (
                 select(FactRow, RecordRow)
                 .outerjoin(
@@ -1168,7 +1421,7 @@ class ContextBuilder:
                 .where(
                     FactRow.user_id == user_scope.user_id,
                     FactRow.person_id.in_(preload_person_ids),
-                    FactRow.status == FactStatus.CONFIRMED.value,
+                    global_fact_status_cond,
                     FactRow.invalid_at.is_(None),
                     or_(
                         FactRow.record_id.is_(None),
@@ -1183,9 +1436,10 @@ class ContextBuilder:
             )
             fact_pairs = (await session.execute(fact_stmt)).all()
             scored_facts: list[tuple[int, int, BudgetCandidateFact, UUID, RecordRow | None]] = []
+            fact_raw_dates: dict[UUID, str | None] = {}
             for idx, (frow, rrow) in enumerate(fact_pairs):
                 assert frow.person_id is not None
-                pname = person_names.get(frow.person_id, "好友")
+                pname = person_names.get(frow.person_id, "朋友")
                 raw_content = self._cipher.decrypt_str(
                     dek,
                     frow.content_enc,
@@ -1194,11 +1448,32 @@ class ContextBuilder:
                     column="content_enc",
                     row_id=frow.id,
                 )
-                enriched = _enrich_global_search_cues(_prefix_with_person(pname, raw_content))
+                labeled_content = (
+                    f"{PENDING_FACT_CONTEXT_TAG} {raw_content}"
+                    if (
+                        frow.status == FactStatus.PENDING.value
+                        and PENDING_FACT_CONTEXT_TAG not in raw_content
+                    )
+                    else raw_content
+                )
+                rec_probe = ""
+                if rrow is not None:
+                    if rrow.id not in decrypted_global_rec_probe:
+                        rt, rb, _rs = _decrypt_global_record(rrow, pname)
+                        decrypted_global_rec_probe[rrow.id] = f"{rt} {rb}"
+                    rec_probe = decrypted_global_rec_probe.get(rrow.id, "")
+                enriched = _append_surprise_confidentiality_guardrail(
+                    _enrich_global_search_cues(_prefix_with_person(pname, labeled_content)),
+                    extra_probe=rec_probe,
+                )
                 ftype = FactType(frow.type)
                 type_boost = 3 if ftype in (FactType.TABOO, FactType.PROMISE, FactType.DATE) else 0
                 rel_score = _score_global_relevance(user_message, enriched) * 10 + type_boost
-                fhappened = (
+                fhappened = _format_fact_temporal_anchor(
+                    rrow.happened_on if rrow is not None else None,
+                    frow.trigger_date,
+                )
+                fact_raw_dates[frow.id] = (
                     rrow.happened_on.isoformat()
                     if rrow is not None and rrow.happened_on is not None
                     else (frow.trigger_date.isoformat() if frow.trigger_date is not None else None)
@@ -1240,7 +1515,7 @@ class ContextBuilder:
                 backing_entry = backing_by_rec.get(tf.record_id)
                 if backing_entry is not None and tf.record_id not in record_catalog:
                     b_pid, b_rec = backing_entry
-                    b_name = person_names.get(b_pid, "好友")
+                    b_name = person_names.get(b_pid, "朋友")
                     cat_title, _b_body, clean_snip = _decrypt_global_record(b_rec, b_name)
                     record_catalog[b_rec.id] = CitationRecordMeta(
                         record_id=b_rec.id,
@@ -1250,13 +1525,13 @@ class ContextBuilder:
                         happened_on=(
                             b_rec.happened_on.isoformat()
                             if b_rec.happened_on is not None
-                            else tf.happened_on
+                            else fact_raw_dates.get(tf.fact_id)
                         ),
                         person_id=b_pid,
                         person_name=b_name,
                     )
 
-            # 3. Auto-fill topically relevant cross-friend scrapbook materials (covering boundary debts & notes!)
+            # 3. Auto-fill topically relevant cross-friend scrapbook materials (including eligible non-Silver pending!)
             has_any_fact = exists(
                 select(FactRow.id).where(
                     FactRow.user_id == user_scope.user_id,
@@ -1271,12 +1546,24 @@ class ContextBuilder:
                     FactRow.invalid_at.is_(None),
                 )
             )
+            global_rec_fact_gate = (
+                or_(
+                    ~has_any_fact,
+                    has_active_confirmed_fact,
+                    and_(
+                        RecordRow.person_id.in_(non_silver_person_ids),
+                        _eligible_pending_record_clause(user_scope.user_id),
+                    ),
+                )
+                if non_silver_person_ids
+                else or_(~has_any_fact, has_active_confirmed_fact)
+            )
             rec_stmt = select(RecordRow).where(
                 RecordRow.user_id == user_scope.user_id,
                 RecordRow.person_id.in_(preload_person_ids),
                 RecordRow.deleted_at.is_(None),
                 RecordRow.review_state != RecordReviewState.HELD.value,
-                or_(~has_any_fact, has_active_confirmed_fact),
+                global_rec_fact_gate,
             )
             if dedup_ref_ids:
                 rec_stmt = rec_stmt.where(RecordRow.id.notin_(dedup_ref_ids))
@@ -1294,10 +1581,13 @@ class ContextBuilder:
 
             scored_recs: list[tuple[int, int, RecordRow, str, str, str]] = []
             for r_idx, rec in enumerate(candidate_recs):
-                pname = person_names.get(rec.person_id, "好友")
+                pname = person_names.get(rec.person_id, "朋友")
                 cat_title, full_body, clean_snip = _decrypt_global_record(rec, pname)
-                enriched_body = _enrich_global_search_cues(
-                    _prefix_with_person(pname, _make_snippet(full_body, max_len=360))
+                enriched_body = _append_surprise_confidentiality_guardrail(
+                    _enrich_global_search_cues(
+                        _prefix_with_person(pname, _make_snippet(full_body, max_len=360))
+                    ),
+                    extra_probe=f"{cat_title} {full_body}",
                 )
                 r_score = _score_global_relevance(user_message, f"{cat_title} {enriched_body}")
                 scored_recs.append((r_score, -r_idx, rec, cat_title, enriched_body, clean_snip))
@@ -1307,7 +1597,7 @@ class ContextBuilder:
             for _sc, _ni, rec, cat_title, enriched_body, clean_snip in scored_recs[
                 :global_mat_limit
             ]:
-                pname = person_names.get(rec.person_id, "好友")
+                pname = person_names.get(rec.person_id, "朋友")
                 happened_str = rec.happened_on.isoformat() if rec.happened_on is not None else None
                 masked_t = mask_hard_pii(cat_title).masked_text
                 masked_b = mask_hard_pii(enriched_body).masked_text
@@ -1338,14 +1628,25 @@ class ContextBuilder:
                 )
                 used_material_chars += item_chars
 
-            # 4. Load upcoming active reminders across non-Silver contacts (unless include_silver=True)
+            # 4. Load upcoming active (+ eligible non-Silver fact-backed proposed) reminders
+            global_rem_cond = (
+                or_(
+                    ReminderRow.status == ReminderStatus.ACTIVE.value,
+                    and_(
+                        ReminderRow.person_id.in_(non_silver_person_ids),
+                        _eligible_proposed_reminder_clause(user_scope.user_id),
+                    ),
+                )
+                if non_silver_person_ids
+                else (ReminderRow.status == ReminderStatus.ACTIVE.value)
+            )
             rem_rows = (
                 await session.scalars(
                     select(ReminderRow)
                     .where(
                         ReminderRow.user_id == user_scope.user_id,
                         ReminderRow.person_id.in_(preload_person_ids),
-                        ReminderRow.status == ReminderStatus.ACTIVE.value,
+                        global_rem_cond,
                     )
                     .order_by(
                         ReminderRow.next_fire_at.asc().nulls_last(),
@@ -1367,9 +1668,11 @@ class ContextBuilder:
                 clean_rem_t = sanitize_text(raw_rem_t, allow_empty=True).cleaned_text
                 if not clean_rem_t:
                     continue
-                pname = person_names.get(rem_row.person_id, "好友")
+                if rem_row.status == ReminderStatus.PROPOSED.value:
+                    clean_rem_t = f"{PENDING_FACT_CONTEXT_TAG} {clean_rem_t}"
+                pname = person_names.get(rem_row.person_id, "朋友")
                 sched = _format_reminder_schedule(rem_row, tz_name)
-                labeled = (
+                labeled = _append_surprise_confidentiality_guardrail(
                     f"【{pname}】{clean_rem_t}（{sched}）" if sched else f"【{pname}】{clean_rem_t}"
                 )
                 if labeled not in active_reminders:

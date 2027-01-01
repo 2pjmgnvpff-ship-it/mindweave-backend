@@ -50,6 +50,7 @@ class BootstrapMaterialPreviewDTO(CamelModel):
     body: str
     snippet: str
     dur: str | None = None
+    audio_duration_ms: int | None = Field(default=None, serialization_alias="audioDurationMs")
     stamp_code: str | None = None
     happened_on: date | None = None
     media_url: str | None = None
@@ -58,6 +59,7 @@ class BootstrapMaterialPreviewDTO(CamelModel):
     card_meta: dict[str, Any] = Field(default_factory=dict)
     review_state: RecordReviewState = RecordReviewState.NORMAL
     version: int = 1
+    created_at: datetime | None = Field(default=None, serialization_alias="createdAt")
 
 
 class BootstrapFactPreviewDTO(CamelModel):

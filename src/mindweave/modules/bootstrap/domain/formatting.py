@@ -41,6 +41,8 @@ class MaterialPreview:
     card_meta: dict[str, Any] = field(default_factory=dict)
     review_state: RecordReviewState = RecordReviewState.NORMAL
     version: int = 1
+    audio_duration_ms: int | None = None
+    created_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

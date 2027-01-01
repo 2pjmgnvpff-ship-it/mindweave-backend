@@ -36,7 +36,7 @@ from mindweave.ai.adapters.base import (
     ThinkingLevel,
 )
 from mindweave.ai.adapters.fake import FakeAdapter
-from mindweave.ai.adapters.gemini import GeminiAdapter
+from mindweave.ai.adapters.gemini import GeminiAdapter, filter_safe_asr_contact_hotwords
 from mindweave.ai.adapters.gemini_decision import (
     GeminiDecisionAdapter,
     HeuristicSocialRadar,
@@ -1030,6 +1030,7 @@ class ModelGateway(ModelGatewayPort):
                     return s.gemini_vision_model.strip()
                 if spec and "gemini" in spec.models:
                     return spec.models["gemini"]
+                return s.gemini_model_chat
             return s.gemini_model_fast
         if provider == "dashscope":
             if task == "transcribe":
@@ -1361,9 +1362,9 @@ class ModelGateway(ModelGatewayPort):
         payload: TranscribeInput,
         session: AsyncSession | None = None,
     ) -> TranscribeOutput:
-        masked_names = [
-            cleaned for n in payload.known_person_names if (cleaned := redact_pii(n).strip())
-        ]
+        masked_names = filter_safe_asr_contact_hotwords(
+            [cleaned for n in payload.known_person_names if (cleaned := redact_pii(n).strip())]
+        )
         masked_payload = payload.model_copy(update={"known_person_names": masked_names})
         rendered = self._prompts.render(
             "transcribe_audio",
@@ -1505,7 +1506,11 @@ class ModelGateway(ModelGatewayPort):
             else dir_thinking_level
         )
         max_tl = self._settings.gemini_max_thinking_level
-        if max_tl != "auto" and self._settings.ai_primary_provider == "gemini":
+        uses_gemini = (
+            self._settings.ai_primary_provider == "gemini"
+            or self._settings.ai_fallback_provider == "gemini"
+        )
+        if max_tl != "auto" and uses_gemini:
             rank_map: dict[ThinkingLevel, int] = {"minimal": 0, "low": 1, "medium": 2, "high": 3}
             if rank_map[locked_thinking] > rank_map[max_tl]:
                 locked_thinking = max_tl

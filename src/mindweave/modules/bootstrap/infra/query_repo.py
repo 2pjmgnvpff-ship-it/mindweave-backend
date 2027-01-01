@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from mindweave.core.crypto import EnvelopeCipher
 from mindweave.core.orm import (
+    CaptureRow,
     FactRow,
     InboxItemRow,
     PersonRow,
@@ -54,7 +55,7 @@ MAX_REMINDERS_PER_PERSON = 100
 
 
 class BootstrapQueryRepository:
-    """Fetches preferences, active/provisional persons, top-10 materials, facts, reminders & inbox."""
+    """Fetches preferences, active persons, top-10 materials, facts, reminders & inbox."""
 
     def __init__(self, cipher: EnvelopeCipher) -> None:
         self._cipher = cipher
@@ -101,15 +102,21 @@ class BootstrapQueryRepository:
         scope: UserScope,
         *,
         limit: int = MAX_BOOTSTRAP_PERSONS,
+        include_provisional: bool = False,
     ) -> list[PersonRow]:
         effective_limit = max(1, min(limit, MAX_BOOTSTRAP_PERSONS))
+        state_clause = (
+            PersonRow.state != PersonState.ARCHIVED.value
+            if include_provisional
+            else (PersonRow.state == PersonState.ACTIVE.value)
+        )
         stmt = (
             select(PersonRow)
             .where(
                 PersonRow.user_id == scope.user_id,
                 PersonRow.deleted_at.is_(None),
                 PersonRow.archived_at.is_(None),
-                PersonRow.state != PersonState.ARCHIVED.value,
+                state_clause,
                 PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
             )
             .order_by(PersonRow.rank.asc(), PersonRow.id.asc())
@@ -149,8 +156,15 @@ class BootstrapQueryRepository:
             .subquery()
         )
         stmt = (
-            select(RecordRow)
+            select(RecordRow, CaptureRow.duration_ms)
             .join(ranked_subq, RecordRow.id == ranked_subq.c.rec_id)
+            .outerjoin(
+                CaptureRow,
+                and_(
+                    CaptureRow.id == RecordRow.capture_id,
+                    CaptureRow.user_id == scope.user_id,
+                ),
+            )
             .where(ranked_subq.c.rn <= effective_limit)
             .order_by(
                 RecordRow.person_id.asc(),
@@ -161,7 +175,7 @@ class BootstrapQueryRepository:
         )
 
         grouped: dict[UUID, list[MaterialPreview]] = {pid: [] for pid in person_ids}
-        for rec in (await session.scalars(stmt)).all():
+        for rec, capture_dur_ms in (await session.execute(stmt)).all():
             title = self._cipher.decrypt_str(
                 dek,
                 rec.title_enc,
@@ -203,14 +217,29 @@ class BootstrapQueryRepository:
                 else {}
             )
             card_meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            kind_enum = RecordKind(rec.kind)
+            effective_audio_dur_ms = (
+                rec.audio_duration_ms
+                if rec.audio_duration_ms is not None
+                else (
+                    int(capture_dur_ms)
+                    if (kind_enum is RecordKind.VOICE and capture_dur_ms is not None)
+                    else None
+                )
+            )
+            created_at_utc = (
+                rec.created_at.replace(tzinfo=UTC)
+                if (rec.created_at is not None and rec.created_at.tzinfo is None)
+                else rec.created_at
+            )
             grouped.setdefault(rec.person_id, []).append(
                 MaterialPreview(
                     id=rec.id,
-                    kind=RecordKind(rec.kind),
+                    kind=kind_enum,
                     title=sanitize_material_preview_text(title),
                     body=body,
                     snippet=sanitize_material_preview_text(snippet),
-                    dur=format_duration_ms(rec.audio_duration_ms),
+                    dur=format_duration_ms(effective_audio_dur_ms),
                     stamp_code=rec.stamp_code,
                     happened_on=rec.happened_on,
                     media_object_key=rec.media_object_key,
@@ -218,6 +247,8 @@ class BootstrapQueryRepository:
                     card_meta=card_meta,
                     review_state=RecordReviewState(rec.review_state),
                     version=rec.version,
+                    audio_duration_ms=effective_audio_dur_ms,
+                    created_at=created_at_utc,
                 )
             )
         return grouped

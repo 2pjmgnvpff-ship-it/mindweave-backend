@@ -340,15 +340,14 @@ def _parse_cn_lunar_day(raw: str) -> int | None:
     return None
 
 
-def _extract_dates_from_clause(
-    clause: str, current_date_str: str
-) -> tuple[str | None, bool, int | None, int | None]:
-    """Return `(trigger_date_iso, is_lunar, lunar_month, lunar_day)`."""
-    try:
-        base_date = dt.date.fromisoformat(current_date_str)
-    except ValueError:
-        base_date = dt.date(2026, 11, 4)
+_FAKE_SPOKEN_CORRECTION_RE = re.compile(
+    r"(?:哦不对|噢不对|啊不对|不对不对|说错了|记错了|更正一下|更正为|改到了?|改成了?|其实是|应该是|不对|不是)"
+)
 
+
+def _extract_dates_from_single_span(
+    clause: str, base_date: dt.date
+) -> tuple[str | None, bool, int | None, int | None]:
     lunar_match = _LUNAR_DATE_RE.search(clause)
     if lunar_match is not None:
         l_month = _parse_cn_lunar_month(lunar_match.group("month"))
@@ -405,6 +404,25 @@ def _extract_dates_from_clause(
         return (base_date + dt.timedelta(days=days_delta)).isoformat(), False, None, None
 
     return None, False, None, None
+
+
+def _extract_dates_from_clause(
+    clause: str, current_date_str: str
+) -> tuple[str | None, bool, int | None, int | None]:
+    """Return `(trigger_date_iso, is_lunar, lunar_month, lunar_day)`."""
+    try:
+        base_date = dt.date.fromisoformat(current_date_str)
+    except ValueError:
+        base_date = dt.date(2026, 11, 4)
+
+    for corr_m in reversed(list(_FAKE_SPOKEN_CORRECTION_RE.finditer(clause))):
+        post_part = clause[corr_m.end() :].strip(" ，,、：:；;")
+        if post_part:
+            res = _extract_dates_from_single_span(post_part, base_date)
+            if res[0] is not None or res[1]:
+                return res
+
+    return _extract_dates_from_single_span(clause, base_date)
 
 
 @dataclass

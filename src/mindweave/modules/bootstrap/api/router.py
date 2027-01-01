@@ -128,6 +128,7 @@ async def get_workspace_bootstrap(
                     body=mat.body,
                     snippet=mat.snippet,
                     dur=mat.dur,
+                    audio_duration_ms=mat.audio_duration_ms,
                     stamp_code=mat.stamp_code,
                     happened_on=mat.happened_on,
                     media_url=media_url,
@@ -136,6 +137,7 @@ async def get_workspace_bootstrap(
                     card_meta=mat.card_meta,
                     review_state=mat.review_state,
                     version=mat.version,
+                    created_at=mat.created_at,
                 )
                 for mat, media_url in agg.materials
             ],

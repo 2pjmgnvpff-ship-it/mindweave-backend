@@ -395,8 +395,8 @@ def synthesize_deterministic_person_page(
     if not clean_pid:
         raise ValueError("person_id cannot be empty.")
 
-    clean_name = _scrub_forbidden_terms(person_name) or "这位朋友"
-    clean_role = _scrub_forbidden_terms(role_tag)
+    clean_name = _scrub_forbidden_terms(person_name).replace("手帐人物", "朋友") or "这位朋友"
+    clean_role = _scrub_forbidden_terms(role_tag).replace("手帐人物", "朋友")
 
     pinned_overrides = (
         _dedupe_non_empty(
@@ -479,6 +479,13 @@ def synthesize_deterministic_person_page(
             gaps.append("目前仅记下少量相处片段，最初相识的背景尚待自然补充")
 
         latest_snippet = life_milestones[0].summary
+        title_body_match = re.match(r"^[^：:；;。！？!?]{2,18}[：:]\s*(.{6,})$", latest_snippet)
+        if title_body_match is not None:
+            latest_snippet = title_body_match.group(1).strip()
+        if "；" in latest_snippet:
+            first_clause = latest_snippet.split("；", 1)[0].strip().rstrip("。；;，, ")
+            if len(first_clause) >= 6:
+                latest_snippet = first_clause
         if len(latest_snippet) > 42:
             latest_snippet = f"{latest_snippet[:42]}…"
 
@@ -486,7 +493,7 @@ def synthesize_deterministic_person_page(
         if tier is Tier.SILVER:
             arc = (
                 f"{clean_name}{role_clause}，手帐已留存 {len(life_milestones)} 段客观往来记录"
-                f"（如：{latest_snippet}），重点厘清事实脉络并守住你的边界。"
+                f"（最近记录：{latest_snippet}），重点厘清事实脉络并守住你的边界。"
             )
         elif verified_card is not None:
             arc = (
@@ -494,11 +501,11 @@ def synthesize_deterministic_person_page(
                 f"已记下 {len(life_milestones)} 段共同生活片段，最近包括：{latest_snippet}。"
             )
         elif tier is Tier.CRYSTAL:
-            arc = f"{clean_name}{role_clause}，日常记下了 {len(life_milestones)} 段交集片段（如：{latest_snippet}）。"
+            arc = f"{clean_name}{role_clause}，日常记下了 {len(life_milestones)} 段交集片段（最近：{latest_snippet}）。"
         else:
             arc = (
                 f"{clean_name}{role_clause}，手帐里珍藏了 {len(life_milestones)} 段共同经历"
-                f"（如：{latest_snippet}）。"
+                f"（最近：{latest_snippet}）。"
             )
 
     return PersonPage(

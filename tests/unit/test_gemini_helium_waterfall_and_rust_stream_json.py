@@ -44,14 +44,15 @@ from mindweave.shared.enums import SafetyCategory
 def test_settings_2026_four_organ_defaults_and_prod_cn_lora_guardrails() -> None:
     s = Settings(_env_file=None)
     assert s.gemini_model_fast == "gemini-3.5-flash-lite"
-    assert s.gemini_model_chat == "gemini-helium"
+    assert s.gemini_model_chat == "gemini-3-flash-preview"
     assert s.gemini_fallback_models == [
-        "gemini-4-helium",
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
     ]
     assert s.gemini_decision_model == "gemini-decision-2"
-    assert s.gemini_transcribe_model == "gemini-transcribe-1"
+    assert s.gemini_transcribe_model == "gemini-3-flash-preview"
+    assert s.gemini_vision_model == "gemini-3-flash-preview"
+    assert s.gemini_max_thinking_level == "low"
     assert s.dashscope_asr_model == "qwen3-asr-flash"
     assert s.lora_cupid_model == "mw-cupid-dpo-lora"
     assert s.lora_extract_model == "mw-extract-safety-lora"

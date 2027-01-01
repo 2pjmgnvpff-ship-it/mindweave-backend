@@ -25,7 +25,10 @@ from mindweave.core.orm import (
     PersonRow,
     RecordRow,
 )
-from mindweave.modules.companion.domain.citation_processor import VerifiedCitation
+from mindweave.modules.companion.domain.citation_processor import (
+    VerifiedCitation,
+    is_phantom_citation_person,
+)
 from mindweave.modules.companion.domain.output_guard import sanitize_text
 from mindweave.modules.companion.domain.tier_policy import crisis_card_for_category
 from mindweave.shared.enums import (
@@ -517,6 +520,8 @@ class CompanionRepository:
                     RecordRow.deleted_at.is_(None),
                     RecordRow.review_state != RecordReviewState.HELD.value,
                     PersonRow.deleted_at.is_(None),
+                    PersonRow.archived_at.is_(None),
+                    PersonRow.state != PersonState.ARCHIVED.value,
                     PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
                 )
                 .order_by(ChatCitationRow.message_id.asc(), ChatCitationRow.citation_index.asc())
@@ -538,6 +543,15 @@ class CompanionRepository:
                         person_name_cache[prow.id] = pname
                 else:
                     pname = single_person_name
+
+                if is_phantom_citation_person(
+                    pname,
+                    person_deleted=(prow.deleted_at is not None),
+                    person_archived=(
+                        prow.archived_at is not None or prow.state == PersonState.ARCHIVED.value
+                    ),
+                ):
+                    continue
 
                 title = self._cipher.decrypt_str(
                     dek,

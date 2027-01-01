@@ -3,7 +3,10 @@ options:
   bundleIdPrefix: app.mindweave
   deploymentTarget:
     iOS: "16.0"
-  developmentLanguage: zh-Hans
+  developmentLanguage: zh_CN
+  knownRegions:
+    - zh_CN
+    - zh-Hans
   createIntermediateGroups: true
   xcodeVersion: "16.0"
 

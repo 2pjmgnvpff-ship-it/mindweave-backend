@@ -49,6 +49,10 @@ from mindweave.modules.companion.application.dto import (
     ProposedActionCardDto,
     WritebackFactItemDto,
 )
+from mindweave.modules.companion.application.living_page_service import (
+    polish_consumer_circle_page,
+    polish_consumer_living_page,
+)
 from mindweave.modules.companion.application.safety_fallback import BuiltinSafetyFallback
 from mindweave.modules.companion.application.writeback import writeback_facts_from_chat_message
 from mindweave.modules.companion.domain.agent_tools import (
@@ -58,6 +62,7 @@ from mindweave.modules.companion.domain.agent_tools import (
 from mindweave.modules.companion.domain.citation_processor import (
     StreamingCitationProcessor,
     VerifiedCitation,
+    is_phantom_citation_person,
     process_complete_citations,
 )
 from mindweave.modules.companion.domain.output_guard import (
@@ -82,10 +87,15 @@ from mindweave.modules.companion.domain.tier_policy import (
     should_writeback_chat_message,
 )
 from mindweave.modules.companion.infra.context_builder import (
+    PENDING_FACT_CONTEXT_TAG,
     BuiltCompanionContext,
     CitationRecordMeta,
     ContextBuilder,
+    _append_surprise_confidentiality_guardrail,
+    _eligible_pending_fact_clause,
+    _eligible_pending_record_clause,
     _make_snippet,
+    _normalize_consumer_role_tag,
 )
 from mindweave.modules.companion.infra.repository import (
     CompanionRepository,
@@ -437,6 +447,16 @@ class CompanionService:
                 )
             return resp
 
+    @staticmethod
+    def _is_phantom_meta(meta: CitationRecordMeta) -> bool:
+        if meta.person_name is not None and is_phantom_citation_person(meta.person_name):
+            return True
+        if "·" in meta.title:
+            head_label = meta.title.split("·", 1)[0].strip()
+            if head_label and is_phantom_citation_person(head_label):
+                return True
+        return False
+
     def _hydrate_citations(
         self,
         citations: Sequence[VerifiedCitation],
@@ -445,7 +465,7 @@ class CompanionService:
         hydrated: list[HydratedCitation] = []
         for cit in citations:
             meta = catalog.get(cit.record_id)
-            if meta is None:
+            if meta is None or self._is_phantom_meta(meta):
                 continue
             hydrated.append(
                 HydratedCitation(
@@ -850,13 +870,14 @@ class CompanionService:
     ) -> tuple[AgentMemorySandbox, dict[UUID, CitationRecordMeta]]:
         """Build per-turn in-RAM `AgentMemorySandbox` & citation catalog inside the short pre-LLM session."""
         if is_global:
-            person_rows = list(
+            raw_person_rows = list(
                 (
                     await session.scalars(
                         select(PersonRow)
                         .where(
                             PersonRow.user_id == resolved_user_scope.user_id,
                             PersonRow.deleted_at.is_(None),
+                            PersonRow.archived_at.is_(None),
                             PersonRow.state != PersonState.ARCHIVED.value,
                             PersonRow.slug.is_distinct_from(UNASSIGNED_PERSON_SLUG),
                         )
@@ -871,30 +892,51 @@ class CompanionService:
                     PersonRow.id == effective_scope.person_id,
                 )
             )
-            person_rows = [single_person] if single_person is not None else []
+            raw_person_rows = [single_person] if single_person is not None else []
 
+        person_rows: list[PersonRow] = []
         person_tiers: dict[str, Tier] = {}
         person_names: dict[UUID, str] = {}
         person_roles: dict[UUID, str] = {}
         alias_str_map: dict[str, tuple[str, str]] = {}
 
-        for prow in person_rows:
+        for prow in raw_person_rows:
             pid_str = str(prow.id)
             ptier = Tier.from_any(prow.tier)
-            pname = decrypt_person_display_name(self._container.cipher, dek, prow).strip() or "好友"
-            prole = decrypt_person_role_tag(self._container.cipher, dek, prow).strip()
+            raw_pname = decrypt_person_display_name(self._container.cipher, dek, prow).strip()
+            if is_global and is_phantom_citation_person(
+                raw_pname,
+                person_deleted=(prow.deleted_at is not None),
+                person_archived=(
+                    prow.archived_at is not None or prow.state == PersonState.ARCHIVED.value
+                ),
+            ):
+                continue
+            pname = raw_pname or "朋友"
+            prole = _normalize_consumer_role_tag(
+                decrypt_person_role_tag(self._container.cipher, dek, prow).strip()
+            )
+            person_rows.append(prow)
             person_tiers[pid_str] = ptier
             person_names[prow.id] = pname
             person_roles[prow.id] = prole
             alias_str_map[pname.lower()] = (pid_str, pname)
 
         for alias_key, (apid, apname) in context.global_person_aliases.items():
-            alias_str_map.setdefault(alias_key.lower(), (str(apid), apname))
+            if not is_phantom_citation_person(apname) and not is_phantom_citation_person(alias_key):
+                alias_str_map.setdefault(alias_key.lower(), (str(apid), apname))
 
         target_pids = [p.id for p in person_rows]
+        non_silver_target_pids = [
+            p.id for p in person_rows if person_tiers.get(str(p.id)) is not Tier.SILVER
+        ]
         sandbox_records: dict[str, SandboxRecordEntry] = {}
         sandbox_slices: list[DecryptedMemorySlice] = []
-        sandbox_catalog: dict[UUID, CitationRecordMeta] = dict(context.record_catalog)
+        sandbox_catalog: dict[UUID, CitationRecordMeta] = {
+            rid: meta
+            for rid, meta in context.record_catalog.items()
+            if not self._is_phantom_meta(meta)
+        }
         episodes_by_pid: dict[UUID, list[RawEpisodeBullet]] = {}
         practical_notes_by_pid: dict[UUID, list[str]] = {}
         latest_rec_ts_by_pid: dict[UUID, datetime] = {}
@@ -919,8 +961,8 @@ class CompanionService:
                     column="alias_enc",
                     row_id=arow.id,
                 ).strip()
-                pname = person_names.get(arow.person_id, "好友")
-                if atext:
+                pname = person_names.get(arow.person_id, "朋友")
+                if atext and not is_phantom_citation_person(atext):
                     alias_str_map.setdefault(atext.lower(), (str(arow.person_id), pname))
 
             has_any_fact = exists(
@@ -937,6 +979,18 @@ class CompanionService:
                     FactRow.invalid_at.is_(None),
                 )
             )
+            sandbox_rec_gate = (
+                or_(
+                    ~has_any_fact,
+                    has_active_confirmed_fact,
+                    and_(
+                        RecordRow.person_id.in_(non_silver_target_pids),
+                        _eligible_pending_record_clause(resolved_user_scope.user_id),
+                    ),
+                )
+                if non_silver_target_pids
+                else or_(~has_any_fact, has_active_confirmed_fact)
+            )
             rec_rows = list(
                 (
                     await session.scalars(
@@ -946,7 +1000,7 @@ class CompanionService:
                             RecordRow.person_id.in_(target_pids),
                             RecordRow.deleted_at.is_(None),
                             RecordRow.review_state != RecordReviewState.HELD.value,
-                            or_(~has_any_fact, has_active_confirmed_fact),
+                            sandbox_rec_gate,
                         )
                         .order_by(
                             RecordRow.happened_on.desc().nulls_last(),
@@ -957,6 +1011,17 @@ class CompanionService:
                 ).all()
             )
 
+            sandbox_fact_gate = (
+                or_(
+                    FactRow.status == FactStatus.CONFIRMED.value,
+                    and_(
+                        FactRow.person_id.in_(non_silver_target_pids),
+                        _eligible_pending_fact_clause(resolved_user_scope.user_id),
+                    ),
+                )
+                if non_silver_target_pids
+                else (FactRow.status == FactStatus.CONFIRMED.value)
+            )
             fact_rows = list(
                 (
                     await session.scalars(
@@ -971,7 +1036,7 @@ class CompanionService:
                         .where(
                             FactRow.user_id == resolved_user_scope.user_id,
                             FactRow.person_id.in_(target_pids),
-                            FactRow.status == FactStatus.CONFIRMED.value,
+                            sandbox_fact_gate,
                             FactRow.invalid_at.is_(None),
                             or_(
                                 FactRow.record_id.is_(None),
@@ -1012,18 +1077,27 @@ class CompanionService:
             for frow in fact_rows:
                 if frow.person_id is None:
                     continue
-                f_content = decrypt_fact_content(self._container.cipher, dek, frow).strip()
-                if not f_content:
+                raw_fc = decrypt_fact_content(self._container.cipher, dek, frow).strip()
+                if not raw_fc:
                     continue
+                f_content = (
+                    f"{PENDING_FACT_CONTEXT_TAG} {raw_fc}"
+                    if (
+                        frow.status == FactStatus.PENDING.value
+                        and PENDING_FACT_CONTEXT_TAG not in raw_fc
+                    )
+                    else raw_fc
+                )
+                f_content = _append_surprise_confidentiality_guardrail(f_content)
                 if frow.record_id is not None:
                     linked_facts_by_rec.setdefault(frow.record_id, []).append((frow, f_content))
                 ftype = FactType(frow.type)
-                if is_practical_note_fact_type(ftype):
+                if frow.status == FactStatus.CONFIRMED.value and is_practical_note_fact_type(ftype):
                     note_txt = (
-                        f"{f_content}（{frow.trigger_date.isoformat()}）"
+                        f"{raw_fc}（{frow.trigger_date.isoformat()}）"
                         if frow.trigger_date is not None
-                        and frow.trigger_date.isoformat() not in f_content
-                        else f_content
+                        and frow.trigger_date.isoformat() not in raw_fc
+                        else raw_fc
                     )
                     practical_notes_by_pid.setdefault(frow.person_id, []).append(note_txt)
 
@@ -1062,11 +1136,15 @@ class CompanionService:
                                     raw_body = f"{raw_body} {joined_bubbles}".strip()
 
                 clean_title = sanitize_text(raw_title, allow_empty=True).cleaned_text
-                clean_body = sanitize_text(raw_body, allow_empty=True).cleaned_text
+                raw_clean_body = sanitize_text(raw_body, allow_empty=True).cleaned_text
+                clean_body = _append_surprise_confidentiality_guardrail(
+                    raw_clean_body,
+                    extra_probe=clean_title,
+                )
                 clean_snip = sanitize_text(
                     raw_snip, allow_empty=True
-                ).cleaned_text or _make_snippet(clean_body)
-                pname = person_names.get(rec.person_id, "好友")
+                ).cleaned_text or _make_snippet(raw_clean_body)
+                pname = person_names.get(rec.person_id, "朋友")
                 ptier = person_tiers.get(str(rec.person_id), context.tier)
                 happened_str = rec.happened_on.isoformat() if rec.happened_on is not None else None
 
@@ -1134,11 +1212,7 @@ class CompanionService:
                     )
                 )
 
-                ep_summary = (
-                    f"{clean_title}：{clean_body}"
-                    if clean_title and clean_body and clean_title not in clean_body
-                    else (clean_body or clean_title)
-                )[:140].strip()
+                ep_summary = (raw_clean_body or clean_title)[:140].rstrip("；; ").strip()
                 if ep_summary:
                     episodes_by_pid.setdefault(rec.person_id, []).append(
                         RawEpisodeBullet(
@@ -1149,7 +1223,21 @@ class CompanionService:
                         )
                     )
 
-                if rec.id not in sandbox_catalog:
+                prow_for_rec = next((p for p in person_rows if p.id == rec.person_id), None)
+                is_phantom_rec_owner = is_phantom_citation_person(
+                    pname,
+                    person_deleted=(
+                        prow_for_rec is not None and prow_for_rec.deleted_at is not None
+                    ),
+                    person_archived=(
+                        prow_for_rec is not None
+                        and (
+                            prow_for_rec.archived_at is not None
+                            or prow_for_rec.state == PersonState.ARCHIVED.value
+                        )
+                    ),
+                )
+                if not is_phantom_rec_owner and rec.id not in sandbox_catalog:
                     base_title = clean_title or ("记录" if is_global else "历史素材")
                     cat_title = (
                         base_title
@@ -1197,21 +1285,23 @@ class CompanionService:
                 if (existing_page is not None and not facts_stale)
                 else practical_notes_by_pid.get(prow.id, [])
             )
-            candidate_page = synthesize_deterministic_person_page(
-                person_id=pid_str,
-                person_name=person_names.get(prow.id, "好友"),
-                role_tag=person_roles.get(prow.id, ""),
-                tier=person_tiers.get(pid_str, context.tier),
-                episodes=eps,
-                practical_notes=effective_notes,
-                peer_card=pruned_peer_card,
-                existing_page=existing_page,
-                latest_cursor_seq=(
-                    existing_page.source_cursor_seq
-                    if existing_page is not None
-                    else max(1, len(eps))
-                ),
-                now=now,
+            candidate_page = polish_consumer_living_page(
+                synthesize_deterministic_person_page(
+                    person_id=pid_str,
+                    person_name=person_names.get(prow.id, "朋友"),
+                    role_tag=person_roles.get(prow.id, ""),
+                    tier=person_tiers.get(pid_str, context.tier),
+                    episodes=eps,
+                    practical_notes=effective_notes,
+                    peer_card=pruned_peer_card,
+                    existing_page=existing_page,
+                    latest_cursor_seq=(
+                        existing_page.source_cursor_seq
+                        if existing_page is not None
+                        else max(1, len(eps))
+                    ),
+                    now=now,
+                )
             )
             if (
                 existing_page is None
@@ -1222,7 +1312,7 @@ class CompanionService:
             ):
                 person_pages_map[pid_str] = candidate_page
             else:
-                person_pages_map[pid_str] = existing_page
+                person_pages_map[pid_str] = polish_consumer_living_page(existing_page)
 
         circle_pages_map: dict[str, CirclePage] = {}
         circle_rows = list(
@@ -1257,7 +1347,9 @@ class CompanionService:
                     corpus=circle_corpus,
                     now=now,
                 )
-                final_cpage = cand_cpage if (existing_cpage is None or c_stale) else existing_cpage
+                final_cpage = polish_consumer_circle_page(
+                    cand_cpage if (existing_cpage is None or c_stale) else existing_cpage
+                )
                 circle_pages_map[final_cpage.circle_id] = final_cpage
 
         mode_lit: Literal["person", "global"] = "global" if is_global else "person"
@@ -1318,180 +1410,89 @@ class CompanionService:
         raw_message: str,
         user_msg_id: UUID,
     ) -> list[WritebackFactItemDto]:
-        """Synchronously extract & persist chat writeback facts and return UI receipt items (`UX-P0-09`)."""
+        """Synchronously extract & persist chat writeback facts via `GatePolicy` (`UX-P0-09`, `#36`)."""
+        if not should_writeback_chat_message(raw_message):
+            return []
+
         try:
             gateway = self._resolve_gateway()
         except Exception:
             return []
 
-        if not ctx.is_global:
-            try:
-                wb_res = await writeback_facts_from_chat_message(
-                    self._container,
-                    scope=ctx.scope,
-                    message_id=user_msg_id,
-                    model_gateway=gateway,
-                )
-            except Exception as exc:
-                logger.warning("companion.writeback.inline_failed", error=str(exc))
-                return []
-
-            all_fact_ids = [*wb_res.confirmed_fact_ids, *wb_res.pending_fact_ids]
-            items: list[WritebackFactItemDto] = []
-            async with self._container.db.user_session(ctx.scope.user_scope) as session:
-                dek = await self._container.load_user_dek(session, ctx.scope.user_scope)
-                if all_fact_ids:
-                    frows = list(
-                        (
-                            await session.scalars(
-                                select(FactRow).where(
-                                    FactRow.user_id == ctx.scope.user_id,
-                                    FactRow.id.in_(all_fact_ids),
-                                )
-                            )
-                        ).all()
-                    )
-                    by_fid = {f.id: f for f in frows}
-                    for fid in all_fact_ids:
-                        frow = by_fid.get(fid)
-                        if frow is None or frow.person_id is None:
-                            continue
-                        f_text = self._container.cipher.decrypt_str(
-                            dek,
-                            frow.content_enc,
-                            user_id=ctx.scope.user_id,
-                            table="facts",
-                            column="content_enc",
-                            row_id=frow.id,
-                        )
-                        clean_f = sanitize_text(f_text, allow_empty=True).cleaned_text
-                        if clean_f:
-                            items.append(
-                                WritebackFactItemDto(
-                                    id=frow.id,
-                                    person_id=frow.person_id,
-                                    person_name=ctx.person_name,
-                                    content=clean_f,
-                                    kind=frow.type,
-                                    status=frow.status,
-                                )
-                            )
-                elif wb_res.record_ids:
-                    rrows = list(
-                        (
-                            await session.scalars(
-                                select(RecordRow).where(
-                                    RecordRow.user_id == ctx.scope.user_id,
-                                    RecordRow.id.in_(wb_res.record_ids),
-                                )
-                            )
-                        ).all()
-                    )
-                    for rrow in rrows:
-                        r_body = self._container.cipher.decrypt_str(
-                            dek,
-                            rrow.body_enc,
-                            user_id=ctx.scope.user_id,
-                            table="records",
-                            column="body_enc",
-                            row_id=rrow.id,
-                        )
-                        clean_b = sanitize_text(r_body, allow_empty=True).cleaned_text
-                        if clean_b:
-                            items.append(
-                                WritebackFactItemDto(
-                                    id=rrow.id,
-                                    person_id=rrow.person_id,
-                                    person_name=ctx.person_name,
-                                    content=clean_b[:120],
-                                    kind="note",
-                                    status="confirmed",
-                                )
-                            )
-            return items
-
-        # Global Cupid mode: if a single known friend is explicitly named in `raw_message`,
-        # write back via MemoryService.create_fact / extract_record onto that friend!
-        if not ctx.global_person_aliases:
-            return []
-        lowered = raw_message.lower()
-        matched_target: tuple[UUID, str] | None = None
-        for alias_norm, (pid, pname) in sorted(
-            ctx.global_person_aliases.items(),
-            key=lambda kv: len(kv[0]),
-            reverse=True,
-        ):
-            if len(alias_norm) >= 1 and alias_norm in lowered:
-                matched_target = (pid, pname)
-                break
-        if matched_target is None:
-            return []
-
-        target_pid, target_pname = matched_target
-        target_tier = ctx.global_person_tiers.get(target_pid, Tier.GOLD)
-        from mindweave.ai.schemas.contracts import ExtractRecordInput, KnownPersonRef
-        from mindweave.modules.memory.application.dto import FactCreateRequest
-        from mindweave.modules.memory.application.service import MemoryService
-        from mindweave.shared.enums import FactType, Polarity
-        from mindweave.shared.pii import mask_hard_pii
-
         try:
-            local_today = to_user_local(self._container.clock.now(), ctx.timezone).date()
-            ext_out, _pv, _mp = await gateway.extract_record(
-                scope=ctx.scope.user_scope,
-                payload=ExtractRecordInput(
-                    text=mask_hard_pii(raw_message).masked_text,
-                    current_date=local_today.isoformat(),
-                    route_mode="current",
-                    scoped_person_id=target_pid,
-                    scoped_person_tier=target_tier,
-                    input_source="chat",
-                    known_persons=[
-                        KnownPersonRef(
-                            person_id=target_pid,
-                            display_name=mask_hard_pii(target_pname).masked_text,
-                            tier=target_tier,
-                        )
-                    ],
-                ),
-                session=None,
+            wb_res = await writeback_facts_from_chat_message(
+                self._container,
+                scope=ctx.scope,
+                message_id=user_msg_id,
+                model_gateway=gateway,
+                is_global_chat=ctx.is_global,
             )
-            from mindweave.modules.companion.domain.tier_policy import (
-                is_interrogative_writeback_text,
-            )
+        except Exception as exc:
+            logger.warning("companion.writeback.inline_failed", error=str(exc))
+            return []
 
-            mem_svc = MemoryService(self._container)
-            global_items: list[WritebackFactItemDto] = []
-            for idx, ef in enumerate(ext_out.facts[:3]):
-                clean_c = sanitize_text(ef.content, allow_empty=True).cleaned_text
-                if not clean_c or is_interrogative_writeback_text(clean_c):
-                    continue
-                created_fact, _hit = await mem_svc.create_fact(
-                    scope=ctx.scope.user_scope,
-                    person_id=target_pid,
-                    req=FactCreateRequest(
-                        type=FactType(ef.fact_type),
-                        polarity=Polarity(ef.polarity),
-                        content=clean_c,
-                    ),
-                    idem_key=f"global-chat-wb:{user_msg_id}:{idx}",
-                    route_path=f"/v1/persons/{target_pid}/facts",
-                )
-                if created_fact is not None:
-                    global_items.append(
-                        WritebackFactItemDto(
-                            id=created_fact.id,
-                            person_id=target_pid,
-                            person_name=target_pname,
-                            content=created_fact.content,
-                            kind=created_fact.type.value,
-                            status=created_fact.status.value,
+        all_fact_ids = [*wb_res.confirmed_fact_ids, *wb_res.pending_fact_ids]
+        if not all_fact_ids:
+            return []
+
+        items: list[WritebackFactItemDto] = []
+        async with self._container.db.user_session(ctx.scope.user_scope) as session:
+            dek = await self._container.load_user_dek(session, ctx.scope.user_scope)
+            frows = list(
+                (
+                    await session.scalars(
+                        select(FactRow).where(
+                            FactRow.user_id == ctx.scope.user_id,
+                            FactRow.id.in_(all_fact_ids),
                         )
                     )
-            return global_items
-        except Exception as exc:
-            logger.warning("companion.global_writeback.inline_failed", error=str(exc))
-            return []
+                ).all()
+            )
+            target_pids = list({f.person_id for f in frows if f.person_id is not None})
+            pnames_by_pid: dict[UUID, str] = {}
+            if target_pids:
+                prows = list(
+                    (
+                        await session.scalars(
+                            select(PersonRow).where(
+                                PersonRow.user_id == ctx.scope.user_id,
+                                PersonRow.id.in_(target_pids),
+                            )
+                        )
+                    ).all()
+                )
+                for prow in prows:
+                    pnames_by_pid[prow.id] = (
+                        decrypt_person_display_name(self._container.cipher, dek, prow).strip()
+                        or ctx.person_name
+                    )
+
+            by_fid = {f.id: f for f in frows}
+            for fid in all_fact_ids:
+                frow = by_fid.get(fid)
+                if frow is None or frow.person_id is None:
+                    continue
+                f_text = self._container.cipher.decrypt_str(
+                    dek,
+                    frow.content_enc,
+                    user_id=ctx.scope.user_id,
+                    table="facts",
+                    column="content_enc",
+                    row_id=frow.id,
+                )
+                clean_f = sanitize_text(f_text, allow_empty=True).cleaned_text
+                if clean_f:
+                    items.append(
+                        WritebackFactItemDto(
+                            id=frow.id,
+                            person_id=frow.person_id,
+                            person_name=pnames_by_pid.get(frow.person_id, ctx.person_name),
+                            content=clean_f,
+                            kind=frow.type,
+                            status=frow.status,
+                        )
+                    )
+        return items
 
     async def _finalize_and_persist_assistant_turn(
         self,
@@ -2176,7 +2177,7 @@ class CompanionService:
 
             def _citation_sse(cit: VerifiedCitation) -> str | None:
                 meta = active_record_catalog.get(cit.record_id)
-                if meta is None:
+                if meta is None or self._is_phantom_meta(meta):
                     return None
                 return format_sse_event(
                     "citation",

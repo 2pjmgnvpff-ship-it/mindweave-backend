@@ -428,6 +428,17 @@
         "additionalProperties": false,
         "description": "Scrapbook material preview inside `people[personId].materials[]`.",
         "properties": {
+          "audioDurationMs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audiodurationms"
+          },
           "body": {
             "title": "Body",
             "type": "string"
@@ -436,6 +447,18 @@
             "additionalProperties": true,
             "title": "Cardmeta",
             "type": "object"
+          },
+          "createdAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Createdat"
           },
           "dur": {
             "anyOf": [
@@ -1136,6 +1159,35 @@
         ],
         "title": "CaptureStatus",
         "type": "string"
+      },
+      "CaptureTranscribeResponse": {
+        "additionalProperties": false,
+        "description": "Lightweight zero-DB-write voice transcription response (`POST /v1/captures/transcribe`).",
+        "properties": {
+          "durationMs": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Durationms"
+          },
+          "rawTranscript": {
+            "default": "",
+            "title": "Rawtranscript",
+            "type": "string"
+          },
+          "transcript": {
+            "default": "",
+            "title": "Transcript",
+            "type": "string"
+          }
+        },
+        "title": "CaptureTranscribeResponse",
+        "type": "object"
       },
       "CaptureUndoResponse": {
         "additionalProperties": false,
@@ -6982,6 +7034,32 @@
           }
         ],
         "summary": "Create Capture",
+        "tags": [
+          "capture"
+        ]
+      }
+    },
+    "/v1/captures/transcribe": {
+      "post": {
+        "operationId": "transcribe_capture_audio_v1_captures_transcribe_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureTranscribeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Transcribe Capture Audio",
         "tags": [
           "capture"
         ]

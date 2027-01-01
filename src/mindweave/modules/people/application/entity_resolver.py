@@ -27,7 +27,11 @@ from mindweave.core.crypto import AliyunKmsStubProvider, EnvelopeCipher, normali
 from mindweave.core.dependencies import AppContainer
 from mindweave.core.ids import new_id
 from mindweave.core.orm import PersonRow
-from mindweave.modules.capture.domain.routing import is_homophone_or_fuzzy_alias_match
+from mindweave.modules.capture.domain.routing import (
+    is_descriptive_non_name_phrase,
+    is_homophone_or_fuzzy_alias_match,
+    is_non_person_stopword_mention,
+)
 from mindweave.modules.people.domain.copy_policy import (
     MAX_NAME_CN_LEN,
     MAX_ROLE_TAG_LEN,
@@ -65,6 +69,9 @@ _GENERIC_PRONOUNS: frozenset[str] = frozenset(
         "有人",
         "大家",
         "未知",
+        "某人",
+        "路人",
+        "陌生人",
         "待归档",
         UNASSIGNED_PERSON_SLUG,
         "unknown",
@@ -76,7 +83,9 @@ _GENERIC_PRONOUNS: frozenset[str] = frozenset(
 
 def _is_generic_pronoun(text: str) -> bool:
     norm = normalize_alias_for_index(text)
-    return norm in _GENERIC_PRONOUNS
+    if norm in _GENERIC_PRONOUNS:
+        return True
+    return is_descriptive_non_name_phrase(text) or is_non_person_stopword_mention(text)
 
 
 def _is_plausible_new_person_name(text: str) -> bool:

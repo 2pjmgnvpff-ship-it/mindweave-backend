@@ -48,6 +48,7 @@ from mindweave.core.orm import (
 from mindweave.modules.capture.application.dto import (
     CaptureResponse,
     CaptureSplitDto,
+    CaptureTranscribeResponse,
     CaptureUndoResponse,
     CrisisCardDto,
     VoiceIngestResponse,
@@ -73,6 +74,8 @@ from mindweave.modules.capture.domain.photo_ticket import (
 from mindweave.modules.capture.domain.routing import (
     CandidateHint,
     KnownPersonProfile,
+    find_homophone_or_fuzzy_profiles,
+    is_descriptive_non_name_phrase,
     is_non_person_stopword_mention,
     normalize_mention,
     resolve_mention_for_fact,
@@ -90,6 +93,8 @@ from mindweave.modules.capture.domain.voice_fusion import (
     correct_contact_homophones,
     decide_voice_fusion_mode,
     is_actionable_commitment,
+    normalize_to_simplified_zh,
+    strip_leading_wake_word,
 )
 from mindweave.modules.capture.infra.image_sanitizer import (
     SanitizedImage,
@@ -130,6 +135,116 @@ from mindweave.shared.enums import (
 from mindweave.shared.pii import mask_hard_pii
 from mindweave.shared.scopes import UserScope
 from mindweave.workers.ports import TASK_PROCESS_CAPTURE, JobQueuePort
+
+_CO_ACTOR_MENTION_RE = re.compile(
+    r"(?:和|跟|与|找|约)([\u4e00-\u9fa5]{2,4}?)(?:刚刚|刚)?(?:通了?个?电话|打了?个?电话|聊了|商量|合计|筹备|一起|一块)"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"[^。！？!?\n]+[。！？!?]?")
+_DOUBLE_PUNCT_AFTER_SENTENCE_RE = re.compile(r"([。！？!?])\s*[；;，,、]+")
+_DOUBLE_PUNCT_BEFORE_SENTENCE_RE = re.compile(r"[；;，,、]+\s*([。！？!?])")
+
+
+def _sanitize_narrative_prose(text: str) -> str:
+    """Clean forbidden jargon and eliminate malformed `。；` / `;。` double punctuation."""
+    cleaned = strip_forbidden_dev_jargon(text or "")
+    cleaned = _DOUBLE_PUNCT_AFTER_SENTENCE_RE.sub(r"\1", cleaned)
+    cleaned = _DOUBLE_PUNCT_BEFORE_SENTENCE_RE.sub(r"\1", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def _join_facts_as_natural_prose(raw_contents: list[str]) -> str:
+    """Join structured fact strings naturally without ever producing `。；` memo mutilation."""
+    parts: list[str] = []
+    for raw in raw_contents:
+        seg = _sanitize_narrative_prose(raw).rstrip("；;，,、 ")
+        if seg:
+            parts.append(seg)
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    normalized_parts = [p if p[-1] in "。！？!?" else f"{p}。" for p in parts]
+    return "".join(normalized_parts)
+
+
+def _extract_multi_person_narrative_slice(
+    narrative_text: str,
+    *,
+    target_profile: KnownPersonProfile,
+    all_profiles: list[KnownPersonProfile],
+    fact_mentions: list[str],
+    fallback_facts: list[str],
+) -> str:
+    """Extract warm original sentences/clauses for `target_profile` from a multi-person transcript."""
+    clean_full = _sanitize_narrative_prose(narrative_text)
+    if not clean_full:
+        return _join_facts_as_natural_prose(fallback_facts)
+
+    target_surfaces = {s for s in target_profile.all_surface_forms() if s}
+    for fm in fact_mentions:
+        fm_clean = fm.strip()
+        if fm_clean and not is_non_person_stopword_mention(fm_clean):
+            target_surfaces.add(fm_clean)
+
+    other_surfaces = {
+        s
+        for op in all_profiles
+        if op.person_id != target_profile.person_id
+        for s in op.all_surface_forms()
+        if s and s not in target_surfaces
+    }
+
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.findall(clean_full) if s.strip()]
+    if len(sentences) >= 2:
+        kept_sentences: list[str] = []
+        last_sole_owner: str | None = None
+        for sent in sentences:
+            has_target = any(ts in sent for ts in target_surfaces)
+            has_other = any(os in sent for os in other_surfaces)
+            if has_target:
+                kept_sentences.append(sent)
+            elif not has_other and last_sole_owner == "target":
+                kept_sentences.append(sent)
+
+            if has_target and not has_other:
+                last_sole_owner = "target"
+            elif has_other and not has_target:
+                last_sole_owner = "other"
+
+        if kept_sentences:
+            joined_sents = "".join(kept_sentences)
+            return _sanitize_narrative_prose(joined_sents)
+
+    # Single run-on sentence separated by commas/semicolons: attribute clauses cleanly
+    trailing_end = clean_full[-1] if clean_full[-1] in "。！？!?" else "。"
+    clauses = [
+        c.strip() for c in re.split(r"[，,；;]+", clean_full.rstrip("。！？!? ")) if c and c.strip()
+    ]
+    if len(clauses) >= 2:
+        kept_clauses: list[str] = []
+        current_owner: str | None = None
+        for cl in clauses:
+            has_target = any(ts in cl for ts in target_surfaces)
+            has_other = any(os in cl for os in other_surfaces)
+            if has_target:
+                kept_clauses.append(cl)
+                current_owner = "shared" if has_other else "target"
+            elif has_other:
+                # Keep shared planning intro if previous clause introduced target co-actor ("和陈默刚通了个电话，商量阿哲过生日的事")
+                if current_owner == "target" and re.match(r"^(?:商量|聊|讨论|合计|一起|顺便)", cl):
+                    kept_clauses.append(cl)
+                    current_owner = "shared"
+                else:
+                    current_owner = "other"
+            elif current_owner in ("target", "shared"):
+                kept_clauses.append(cl)
+
+        if kept_clauses:
+            return _sanitize_narrative_prose("，".join(kept_clauses) + trailing_end)
+
+    return clean_full
+
 
 logger = structlog.get_logger(__name__)
 
@@ -671,6 +786,85 @@ class CapturePipelineService:
         assert cap_resp is not None
         return self._to_v10_voice_response(cap_resp), None
 
+    async def transcribe_ephemeral_audio(
+        self,
+        *,
+        scope: UserScope,
+        audio_bytes: bytes,
+        person_id: UUID | None = None,
+    ) -> CaptureTranscribeResponse:
+        """Transcribe audio ephemerally (`0` DB writes) with active non-Silver friend hotwords."""
+        if not audio_bytes:
+            raise ValidationFailedError("Uploaded audio file is required")
+        try:
+            audio_info = validate_and_sniff_audio(
+                audio_bytes,
+                max_bytes=self.container.settings.max_audio_bytes,
+            )
+        except MediaTooLargeError as exc:
+            raise PayloadTooLargeError(str(exc)) from exc
+        except InvalidMediaFormatError as exc:
+            raise ValidationFailedError(str(exc)) from exc
+
+        probed_duration_ms = probe_audio_duration_ms(audio_bytes, audio_info.mime_type)
+
+        async with self.container.db.user_session(scope) as session:
+            dek = await self.container.load_user_dek(session, scope)
+            known_profiles, _ = await load_known_person_profiles(
+                session,
+                scope=scope,
+                dek=dek,
+                cipher=self.container.cipher,
+            )
+
+        hotwords: list[str] = []
+        seen_hotwords: set[str] = set()
+        for prof in known_profiles:
+            include_prof = (prof.state is PersonState.ACTIVE and prof.tier is not Tier.SILVER) or (
+                person_id is not None and prof.person_id == person_id
+            )
+            if not include_prof:
+                continue
+            for form in prof.all_surface_forms():
+                cleaned_form = form.strip()
+                if cleaned_form and cleaned_form not in seen_hotwords:
+                    seen_hotwords.add(cleaned_form)
+                    hotwords.append(cleaned_form)
+
+        gateway = self._get_gateway()
+        if gateway is None:
+            raise RuntimeError("AI ModelGatewayPort is not configured")
+        trans_out = await gateway.transcribe(
+            scope=scope,
+            payload=TranscribeInput(
+                audio_bytes=audio_bytes,
+                mime_type=audio_info.mime_type,
+                known_person_names=hotwords[:1000],
+            ),
+        )
+        raw_transcript = strip_control_chars(
+            trans_out.raw_transcript.strip() or trans_out.corrected_transcript.strip()
+        )
+        base_clean = strip_control_chars(
+            trans_out.corrected_transcript.strip() or trans_out.raw_transcript.strip()
+        )
+        simplified = strip_leading_wake_word(normalize_to_simplified_zh(base_clean))
+        final_transcript = correct_contact_homophones(simplified, hotwords)
+        resolved_duration_ms: int | None = (
+            probed_duration_ms
+            if probed_duration_ms > 0
+            else (
+                trans_out.duration_ms
+                if (trans_out.duration_ms is not None and trans_out.duration_ms > 0)
+                else None
+            )
+        )
+        return CaptureTranscribeResponse(
+            transcript=final_transcript,
+            raw_transcript=raw_transcript,
+            duration_ms=resolved_duration_ms,
+        )
+
     # =========================================================================
     # Core Pipeline Worker / Inline Processor
     # =========================================================================
@@ -781,18 +975,14 @@ class CapturePipelineService:
                         object_key=audio_object_key,
                     )
                     probed_duration_ms = probe_audio_duration_ms(audio_bytes, audio_mime)
-                    is_user_edited = (
-                        user_edited_transcript
-                        if user_edited_transcript is not None
-                        else bool(raw_text.strip())
-                    )
+                    is_user_edited = bool(user_edited_transcript is True)
                     fusion_mode = decide_voice_fusion_mode(
                         client_transcript=raw_text,
                         user_edited_transcript=is_user_edited,
                         has_audio_bytes=bool(audio_bytes),
                     )
                     if fusion_mode == "skip_cloud_asr_keep_edited":
-                        # UX-P0-03 & Task 5: Never overwrite hand-edited text with cloud ASR,
+                        # UX-P0-03 & Task 5: Never overwrite explicitly hand-edited text with cloud ASR,
                         # while keeping real container duration_ms probed via TinyTag/ebmlite!
                         effective_text = strip_control_chars(raw_text.strip())
                         duration_ms = probed_duration_ms if probed_duration_ms > 0 else None
@@ -807,12 +997,15 @@ class CapturePipelineService:
                                 known_person_names=known_names[:1000],
                             ),
                         )
-                        asr_text = strip_control_chars(
+                        asr_raw = strip_control_chars(
                             trans_out.corrected_transcript.strip()
                             or trans_out.raw_transcript.strip()
                             or raw_text.strip()
                         )
-                        effective_text = correct_contact_homophones(asr_text, known_names)
+                        asr_simplified = strip_leading_wake_word(
+                            normalize_to_simplified_zh(asr_raw)
+                        )
+                        effective_text = correct_contact_homophones(asr_simplified, known_names)
                         if probed_duration_ms > 0:
                             duration_ms = probed_duration_ms
                         elif trans_out.duration_ms is not None and trans_out.duration_ms > 0:
@@ -1191,15 +1384,16 @@ class CapturePipelineService:
             new_persons_by_norm: dict[str, KnownPersonProfile] = {}
             newly_created_person_ids: set[UUID] = set()
             for _, res in resolved_pairs:
-                if res.is_new_person:
-                    norm_name = normalize_mention(res.mention) or "未命名角色"
-                    if norm_name not in new_persons_by_norm:
+                if res.is_new_person and not is_descriptive_non_name_phrase(res.mention):
+                    clean_mention = normalize_to_simplified_zh(res.mention.strip())
+                    norm_name = normalize_mention(clean_mention)
+                    if norm_name and norm_name not in new_persons_by_norm:
                         p_row = await create_person_with_primary_alias(
                             session,
                             scope=scope,
                             dek=dek,
                             cipher=self.container.cipher,
-                            display_name=res.mention or "未命名角色",
+                            display_name=clean_mention,
                             tier=Tier.CRYSTAL,
                             state=PersonState.PROVISIONAL,
                             now=now,
@@ -1207,8 +1401,8 @@ class CapturePipelineService:
                         person_rows_by_id[p_row.id] = p_row
                         profile = KnownPersonProfile(
                             person_id=p_row.id,
-                            display_name=res.mention.strip() or "未命名角色",
-                            aliases=(res.mention.strip(),) if res.mention.strip() else (),
+                            display_name=clean_mention,
+                            aliases=(clean_mention,),
                             tier=Tier.CRYSTAL,
                             state=PersonState.PROVISIONAL,
                             role_tag="",
@@ -1218,37 +1412,62 @@ class CapturePipelineService:
                         new_persons_by_norm[norm_name] = profile
                         newly_created_person_ids.add(p_row.id)
 
-            # Also handle global note with 0 extracted facts where suggest_new_person or 1 person was mentioned
-            if not resolved_pairs:
-                if (
-                    route_mode is RouteMode.CURRENT
-                    and scoped_person_id is not None
-                    and scoped_person_id in profiles_by_id
-                ):
-                    pass  # handled below as pure note slip on scoped_person_id
-                elif extract_out.suggest_new_person and route_mode is RouteMode.GLOBAL:
-                    s_name = str(extract_out.suggest_new_person).strip()
-                    if s_name and not is_non_person_stopword_mention(s_name):
-                        p_row = await create_person_with_primary_alias(
-                            session,
-                            scope=scope,
-                            dek=dek,
-                            cipher=self.container.cipher,
-                            display_name=s_name,
-                            tier=Tier.CRYSTAL,
-                            state=PersonState.PROVISIONAL,
-                            now=now,
-                        )
-                        profile = KnownPersonProfile(
-                            person_id=p_row.id,
-                            display_name=s_name,
-                            aliases=(s_name,),
-                            tier=Tier.CRYSTAL,
-                            state=PersonState.PROVISIONAL,
-                            monogram=p_row.monogram,
-                        )
-                        profiles_by_id[p_row.id] = profile
-                        newly_created_person_ids.add(p_row.id)
+            # Part II #14 (`陈默` Rule): Preserve multi-person suggested new people & explicit
+            # conversational co-actors even when the LLM attached extracted facts only to another person!
+            if route_mode is RouteMode.GLOBAL:
+                extra_new_candidates: list[str] = []
+                raw_suggest_plural = getattr(extract_out, "suggest_new_persons", None)
+                if isinstance(raw_suggest_plural, list | tuple):
+                    extra_new_candidates.extend(
+                        str(x).strip() for x in raw_suggest_plural if str(x).strip()
+                    )
+                if extract_out.suggest_new_person:
+                    extra_new_candidates.append(str(extract_out.suggest_new_person).strip())
+                for pcand in getattr(extract_out, "persons", ()):
+                    if getattr(pcand, "is_new_person", False) and getattr(pcand, "mention", None):
+                        extra_new_candidates.append(str(pcand.mention).strip())
+                for co_match in _CO_ACTOR_MENTION_RE.finditer(effective_text):
+                    extra_new_candidates.append(co_match.group(1).strip())
+
+                for raw_cand in extra_new_candidates:
+                    s_name = normalize_to_simplified_zh(raw_cand.strip())
+                    if (
+                        not s_name
+                        or is_non_person_stopword_mention(s_name)
+                        or is_descriptive_non_name_phrase(s_name)
+                    ):
+                        continue
+                    norm_cand = normalize_mention(s_name)
+                    if not norm_cand or norm_cand in new_persons_by_norm:
+                        continue
+                    if any(kp.matches_exact(norm_cand) for kp in known_profiles):
+                        continue
+                    if find_homophone_or_fuzzy_profiles(s_name, known_profiles):
+                        continue
+
+                    p_row = await create_person_with_primary_alias(
+                        session,
+                        scope=scope,
+                        dek=dek,
+                        cipher=self.container.cipher,
+                        display_name=s_name,
+                        tier=Tier.CRYSTAL,
+                        state=PersonState.PROVISIONAL,
+                        now=now,
+                    )
+                    person_rows_by_id[p_row.id] = p_row
+                    profile = KnownPersonProfile(
+                        person_id=p_row.id,
+                        display_name=s_name,
+                        aliases=(s_name,),
+                        tier=Tier.CRYSTAL,
+                        state=PersonState.PROVISIONAL,
+                        role_tag="",
+                        monogram=p_row.monogram,
+                    )
+                    profiles_by_id[p_row.id] = profile
+                    new_persons_by_norm[norm_cand] = profile
+                    newly_created_person_ids.add(p_row.id)
 
             # Group facts into:
             # (A) Resolved person groups: OrderedDict[UUID, list[tuple[ExtractedFactItem, MentionResolution]]]
@@ -1259,15 +1478,27 @@ class CapturePipelineService:
             )
 
             for f_item, res in resolved_pairs:
-                if res.is_new_person:
-                    norm_name = normalize_mention(res.mention) or "未命名角色"
-                    new_prof = new_persons_by_norm[norm_name]
-                    person_groups.setdefault(new_prof.person_id, []).append((f_item, res))
+                if res.is_new_person and not is_descriptive_non_name_phrase(res.mention):
+                    norm_name = normalize_mention(normalize_to_simplified_zh(res.mention.strip()))
+                    new_prof = new_persons_by_norm.get(norm_name)
+                    if new_prof is not None:
+                        person_groups.setdefault(new_prof.person_id, []).append((f_item, res))
+                    else:
+                        amb_key = ("", res.candidate_person_ids)
+                        ambiguous_groups.setdefault(amb_key, []).append(f_item)
                 elif res.matched_person_id is not None:
                     person_groups.setdefault(res.matched_person_id, []).append((f_item, res))
                 else:
-                    amb_key = (res.mention or "", res.candidate_person_ids)
+                    clean_amb_mention = (
+                        "" if is_descriptive_non_name_phrase(res.mention) else (res.mention or "")
+                    )
+                    amb_key = (clean_amb_mention, res.candidate_person_ids)
                     ambiguous_groups.setdefault(amb_key, []).append(f_item)
+
+            # Ensure every newly discovered person (including 0-fact co-actors like `陈默`) gets a
+            # RecordRow + CaptureSplitDto + `new_person_confirm` InboxItemRow!
+            for new_pid in newly_created_person_ids:
+                person_groups.setdefault(new_pid, [])
 
             # UX-P0-01: Ensure scoped_person gets a 0-fact slip ONLY in `RouteMode.CURRENT`
             # (NEVER inject phantom duplicates onto activePersonId during `RouteMode.GLOBAL`!)
@@ -1279,9 +1510,6 @@ class CapturePipelineService:
                 and not ambiguous_groups
             ):
                 person_groups[scoped_person_id] = []
-            elif not person_groups and not ambiguous_groups and newly_created_person_ids:
-                for pid in newly_created_person_ids:
-                    person_groups[pid] = []
             elif not person_groups and not ambiguous_groups:
                 # Global casual note without structured facts: match mentioned known people cleanly
                 hit_known = [
@@ -1323,6 +1551,9 @@ class CapturePipelineService:
                     cand_tuple = non_silver_cands or tuple(p.person_id for p in known_profiles)
                     ambiguous_groups[("", cand_tuple)] = []
 
+            if (len(person_groups) + len(ambiguous_groups)) >= 2:
+                utterance_multi_person = True
+
             parsed_chat_messages = (
                 extract_chat_card_messages(effective_text) if is_chat_modality else []
             )
@@ -1354,6 +1585,10 @@ class CapturePipelineService:
             inbox_item_ids: list[UUID] = []
             pending_fact_count = 0
             matched_highlight_names: set[str] = set()
+            total_person_buckets = len(person_groups) + len(ambiguous_groups)
+            clean_spoken_narrative = _sanitize_narrative_prose(
+                strip_leading_wake_word(effective_text)
+            )
 
             # -----------------------------------------------------------------
             # Persist per-person RecordRow + FactRow + InboxItemRow + ReminderRow
@@ -1444,7 +1679,8 @@ class CapturePipelineService:
                 else:
                     rec_review_state = RecordReviewState.NORMAL
 
-                # Build natural slip title & body
+                # Part II #19: Preserve warm spoken/written story in RecordRow.body_enc
+                # (NEVER replace warm personal prose with robotic `"；".join(raw_contents)`!)
                 raw_contents = [
                     strip_forbidden_dev_jargon(f_item.content)
                     for f_item, _, _, _ in evaluated_facts
@@ -1458,16 +1694,55 @@ class CapturePipelineService:
                     if is_chat_modality
                     else []
                 )
-                if raw_contents:
-                    slip_body = "；".join(raw_contents)
-                elif person_msgs:
-                    slip_body = "；".join(
-                        f"{m['from']}：{strip_forbidden_dev_jargon(str(m['text']))}"
-                        for m in person_msgs[:6]
-                        if str(m.get("text") or "").strip()
-                    ) or strip_forbidden_dev_jargon(effective_text)
+                if is_chat_modality:
+                    if person_msgs:
+                        slip_body = (
+                            _sanitize_narrative_prose(
+                                " / ".join(
+                                    f"{m['from']}：{_sanitize_narrative_prose(str(m['text']))}"
+                                    for m in person_msgs[:6]
+                                    if str(m.get("text") or "").strip()
+                                )
+                            )
+                            or clean_spoken_narrative
+                        )
+                    elif (
+                        "[LEFT_BUBBLE" not in effective_text
+                        and "[RIGHT_BUBBLE" not in effective_text
+                    ):
+                        slip_body = (
+                            clean_spoken_narrative
+                            if total_person_buckets <= 1
+                            else _extract_multi_person_narrative_slice(
+                                clean_spoken_narrative,
+                                target_profile=p_prof,
+                                all_profiles=list(profiles_by_id.values()),
+                                fact_mentions=[
+                                    f_item.person_mention
+                                    for f_item, _, _, _ in evaluated_facts
+                                    if f_item.person_mention
+                                ],
+                                fallback_facts=raw_contents,
+                            )
+                        ) or _join_facts_as_natural_prose(raw_contents)
+                    else:
+                        slip_body = (
+                            _join_facts_as_natural_prose(raw_contents) or clean_spoken_narrative
+                        )
+                elif total_person_buckets <= 1:
+                    slip_body = clean_spoken_narrative or _join_facts_as_natural_prose(raw_contents)
                 else:
-                    slip_body = strip_forbidden_dev_jargon(effective_text)
+                    slip_body = _extract_multi_person_narrative_slice(
+                        clean_spoken_narrative,
+                        target_profile=p_prof,
+                        all_profiles=list(profiles_by_id.values()),
+                        fact_mentions=[
+                            f_item.person_mention
+                            for f_item, _, _, _ in evaluated_facts
+                            if f_item.person_mention
+                        ],
+                        fallback_facts=raw_contents,
+                    ) or _join_facts_as_natural_prose(raw_contents)
 
                 first_title = next(
                     (
@@ -1739,7 +2014,15 @@ class CapturePipelineService:
                         pending_by_inbox_kind[ikind].append(fact_row)
 
                     # Omi due_certainty pleasantry gate: only concrete temporal anchors spawn ReminderRow!
-                    if f_item.fact_type in (FactType.DATE, FactType.PROMISE):
+                    is_future_event_or_wish = bool(
+                        f_item.fact_type in (FactType.EVENT, FactType.WISH)
+                        and parsed_tdate is not None
+                        and parsed_tdate > local_now.date()
+                    )
+                    if (
+                        f_item.fact_type in (FactType.DATE, FactType.PROMISE)
+                        or is_future_event_or_wish
+                    ):
                         has_lunar_anchor = bool(
                             f_item.is_lunar
                             and f_item.lunar_month is not None
@@ -1761,7 +2044,7 @@ class CapturePipelineService:
                                 else (local_now if has_lunar_anchor else None)
                             )
                         )
-                        if is_actionable_commitment(
+                        if is_future_event_or_wish or is_actionable_commitment(
                             clean_fact_content,
                             parsed_due_at=parsed_due_at,
                         ):

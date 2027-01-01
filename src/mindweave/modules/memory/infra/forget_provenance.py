@@ -2342,6 +2342,13 @@ async def scrub_forgotten_provenance_in_session(
 
     await session.flush()
 
+    from mindweave.modules.memory.infra.media_cache import invalidate_decrypted_media_cache
+
+    for scrubbed_rid in matched_record_rows:
+        invalidate_decrypted_media_cache(user_id=scope.user_id, material_id=scrubbed_rid)
+    for scrubbed_bkey in dict.fromkeys(deleted_blob_keys):
+        invalidate_decrypted_media_cache(user_id=scope.user_id, object_key=scrubbed_bkey)
+
     return ForgetProvenanceStats(
         dry_run=False,
         scrubbed_record_count=len(matched_record_rows),

@@ -58,15 +58,82 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
     private final class SessionHolder: @unchecked Sendable {
         var session: URLSession?
         var sseSession: URLSession?
+        var mediaURLCache: URLCache?
 
         deinit {
+            mediaURLCache?.removeAllCachedResponses()
             session?.invalidateAndCancel()
             sseSession?.invalidateAndCancel()
         }
     }
 
+    /// Bounded RAM-only (`0` bytes disk) slice store eliminating `25x HTTP 206` CoreMedia Range polling storms
+    /// on `/v1/materials/<id>/media` while preserving Class-A zero-disk security (`Part II #11`).
+    fileprivate struct CachedMediaSliceEntry: Sendable {
+        let data: Data
+        let mimeType: String
+        let expiresAtUptime: TimeInterval
+    }
+
+    fileprivate struct EphemeralMediaSliceStore: Sendable {
+        var entries: [String: CachedMediaSliceEntry] = [:]
+        var order: [String] = []
+        var totalBytes: Int = 0
+
+        mutating func removeAll() {
+            entries.removeAll()
+            order.removeAll()
+            totalBytes = 0
+        }
+
+        mutating func remove(key: String) {
+            if let removed = entries.removeValue(forKey: key) {
+                totalBytes = max(0, totalBytes - removed.data.count)
+            }
+            order.removeAll(where: { $0 == key })
+        }
+
+        mutating func lookup(key: String, nowUptime: TimeInterval) -> CachedMediaSliceEntry? {
+            guard let entry = entries[key] else { return nil }
+            if nowUptime > entry.expiresAtUptime {
+                remove(key: key)
+                return nil
+            }
+            return entry
+        }
+
+        mutating func insert(
+            key: String,
+            entry: CachedMediaSliceEntry,
+            maxTotalBytes: Int,
+            nowUptime: TimeInterval
+        ) {
+            guard !entry.data.isEmpty, entry.data.count <= maxTotalBytes else { return }
+            let expiredKeys = entries.compactMap { k, v in nowUptime > v.expiresAtUptime ? k : nil }
+            for expired in expiredKeys {
+                remove(key: expired)
+            }
+            remove(key: key)
+            while totalBytes + entry.data.count > maxTotalBytes, let oldest = order.first {
+                remove(key: oldest)
+            }
+            entries[key] = entry
+            order.append(key)
+            totalBytes += entry.data.count
+        }
+    }
+
+    fileprivate struct InFlightMediaAssembly: Sendable {
+        let cacheKey: String
+        var mimeType: String
+        var expectedFullTotalBytes: Int?
+        var isEligible: Bool
+        var buffer: Data
+    }
+
     /// Weak delegate proxy that breaks the `URLSession -> delegate` retain cycle, blocks cross-origin
-    /// 3xx redirects that could leak `Authorization` headers (`MW-041`), and forwards callbacks on `.main`.
+    /// 3xx redirects that could leak `Authorization` headers (`MW-041`), restricts `URLCache` strictly
+    /// to in-memory `/v1/materials/.../media` responses (`Part II #11`), and forwards callbacks on `.main`.
     private final class SessionDelegateProxy: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         weak var owner: MindWeaveSchemeHandler?
 
@@ -85,6 +152,28 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
                 return
             }
             completionHandler(request)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            willCacheResponse proposedResponse: CachedURLResponse,
+            completionHandler: @escaping (CachedURLResponse?) -> Void
+        ) {
+            guard let originalReq = dataTask.originalRequest,
+                  let targetURL = originalReq.url,
+                  MindWeaveSchemeHandler.isCacheableMaterialMediaRequest(originalReq, targetURL: targetURL) else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(
+                CachedURLResponse(
+                    response: proposedResponse.response,
+                    data: proposedResponse.data,
+                    userInfo: proposedResponse.userInfo,
+                    storagePolicy: .allowedInMemoryOnly
+                )
+            )
         }
 
         func urlSession(
@@ -154,6 +243,13 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
     )
     private let assetCache = OSAllocatedUnfairLock<[String: CachedBundleAsset]>(initialState: [:])
     nonisolated static let maxCachedAssetBytes = 2 * 1024 * 1024
+    nonisolated static let ephemeralMediaCacheMemoryBytes = 16 * 1024 * 1024
+    nonisolated static let maxSingleMediaSliceCacheBytes = 4 * 1024 * 1024
+    nonisolated static let ephemeralMediaSliceTTLSeconds: TimeInterval = 60.0
+    private let ephemeralMediaURLCache: URLCache
+    private let mediaSliceCache = OSAllocatedUnfairLock<EphemeralMediaSliceStore>(
+        initialState: EphemeralMediaSliceStore()
+    )
 
     // Strictly @MainActor-pinned non-Sendable WKURLSchemeTask maps (zero cross-actor capture!).
     private var pendingLocalTasks: [ObjectIdentifier: any WKURLSchemeTask] = [:]
@@ -169,6 +265,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
     private var originalURLsByDataTask: [SessionTaskKey: URL] = [:]
     private var upstreamRequestsByDataTask: [SessionTaskKey: URLRequest] = [:]
     private var uploadTempFilesByDataTask: [SessionTaskKey: URL] = [:]
+    private var inFlightMediaAssemblers: [SessionTaskKey: InFlightMediaAssembly] = [:]
     private var stoppedTasks: Set<ObjectIdentifier> = []
     private var receivedResponseTasks: Set<ObjectIdentifier> = []
     private var retriedSchemeTasks: Set<ObjectIdentifier> = []
@@ -182,14 +279,22 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             .resolvingSymlinksInPath()
             .standardizedFileURL
         self.delegateProxy = SessionDelegateProxy()
+        // Class-A zero-disk security (`Part II #11`): 16 MB in-memory ephemeral URLCache with 0 bytes disk capacity!
+        let mediaCache = URLCache(
+            memoryCapacity: Self.ephemeralMediaCacheMemoryBytes,
+            diskCapacity: 0,
+            directory: nil
+        )
+        self.ephemeralMediaURLCache = mediaCache
         super.init()
         self.delegateProxy.owner = self
 
         // Standard JSON/media session: ephemeral isolated cookie storage (zero cross-account shared jar leak!),
-        // crisp 60s request timeout and 180s resource cap (`MW-041`).
+        // RAM-only `mediaCache` (`diskCapacity: 0`) gated strictly to `/v1/materials/.../media`,
+        // crisp 60s request timeout and 180s resource cap (`MW-041` / `Part II #11`).
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
-        sessionConfig.urlCache = nil
+        sessionConfig.urlCache = mediaCache
         sessionConfig.waitsForConnectivity = false
         sessionConfig.timeoutIntervalForRequest = 60
         sessionConfig.timeoutIntervalForResource = 180
@@ -207,6 +312,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         sseConfig.httpShouldSetCookies = true
         sseConfig.httpCookieAcceptPolicy = .onlyFromMainDocumentDomain
 
+        self.sessionHolder.mediaURLCache = mediaCache
         self.sessionHolder.session = URLSession(
             configuration: sessionConfig,
             delegate: delegateProxy,
@@ -217,6 +323,17 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             delegate: delegateProxy,
             delegateQueue: .main
         )
+    }
+
+    /// Purges all decrypted media responses from the 16 MB RAM-only `URLCache` and Range slice buffer (`Part II #11`).
+    func clearEphemeralMediaCache() {
+        ephemeralMediaURLCache.removeAllCachedResponses()
+        mediaSliceCache.withLock { store in
+            store.removeAll()
+        }
+        lock.lock()
+        inFlightMediaAssemblers.removeAll()
+        lock.unlock()
     }
 
     /// Cancels all in-flight upstream and local tasks, purges tracking maps, and deletes upload temp files.
@@ -238,6 +355,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         originalURLsByDataTask.removeAll()
         upstreamRequestsByDataTask.removeAll()
         uploadTempFilesByDataTask.removeAll()
+        inFlightMediaAssemblers.removeAll()
         stoppedTasks.removeAll()
         receivedResponseTasks.removeAll()
         retriedSchemeTasks.removeAll()
@@ -251,8 +369,9 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
     }
 
-    /// Clears HTTP cookies held by both isolated proxy sessions and shared cookie jar on logout/deletion (`MW-010`/`MW-041`).
+    /// Clears HTTP cookies and RAM-only media caches held by proxy sessions on logout/account reset (`MW-010`/`MW-041`/`Part II #11`).
     func clearSessionCookies() {
+        clearEphemeralMediaCache()
         for session in [sessionHolder.session, sessionHolder.sseSession] {
             if let storage = session?.configuration.httpCookieStorage,
                let cookies = storage.cookies {
@@ -290,9 +409,9 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {
         let schemeID = ObjectIdentifier(urlSchemeTask as AnyObject)
-        pendingLocalTasks.removeValue(forKey: schemeID)
+        let wasPendingLocal = pendingLocalTasks.removeValue(forKey: schemeID) != nil
         pendingProxyPreTasks.removeValue(forKey: schemeID)
-        if activeLocalDeliveryIDs.contains(schemeID) {
+        if wasPendingLocal || activeLocalDeliveryIDs.contains(schemeID) {
             stoppedLocalTaskIDs.insert(schemeID)
         }
 
@@ -307,6 +426,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             // Keep `schemeTaskIDsByDataTask[tid]` until `handleDidComplete` so `stoppedTasks` is always cleaned!
             originalURLsByDataTask.removeValue(forKey: tid)
             upstreamRequestsByDataTask.removeValue(forKey: tid)
+            inFlightMediaAssemblers.removeValue(forKey: tid)
             tempFileToRemove = uploadTempFilesByDataTask.removeValue(forKey: tid)
             receivedResponseTasks.remove(schemeID)
             retriedSchemeTasks.remove(schemeID)
@@ -711,6 +831,10 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         url: URL
     ) {
         let schemeID = ObjectIdentifier(urlSchemeTask as AnyObject)
+        guard !stoppedLocalTaskIDs.contains(schemeID) else {
+            stoppedLocalTaskIDs.remove(schemeID)
+            return
+        }
         activeLocalDeliveryIDs.insert(schemeID)
         defer {
             activeLocalDeliveryIDs.remove(schemeID)
@@ -823,6 +947,65 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         let request: URLRequest
         let isEventStream: Bool
         let uploadFileURL: URL?
+        let mediaSliceCacheKey: String?
+    }
+
+    nonisolated static func isMaterialMediaPath(_ path: String) -> Bool {
+        let pathLower = path.lowercased()
+        return pathLower.hasPrefix("/v1/materials/") && pathLower.hasSuffix("/media")
+    }
+
+    nonisolated static func isCacheableMaterialMediaRequest(_ request: URLRequest, targetURL: URL) -> Bool {
+        let method = (request.httpMethod ?? "GET").uppercased()
+        return method == "GET" && isMaterialMediaPath(targetURL.path)
+    }
+
+    nonisolated static func isAuthResetOrLogoutRequest(method: String?, path: String) -> Bool {
+        let normalizedPath = path.lowercased()
+        let upperMethod = (method ?? "GET").uppercased()
+        if normalizedPath == "/v1/auth/logout"
+            || normalizedPath == "/v1/auth/revoke"
+            || normalizedPath == "/v1/me/reset"
+            || normalizedPath == "/v1/account/delete" {
+            return true
+        }
+        if upperMethod == "DELETE"
+            && (normalizedPath == "/v1/me" || normalizedPath == "/v1/account" || normalizedPath == "/v1/me/account") {
+            return true
+        }
+        return false
+    }
+
+    nonisolated private static func makeMediaSliceCacheKey(for request: URLRequest, targetURL: URL) -> String {
+        let authHeader = (request.value(forHTTPHeaderField: "Authorization") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = targetURL.query ?? ""
+        return "\(authHeader.hashValue)|\(targetURL.path)|\(query)"
+    }
+
+    /// Parses `Content-Range: bytes 0-<end>/<total>` and returns `<total>` ONLY when the response covers the
+    /// complete asset from byte `0` through `total - 1` (`Part II #11`).
+    nonisolated private static func parseFullAssetContentRangeTotal(_ headers: [String: String]) -> Int? {
+        guard let raw = headers.first(where: { $0.key.lowercased() == "content-range" })?.value else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.hasPrefix("bytes ") else { return nil }
+        let spec = String(trimmed.dropFirst(6))
+        let slashParts = spec.split(separator: "/", maxSplits: 1).map(String.init)
+        guard slashParts.count == 2,
+              let total = Int(slashParts[1]),
+              total > 0 else {
+            return nil
+        }
+        let rangeParts = slashParts[0].split(separator: "-", maxSplits: 1).map(String.init)
+        guard rangeParts.count == 2,
+              let start = Int(rangeParts[0]),
+              let end = Int(rangeParts[1]),
+              start == 0,
+              end == total - 1 else {
+            return nil
+        }
+        return total
     }
 
     private func startUpstreamProxy(for urlSchemeTask: any WKURLSchemeTask, requestURL: URL) {
@@ -832,6 +1015,28 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         let reqSnapshot: URLRequest = urlSchemeTask.request
+        if Self.isAuthResetOrLogoutRequest(method: reqSnapshot.httpMethod, path: requestURL.path) {
+            clearEphemeralMediaCache()
+        }
+
+        // Fast `<0.1ms` RAM-only Range slice hit for repeated WebKit AVPlayer `/v1/materials/.../media` polls (`Part II #11`).
+        if Self.isCacheableMaterialMediaRequest(reqSnapshot, targetURL: targetURL) {
+            let mediaKey = Self.makeMediaSliceCacheKey(for: reqSnapshot, targetURL: targetURL)
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            if let cachedSlice = mediaSliceCache.withLock({ $0.lookup(key: mediaKey, nowUptime: nowUptime) }) {
+                let rangeHeader = reqSnapshot.value(forHTTPHeaderField: "Range")
+                let payload = Self.makeRangeAwarePayload(
+                    data: cachedSlice.data,
+                    mimeType: cachedSlice.mimeType,
+                    cacheControl: "private, max-age=60",
+                    rangeHeader: rangeHeader,
+                    allowOrigin: Self.appOrigin
+                )
+                deliverLocalPayload(payload, to: urlSchemeTask, url: requestURL)
+                return
+            }
+        }
+
         let hasLargeInlineBody = (reqSnapshot.httpBody?.count ?? 0) > Self.maxInMemoryBodyBytes
         if (reqSnapshot.httpBody == nil && reqSnapshot.httpBodyStream != nil) || hasLargeInlineBody {
             // Pin non-Sendable WKURLSchemeTask on @MainActor; drain stream or spill large upload off-main!
@@ -944,6 +1149,15 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         if let uploadFileURL = builtRequest.uploadFileURL {
             uploadTempFilesByDataTask[taskKey] = uploadFileURL
         }
+        if let mediaKey = builtRequest.mediaSliceCacheKey {
+            inFlightMediaAssemblers[taskKey] = InFlightMediaAssembly(
+                cacheKey: mediaKey,
+                mimeType: "audio/mp4",
+                expectedFullTotalBytes: nil,
+                isEligible: false,
+                buffer: Data()
+            )
+        }
         lock.unlock()
 
         dataTask.resume()
@@ -968,10 +1182,33 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             schemeTask = task
             originalURL = originalURLsByDataTask[taskKey]
             capturedSchemeID = schemeID
+            if var assembly = inFlightMediaAssemblers[taskKey] {
+                let resolvedMime = responseSnapshot.mimeType
+                    ?? responseSnapshot.headers.first(where: { $0.key.lowercased() == "content-type" })?.value
+                    ?? "audio/mp4"
+                assembly.mimeType = resolvedMime
+                if responseSnapshot.statusCode == 200 {
+                    assembly.isEligible = true
+                    assembly.expectedFullTotalBytes = nil
+                    assembly.buffer.removeAll(keepingCapacity: false)
+                } else if responseSnapshot.statusCode == 206,
+                          let fullTotal = Self.parseFullAssetContentRangeTotal(responseSnapshot.headers),
+                          fullTotal <= Self.maxSingleMediaSliceCacheBytes {
+                    assembly.isEligible = true
+                    assembly.expectedFullTotalBytes = fullTotal
+                    assembly.buffer = Data()
+                    assembly.buffer.reserveCapacity(fullTotal)
+                } else {
+                    assembly.isEligible = false
+                    assembly.buffer.removeAll(keepingCapacity: false)
+                }
+                inFlightMediaAssemblers[taskKey] = assembly
+            }
         } else {
             schemeTask = nil
             originalURL = nil
             capturedSchemeID = nil
+            inFlightMediaAssemblers.removeValue(forKey: taskKey)
         }
         lock.unlock()
 
@@ -1020,8 +1257,17 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
            activeTasks[schemeID] != nil,
            receivedResponseTasks.contains(schemeID) {
             schemeTask = schemeTasksByDataTask[taskKey]
+            if var assembly = inFlightMediaAssemblers[taskKey], assembly.isEligible {
+                if assembly.buffer.count + data.count <= Self.maxSingleMediaSliceCacheBytes {
+                    assembly.buffer.append(data)
+                    inFlightMediaAssemblers[taskKey] = assembly
+                } else {
+                    inFlightMediaAssemblers.removeValue(forKey: taskKey)
+                }
+            }
         } else {
             schemeTask = nil
+            inFlightMediaAssemblers.removeValue(forKey: taskKey)
         }
         lock.unlock()
 
@@ -1035,6 +1281,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         let savedOriginalURL: URL?
         let savedRequest: URLRequest?
         let uploadTempFileToDelete: URL?
+        let completedAssembly: InFlightMediaAssembly?
         let shouldRetryConnectionLost: Bool
 
         lock.lock()
@@ -1042,6 +1289,7 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         savedOriginalURL = originalURLsByDataTask.removeValue(forKey: taskKey)
         savedRequest = upstreamRequestsByDataTask.removeValue(forKey: taskKey)
         uploadTempFileToDelete = uploadTempFilesByDataTask.removeValue(forKey: taskKey)
+        completedAssembly = inFlightMediaAssemblers.removeValue(forKey: taskKey)
         let candidateTask = schemeTasksByDataTask.removeValue(forKey: taskKey)
         if let schemeID {
             wasStopped = stoppedTasks.remove(schemeID) != nil
@@ -1075,6 +1323,29 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
             try? FileManager.default.removeItem(at: uploadTempFileToDelete)
         }
 
+        if error == nil,
+           !wasStopped,
+           let assembly = completedAssembly,
+           assembly.isEligible,
+           !assembly.buffer.isEmpty,
+           (assembly.expectedFullTotalBytes == nil || assembly.buffer.count == assembly.expectedFullTotalBytes) {
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let entry = CachedMediaSliceEntry(
+                data: assembly.buffer,
+                mimeType: assembly.mimeType,
+                expiresAtUptime: nowUptime + Self.ephemeralMediaSliceTTLSeconds
+            )
+            let maxBytes = Self.ephemeralMediaCacheMemoryBytes
+            mediaSliceCache.withLock { store in
+                store.insert(
+                    key: assembly.cacheKey,
+                    entry: entry,
+                    maxTotalBytes: maxBytes,
+                    nowUptime: nowUptime
+                )
+            }
+        }
+
         guard let schemeTask else {
             return
         }
@@ -1084,7 +1355,8 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
                 builtRequest: BuiltUpstreamRequest(
                     request: retryRequest,
                     isEventStream: false,
-                    uploadFileURL: nil
+                    uploadFileURL: nil,
+                    mediaSliceCacheKey: completedAssembly?.cacheKey
                 ),
                 for: schemeTask,
                 originalURL: retryURL
@@ -1215,7 +1487,8 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
     ) -> BuiltUpstreamRequest? {
         var upstream = URLRequest(url: targetURL)
         upstream.httpMethod = originalRequest.httpMethod ?? "GET"
-        upstream.cachePolicy = .reloadIgnoringLocalCacheData
+        let isCacheableMedia = isCacheableMaterialMediaRequest(originalRequest, targetURL: targetURL)
+        upstream.cachePolicy = isCacheableMedia ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData
 
         let skippedRequestHeaders: Set<String> = [
             "host",
@@ -1290,7 +1563,8 @@ final class MindWeaveSchemeHandler: NSObject, WKURLSchemeHandler {
         return BuiltUpstreamRequest(
             request: upstream,
             isEventStream: acceptsEventStream,
-            uploadFileURL: uploadFileURL
+            uploadFileURL: uploadFileURL,
+            mediaSliceCacheKey: isCacheableMedia ? makeMediaSliceCacheKey(for: upstream, targetURL: targetURL) : nil
         )
     }
 

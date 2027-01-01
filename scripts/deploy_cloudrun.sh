@@ -179,7 +179,7 @@ for k, v in data.items():
 
   # Explicit non-wildcard CORS origins required
   if [[ -z "$CORS_ORIGINS_VALUE" ]]; then
-    die "DEPLOY_MODE=prod requires explicit CORS_ORIGINS / MINDWEAVE_CORS_ORIGINS (e.g. '[\"https://mindweave.example.com\"]')."
+    die "DEPLOY_MODE=prod requires explicit CORS_ORIGINS / MINDWEAVE_CORS_ORIGINS (e.g. '[\"https://mindweave.example.com\",\"mindweave://app\"]')."
   fi
   if [[ "$CORS_ORIGINS_VALUE" == *"*"* ]]; then
     die "DEPLOY_MODE=prod forbids wildcard CORS_ORIGINS ('*'). Provide an explicit origin allowlist."

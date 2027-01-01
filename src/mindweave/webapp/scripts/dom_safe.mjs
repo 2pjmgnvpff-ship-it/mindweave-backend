@@ -200,7 +200,7 @@ export function localizeApiError(rawMessage, statusCode = 0, errorCode = '') {
     version_mismatch: '内容刚刚在别处更新，请刷新后再试',
     not_found: '未找到对应记录，可能已被删除',
     forbidden: '暂无权限执行此操作',
-    undo_window_expired: '5 秒撤销窗口已过，记录已安全入账',
+    undo_window_expired: '5 秒撤销窗口已过，记录已安全记入手帐',
     validation_error: '输入内容格式有误，请检查后重试',
     validation_failed: '输入内容格式有误，请检查后重试',
   };

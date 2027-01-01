@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
+import os
 import re
 import subprocess
+import tempfile
+import wave
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -21,6 +26,7 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, ValidationError
+from pypinyin import Style, lazy_pinyin
 
 from mindweave.ai.adapters.base import (
     AdapterCallRequest,
@@ -38,6 +44,26 @@ _MIN_MODERN_OUTPUT_TOKENS: int = 16384
 _MAX_CUSTOM_VOCAB_TERMS: int = 1000
 _DEFAULT_GEMINI_OPENAI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai"
 
+SYSTEM_RESERVED_ASR_TERMS: tuple[str, ...] = (
+    "丘比特",
+    "心络",
+    "银箭",
+    "金箭",
+    "水晶箭",
+)
+
+_ASR_GUARDRAIL_INSTRUCTIONS: str = (
+    "【语音转写铁律】\n"
+    "1. 输出必须 100% 为中国大陆简体中文（简体中文 zh-Hans），严禁输出任何繁體中文（即使为台湾腔或男声合成音色）。\n"
+    "2. 系统保留唤醒词保护（最高优先级）：丘比特、心络、银箭、金箭、水晶箭。"
+    "当听到开头唤醒词如「诶丘比特」「嗨丘比特」「问问丘比特」时，必须准确转写为「丘比特」，"
+    "绝对禁止将其强行替换为联系人热词（如陈默/陈墨）！\n"
+    "3. 注意中文口语陈述语气词「嘛」与疑问词「吗？」的区分：当说话人是在陈述已知近况"
+    "（如「她最近把冰饮戒了嘛」「本来就是这样嘛」）且语调平缓非发问时，应写为「嘛。」而非「吗？」，"
+    "避免把陈述事实误写成疑问句；忠实保留常见英文借词（Livehouse、Bistro、Citywalk）与文化/专业名词"
+    "（坂本龙一、首版黑胶、瑰夏手冲咖啡豆），严禁凭空捏造虚构地名（如归夏舍）或替换为其他歌手。"
+)
+
 _MODERN_GEMINI_MARKERS: tuple[str, ...] = (
     "helium",
     "hydrogen",
@@ -51,12 +77,64 @@ _MODERN_GEMINI_MARKERS: tuple[str, ...] = (
     "gemma-4",
 )
 _NO_MINIMAL_THINKING_MARKERS: tuple[str, ...] = ("hydrogen", "3.8-flash")
+_CODE_FENCE_WRAP_RE = re.compile(r"^\s*```(?:[a-zA-Z0-9_-]+)?\s*\n(.*?)\n?\s*```\s*$", re.DOTALL)
 
 _TIMESTAMP_LINE_RE = re.compile(
     r"^\s*\[(?P<start>\d{1,2}:\d{2}(?:\.\d{1,3})?)\s*[-–>~]+\s*"
     r"(?P<end>\d{1,2}:\d{2}(?:\.\d{1,3})?)\]\s*"
     r"(?:(?P<speaker>[^:：\]]{1,24})[:：]\s*)?(?P<text>.+?)\s*$"
 )
+
+
+def _fuzzy_pinyin_signature(term: str) -> tuple[str, ...]:
+    cjk_chars = "".join(ch for ch in term.strip() if "\u4e00" <= ch <= "\u9fff")
+    if not cjk_chars:
+        return ()
+    norm: list[str] = []
+    for syl in lazy_pinyin(cjk_chars, style=Style.NORMAL):
+        s = syl.lower()
+        for retro, flat in (("zh", "z"), ("ch", "c"), ("sh", "s")):
+            if s.startswith(retro):
+                s = flat + s[2:]
+                break
+        if s.endswith("ing"):
+            s = s[:-3] + "in"
+        elif s.endswith("eng"):
+            s = s[:-3] + "en"
+        elif s.endswith("ang"):
+            s = s[:-3] + "an"
+        norm.append(s)
+    return tuple(norm)
+
+
+_RESERVED_PINYIN_SIGNATURES: frozenset[tuple[str, ...]] = frozenset(
+    sig for term in SYSTEM_RESERVED_ASR_TERMS if (sig := _fuzzy_pinyin_signature(term))
+)
+_RESERVED_EXACT_LOWER: frozenset[str] = frozenset(t.lower() for t in SYSTEM_RESERVED_ASR_TERMS)
+
+
+def filter_safe_asr_contact_hotwords(candidates: Sequence[str]) -> list[str]:
+    """Filter contact hotwords so none phonetically collide with system reserved wake-words."""
+    seen: set[str] = set()
+    safe: list[str] = []
+    for raw in candidates:
+        term = str(raw or "").strip()
+        if not term or term in seen:
+            continue
+        if term.lower() in _RESERVED_EXACT_LOWER:
+            continue
+        sig = _fuzzy_pinyin_signature(term)
+        if sig and sig in _RESERVED_PINYIN_SIGNATURES:
+            continue
+        seen.add(term)
+        safe.append(term)
+        if len(safe) >= _MAX_CUSTOM_VOCAB_TERMS:
+            break
+    return safe
+
+
+def _is_transcribe_request(request: AdapterCallRequest) -> bool:
+    return request.task == "transcribe"
 
 
 def _is_modern_gemini_model(model: str) -> bool:
@@ -79,7 +157,11 @@ def _hop_timeout_seconds(
 ) -> float:
     timeout_val = float(request_timeout)
     normalized = model.removeprefix("models/").strip().lower()
-    if has_next_hop and normalized == "gemini-helium" and timeout_val > 11.0:
+    if (
+        has_next_hop
+        and normalized in ("gemini-helium", "gemini-3-flash-preview")
+        and timeout_val > 11.0
+    ):
         return 11.0
     return timeout_val
 
@@ -125,8 +207,6 @@ def _parse_time_to_ms(value: Any) -> int:
 
 
 def _extract_custom_vocabulary(request: AdapterCallRequest) -> list[str]:
-    seen: set[str] = set()
-    vocab: list[str] = []
     candidates: list[str] = list(request.custom_vocabulary)
     ctx = request.structured_context or {}
     for container in (ctx, ctx.get("payload") if isinstance(ctx.get("payload"), dict) else {}):
@@ -134,33 +214,39 @@ def _extract_custom_vocabulary(request: AdapterCallRequest) -> list[str]:
             names = container.get("known_person_names")
             if isinstance(names, list | tuple):
                 candidates.extend(str(n) for n in names)
-    for item in candidates:
-        term = item.strip()
-        if term and term not in seen:
-            seen.add(term)
-            vocab.append(term)
-            if len(vocab) >= _MAX_CUSTOM_VOCAB_TERMS:
-                break
-    return vocab
+    return filter_safe_asr_contact_hotwords(candidates)
 
 
 def _build_transcribe_user_prompt(request: AdapterCallRequest) -> str:
     base_prompt = (request.prompt or "").strip()
     vocab = _extract_custom_vocabulary(request)
-    if vocab and not all(term in base_prompt for term in vocab[:5]):
-        vocab_hint = f"联系人与专有热词表（请优先准确匹配姓名）：{'、'.join(vocab)}。"
-        base_prompt = f"{base_prompt}\n\n{vocab_hint}".strip()
-    return base_prompt
+    has_guardrails = "诶丘比特" in base_prompt and "简体中文" in base_prompt
+    sections: list[str] = []
+    if base_prompt:
+        sections.append(base_prompt)
+    if not has_guardrails:
+        sections.append(_ASR_GUARDRAIL_INSTRUCTIONS)
+    if vocab:
+        joined_so_far = "\n\n".join(sections)
+        if not all(term in joined_so_far for term in vocab):
+            sections.append(
+                f"联系人与专有热词表（仅用于句中真实提及人物称呼的同音纠偏，严禁覆盖开头唤醒词「丘比特」）："
+                f"{'、'.join(vocab)}。"
+            )
+    return "\n\n".join(sections).strip()
 
 
 def _coerce_transcribe_schema_output(
     raw_text: str,
     response_schema: type[BaseModel] | None,
 ) -> str:
-    """Wrap plain-text `gemini-transcribe-*` output into `TranscribeOutput` JSON when JSON mode is disabled."""
+    """Coerce plain-text or JSON multimodal ASR output into `TranscribeOutput` JSON."""
     if response_schema is None:
         return raw_text
     cleaned = (raw_text or "").strip()
+    m_fence = _CODE_FENCE_WRAP_RE.match(cleaned)
+    if m_fence is not None:
+        cleaned = m_fence.group(1).strip()
     if "{" in cleaned:
         repaired = repair_json_object(cleaned)
         if isinstance(repaired, dict):
@@ -338,7 +424,8 @@ class GeminiAdapter:
         return chain or [request.model]
 
     def _build_contents(self, request: AdapterCallRequest, *, model: str) -> Any:
-        is_transcribe = request.task == "transcribe" or "transcribe" in model.lower()
+        del model
+        is_transcribe = _is_transcribe_request(request)
         prompt_text = _build_transcribe_user_prompt(request) if is_transcribe else request.prompt
         if request.media_bytes is not None and request.media_mime_type:
             media_part = types.Part.from_bytes(
@@ -356,8 +443,7 @@ class GeminiAdapter:
     ) -> types.GenerateContentConfig:
         is_modern = _is_modern_gemini_model(model)
         is_dedicated_transcribe = "transcribe" in model.lower()
-        is_transcribe = request.task == "transcribe" or is_dedicated_transcribe
-        is_audio = bool(request.media_mime_type and request.media_mime_type.startswith("audio/"))
+        is_transcribe = _is_transcribe_request(request)
 
         kwargs: dict[str, Any] = {}
         # Physical Contract: NEVER send temperature / top_p / top_k or google_search tools on Gemini 3.5+/4/Helium!
@@ -369,7 +455,7 @@ class GeminiAdapter:
                 int(request.max_output_tokens),
             )
 
-        # Live Contract: `gemini-transcribe-*` rejects developer/system instruction & JSON mode with HTTP 400!
+        # Transcribe requests pack all instructions in user prompt and coerce output via _coerce_transcribe_schema_output
         if not is_transcribe and request.system_instruction and request.system_instruction.strip():
             kwargs["system_instruction"] = request.system_instruction
 
@@ -379,7 +465,7 @@ class GeminiAdapter:
                 thinking_level=resolved_level,
             )
 
-        if is_dedicated_transcribe or (is_audio and request.custom_vocabulary):
+        if is_dedicated_transcribe:
             vocab = _extract_custom_vocabulary(request)
             kwargs["audio_transcription_config"] = types.AudioTranscriptionConfig(
                 custom_vocabulary=vocab or None,
@@ -398,42 +484,51 @@ class GeminiAdapter:
         return types.GenerateContentConfig(**kwargs)
 
     @staticmethod
-    def _normalize_openai_audio_request(request: AdapterCallRequest) -> AdapterCallRequest:
-        """Normalize non-WAV/MP3 audio containers (e.g. iOS `.m4a` `audio/mp4`) to 16kHz mono PCM WAV.
+    def _has_non_wav_mp3_magic(raw: bytes) -> bool:
+        if len(raw) >= 12 and raw[4:8] == b"ftyp":
+            return True
+        return raw.startswith((b"\x1a\x45\xdf\xa3", b"OggS", b"fLaC", b"#!AMR"))
 
-        Google's `/v1beta/openai/chat/completions` rejects `input_audio.format` values outside
-        `[wav, mp3]` with HTTP 400 `INVALID_ARGUMENT`.
-        """
-        if request.media_bytes is None or not request.media_mime_type:
-            return request
-        mime = request.media_mime_type.strip().lower()
-        if not mime.startswith("audio/"):
-            return request
-        raw_fmt = mime.split("/", 1)[1].split(";", 1)[0].removeprefix("x-").strip()
-        if raw_fmt in ("wav", "wave"):
-            return (
-                request
-                if request.media_mime_type == "audio/wav"
-                else replace(request, media_mime_type="audio/wav")
-            )
-        if raw_fmt in ("mp3", "mpeg"):
-            return (
-                request
-                if request.media_mime_type == "audio/mp3"
-                else replace(request, media_mime_type="audio/mp3")
-            )
+    @classmethod
+    def _decode_audio_to_16khz_mono_wav(cls, raw_audio: bytes, *, mime_label: str) -> bytes:
+        mem_fd: int | None = None
+        tmp_path: Path | None = None
+        pass_fds: tuple[int, ...] = ()
         try:
-            proc = subprocess.run(
+            if hasattr(os, "memfd_create"):
+                mem_fd = os.memfd_create("mw_asr_in")
+                view = memoryview(raw_audio)
+                written = 0
+                while written < len(view):
+                    written += os.write(mem_fd, view[written:])
+                os.lseek(mem_fd, 0, os.SEEK_SET)
+                input_arg = f"/dev/fd/{mem_fd}"
+                pass_fds = (mem_fd,)
+            else:
+                shm_dir = Path("/dev/shm")  # noqa: S108
+                stage_dir = str(shm_dir) if shm_dir.is_dir() else None
+                with tempfile.NamedTemporaryFile(
+                    prefix="mw_asr_",
+                    dir=stage_dir,
+                    delete=False,
+                ) as tf:
+                    tf.write(raw_audio)
+                    tmp_path = Path(tf.name)
+                input_arg = str(tmp_path)
+
+            proc = subprocess.run(  # noqa: S603
                 [  # noqa: S607
                     "ffmpeg",
                     "-nostdin",
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-xerror",
                     "-i",
-                    "pipe:0",
+                    input_arg,
+                    "-vn",
                     "-f",
-                    "wav",
+                    "s16le",
                     "-acodec",
                     "pcm_s16le",
                     "-ar",
@@ -442,16 +537,77 @@ class GeminiAdapter:
                     "1",
                     "pipe:1",
                 ],
-                input=request.media_bytes,
                 capture_output=True,
                 check=True,
                 timeout=15.0,
+                pass_fds=pass_fds,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise AdapterPermanentError(
-                f"Failed to normalize audio '{request.media_mime_type}' to WAV for Gemini OpenAI endpoint"
+                f"Failed to normalize audio '{mime_label}' to WAV for Gemini OpenAI endpoint"
             ) from exc
-        return replace(request, media_bytes=proc.stdout, media_mime_type="audio/wav")
+        finally:
+            if mem_fd is not None:
+                try:
+                    os.close(mem_fd)
+                except OSError:
+                    pass
+            if tmp_path is not None:
+                try:
+                    size = tmp_path.stat().st_size
+                    if size > 0:
+                        tmp_path.write_bytes(b"\x00" * size)
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        raw_pcm = proc.stdout
+        if not raw_pcm:
+            raise AdapterPermanentError(
+                f"Decoded 0 PCM samples while normalizing '{mime_label}' to 16kHz WAV"
+            )
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(raw_pcm)
+        return wav_buf.getvalue()
+
+    @classmethod
+    def _normalize_openai_audio_request(cls, request: AdapterCallRequest) -> AdapterCallRequest:
+        """Normalize non-WAV/MP3 audio containers (e.g. iOS `.m4a` `audio/mp4`) to 16kHz mono PCM WAV.
+
+        Google's `/v1beta/openai/chat/completions` rejects `input_audio.format` values outside
+        `[wav, mp3]` with HTTP 400 `INVALID_ARGUMENT`. Uses seekable RAM-backed input so large
+        non-faststart `.m4a` files (`mdat` before `moov`) never truncate on non-seekable `pipe:0`.
+        """
+        if request.media_bytes is None or not request.media_mime_type:
+            return request
+        mime = request.media_mime_type.strip().lower()
+        if not (
+            mime.startswith("audio/") or (mime == "video/mp4" and request.task == "transcribe")
+        ):
+            return request
+        raw_fmt = mime.split("/", 1)[1].split(";", 1)[0].removeprefix("x-").strip()
+        if not cls._has_non_wav_mp3_magic(request.media_bytes):
+            if raw_fmt in ("wav", "wave"):
+                return (
+                    request
+                    if request.media_mime_type == "audio/wav"
+                    else replace(request, media_mime_type="audio/wav")
+                )
+            if raw_fmt in ("mp3", "mpeg"):
+                return (
+                    request
+                    if request.media_mime_type == "audio/mp3"
+                    else replace(request, media_mime_type="audio/mp3")
+                )
+        wav_bytes = cls._decode_audio_to_16khz_mono_wav(
+            request.media_bytes,
+            mime_label=request.media_mime_type,
+        )
+        return replace(request, media_bytes=wav_bytes, media_mime_type="audio/wav")
 
     def _build_openai_body(
         self,
@@ -463,7 +619,7 @@ class GeminiAdapter:
         clean_model = model.removeprefix("models/").strip()
         is_modern = _is_modern_gemini_model(clean_model)
         is_dedicated_transcribe = "transcribe" in clean_model.lower()
-        is_transcribe = request.task == "transcribe" or is_dedicated_transcribe
+        is_transcribe = _is_transcribe_request(request)
 
         messages: list[dict[str, Any]] = []
         if not is_transcribe and request.system_instruction and request.system_instruction.strip():
@@ -635,9 +791,7 @@ class GeminiAdapter:
                 raise AdapterPermanentError("Gemini OpenAI malformed response envelope") from exc
 
             clean_chosen = candidate_model.removeprefix("models/").strip()
-            is_transcribe = (
-                normalized_req.task == "transcribe" or "transcribe" in clean_chosen.lower()
-            )
+            is_transcribe = _is_transcribe_request(normalized_req)
             is_audio = bool(
                 normalized_req.media_mime_type
                 and normalized_req.media_mime_type.startswith("audio/")
@@ -712,7 +866,7 @@ class GeminiAdapter:
         if out_tokens <= 0 and raw_text:
             out_tokens = estimate_token_count(raw_text)
 
-        is_transcribe = request.task == "transcribe" or "transcribe" in chosen_model.lower()
+        is_transcribe = _is_transcribe_request(request)
         is_audio = bool(request.media_mime_type and request.media_mime_type.startswith("audio/"))
         segments = (
             _parse_transcript_segments(response, raw_text) if (is_audio or is_transcribe) else ()

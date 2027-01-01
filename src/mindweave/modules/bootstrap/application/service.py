@@ -167,7 +167,7 @@ class BootstrapService:
                 )
 
             rank_entries = [self._people_repo.to_rank_entry(r) for r in person_rows]
-            partition = partition_person_ids(rank_entries, include_provisional=True)
+            partition = partition_person_ids(rank_entries, include_provisional=False)
             ordered_ids = [*partition.core_ids, *partition.casual_ids]
             row_map = {r.id: r for r in person_rows}
 

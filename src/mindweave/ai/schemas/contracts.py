@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mindweave.ai.schemas.radar import (
     AudioTranscriptSegment as AudioTranscriptSegment,
@@ -143,8 +143,27 @@ class ExtractRecordOutput(BaseModel):
     needs_disambiguation: bool = False
     scoped_person_locked: bool = False
     suggest_new_person: str | None = None
+    suggest_new_persons: list[str] = Field(default_factory=list)
     persons: list[ExtractedPersonCandidate] = Field(default_factory=list)
     facts: list[ExtractedFactItem] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _sync_suggest_new_persons(self) -> ExtractRecordOutput:
+        merged: list[str] = []
+        seen: set[str] = set()
+        for raw_item in self.suggest_new_persons:
+            cleaned = str(raw_item or "").strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                merged.append(cleaned)
+        if self.suggest_new_person is not None:
+            single_clean = self.suggest_new_person.strip()
+            if single_clean and single_clean not in seen:
+                seen.add(single_clean)
+                merged.insert(0, single_clean)
+        self.suggest_new_persons = merged
+        self.suggest_new_person = merged[0] if merged else None
+        return self
 
 
 class ContextFactItem(BaseModel):

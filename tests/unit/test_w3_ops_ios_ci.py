@@ -222,7 +222,8 @@ def test_sync_ios_web_bundle_standard_vs_release_mode_mw096(tmp_path: Path) -> N
         "chroma_and_oklab.mjs",
     ):
         assert (rel_dest / "scripts" / "modules" / mod_name).is_file()
-    assert (rel_dest / "assets" / "v16" / "seed_bundle.json").is_file()
+    assert not (rel_dest / "assets" / "v16" / "seed_bundle.json").exists()
+    assert list((rel_dest / "assets" / "v16").glob("yf_*.webp")) == []
     assert not (rel_dest / "assets" / "gleb").exists()
     assert not (rel_dest / "assets" / "photos").exists()
     assert not (rel_dest / "tests").exists()

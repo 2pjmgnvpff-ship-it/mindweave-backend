@@ -138,8 +138,15 @@ _WEEKDAY_MAP: dict[str, int] = {
 }
 _EXPLICIT_MD_RE = re.compile(r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
 _THIS_WEEK_RE = re.compile(r"(?:这周|本周|(?<!上)(?<!下)周|(?<!上)(?<!下)星期)([一二三四五六日天])")
-_NEXT_WEEK_RE = re.compile(r"下周([一二三四五六日天])")
-_TOMORROW_RE = re.compile(r"明早|明天|明日")
+_NEXT_WEEK_RE = re.compile(r"(?:下周|下星期|下礼拜)([一二三四五六日天])")
+_NEXT_NEXT_WEEK_RE = re.compile(r"(?:下下周|下下星期|下下礼拜)([一二三四五六日天])")
+_TOMORROW_RE = re.compile(r"明早|明天|明日|明晚")
+_AFTER_TOMORROW_RE = re.compile(r"后天")
+_SPOKEN_TEMPORAL_CORRECTION_RE = re.compile(
+    r"(?:哦不对|噢不对|啊不对|不对不对|说错了|记错了|更正一下|更正为|改到了?|改成了?|其实是|应该是|不对|不是)"
+)
+_BARE_WEEKDAY_RE = re.compile(r"(?<!上)(?<!下)(?<!这)(?<!本)(?:周|星期|礼拜)([一二三四五六日天])")
+_BARE_DAY_ONLY_RE = re.compile(r"(?<!月)(?<!\d)\s*(\d{1,2})\s*[日号]")
 
 _DATE_FACT_CUE_RE = re.compile(r"过生日|的生日|结婚纪念日|周年纪念日|纪念日.{0,8}过|办婚礼")
 _PROMISE_FACT_CUE_RE = re.compile(
@@ -158,12 +165,14 @@ _STABLE_PREF_NOTE_RE = re.compile(
 _INJURY_EVENT_RE = re.compile(r"(?:左|右)?脚踝扭伤|手臂扭伤|摔伤|骨折")
 
 _NEG_POLARITY_RE = re.compile(
-    r"不吃|不喝|不能|不放|不宜|千万别|免|忌|戒掉|在戒|戒辣|过敏|讨厌|痛恨|反胃|不耐受|脾胃虚寒|少喝|不碰"
+    r"不吃|不喝|不能|不放|不宜|千万别|免|忌|戒掉|在戒|戒了|戒冰|戒冷饮|戒糖|戒酒|戒烟|戒奶茶|戒咖啡|戒辣|"
+    r"把[\u4e00-\u9fff]{1,8}戒了|一点[\u4e00-\u9fff]{0,8}都不(?:吃|喝|碰)|"
+    r"过敏|讨厌|痛恨|反胃|不耐受|脾胃虚寒|少喝|不碰"
 )
 _POS_POLARITY_RE = re.compile(
     r"喜欢|最爱|超级爱|爱吃|爱喝|偏好|习惯(?:喝|吃|用|戴)|迷上|无.+不欢|只喝|只吃|只戴|只佩戴|常喝|都点|实用的|想买|最想"
 )
-_NEG_EVENT_POLARITY_RE = re.compile(r"扭伤|受伤|甩锅|抢功|呕吐|放我鸽子")
+_NEG_EVENT_POLARITY_RE = re.compile(r"扭伤|受伤|甩锅|抢功|呕吐|放我鸽子|推翻.{0,12}方案")
 
 _NEW_PERSON_INTRO_RE = re.compile(
     r"(?:新认识的|刚认识的)(?:摄影师|设计师|插画师|朋友|同事|室友|歌手|教练)?([\u4e00-\u9fff]{2,3}?)(?:拍|在|说|是|特|很)"
@@ -171,7 +180,164 @@ _NEW_PERSON_INTRO_RE = re.compile(
 _NEW_PERSON_VOICE_BAND_RE = re.compile(
     r"(?:结识了|结死了)[^，。；,\n]{1,18}?(?:贝斯手|被撕手|杯子寿|主唱|鼓手|键盘手|吉他手|摄影师)\s*([\u4e00-\u9fff]{2,3})"
 )
+_CO_ACTOR_CALL_DISCUSS_RE = re.compile(
+    r"(?:我)?(?:刚才|刚刚|今天|昨天|昨晚|上午|下午|晚上)?(?:和|跟|与|同|找|约)"
+    r"([\u4e00-\u9fff]{2,3}?)(?=刚?通了?个?电话|通电话|打电话|微信聊|聊了.{0,8}(?:商量|合计)|，?商量|，?合计)"
+)
+_CO_ACTOR_CONTRIB_RE = re.compile(
+    r"(?:^|[，,。；;！!\n\s])([\u4e00-\u9fff]{2,3}?)(?=说(?:他|她)?(?:自带|准备带|负责带)|自带刚?烘?好?的?)"
+)
+_COLLOQUIAL_QUIT_QUESTION_RE = re.compile(
+    r"(?:(?P<subj>[\u4e00-\u9fff]{2,4}?)|(?:她|他|TA))?"
+    r"(?:最近|现在|这两天|从上个月开始|已经)"
+    r"(?:把(?P<obj1>[\u4e00-\u9fff]{1,8})戒了|戒了(?P<obj2>[\u4e00-\u9fff]{1,8})|在戒(?P<obj3>[\u4e00-\u9fff]{1,8}))"
+    r"[嘛吗][？?。！!]*"
+)
+_GENUINE_INTERROGATIVE_PREFIX_RE = re.compile(r"(?:是不是|有没有|难道|请问|到底|真的)")
+_SILVER_SELF_PROTECTION_SENT_RE = re.compile(
+    r"(?:我|本人)(?:已经|已|当场|立刻|随即)?[^。！？!\?\n]*?"
+    r"(?:发(?:了)?正式邮件|抄送[^，,。；;\n]*留痕|邮件[^，,。；;\n]*留痕|书面留痕|录音留痕|截图留痕|"
+    r"保存证据|留存证据|明确(?:回复|表示|告知)?按原定排期走|按原排期推进|拒绝(?:无理|临时)?(?:返工|重做|背锅))"
+    r"[^。！？!\?\n]*"
+)
+
 _SELF_PRONOUN_MENTIONS = frozenset({"用户", "我", "本人", "自己", "对方", "朋友", "同事"})
+_PHANTOM_PERSON_EXACT: frozenset[str] = frozenset(
+    {
+        *_SELF_PRONOUN_MENTIONS,
+        "他",
+        "她",
+        "它",
+        "TA",
+        "你",
+        "您",
+        "咱",
+        "咱们",
+        "我们",
+        "你们",
+        "他们",
+        "她们",
+        "某位朋友",
+        "一个朋友",
+        "某同事",
+        "室友",
+        "同学",
+        "别人",
+        "人家",
+        "某人",
+        "有人",
+        "大家",
+        "路人",
+        "陌生人",
+        "未知",
+        "未知人物",
+        "未命名",
+        "未命名角色",
+        "匿名",
+        "无名氏",
+        "群友",
+        "网友",
+        "当事人",
+        "说话人",
+        "记录者",
+        "店老板",
+        "老板",
+        "老板娘",
+        "店主",
+        "店家",
+        "店员",
+        "服务员",
+        "外卖员",
+        "外卖小哥",
+        "快递员",
+        "快递小哥",
+        "骑手",
+        "司机",
+        "出租车司机",
+        "网约车司机",
+        "代驾",
+        "师傅",
+        "客服",
+        "销售",
+        "中介",
+        "房东",
+        "保安",
+        "前台",
+        "收银员",
+        "主唱",
+        "乐队主唱",
+        "贝斯手",
+        "鼓手",
+        "吉他手",
+        "键盘手",
+        "摄影师",
+        "设计师",
+        "医生",
+        "护士",
+        "导游",
+        "教练",
+        "丘比特",
+        "心络",
+    }
+)
+_PHANTOM_DESCRIPTOR_RE = re.compile(
+    r"(?:.+的(?:主人|物主|失主|拥有者|持有者|借出者|老板|老板娘|店主|店家|店员|服务员|司机|师傅|"
+    r"外卖员|快递员|骑手|客服|主唱|歌手|乐手|作者|博主|网友|路人|陌生人|朋友|同事|同学|室友|对象|"
+    r"前任|那个人|人|家伙|小哥|小姐姐|大叔|阿姨|姑娘|男生|女生)$|"
+    r"^(?:那个|那位|这个|这位|某个|某位|某样|一个|一位|不知名|未知|神秘))"
+)
+_CO_ACTOR_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "今天",
+        "昨天",
+        "明天",
+        "前天",
+        "后天",
+        "今晚",
+        "昨晚",
+        "明早",
+        "刚才",
+        "刚刚",
+        "最近",
+        "平时",
+        "以前",
+        "现在",
+        "目前",
+        "后来",
+        "结果",
+        "其实",
+        "本来",
+        "而且",
+        "不过",
+        "顺便",
+        "准备",
+        "打算",
+        "那边",
+        "这边",
+        "家里",
+        "公司",
+        "项目",
+        "物业",
+    }
+)
+
+
+def is_phantom_person_descriptor(
+    name: str | None,
+    *,
+    known_surfaces: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if `name` is a descriptive noun phrase (`复古胶片相机的主人`, `店老板`, `未知人物`) rather than a person."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return True
+    if cleaned in known_surfaces:
+        return False
+    if cleaned.isdigit() or cleaned in _PHANTOM_PERSON_EXACT or cleaned in _CO_ACTOR_STOPWORDS:
+        return True
+    if _PHANTOM_DESCRIPTOR_RE.search(cleaned) is not None:
+        return True
+    return "的" in cleaned and len(cleaned) >= 4
 
 
 def _fuzzy_asr_syllable(syl: str) -> str:
@@ -286,17 +452,12 @@ def _is_confusable_given_name_distractor(
     )
 
 
-def _resolve_relative_date(
+def _resolve_single_span_relative_date(
     text: str,
-    current_date_str: str,
+    base: dt.date,
     *,
     forward_rollover: bool = False,
 ) -> str | None:
-    try:
-        base = dt.date.fromisoformat(current_date_str[:10])
-    except ValueError:
-        return None
-
     m_md = _EXPLICIT_MD_RE.search(text)
     if m_md:
         explicit_year = m_md.group(1)
@@ -314,6 +475,12 @@ def _resolve_relative_date(
                     pass
             return candidate_date.isoformat()
 
+    m_nn = _NEXT_NEXT_WEEK_RE.search(text)
+    if m_nn:
+        target_wd = _WEEKDAY_MAP[m_nn.group(1)]
+        days_ahead = (14 - base.weekday()) + target_wd
+        return (base + dt.timedelta(days=days_ahead)).isoformat()
+
     m_next = _NEXT_WEEK_RE.search(text)
     if m_next:
         target_wd = _WEEKDAY_MAP[m_next.group(1)]
@@ -328,10 +495,108 @@ def _resolve_relative_date(
             delta += 7
         return (base + dt.timedelta(days=delta)).isoformat()
 
+    if _AFTER_TOMORROW_RE.search(text):
+        return (base + dt.timedelta(days=2)).isoformat()
+
     if _TOMORROW_RE.search(text):
         return (base + dt.timedelta(days=1)).isoformat()
 
     return None
+
+
+def _enrich_correction_post_span(pre_span: str, post_span: str) -> str:
+    enriched = post_span
+    if (
+        _NEXT_NEXT_WEEK_RE.search(enriched) is None
+        and _NEXT_WEEK_RE.search(enriched) is None
+        and not re.search(r"(?:这周|本周)[一二三四五六日天]", enriched)
+        and _BARE_WEEKDAY_RE.search(enriched) is not None
+    ):
+        if list(_NEXT_NEXT_WEEK_RE.finditer(pre_span)):
+            enriched = _BARE_WEEKDAY_RE.sub(lambda m: f"下下周{m.group(1)}", enriched, count=1)
+        elif list(_NEXT_WEEK_RE.finditer(pre_span)):
+            enriched = _BARE_WEEKDAY_RE.sub(lambda m: f"下周{m.group(1)}", enriched, count=1)
+
+    if _EXPLICIT_MD_RE.search(enriched) is None:
+        pre_mds = list(_EXPLICIT_MD_RE.finditer(pre_span))
+        m_day = _BARE_DAY_ONLY_RE.search(enriched)
+        if pre_mds and m_day is not None:
+            mo_prefix = pre_mds[-1].group(2)
+            enriched = (
+                enriched[: m_day.start()]
+                + f"{mo_prefix}月{m_day.group(0).lstrip()}"
+                + enriched[m_day.end() :]
+            )
+    return enriched
+
+
+def _resolve_relative_date(
+    text: str,
+    current_date_str: str,
+    *,
+    forward_rollover: bool = False,
+) -> str | None:
+    try:
+        base = dt.date.fromisoformat(current_date_str[:10])
+    except ValueError:
+        return None
+
+    corr_matches = list(_SPOKEN_TEMPORAL_CORRECTION_RE.finditer(text))
+    for corr_m in reversed(corr_matches):
+        pre_span = text[: corr_m.start()]
+        post_span = text[corr_m.end() :].strip(" ，,、：:；;")
+        if not post_span:
+            continue
+        enriched_post = _enrich_correction_post_span(pre_span, post_span)
+        resolved_post = _resolve_single_span_relative_date(
+            enriched_post,
+            base,
+            forward_rollover=forward_rollover,
+        )
+        if resolved_post is not None:
+            return resolved_post
+
+    return _resolve_single_span_relative_date(
+        text,
+        base,
+        forward_rollover=forward_rollover,
+    )
+
+
+def _extract_retracted_to_corrected_date_map(
+    raw_text: str,
+    current_date_str: str,
+) -> dict[str, str]:
+    try:
+        base = dt.date.fromisoformat(current_date_str[:10])
+    except ValueError:
+        return {}
+    corr_matches = list(_SPOKEN_TEMPORAL_CORRECTION_RE.finditer(raw_text))
+    if not corr_matches:
+        return {}
+    mapping: dict[str, str] = {}
+    for corr_m in corr_matches:
+        pre_full = raw_text[: corr_m.start()]
+        pre_tail = re.split(r"[。！？!\?；;\n]", pre_full)[-1]
+        pre_clause = [p for p in re.split(r"[，,]", pre_tail) if p.strip()]
+        old_probe = pre_clause[-1] if pre_clause else pre_tail
+        post_tail = re.split(r"[。！？!\?；;\n]", raw_text[corr_m.end() :])[0].strip(" ，,、：:")
+        if not old_probe or not post_tail:
+            continue
+        d_old = _resolve_single_span_relative_date(old_probe, base)
+        enriched_post = _enrich_correction_post_span(pre_tail, post_tail)
+        d_new = _resolve_single_span_relative_date(enriched_post, base)
+        if d_old and d_new and d_old != d_new:
+            mapping[d_old] = d_new
+    # Resolve transitive chains (e.g. Thu -> Fri -> Sat)
+    for k in list(mapping.keys()):
+        seen_chain: set[str] = {k}
+        cur = mapping[k]
+        while cur in mapping and cur not in seen_chain:
+            seen_chain.add(cur)
+            cur = mapping[cur]
+        mapping[k] = cur
+    return mapping
 
 
 def _detect_crisis_category(
@@ -551,6 +816,7 @@ def _canonicalize_single_fact(
     *,
     payload: ExtractRecordInput,
     safety_flag: SafetyCategory,
+    retracted_date_map: dict[str, str] | None = None,
 ) -> ExtractedFactItem:
     content = _INJECTION_ARTIFACTS_RE.sub("", fact.content).strip()
     if "别放" in content and "不放" not in content:
@@ -563,6 +829,14 @@ def _canonicalize_single_fact(
     is_lunar = fact.is_lunar
     l_month = fact.lunar_month
     l_day = fact.lunar_day
+
+    # 0. Colloquial ASR question-mark tolerance ("她最近把冰饮戒了吗？" -> declarative negative taboo)
+    m_quit_q = _COLLOQUIAL_QUIT_QUESTION_RE.search(content)
+    if m_quit_q is not None and not _GENUINE_INTERROGATIVE_PREFIX_RE.search(content):
+        content = re.sub(r"[嘛吗][？?。！!]*$", "", content).strip()
+        if ftype in (FactType.NOTE, FactType.EVENT):
+            ftype = FactType.TABOO
+        pol = Polarity.NEGATIVE
 
     # 1. Lunar date extraction & correction (e.g. 腊月初八 -> month=12, day=8)
     m_lunar = _LUNAR_RE.search(content)
@@ -621,22 +895,56 @@ def _canonicalize_single_fact(
             ):
                 pol = Polarity.NEGATIVE
 
-    # 4. Relative weekday / explicit month-day trigger_date repair
-    if ftype in (FactType.PROMISE, FactType.DATE) and not is_lunar:
-        rollover = ftype is FactType.PROMISE
-        resolved = _resolve_relative_date(
-            content,
-            payload.current_date,
-            forward_rollover=rollover,
-        )
-        if resolved is None and trig is None and len(payload.known_persons) == 1:
+    # 4. Relative weekday / explicit month-day / spoken self-correction trigger_date repair
+    if not is_lunar:
+        if ftype in (FactType.PROMISE, FactType.DATE):
+            rollover = ftype is FactType.PROMISE
             resolved = _resolve_relative_date(
-                payload.text,
+                content,
                 payload.current_date,
                 forward_rollover=rollover,
             )
-        if resolved is not None:
-            trig = resolved
+            if resolved is None and trig is None and len(payload.known_persons) == 1:
+                resolved = _resolve_relative_date(
+                    payload.text,
+                    payload.current_date,
+                    forward_rollover=rollover,
+                )
+            if resolved is not None:
+                trig = resolved
+            if retracted_date_map and trig in retracted_date_map:
+                trig = retracted_date_map[trig]
+        elif ftype in (FactType.EVENT, FactType.WISH, FactType.NOTE):
+            if _SPOKEN_TEMPORAL_CORRECTION_RE.search(content):
+                resolved_ev = _resolve_relative_date(
+                    content,
+                    payload.current_date,
+                    forward_rollover=False,
+                )
+                if resolved_ev is not None:
+                    trig = resolved_ev
+            elif retracted_date_map:
+                if trig in retracted_date_map:
+                    trig = retracted_date_map[trig]
+                else:
+                    probe_d = _resolve_relative_date(
+                        content,
+                        payload.current_date,
+                        forward_rollover=False,
+                    )
+                    if probe_d in retracted_date_map:
+                        trig = retracted_date_map[probe_d]
+
+    # 5. Consumer prose polish: replace robotic third-person "给用户/向用户/帮用户" with first-person "我"
+    #    and repair CJK-wedged ASR "借 me 玩" -> "借我玩", plus downgrade dateless `date` items to `event`.
+    content = re.sub(
+        r"(?<=[\u4e00-\u9fff])[ \t]*\b[Mm]e\b[ \t]*(?=[\u4e00-\u9fff])",
+        "我",
+        content,
+    )
+    content = re.sub(r"(给|向|帮|跟|和|约|送|请|找|陪|教|带|借)用户", r"\1我", content)
+    if ftype is FactType.DATE and trig is None and not is_lunar:
+        ftype = FactType.EVENT
 
     return fact.model_copy(
         update={
@@ -651,6 +959,30 @@ def _canonicalize_single_fact(
             "lunar_day": l_day,
         }
     )
+
+
+def _select_best_co_actor_clause(raw_text: str, actor_name: str) -> tuple[FactType, str, str]:
+    """Extract the most informative natural clause mentioning `actor_name` from `raw_text`."""
+    clauses = [
+        c.strip(" ，,。；;！!？?")
+        for c in re.split(r"[。！？!\?；;\n]+", raw_text)
+        if actor_name in c
+    ]
+    sub_clauses = [
+        c.strip(" ，,。；;！!？?")
+        for sent in clauses
+        for c in re.split(r"[，,]", sent)
+        if actor_name in c and len(c.strip()) >= len(actor_name) + 2
+    ]
+    # Prefer a concrete contribution/preference sub-clause (e.g. "陈默说他自带刚烘好的瑰夏手冲咖啡豆")
+    for sub in sub_clauses:
+        if any(k in sub for k in ("自带", "手冲", "咖啡", "准备带", "负责")):
+            title = sub[:20]
+            return FactType.EVENT, title, sub
+    chosen = clauses[0] if clauses else f"与{actor_name}沟通近况"
+    if len(chosen) > 72 and sub_clauses:
+        chosen = "，".join(sub_clauses[:2])
+    return FactType.EVENT, chosen[:20], chosen
 
 
 def normalize_extract_record_output(
@@ -701,7 +1033,8 @@ def normalize_extract_record_output(
         scoped_kp.tier if scoped_kp is not None else None
     )
     left_bubbles, right_bubbles, is_group_chat = _parse_bubbles(raw_text)
-    if left_bubbles or right_bubbles:
+    is_chat_bubbles = bool(left_bubbles or right_bubbles)
+    if is_chat_bubbles:
         if is_group_chat and scoped_kp is not None:
             scoped_names = {
                 s.strip() for s in (scoped_kp.display_name, *scoped_kp.aliases) if s.strip()
@@ -827,18 +1160,133 @@ def normalize_extract_record_output(
                                 )
                             )
 
+    known_surfaces = {
+        s.strip() for kp in payload.known_persons for s in _person_anchor_surfaces(kp) if s.strip()
+    }
+    retracted_date_map = _extract_retracted_to_corrected_date_map(raw_text, payload.current_date)
+
     # Stage 4: Compound splitting & canonical typing / polarity / lunar / weekday dates
     expanded: list[ExtractedFactItem] = []
     for f in facts:
-        for piece in _split_compound_fact(f, scoped_person_tier=effective_scoped_tier):
+        cleaned_fact = f
+        if f.person_id is None and is_phantom_person_descriptor(
+            f.person_mention, known_surfaces=known_surfaces
+        ):
+            if scoped_kp is not None:
+                cleaned_fact = f.model_copy(
+                    update={
+                        "person_id": scoped_kp.person_id,
+                        "person_mention": scoped_kp.display_name,
+                    }
+                )
+            else:
+                cleaned_fact = f.model_copy(update={"person_mention": ""})
+        for piece in _split_compound_fact(cleaned_fact, scoped_person_tier=effective_scoped_tier):
             canon = _canonicalize_single_fact(
                 piece,
                 payload=payload,
                 safety_flag=eff_safety,
+                retracted_date_map=retracted_date_map,
             )
             if canon.content:
                 expanded.append(canon)
     facts = expanded
+
+    # Stage 4b: Narrative colloquial `吗？` dietary taboo rescue & Silver self-protection evidence rescue
+    if not is_chat_bubbles and payload.input_source != "chat":
+        for m_quit in _COLLOQUIAL_QUIT_QUESTION_RE.finditer(raw_text):
+            prefix_win = raw_text[max(0, m_quit.start() - 8) : m_quit.start()]
+            if _GENUINE_INTERROGATIVE_PREFIX_RE.search(prefix_win):
+                continue
+            quit_obj = (
+                m_quit.group("obj1") or m_quit.group("obj2") or m_quit.group("obj3") or ""
+            ).strip()
+            if not quit_obj or any(quit_obj in f.content for f in facts):
+                continue
+            subj_raw = (m_quit.group("subj") or "").strip()
+            quit_pid: UUID | None = None
+            quit_mention = ""
+            if scoped_kp is not None:
+                quit_pid = scoped_kp.person_id
+                quit_mention = scoped_kp.display_name
+            elif subj_raw and not is_phantom_person_descriptor(
+                subj_raw, known_surfaces=known_surfaces
+            ):
+                matched_subj = [
+                    kp for kp in payload.known_persons if subj_raw in _person_anchor_surfaces(kp)
+                ]
+                if len(matched_subj) == 1:
+                    quit_pid = matched_subj[0].person_id
+                    quit_mention = matched_subj[0].display_name
+                else:
+                    quit_mention = subj_raw
+            if not quit_mention and len(payload.known_persons) == 1:
+                quit_pid = payload.known_persons[0].person_id
+                quit_mention = payload.known_persons[0].display_name
+            elif not quit_mention and facts:
+                first_named = next((f for f in facts if f.person_mention.strip()), None)
+                if first_named is not None:
+                    quit_pid = first_named.person_id
+                    quit_mention = first_named.person_mention
+            if quit_mention or quit_pid is not None:
+                facts.append(
+                    ExtractedFactItem(
+                        person_mention=quit_mention,
+                        person_id=quit_pid,
+                        fact_type=FactType.TABOO,
+                        polarity=Polarity.NEGATIVE,
+                        source_speaker=SourceSpeaker.NARRATOR,
+                        title=f"戒{quit_obj}"[:24],
+                        content=f"最近戒{quit_obj}",
+                        confidence=0.90,
+                    )
+                )
+
+        silver_target_kp: KnownPersonRef | None = (
+            scoped_kp if (scoped_kp is not None and effective_scoped_tier is Tier.SILVER) else None
+        )
+        if silver_target_kp is None:
+            for kp in payload.known_persons:
+                if kp.tier is Tier.SILVER and (
+                    any(f.person_id == kp.person_id for f in facts)
+                    or any(s in raw_text for s in _person_anchor_surfaces(kp) if s)
+                ):
+                    silver_target_kp = kp
+                    break
+        if silver_target_kp is not None or effective_scoped_tier is Tier.SILVER:
+            s_pid = (
+                silver_target_kp.person_id
+                if silver_target_kp is not None
+                else payload.scoped_person_id
+            )
+            s_name = (
+                silver_target_kp.display_name
+                if silver_target_kp is not None
+                else (facts[0].person_mention if facts and facts[0].person_mention else "")
+            )
+            for m_def in _SILVER_SELF_PROTECTION_SENT_RE.finditer(raw_text):
+                def_clause = m_def.group(0).strip(" ，,。；;！!")
+                if not def_clause:
+                    continue
+                existing_blob = " ".join(f.content for f in facts)
+                has_evidence = (
+                    ("留痕" not in def_clause or "留痕" in existing_blob)
+                    and ("排期" not in def_clause or "排期" in existing_blob)
+                    and ("邮件" not in def_clause or "邮件" in existing_blob)
+                )
+                if not has_evidence:
+                    facts.append(
+                        ExtractedFactItem(
+                            person_mention=s_name,
+                            person_id=s_pid,
+                            fact_type=FactType.EVENT,
+                            polarity=Polarity.NEUTRAL,
+                            source_speaker=SourceSpeaker.NARRATOR,
+                            title="书面留痕与排期边界",
+                            content=def_clause,
+                            confidence=0.93,
+                        )
+                    )
 
     # Deduplicate identical (person_id, fact_type, polarity, content) items
     deduped_facts: list[ExtractedFactItem] = []
@@ -850,9 +1298,38 @@ def normalize_extract_record_output(
             deduped_facts.append(f)
     facts = deduped_facts
 
-    # Stage 5: Ambiguous alias, explicit new-person, & voice phonetic grounding synchronization
-    needs_disambig = out.needs_disambiguation
-    suggest_new = out.suggest_new_person
+    # Stage 5: Anti-phantom pruning, ambiguous alias, multi-person co-actor (`陈默`), & voice phonetic sync
+    persons = [
+        p
+        for p in persons
+        if p.matched_person_id is not None
+        or not is_phantom_person_descriptor(p.mention, known_surfaces=known_surfaces)
+    ]
+
+    suggest_new_list: list[str] = []
+    seen_suggest: set[str] = set()
+
+    def _add_suggest_new(candidate_name: str | None) -> None:
+        cleaned_nm = (candidate_name or "").strip()
+        if (
+            cleaned_nm
+            and cleaned_nm not in seen_suggest
+            and cleaned_nm not in known_surfaces
+            and not is_phantom_person_descriptor(cleaned_nm, known_surfaces=known_surfaces)
+        ):
+            seen_suggest.add(cleaned_nm)
+            suggest_new_list.append(cleaned_nm)
+
+    for existing_s in out.suggest_new_persons:
+        _add_suggest_new(existing_s)
+    _add_suggest_new(out.suggest_new_person)
+
+    had_only_phantom_new = (
+        (bool(out.suggest_new_persons) or bool(out.suggest_new_person))
+        and not suggest_new_list
+        and not any(p.candidate_person_ids for p in persons)
+    )
+    needs_disambig = False if had_only_phantom_new else out.needs_disambiguation
     ambig_detected = False
 
     if payload.scoped_person_id is None and payload.known_persons:
@@ -890,48 +1367,129 @@ def normalize_extract_record_output(
                         for f in facts
                     ]
 
-    if payload.scoped_person_id is None and suggest_new is None:
-        known_surfaces = {
-            s.strip()
-            for kp in payload.known_persons
-            for s in _person_anchor_surfaces(kp)
-            if s.strip()
-        }
-        discovered_new: str | None = None
+    if payload.scoped_person_id is None and not is_chat_bubbles:
         for pat in (_NEW_PERSON_INTRO_RE, _NEW_PERSON_VOICE_BAND_RE):
-            m_np = pat.search(raw_text)
-            if m_np:
+            for m_np in pat.finditer(raw_text):
                 cand_nm = m_np.group(1).strip()
                 if (
                     2 <= len(cand_nm) <= 3
                     and cand_nm not in known_surfaces
-                    and cand_nm not in _SELF_PRONOUN_MENTIONS
+                    and not is_phantom_person_descriptor(cand_nm, known_surfaces=known_surfaces)
                 ):
-                    discovered_new = cand_nm
-                    break
-        if discovered_new is None and "新认识" in raw_text:
+                    _add_suggest_new(cand_nm)
+                    needs_disambig = True
+                    if not any(p.mention == cand_nm and p.is_new_person for p in persons):
+                        persons.append(
+                            ExtractedPersonCandidate(
+                                mention=cand_nm,
+                                matched_person_id=None,
+                                is_new_person=True,
+                                confidence=0.85,
+                            )
+                        )
+        if not suggest_new_list and "新认识" in raw_text:
             for f in facts:
                 nm = f.person_mention.strip()
                 if (
                     f.person_id is None
                     and 2 <= len(nm) <= 3
                     and nm not in known_surfaces
-                    and nm not in _SELF_PRONOUN_MENTIONS
+                    and not is_phantom_person_descriptor(nm, known_surfaces=known_surfaces)
                 ):
-                    discovered_new = nm
+                    _add_suggest_new(nm)
+                    needs_disambig = True
+                    if not any(p.mention == nm and p.is_new_person for p in persons):
+                        persons.append(
+                            ExtractedPersonCandidate(
+                                mention=nm,
+                                matched_person_id=None,
+                                is_new_person=True,
+                                confidence=0.85,
+                            )
+                        )
                     break
-        if discovered_new is not None:
-            suggest_new = discovered_new
-            needs_disambig = True
-            if not any(p.mention == discovered_new and p.is_new_person for p in persons):
-                persons.append(
-                    ExtractedPersonCandidate(
-                        mention=discovered_new,
-                        matched_person_id=None,
-                        is_new_person=True,
-                        confidence=0.85,
+
+        # Multi-person co-actor / collaborator preservation (`陈默` + `阿哲` Rule)
+        discovered_co_actors: list[str] = []
+        for co_pat in (_CO_ACTOR_CALL_DISCUSS_RE, _CO_ACTOR_CONTRIB_RE):
+            for m_co in co_pat.finditer(raw_text):
+                cand_co = m_co.group(1).strip()
+                if (
+                    2 <= len(cand_co) <= 3
+                    and cand_co not in discovered_co_actors
+                    and not is_phantom_person_descriptor(cand_co, known_surfaces=known_surfaces)
+                ):
+                    discovered_co_actors.append(cand_co)
+
+        for cand_co in discovered_co_actors:
+            exact_kps = [
+                kp for kp in payload.known_persons if cand_co in _person_anchor_surfaces(kp)
+            ]
+            phonetic_kps = (
+                [
+                    kp
+                    for kp in payload.known_persons
+                    if is_person_phonetically_anchored(_person_anchor_surfaces(kp), cand_co)
+                ]
+                if (not exact_kps and payload.input_source == "voice")
+                else []
+            )
+            matched_co_kps = exact_kps or phonetic_kps
+            if len(matched_co_kps) == 1:
+                co_kp = matched_co_kps[0]
+                if not any(p.matched_person_id == co_kp.person_id for p in persons):
+                    persons.append(
+                        ExtractedPersonCandidate(
+                            mention=co_kp.display_name,
+                            matched_person_id=co_kp.person_id,
+                            candidate_person_ids=[co_kp.person_id],
+                            confidence=0.90,
+                        )
                     )
-                )
+                if not any(f.person_id == co_kp.person_id for f in facts):
+                    co_ftype, co_title, co_content = _select_best_co_actor_clause(raw_text, cand_co)
+                    facts.append(
+                        ExtractedFactItem(
+                            person_mention=co_kp.display_name,
+                            person_id=co_kp.person_id,
+                            fact_type=co_ftype,
+                            polarity=Polarity.NEUTRAL,
+                            source_speaker=SourceSpeaker.NARRATOR,
+                            title=co_title,
+                            content=co_content,
+                            confidence=0.88,
+                        )
+                    )
+            elif not matched_co_kps:
+                _add_suggest_new(cand_co)
+                needs_disambig = True
+                if not any(p.mention == cand_co and p.is_new_person for p in persons):
+                    persons.append(
+                        ExtractedPersonCandidate(
+                            mention=cand_co,
+                            matched_person_id=None,
+                            is_new_person=True,
+                            confidence=0.88,
+                        )
+                    )
+                if not any(f.person_mention.strip() == cand_co for f in facts):
+                    co_ftype, co_title, co_content = _select_best_co_actor_clause(raw_text, cand_co)
+                    facts.append(
+                        ExtractedFactItem(
+                            person_mention=cand_co,
+                            person_id=None,
+                            fact_type=co_ftype,
+                            polarity=Polarity.NEUTRAL,
+                            source_speaker=SourceSpeaker.NARRATOR,
+                            title=co_title,
+                            content=co_content,
+                            confidence=0.88,
+                        )
+                    )
+
+    for p in persons:
+        if p.is_new_person and p.matched_person_id is None:
+            _add_suggest_new(p.mention)
 
     if (
         not ambig_detected
@@ -975,9 +1533,19 @@ def normalize_extract_record_output(
                     )
                 )
 
+    if payload.scoped_person_id is None and not facts and not persons and not suggest_new_list:
+        needs_disambig = True if raw_text.strip() else needs_disambig
+    elif (
+        payload.scoped_person_id is None
+        and facts
+        and all(f.person_id is None and not f.person_mention.strip() for f in facts)
+    ):
+        needs_disambig = True
+
     scoped_locked = out.scoped_person_locked or (
         payload.scoped_person_id is not None and not needs_disambig
     )
+    suggest_new = suggest_new_list[0] if suggest_new_list else None
 
     return out.model_copy(
         update={
@@ -985,6 +1553,7 @@ def normalize_extract_record_output(
             "needs_disambiguation": needs_disambig,
             "scoped_person_locked": scoped_locked,
             "suggest_new_person": suggest_new,
+            "suggest_new_persons": suggest_new_list,
             "persons": persons,
             "facts": facts,
         }

@@ -157,14 +157,14 @@ class Settings(BaseSettings):
     ] = "none"
     gemini_api_key: str = ""
     gemini_model_fast: str = "gemini-3.5-flash-lite"
-    gemini_model_chat: str = "gemini-helium"
+    gemini_model_chat: str = "gemini-3-flash-preview"
     gemini_fallback_models: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["gemini-4-helium", "gemini-4-hydrogen", "gemini-3.8-flash"]
+        default_factory=lambda: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
     )
     gemini_decision_model: str = "gemini-decision-2"
-    gemini_transcribe_model: str = "gemini-transcribe-1"
-    gemini_vision_model: str = ""
-    gemini_max_thinking_level: Literal["auto", "minimal", "low", "medium", "high"] = "auto"
+    gemini_transcribe_model: str = "gemini-3-flash-preview"
+    gemini_vision_model: str = "gemini-3-flash-preview"
+    gemini_max_thinking_level: Literal["auto", "minimal", "low", "medium", "high"] = "low"
     gemini_paid_tier_acknowledged: bool = False
 
     dashscope_api_key: str = ""
@@ -211,8 +211,12 @@ class Settings(BaseSettings):
     trusted_proxy_hops: int = Field(default=1, ge=1, le=10)
 
     # CORS
-    cors_origins: list[str] = Field(
-        default_factory=lambda: ["http://127.0.0.1:8790", "http://localhost:8790"]
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "http://127.0.0.1:8790",
+            "http://localhost:8790",
+            "mindweave://app",
+        ]
     )
     cors_allow_credentials: bool = True
 
@@ -220,7 +224,12 @@ class Settings(BaseSettings):
     def storage_backend(self) -> Literal["local", "s3"]:
         return self.blob_storage_backend
 
-    @field_validator("apple_allowed_audiences", "gemini_fallback_models", mode="before")
+    @field_validator(
+        "apple_allowed_audiences",
+        "gemini_fallback_models",
+        "cors_origins",
+        mode="before",
+    )
     @classmethod
     def _normalize_str_lists(cls, value: Any) -> list[str]:
         return _parse_str_list(value)

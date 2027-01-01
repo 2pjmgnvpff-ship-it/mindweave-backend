@@ -14,9 +14,8 @@ import {
 import { STORAGE_SILVER_PIN_KEY } from '../state_epoch.mjs?v=26';
 
 const MONOGRAM_ROLE_PREFIX_RE = /^(?:室友|房东|同事|前任|主管|老板|学长|学姐|学弟|学妹|表姨|表姐|表哥|堂哥|堂姐|导师|领导|客户)+/;
-const DEMO_SEED_CANONICAL_NAMES = new Set([
-  '满子', '老周', '阿宁', '大壮', '陈屿', '室友赵凯', '妈妈', '阿K', '阿哲', '林姐', '小宋',
-]);
+// Keep empty so real friends sharing common names (阿哲, 妈妈, 老周, 小宋, 林姐) are NEVER falsely flagged as demo seed data.
+const DEMO_SEED_CANONICAL_NAMES = new Set();
 
 // Compact offline GB2312 / Intl Pinyin initial + common-character syllable resolver (zero network!)
 const PINYIN_BOUNDARY_CHARS = '阿八嚓搭妸发旮哈讥咔垃妈拿哦啪期然撒塌挖昔压匝';

@@ -20,7 +20,7 @@ tasks:
     timeout_seconds: 18.0
     models:
       fake: fake-asr-v1
-      gemini: gemini-transcribe-1
+      gemini: gemini-3-flash-preview
       dashscope: qwen3-asr-flash
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat
@@ -32,7 +32,7 @@ tasks:
     timeout_seconds: 18.0
     models:
       fake: fake-vision-v1
-      gemini: gemini-3.8-flash
+      gemini: gemini-3-flash-preview
       dashscope: qwen-vl-max
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat
@@ -56,7 +56,7 @@ tasks:
     timeout_seconds: 18.0
     models:
       fake: fake-companion-v1.1
-      gemini: gemini-helium
+      gemini: gemini-3-flash-preview
       dashscope: qwen-plus
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat
@@ -68,7 +68,7 @@ tasks:
     timeout_seconds: 18.0
     models:
       fake: fake-companion-v1.1
-      gemini: gemini-helium
+      gemini: gemini-3-flash-preview
       dashscope: qwen-plus
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat

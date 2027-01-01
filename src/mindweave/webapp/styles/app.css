@@ -68,15 +68,23 @@ html[data-tier="gold"][data-has-photo="false"]:not([data-lighting="evening"]) {
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 [hidden] { display: none !important; }
+img:not([src]),
+img[src=""] {
+  visibility: hidden;
+}
 html, body {
   margin: 0;
   padding: 0;
   font-family: var(--font-sans);
   color: var(--lg-ink);
-  background: #0E1012;
+  background: #F5EFE6;
   min-height: 100%;
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
+}
+html[data-lighting="evening"],
+html[data-lighting="evening"] body {
+  background: #0E1012;
 }
 button, input, textarea { font-family: inherit; }
 button {
@@ -10555,3 +10563,508 @@ html.v15-iphone-sim .cupid-voice-btn {
     opacity: 1;
   }
 }
+
+/* ============================================================================
+   LAUNCH 52-DEFECT REMEDIATION: WKWEBVIEW LOUPE/SELECTION SHIELD, AUTH GATE
+   SAFE-AREA & CTA HIERARCHY, MOMENTS/SHEET STICKY HEADERS, SEASON SILVER TILES,
+   CAPTURE VOICE PREVIEW PILLS, 156PX CUPID COMPOSER & SETTINGS READONLY BADGES
+   ============================================================================ */
+
+/* 1. Part II #8 — Block iOS WKWebView UITextMagnifier Loupe & UISelectionGrabber Text-Selection Hijack */
+#glebTriDock,
+#glebTriDock *,
+#dockVoiceOrb,
+#dockCupidOrb,
+#dockDirOrb,
+#voiceArcStage,
+#voiceArcStage *:not(textarea):not(input),
+.dock-orb,
+.voice-arc-pill,
+.voice-arc-zone,
+.voice-route-pill,
+.voice-cancel-link,
+button,
+[role="button"] {
+  -webkit-touch-callout: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+#dockVoiceOrb {
+  touch-action: none !important;
+}
+/* Protect empty-state onboarding card & background scroll stage during voice hold/slide */
+#emptyWelcomeStage,
+.empty-welcome-card,
+.top-bar,
+html:has(#voiceArcStage.is-open) .main-scroller {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+textarea,
+input,
+[contenteditable="true"],
+.slip-shell:not([role="button"]) .slip-body,
+.cupid-msg,
+.cupid-msg-text,
+.cupid-msg-body,
+.mw-policy-body {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* 2. Part II #13 — Hide decorative red badge dot on #dockVoiceOrb when idle; show red ONLY when recording */
+#dockVoiceOrb:not(.is-recording):not(.has-draft) .dock-voice-dot,
+.dock-voice-orb:not(.is-recording):not(.has-draft) .dock-voice-dot {
+  display: none !important;
+  opacity: 0 !important;
+}
+#dockVoiceOrb.has-draft:not(.is-recording) .dock-voice-dot,
+.dock-voice-orb.has-draft:not(.is-recording) .dock-voice-dot {
+  display: block;
+  opacity: 1;
+  background: var(--real-warm, #D9A45B);
+  box-shadow: none;
+}
+#dockVoiceOrb.is-recording .dock-voice-dot,
+.dock-voice-orb.is-recording .dock-voice-dot {
+  display: block !important;
+  opacity: 1 !important;
+  background: #E45448 !important;
+  box-shadow: 0 0 8px rgba(228, 84, 72, 0.78);
+}
+
+/* 3. Part II #5 & #7 — Auth Gate Dynamic Island & iOS Keyboard Floating "完成" Clearance + CTA Hierarchy */
+.auth-gate-overlay,
+#authGateOverlay {
+  align-items: flex-start;
+  align-items: safe center;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding:
+    max(20px, calc(env(safe-area-inset-top, 0px) + 14px))
+    16px
+    max(24px, calc(env(safe-area-inset-bottom, 0px) + 52px), calc(var(--mw-kb-inset, 0px) + 56px));
+}
+html.is-native-ios .auth-gate-overlay,
+html.is-native-ios #authGateOverlay {
+  padding-top: max(68px, calc(env(safe-area-inset-top, 54px) + 14px));
+}
+html.v15-iphone-sim .auth-gate-overlay,
+html.v15-iphone-sim #authGateOverlay {
+  padding-top: 68px;
+}
+#authGateOverlay .auth-gate-card {
+  margin: auto;
+  padding: 22px 20px 20px;
+  gap: 13px;
+}
+html.is-kb-open #authGateOverlay .auth-gate-card,
+#authGateOverlay .auth-gate-card:has(#authOtpRow[style*="flex"]) {
+  padding: 18px 18px 16px;
+  gap: 10px;
+}
+html.is-kb-open #authGateOverlay .auth-orb-badge {
+  width: 38px;
+  height: 38px;
+  font-size: 16px;
+}
+html.is-kb-open #authGateOverlay .auth-brand-title {
+  font-size: 19px;
+}
+html.is-kb-open #authGateOverlay .auth-consent-box {
+  padding: 9px 11px;
+  gap: 5px;
+}
+/* Left-align OTP input placeholder so blinking caret never slices through glyph "位" */
+#authOtpInput,
+.auth-otp-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+  padding: 0 14px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.22em;
+  font-weight: 600;
+}
+#authOtpInput:placeholder-shown,
+.auth-otp-input:placeholder-shown {
+  letter-spacing: 0.02em;
+  font-weight: 400;
+}
+.auth-policy-link {
+  padding: 0;
+  margin: 0;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/* Warm primary ink/gold contrast on active Auth CTAs; compact secondary styling on Resend */
+#authGateOverlay .auth-otp-row {
+  align-items: center;
+  gap: 8px;
+}
+#authGateOverlay #btnVerifyOtp,
+#authGateOverlay #btnAuthVerifyOtp,
+#authGateOverlay .auth-verify-btn {
+  min-width: 108px;
+  height: 44px;
+  padding: 0 22px;
+  border-radius: 14px;
+  font-size: 15px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+#authGateOverlay #btnRequestOtp:not(.s-btn-ghost):not(:disabled),
+#authGateOverlay #btnAuthRequestOtp:not(.s-btn-ghost):not(:disabled),
+#authGateOverlay #btnVerifyOtp:not(:disabled),
+#authGateOverlay #btnAuthVerifyOtp:not(:disabled),
+#authGateOverlay .auth-verify-btn:not(:disabled) {
+  background: linear-gradient(135deg, #241D16 0%, #3E2F20 100%) !important;
+  color: #FFF9F0 !important;
+  border: 1px solid rgba(186, 134, 68, 0.52) !important;
+  box-shadow: 0 6px 16px rgba(36, 29, 22, 0.18);
+}
+html[data-lighting="evening"] #authGateOverlay #btnRequestOtp:not(.s-btn-ghost):not(:disabled),
+html[data-lighting="evening"] #authGateOverlay #btnAuthRequestOtp:not(.s-btn-ghost):not(:disabled),
+html[data-lighting="evening"] #authGateOverlay #btnVerifyOtp:not(:disabled),
+html[data-lighting="evening"] #authGateOverlay #btnAuthVerifyOtp:not(:disabled),
+html[data-lighting="evening"] #authGateOverlay .auth-verify-btn:not(:disabled) {
+  background: linear-gradient(135deg, #F5D9AD 0%, #DFAF6E 100%) !important;
+  color: #1A140E !important;
+  border-color: #F4D5A6 !important;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
+}
+#authGateOverlay #btnRequestOtp:disabled,
+#authGateOverlay #btnAuthRequestOtp:disabled,
+#authGateOverlay #btnVerifyOtp:disabled,
+#authGateOverlay #btnAuthVerifyOtp:disabled,
+#authGateOverlay #btnAuthOtpResend:disabled {
+  opacity: 0.46 !important;
+  box-shadow: none !important;
+  cursor: not-allowed;
+}
+/* Resend OTP button: compact right-aligned secondary pill (never a full-width 312pt bar dwarfing 登录) */
+#authGateOverlay #btnRequestOtp.s-btn-ghost,
+#authGateOverlay #authOtpForm:has(#authOtpRow[style*="flex"]) #btnRequestOtp,
+#authGateOverlay #btnAuthOtpResend,
+#authGateOverlay .auth-otp-resend-btn {
+  align-self: flex-end;
+  width: auto !important;
+  min-width: 0;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #485868 !important;
+  background: rgba(24, 36, 50, 0.055) !important;
+  border: 0.75px solid rgba(24, 36, 50, 0.16) !important;
+  box-shadow: none !important;
+}
+html[data-lighting="evening"] #authGateOverlay #btnRequestOtp.s-btn-ghost,
+html[data-lighting="evening"] #authGateOverlay #authOtpForm:has(#authOtpRow[style*="flex"]) #btnRequestOtp,
+html[data-lighting="evening"] #authGateOverlay #btnAuthOtpResend,
+html[data-lighting="evening"] #authGateOverlay .auth-otp-resend-btn {
+  color: rgba(250, 246, 240, 0.86) !important;
+  background: rgba(255, 255, 255, 0.08) !important;
+  border-color: rgba(255, 255, 255, 0.22) !important;
+}
+
+/* 4. Part II #23 & #25 — Moments, Folio & Season Stationery Top-Bar Frosted Mask & Safe Clearance (Zero ⚙/🔍 Collision & Zero 9:41 Bleed) */
+html[data-scale="moments"] .top-bar,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .top-bar,
+html[data-tier="silver"]:not([data-lighting="evening"]) .top-bar {
+  background: rgba(245, 239, 230, 0.88);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  padding-top: max(12px, calc(env(safe-area-inset-top, 0px) + 4px));
+  padding-bottom: 10px;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .top-bar {
+  background: rgba(243, 246, 250, 0.90);
+}
+html.is-native-ios[data-scale="moments"] .top-bar,
+html.is-native-ios[data-has-photo="false"]:not([data-lighting="evening"]) .top-bar,
+html.is-native-ios[data-tier="silver"]:not([data-lighting="evening"]) .top-bar {
+  padding-top: max(58px, calc(env(safe-area-inset-top, 54px) + 4px));
+}
+html.v15-iphone-sim[data-scale="moments"] .top-bar,
+html.v15-iphone-sim[data-has-photo="false"]:not([data-lighting="evening"]) .top-bar,
+html.v15-iphone-sim[data-tier="silver"]:not([data-lighting="evening"]) .top-bar {
+  padding-top: 56px;
+}
+html[data-lighting="evening"][data-scale="moments"] .top-bar {
+  background: rgba(18, 20, 26, 0.88);
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+html[data-scale="moments"]:not([data-lighting="evening"]) .edge-blur-top,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .edge-blur-top {
+  background: linear-gradient(to bottom, rgba(245, 239, 230, 0.96) 0%, rgba(245, 239, 230, 0.84) 72%, transparent 100%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .edge-blur-top {
+  background: linear-gradient(to bottom, rgba(243, 246, 250, 0.96) 0%, rgba(243, 246, 250, 0.84) 72%, transparent 100%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+html[data-scale="moments"] #feedViewport {
+  margin-top: 0;
+}
+.mw-moments-view,
+.mw-moments-stream {
+  padding-top: calc(max(12px, env(safe-area-inset-top, 12px)) + 58px) !important;
+}
+html.is-native-ios .mw-moments-view,
+html.is-native-ios .mw-moments-stream {
+  padding-top: calc(max(58px, env(safe-area-inset-top, 54px)) + 54px) !important;
+}
+html.v15-iphone-sim .mw-moments-view,
+html.v15-iphone-sim .mw-moments-stream {
+  padding-top: 108px !important;
+}
+.mw-moments-header {
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  padding: max(12px, env(safe-area-inset-top, 0px)) 56px 10px;
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  background: rgba(245, 239, 230, 0.88);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+}
+html[data-lighting="evening"] .mw-moments-header {
+  background: rgba(18, 20, 26, 0.88);
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+#btnMomentsAskGlobalCupid {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* 5. Part II #25 — Dossier, Settings & Drawer Opaque/Frosted Sticky Headers + Scrollable Flex Body (Zero Mid-Glyph Slicing) */
+.glass-sheet,
+.dossier-sheet {
+  overflow: clip;
+}
+.glass-sheet > .sheet-head,
+.dossier-sheet > .sheet-head {
+  flex-shrink: 0;
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  padding: 6px 18px 12px;
+  background: rgba(20, 23, 30, 0.94);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .glass-sheet > .sheet-head,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .glass-sheet > .sheet-head,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .glass-sheet > .sheet-head {
+  background: rgba(248, 251, 254, 0.96);
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+}
+.glass-sheet > .sheet-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding-top: 12px;
+  scroll-padding-top: 12px;
+}
+#directorySheetBody {
+  padding-top: 4px;
+}
+.cupid-material-drawer > .mat-drawer-head,
+.cupid-cite-peek-drawer > .mat-drawer-head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-material-drawer > .mat-drawer-head,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-material-drawer > .mat-drawer-head,
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-cite-peek-drawer > .mat-drawer-head,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-cite-peek-drawer > .mat-drawer-head {
+  border-bottom-color: rgba(0, 0, 0, 0.06);
+}
+.cupid-material-drawer > .drawer-list,
+.cupid-cite-peek-drawer > .drawer-list {
+  overflow-y: auto;
+  overflow-x: clip;
+  padding-top: 6px;
+}
+
+/* 6. Part II #25 — Season (`拾光`) Full-Width `.kind-silver` & Voice-Only Tiles (Zero Button Wrap/Clip & Zero Half-Width Blank Column) */
+.season-grid > .season-tile-shell.kind-silver {
+  grid-column: 1 / -1;
+}
+#mwPinModalInput:placeholder-shown,
+.dir-silver-pin-input:placeholder-shown,
+.silver-pin-input:placeholder-shown {
+  letter-spacing: normal !important;
+}
+.season-tile-shell:not(.kind-photo-ticket):not(.is-featured) .season-tile {
+  min-height: 112px;
+}
+.season-tile-shell:not(.kind-photo-ticket).is-featured .season-tile {
+  min-height: 0;
+}
+.season-tile-shell:not(.kind-photo-ticket):not(.is-featured) .slip-body {
+  padding: 12px 12px;
+  gap: 8px;
+}
+.fluted-veil-box.is-compact {
+  min-height: 50px;
+  padding: 10px;
+}
+.fluted-veil-box.is-compact .fluted-glass-overlay {
+  flex-wrap: nowrap !important;
+  padding: 6px 9px;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+}
+.fluted-veil-box.is-compact .fluted-glass-overlay > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px !important;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fluted-veil-box.is-compact .fluted-unveil-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+
+/* 7. Part II #9, #25 & #29 — Capture Sheet Voice Draft Preview Controls & Non-Wrapping Status Badges */
+.cap-voice-preview-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+.cap-voice-preview-actions .s-pill,
+.cap-voice-preview-actions button {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.cap-voice-dur-badge {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cap-status-tag,
+.cap-route-mode-tag,
+.season-tile-toggle,
+.dir-silver-folder-toggle {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#capAiRoutePreview {
+  min-width: 0;
+  flex: 1 1 auto;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+/* Helper chips for Folio parent-story extracted memory tags & Inbox inline rename/merge rows */
+.story-memory-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.story-memory-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: rgba(255, 255, 255, 0.12);
+  border: 0.75px solid rgba(255, 255, 255, 0.20);
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .story-memory-chip,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .story-memory-chip {
+  background: rgba(24, 36, 50, 0.055);
+  border-color: rgba(24, 36, 50, 0.13);
+}
+.inbox-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+/* 8. Part II #10 & #37 — 156px Scrollable Cupid Input, Live Timer Voice Pill & Settings Read-Only Consent Badges */
+#cupidChatInput,
+textarea.cupid-input,
+.cupid-input {
+  max-height: 156px !important;
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+.cupid-voice-btn.is-recording {
+  width: auto !important;
+  min-width: 44px;
+  padding: 0 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  gap: 4px;
+}
+.is-readonly-badge,
+.s-pill.is-readonly-badge,
+#settingsSheet .consent-row .s-pill[disabled],
+#settingsSheet .consent-row .s-pill:disabled,
+#settingsSheet .consent-row .is-readonly-badge {
+  background: transparent !important;
+  border: 1px dashed rgba(255, 255, 255, 0.24) !important;
+  color: rgba(250, 246, 240, 0.70) !important;
+  box-shadow: none !important;
+  font-weight: 500 !important;
+  cursor: default !important;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .is-readonly-badge,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .is-readonly-badge,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .is-readonly-badge,
+html[data-tier="silver"]:not([data-lighting="evening"]) #settingsSheet .consent-row .s-pill[disabled],
+html[data-has-photo="false"]:not([data-lighting="evening"]) #settingsSheet .consent-row .s-pill[disabled],
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) #settingsSheet .consent-row .s-pill[disabled] {
+  border-color: rgba(24, 36, 50, 0.20) !important;
+  color: rgba(26, 36, 47, 0.62) !important;
+}
+

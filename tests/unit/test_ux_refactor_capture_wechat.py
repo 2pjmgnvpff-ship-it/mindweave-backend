@@ -472,17 +472,37 @@ async def test_ux_p0_03_and_04_user_edited_voice_wechat_self_filter_and_binary_p
                 )
             ).json()["id"]
 
-            # 1. UX-P0-03: User fixed ASR typo ("蛮子" -> "满子") in composer text alongside audio blob
+            # 1. UX-P0-03 & Part II #12: Explicit userEditedTranscript=true preserves hand-edited text,
+            # while omitted/false userEditedTranscript always runs cloud ASR even when draft text is present.
             edited_text = "满子最近超爱喝桂花乌龙，每次必点三分糖。"
             r_voice = await client.post(
                 "/v1/captures?sync=true",
                 headers=_auth(token, "voice-user-edited-1"),
-                data={"source": "voice", "routeMode": "global", "text": edited_text},
+                data={
+                    "source": "voice",
+                    "routeMode": "global",
+                    "text": edited_text,
+                    "userEditedTranscript": "true",
+                },
                 files={"audio": ("clip.webm", VALID_WEBM_BYTES, "audio/webm")},
             )
             assert r_voice.status_code == 201, r_voice.text
             assert r_voice.json()["transcript"] == edited_text
             assert [s["personId"] for s in r_voice.json()["splits"]] == [manzi_id]
+
+            r_voice_cloud = await client.post(
+                "/v1/captures?sync=true",
+                headers=_auth(token, "voice-unedited-cloud-1"),
+                data={
+                    "source": "voice",
+                    "routeMode": "global",
+                    "text": "残留草稿占位文本",
+                    "userEditedTranscript": "false",
+                },
+                files={"audio": ("clip.webm", VALID_WEBM_BYTES, "audio/webm")},
+            )
+            assert r_voice_cloud.status_code == 201, r_voice_cloud.text
+            assert r_voice_cloud.json()["transcript"] != "残留草稿占位文本"
 
             # 2. UX-P0-04: WeChat `source="chat"` with `我: 我严重海鲜过敏` MUST NOT attribute allergy to 满子!
             chat_paste = (

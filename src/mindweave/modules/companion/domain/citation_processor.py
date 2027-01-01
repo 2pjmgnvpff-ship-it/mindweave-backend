@@ -91,6 +91,34 @@ def _classify_bracket_tokens(inner: str) -> list[tuple[str, UUID | None]] | None
     return classified
 
 
+_PHANTOM_PERSON_DESCRIPTOR_RE = re.compile(
+    r"(?:"
+    r".+的(?:主人|物主|失主|机主|车主|原主|持有人|拥有者)$"
+    r"|^(?:那台|这台|那个|这个|那部|这部|那只|这只|那件|这件).+的(?:人|朋友|同学|同事)$"
+    r"|^(?:未命名|未知|待确认|系统默认)(?:人物|联系人|对象|好友)?$"
+    r"|^(?:__unassigned__|全局友圈)$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_phantom_citation_person(
+    person_name: str | None,
+    *,
+    person_deleted: bool = False,
+    person_archived: bool = False,
+) -> bool:
+    """Return True when a citation points to a non-person descriptor (`…的主人`) or archived/deleted contact."""
+    if person_deleted or person_archived:
+        return True
+    if person_name is None:
+        return False
+    cleaned = person_name.strip()
+    if not cleaned:
+        return True
+    return bool(_PHANTOM_PERSON_DESCRIPTOR_RE.search(cleaned))
+
+
 @dataclass(frozen=True, slots=True)
 class VerifiedCitation:
     """Deduplicated 1-based citation verified against current `PersonScope` records."""
@@ -128,12 +156,12 @@ class StreamingCitationProcessor:
       inline single/double-backtick code spans (`` `[rec_...]` ``) across chunk splits so bracket
       literals inside code blocks/spans are never altered.
     - Handles nested square brackets (e.g. `[重点：忌口 [rec_...] 必看]`) cleanly.
-    - Verifies every cited UUID against `allowed_record_ids`:
-      - Valid (`id in allowed_record_ids`): strips raw `[rec_<uuid>]` internal tag (or replaces
-        with clean superscript/footnote marker when configured) and emits deduplicated
-        `VerifiedCitation(index, record_id)`.
-      - Out-of-scope / hallucinated (`id not in allowed_record_ids` or malformed `rec_...`):
-        strips the bogus tag completely and increments `stripped_hallucinated_count`.
+    - Verifies every cited UUID against `allowed_record_ids` (minus `phantom_record_ids`):
+      - Valid (`id in allowed_record_ids` and `id not in phantom_record_ids`): strips raw
+        `[rec_<uuid>]` internal tag (or replaces with clean superscript/footnote marker when
+        configured) and emits deduplicated `VerifiedCitation(index, record_id)`.
+      - Out-of-scope / phantom / hallucinated: strips the bogus tag completely and increments
+        `stripped_hallucinated_count`.
     """
 
     def __init__(
@@ -141,8 +169,10 @@ class StreamingCitationProcessor:
         allowed_record_ids: Iterable[UUID],
         *,
         marker_style: MarkerStyle = "strip",
+        phantom_record_ids: Iterable[UUID] = (),
     ) -> None:
-        self._allowed: frozenset[UUID] = frozenset(allowed_record_ids)
+        self._phantom: frozenset[UUID] = frozenset(phantom_record_ids)
+        self._allowed: frozenset[UUID] = frozenset(allowed_record_ids) - self._phantom
         self._marker_style: MarkerStyle = marker_style
 
         self._citation_map: dict[UUID, VerifiedCitation] = {}
@@ -177,7 +207,12 @@ class StreamingCitationProcessor:
 
     def allow_record_ids(self, record_ids: Iterable[UUID]) -> None:
         """Dynamically expand allowed record UUIDs discovered mid-turn via `memory.search`."""
-        self._allowed = self._allowed | frozenset(record_ids)
+        self._allowed = (self._allowed | frozenset(record_ids)) - self._phantom
+
+    def disallow_phantom_record_ids(self, record_ids: Iterable[UUID]) -> None:
+        """Exclude phantom/archived/deleted record UUIDs from valid citation emission."""
+        self._phantom = self._phantom | frozenset(record_ids)
+        self._allowed = self._allowed - self._phantom
 
     @property
     def verified_citations(self) -> tuple[VerifiedCitation, ...]:
@@ -636,12 +671,14 @@ class StreamingCitationProcessor:
 def validate_cited_record_ids(
     cited_record_ids: Sequence[UUID | str],
     allowed_record_ids: Iterable[UUID],
+    *,
+    phantom_record_ids: Iterable[UUID] = (),
 ) -> tuple[list[UUID], int]:
-    """Filter `cited_record_ids` strictly to `allowed_record_ids` (deduplicated, order-preserving).
+    """Filter `cited_record_ids` strictly to `allowed_record_ids` minus `phantom_record_ids`.
 
     Returns `(verified_record_ids, stripped_hallucinated_count)`.
     """
-    allowed = frozenset(allowed_record_ids)
+    allowed = frozenset(allowed_record_ids) - frozenset(phantom_record_ids)
     verified: list[UUID] = []
     seen: set[UUID] = set()
     stripped = 0
@@ -662,9 +699,14 @@ def process_complete_citations(
     *,
     declared_cited_ids: Sequence[UUID | str] = (),
     marker_style: MarkerStyle = "strip",
+    phantom_record_ids: Iterable[UUID] = (),
 ) -> CitationProcessSummary:
     """Process a complete reply string + optional declared `cited_record_ids`."""
-    proc = StreamingCitationProcessor(allowed_record_ids, marker_style=marker_style)
+    proc = StreamingCitationProcessor(
+        allowed_record_ids,
+        marker_style=marker_style,
+        phantom_record_ids=phantom_record_ids,
+    )
     step1 = proc.feed(text)
     step2 = proc.finalize()
     if declared_cited_ids:

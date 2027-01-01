@@ -1,6 +1,0 @@
-{
-  "liveApiBaseUrl": "https://reserved-opportunity-analysts-bigger.trycloudflare.com",
-  "mailboxPath": "/__eval_mailbox/latest",
-  "mailboxHeaderName": "X-Eval-Mailbox-Token",
-  "mailboxToken": "mweval_00aa4882be8a7c93c3c37470a33a3c1b"
-}

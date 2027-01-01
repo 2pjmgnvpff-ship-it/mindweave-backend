@@ -41,6 +41,7 @@ from mindweave.modules.capture.domain.highlighter import (
     build_natural_slip_tag,
     format_duration_mmss,
 )
+from mindweave.modules.capture.domain.routing import is_descriptive_non_name_phrase
 from mindweave.modules.memory.application.dto import (
     FactCreateRequest,
     FactDto,
@@ -70,6 +71,10 @@ from mindweave.modules.memory.infra.forget_provenance import (
     scrub_forgotten_provenance_in_session,
 )
 from mindweave.modules.memory.infra.image_sanitizer import validate_and_strip_image_exif
+from mindweave.modules.memory.infra.media_cache import (
+    get_shared_decrypted_media_cache,
+    invalidate_decrypted_media_cache,
+)
 from mindweave.modules.memory.infra.reminders_helper import (
     cancel_reminders_for_facts,
     upsert_reminder_for_fact,
@@ -980,6 +985,12 @@ class MemoryService:
                 now=now,
             )
             await session.flush()
+            invalidate_decrypted_media_cache(user_id=scope.user_id, material_id=row.id)
+            if row.media_object_key:
+                invalidate_decrypted_media_cache(
+                    user_id=scope.user_id,
+                    object_key=row.media_object_key,
+                )
 
             assert idem_row is not None
             await self.container.idempotency.complete(
@@ -1019,10 +1030,14 @@ class MemoryService:
                     raise NotFoundError("Photo media is unavailable for silver-shield persons.")
             object_key = row.media_object_key
 
-        return await self.container.storage.get_decrypted(
-            user_id=scope.user_id,
-            dek=dek,
-            object_key=object_key,
+        cache_key = (scope.user_id, material_id, object_key)
+        return await get_shared_decrypted_media_cache().get_or_load(
+            cache_key,
+            lambda: self.container.storage.get_decrypted(
+                user_id=scope.user_id,
+                dek=dek,
+                object_key=object_key,
+            ),
         )
 
     # =========================================================================
@@ -1233,7 +1248,7 @@ class MemoryService:
                 explicit_supersedes_id=req.supersedes_fact_id,
             )
 
-            if req.type in (FactType.DATE, FactType.PROMISE):
+            if req.type in (FactType.DATE, FactType.PROMISE, FactType.EVENT, FactType.WISH):
                 await upsert_reminder_for_fact(
                     session,
                     scope=scope,
@@ -1373,7 +1388,12 @@ class MemoryService:
                     new_fact_content=current_content,
                     now=now,
                 )
-                if row.type in (FactType.DATE.value, FactType.PROMISE.value):
+                if row.type in (
+                    FactType.DATE.value,
+                    FactType.PROMISE.value,
+                    FactType.EVENT.value,
+                    FactType.WISH.value,
+                ):
                     await upsert_reminder_for_fact(
                         session,
                         scope=scope,
@@ -1836,6 +1856,15 @@ class MemoryService:
                     linked_record.deleted_at = now
                     linked_record.updated_at = now
                     linked_record.version += 1
+                    invalidate_decrypted_media_cache(
+                        user_id=scope.user_id,
+                        material_id=linked_record.id,
+                    )
+                    if linked_record.media_object_key:
+                        invalidate_decrypted_media_cache(
+                            user_id=scope.user_id,
+                            object_key=linked_record.media_object_key,
+                        )
                 for fact in facts:
                     fact.status = FactStatus.REJECTED.value
                     fact.invalid_at = now
@@ -1859,13 +1888,41 @@ class MemoryService:
                 target_person = validated_target_person or await require_person_row(
                     session, scope, target_pid
                 )
-                if target_person.state == PersonState.PROVISIONAL.value:
+                was_target_provisional = target_person.state == PersonState.PROVISIONAL.value
+                if was_target_provisional:
                     target_person.state = PersonState.ACTIVE.value
+                    if req.display_name and req.display_name.strip():
+                        await self._apply_provisional_person_rename(
+                            session,
+                            scope=scope,
+                            dek=dek,
+                            person=target_person,
+                            raw_display_name=req.display_name,
+                            item=item,
+                            payload=payload,
+                            now=now,
+                        )
                     target_person.updated_at = now
                     target_person.version += 1
                 final_person_id = target_person.id
 
                 prev_rec_person_id = linked_record.person_id if linked_record is not None else None
+                if (
+                    current_person_row is not None
+                    and current_person_row.id != target_person.id
+                    and current_person_row.state == PersonState.PROVISIONAL.value
+                    and current_person_row.slug != UNASSIGNED_PERSON_SLUG
+                    and current_person_row.deleted_at is None
+                ):
+                    await merge_provisional_person_into_target(
+                        session,
+                        scope=scope,
+                        source_person=current_person_row,
+                        target_person=target_person,
+                        current_inbox_id=item.id,
+                        now=now,
+                    )
+
                 ensured_rec = await self._ensure_normal_record_for_target(
                     session,
                     scope=scope,
@@ -1890,7 +1947,11 @@ class MemoryService:
                     tz_name=tz_name,
                     now=now,
                 )
-                if current_person_row is not None and current_person_row.id != target_person.id:
+                if (
+                    current_person_row is not None
+                    and current_person_row.id != target_person.id
+                    and current_person_row.deleted_at is None
+                ):
                     await _cleanup_provisional_person_if_empty(
                         session, scope=scope, person=current_person_row, now=now
                     )
@@ -1908,6 +1969,22 @@ class MemoryService:
                 final_person_id = target_person.id
 
                 prev_rec_person_id = linked_record.person_id if linked_record is not None else None
+                if (
+                    current_person_row is not None
+                    and current_person_row.id != target_person.id
+                    and current_person_row.state == PersonState.PROVISIONAL.value
+                    and current_person_row.slug != UNASSIGNED_PERSON_SLUG
+                    and current_person_row.deleted_at is None
+                ):
+                    await merge_provisional_person_into_target(
+                        session,
+                        scope=scope,
+                        source_person=current_person_row,
+                        target_person=target_person,
+                        current_inbox_id=item.id,
+                        now=now,
+                    )
+
                 ensured_rec = await self._ensure_normal_record_for_target(
                     session,
                     scope=scope,
@@ -1933,7 +2010,11 @@ class MemoryService:
                     tz_name=tz_name,
                     now=now,
                 )
-                if current_person_row is not None and current_person_row.id != target_person.id:
+                if (
+                    current_person_row is not None
+                    and current_person_row.id != target_person.id
+                    and current_person_row.deleted_at is None
+                ):
                     await _cleanup_provisional_person_if_empty(
                         session, scope=scope, person=current_person_row, now=now
                     )
@@ -1972,59 +2053,26 @@ class MemoryService:
                         provisional_person.tier = req.tier.value
                         provisional_person.rank = await next_rank_for_tier(session, scope, req.tier)
                     if req.display_name and req.display_name.strip():
-                        clean_name = strip_forbidden_dev_jargon(req.display_name.strip())
-                        provisional_person.display_name_enc = self.container.cipher.encrypt_str(
-                            dek,
-                            clean_name,
-                            user_id=scope.user_id,
-                            table="persons",
-                            column="display_name_enc",
-                            row_id=provisional_person.id,
+                        await self._apply_provisional_person_rename(
+                            session,
+                            scope=scope,
+                            dek=dek,
+                            person=provisional_person,
+                            raw_display_name=req.display_name,
+                            item=item,
+                            payload=payload,
+                            now=now,
                         )
-                        provisional_person.monogram = derive_monogram(clean_name)
-                        norm = normalize_alias_for_index(clean_name)
-                        if norm:
-                            from mindweave.core.crypto import ALIAS_BLIND_INDEX_DOMAIN
-
-                            hmac_val = self.container.cipher.compute_user_blind_index(
-                                user_id=scope.user_id,
-                                dek=dek,
-                                domain=ALIAS_BLIND_INDEX_DOMAIN,
-                                normalized_value=norm,
-                            )
-                            existing_alias = await session.scalar(
-                                select(PersonAliasRow).where(
-                                    PersonAliasRow.user_id == scope.user_id,
-                                    PersonAliasRow.person_id == provisional_person.id,
-                                    PersonAliasRow.alias_hmac == hmac_val,
-                                )
-                            )
-                            if existing_alias is None:
-                                aid = new_id()
-                                session.add(
-                                    PersonAliasRow(
-                                        id=aid,
-                                        user_id=scope.user_id,
-                                        person_id=provisional_person.id,
-                                        alias_hmac=hmac_val,
-                                        alias_enc=self.container.cipher.encrypt_str(
-                                            dek,
-                                            clean_name,
-                                            user_id=scope.user_id,
-                                            table="person_aliases",
-                                            column="alias_enc",
-                                            row_id=aid,
-                                        ),
-                                        kind="name",
-                                        is_primary=True,
-                                        created_at=now,
-                                    )
-                                )
                     provisional_person.updated_at = now
                     provisional_person.version += 1
                     promoted_person = provisional_person
                 else:
                     name_to_create = (req.display_name or fallback_mention or "").strip()
+                    if is_descriptive_non_name_phrase(name_to_create):
+                        raise ValidationFailedError(
+                            "请输入真实人物称呼，不可使用非人名描述短语建页。",
+                            error_code="invalid_person_name",
+                        )
                     promoted_person = await create_person_with_primary_alias(
                         session,
                         scope=scope,
@@ -2145,6 +2193,99 @@ class MemoryService:
             )
             return resp, None
 
+    async def _apply_provisional_person_rename(
+        self,
+        session: AsyncSession,
+        *,
+        scope: UserScope,
+        dek: bytes,
+        person: PersonRow,
+        raw_display_name: str,
+        item: InboxItemRow,
+        payload: dict[str, Any],
+        now: datetime,
+    ) -> None:
+        clean_name = strip_forbidden_dev_jargon(raw_display_name.strip())
+        if not clean_name or is_descriptive_non_name_phrase(clean_name):
+            raise ValidationFailedError(
+                "请输入真实人物称呼，不可使用非人名描述短语。",
+                error_code="invalid_person_name",
+            )
+        person.display_name_enc = self.container.cipher.encrypt_str(
+            dek,
+            clean_name,
+            user_id=scope.user_id,
+            table="persons",
+            column="display_name_enc",
+            row_id=person.id,
+        )
+        person.monogram = derive_monogram(clean_name)
+        norm = normalize_alias_for_index(clean_name)
+        if norm:
+            from mindweave.core.crypto import ALIAS_BLIND_INDEX_DOMAIN
+
+            hmac_val = self.container.cipher.compute_user_blind_index(
+                user_id=scope.user_id,
+                dek=dek,
+                domain=ALIAS_BLIND_INDEX_DOMAIN,
+                normalized_value=norm,
+            )
+            person_aliases = (
+                await session.scalars(
+                    select(PersonAliasRow).where(
+                        PersonAliasRow.user_id == scope.user_id,
+                        PersonAliasRow.person_id == person.id,
+                    )
+                )
+            ).all()
+            matched_alias: PersonAliasRow | None = None
+            for arow in person_aliases:
+                if arow.alias_hmac == hmac_val:
+                    matched_alias = arow
+                elif arow.is_primary:
+                    arow.is_primary = False
+            if matched_alias is None:
+                existing_alias = await session.scalar(
+                    select(PersonAliasRow).where(
+                        PersonAliasRow.user_id == scope.user_id,
+                        PersonAliasRow.person_id == person.id,
+                        PersonAliasRow.alias_hmac == hmac_val,
+                    )
+                )
+                matched_alias = existing_alias
+            if matched_alias is None:
+                aid = new_id()
+                session.add(
+                    PersonAliasRow(
+                        id=aid,
+                        user_id=scope.user_id,
+                        person_id=person.id,
+                        alias_hmac=hmac_val,
+                        alias_enc=self.container.cipher.encrypt_str(
+                            dek,
+                            clean_name,
+                            user_id=scope.user_id,
+                            table="person_aliases",
+                            column="alias_enc",
+                            row_id=aid,
+                        ),
+                        kind="name",
+                        is_primary=True,
+                        created_at=now,
+                    )
+                )
+            else:
+                matched_alias.is_primary = True
+        updated_payload = {**payload, "mention": clean_name}
+        item.payload_enc = self.container.cipher.encrypt_json(
+            dek,
+            updated_payload,
+            user_id=scope.user_id,
+            table="inbox_items",
+            column="payload_enc",
+            row_id=item.id,
+        )
+
     async def _ensure_normal_record_for_target(
         self,
         session: AsyncSession,
@@ -2166,9 +2307,14 @@ class MemoryService:
             await session.flush()
             return linked_record
 
-        contents = [decrypt_fact_content(self.container.cipher, dek, f) for f in facts]
-        body_text = "；".join(c for c in contents if c) or fallback_summary or "已确认记录"
-        body_text = strip_forbidden_dev_jargon(body_text) or "已确认记录"
+        contents = [
+            decrypt_fact_content(self.container.cipher, dek, f).strip().rstrip("。；; ")
+            for f in facts
+        ]
+        non_empty_contents = [c for c in contents if c]
+        joined_contents = ("。".join(non_empty_contents) + "。") if non_empty_contents else ""
+        body_text = fallback_summary.strip() or joined_contents or "已确认记录"
+        body_text = strip_forbidden_dev_jargon(body_text).replace("。；", "。") or "已确认记录"
         title_text = build_natural_slip_tag("", body_text)
         rec_id = new_id()
         tz_name = await get_user_timezone(session, scope)
@@ -2233,6 +2379,8 @@ class MemoryService:
             if override_trigger_date is not None and fact.type in (
                 FactType.DATE.value,
                 FactType.PROMISE.value,
+                FactType.EVENT.value,
+                FactType.WISH.value,
             ):
                 fact.trigger_date = override_trigger_date
             fact.status = FactStatus.CONFIRMED.value
@@ -2255,7 +2403,12 @@ class MemoryService:
             )
             all_superseded.extend(sup_ids)
 
-            if fact.type in (FactType.DATE.value, FactType.PROMISE.value):
+            if fact.type in (
+                FactType.DATE.value,
+                FactType.PROMISE.value,
+                FactType.EVENT.value,
+                FactType.WISH.value,
+            ):
                 await upsert_reminder_for_fact(
                     session,
                     scope=scope,
