@@ -397,6 +397,7 @@ async def load_active_confirmed_fact_snapshots(
                 status=FactStatus(row.status),
                 invalid_at=row.invalid_at,
                 trigger_date=row.trigger_date,
+                capture_id=row.capture_id,
             )
         )
     return snapshots, by_id
@@ -465,6 +466,7 @@ async def apply_bitemporal_supersession_for_fact(
         new_fact_id=new_fact.id,
         trigger_date=new_fact.trigger_date,
         explicit_supersedes_id=explicit_supersedes_id,
+        capture_id=new_fact.capture_id,
     )
     patches = find_facts_to_supersede(snapshots, candidate, now=now)
     superseded_ids: list[UUID] = []
@@ -929,6 +931,7 @@ async def apply_semantic_consolidation_for_fact(
         content=new_fact_content,
         new_fact_id=new_fact.id,
         trigger_date=new_fact.trigger_date,
+        capture_id=new_fact.capture_id,
     )
     patches = plan_semantic_consolidation(
         snapshots,

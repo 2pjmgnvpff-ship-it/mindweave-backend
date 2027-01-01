@@ -11091,7 +11091,7 @@ async function submitVoiceArc(autoMulti) {
         const t = setTimeout(() => {
           va.finalResolver = null;
           resolve(null);
-        }, 3000);
+        }, 10000);
         va.finalResolver = (ev) => {
           clearTimeout(t);
           resolve(ev);
@@ -11723,6 +11723,7 @@ function openSettingsSheet() {
       <div class="s-label"><span>双层生命安全保护通道</span><span>随时守候</span></div>
       <div style="font-size:12px;line-height:1.62;opacity:0.82;">任何关系层级下，若识别到极端情绪或人身安全危机，立即固定提供 12356 / 400-161-9995 / 120 / 110 / 12338 求助通道与 12110 无声短信报警指引，永不诱导病态情感依赖。</div>
     </div>
+    <div style="height:calc(36px + env(safe-area-inset-bottom, 0px));flex-shrink:0;" aria-hidden="true"></div>
   `;
 
   renderBiometricsSettingsRow(body);

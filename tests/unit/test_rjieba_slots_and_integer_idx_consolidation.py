@@ -334,3 +334,75 @@ def test_consolidate_memory_prompt_exists_with_frontmatter_and_integer_index_rul
     assert "id: consolidate_memory" in text
     assert "superseded_indices" in text
     assert "0..K-1" in text or "整数下标" in text or "整数索引" in text
+
+
+def test_same_polarity_taboo_and_negative_preference_sharing_person_name_never_supersede() -> None:
+    user_id = new_id()
+    person_id = new_id()
+    same_capture_id = new_id()
+    t_now = datetime(2027, 1, 1, 14, 36, 21, tzinfo=UTC)
+
+    cilantro_taboo = ExistingFactSnapshot(
+        id=new_id(),
+        user_id=user_id,
+        person_id=person_id,
+        fact_type=FactType.TABOO,
+        polarity=Polarity.NEGATIVE,
+        content="小鹿一点香菜都不吃，撸串时差点被老板撒上香菜。",
+        capture_id=same_capture_id,
+    )
+    quit_ice_pref = NewFactCandidate(
+        user_id=user_id,
+        person_id=person_id,
+        fact_type=FactType.PREFERENCE,
+        polarity=Polarity.NEGATIVE,
+        content="小鹿最近把冰饮戒了。",
+        new_fact_id=new_id(),
+        capture_id=same_capture_id,
+    )
+
+    # Both are negative dietary restrictions (TABOO vs negative PREFERENCE) sharing only "小鹿";
+    # neither across captures nor within the same capture_id may quit_ice_pref supersede cilantro_taboo!
+    assert detect_polarity_flip([cilantro_taboo], quit_ice_pref) is False
+    assert find_facts_to_supersede([cilantro_taboo], quit_ice_pref, now=t_now) == []
+
+    # Even across different captures (capture_id=None), two NEGATIVE dietary restrictions must coexist!
+    cilantro_prev = ExistingFactSnapshot(
+        id=new_id(),
+        user_id=user_id,
+        person_id=person_id,
+        fact_type=FactType.TABOO,
+        polarity=Polarity.NEGATIVE,
+        content="小鹿一点香菜都不吃。",
+    )
+    quit_ice_later = NewFactCandidate(
+        user_id=user_id,
+        person_id=person_id,
+        fact_type=FactType.PREFERENCE,
+        polarity=Polarity.NEGATIVE,
+        content="小鹿最近把冰饮戒了。",
+        new_fact_id=new_id(),
+    )
+    assert detect_polarity_flip([cilantro_prev], quit_ice_later) is False
+    assert find_facts_to_supersede([cilantro_prev], quit_ice_later, now=t_now) == []
+
+    # Conversely, a true POSITIVE preference -> NEGATIVE taboo on the same food item MUST still supersede!
+    loved_cilantro = ExistingFactSnapshot(
+        id=new_id(),
+        user_id=user_id,
+        person_id=person_id,
+        fact_type=FactType.PREFERENCE,
+        polarity=Polarity.POSITIVE,
+        content="平时很爱吃香菜",
+    )
+    now_taboo_cilantro = NewFactCandidate(
+        user_id=user_id,
+        person_id=person_id,
+        fact_type=FactType.TABOO,
+        polarity=Polarity.NEGATIVE,
+        content="现在一点香菜都不吃",
+        new_fact_id=new_id(),
+    )
+    assert detect_polarity_flip([loved_cilantro], now_taboo_cilantro) is True
+    patches = find_facts_to_supersede([loved_cilantro], now_taboo_cilantro, now=t_now)
+    assert [p.superseded_fact_id for p in patches] == [loved_cilantro.id]

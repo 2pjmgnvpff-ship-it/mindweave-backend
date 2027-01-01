@@ -159,6 +159,7 @@ class ExistingFactSnapshot:
     status: FactStatus = FactStatus.CONFIRMED
     invalid_at: datetime | None = None
     trigger_date: date | None = None
+    capture_id: UUID | None = None
 
     @property
     def is_active_confirmed(self) -> bool:
@@ -177,6 +178,7 @@ class NewFactCandidate:
     new_fact_id: UUID | None = None
     trigger_date: date | None = None
     explicit_supersedes_id: UUID | None = None
+    capture_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +311,8 @@ def is_polar_opposite(
         return False
     if not existing.is_active_confirmed:
         return False
+    if existing.capture_id is not None and existing.capture_id == candidate.capture_id:
+        return False
     if not _types_can_contradict(existing.fact_type, candidate.fact_type):
         return False
 
@@ -325,8 +329,6 @@ def is_polar_opposite(
     if not tokens_old or not tokens_new or tokens_old.isdisjoint(tokens_new):
         return False
 
-    if {existing.fact_type, candidate.fact_type} == {FactType.PREFERENCE, FactType.TABOO}:
-        return True
     return (pol_old is Polarity.POSITIVE and pol_new is Polarity.NEGATIVE) or (
         pol_old is Polarity.NEGATIVE and pol_new is Polarity.POSITIVE
     )
@@ -365,6 +367,12 @@ def find_facts_to_supersede(
         if existing.user_id != candidate.user_id or existing.person_id != candidate.person_id:
             continue
         if not existing.is_active_confirmed:
+            continue
+        if (
+            candidate.explicit_supersedes_id is None
+            and existing.capture_id is not None
+            and existing.capture_id == candidate.capture_id
+        ):
             continue
 
         should_supersede = False
