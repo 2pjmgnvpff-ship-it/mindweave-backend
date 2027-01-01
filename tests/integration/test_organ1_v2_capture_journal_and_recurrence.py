@@ -849,3 +849,186 @@ async def test_explicit_recurrence_helper_bystander_exclusion_and_role_tag_overr
         )
         assert rem_manual is not None
         assert rem_manual.rule == ReminderRule.YEARLY.value
+
+
+@pytest.mark.asyncio
+async def test_homonym_person_journals_never_cross_bind_across_explicit_person_ids(
+    db_container: AppContainer,
+) -> None:
+    """When two homonym contacts share an alias (`老陈` -> `陈明` & `陈叔`), a
+    `person_journals` entry carrying an explicit `person_id` for Person A MUST NEVER
+    fall through and cross-bind onto homonym Person B via normalized `person_mention`
+    in either `CapturePipelineService` or `writeback_facts_from_chat_message`."""
+    scope, token, dek = await _provision_user(db_container)
+    chen_ming_id = await _seed_person(
+        db_container, scope, dek, display_name="陈明", tier=Tier.CRYSTAL, aliases=("老陈",)
+    )
+    chen_shu_id = await _seed_person(
+        db_container, scope, dek, display_name="陈叔", tier=Tier.CRYSTAL, aliases=("老陈",)
+    )
+
+    ming_body = "今天和大学同学陈明聊了转行做独立摄影师的打算。"
+    shu_body = "顺路给长辈陈叔送了一盒今年新采的明前龙井。"
+
+    def _extract(_scope: UserScope, _inp: ExtractRecordInput) -> ExtractRecordOutput:
+        return ExtractRecordOutput(
+            persons=[
+                ExtractedPersonCandidate(
+                    mention="陈明", matched_person_id=chen_ming_id, confidence=0.98
+                ),
+                ExtractedPersonCandidate(
+                    mention="陈叔", matched_person_id=chen_shu_id, confidence=0.98
+                ),
+            ],
+            # Both journals use shared alias `老陈`, with 陈明 listed FIRST!
+            person_journals=[
+                ExtractedPersonJournal(
+                    person_mention="老陈",
+                    person_id=chen_ming_id,
+                    card_title="陈明摄影近况",
+                    journal_body=ming_body,
+                ),
+                ExtractedPersonJournal(
+                    person_mention="老陈",
+                    person_id=chen_shu_id,
+                    card_title="给陈叔送明前龙井",
+                    journal_body=shu_body,
+                ),
+            ],
+            facts=[
+                ExtractedFactItem(
+                    person_mention="陈明",
+                    person_id=chen_ming_id,
+                    fact_type=FactType.EVENT,
+                    polarity=Polarity.POSITIVE,
+                    title="转行摄影",
+                    content="打算转行做独立摄影师",
+                    should_remind=False,
+                    reminder_recurrence="none",
+                    confidence=0.96,
+                ),
+                ExtractedFactItem(
+                    person_mention="陈叔",
+                    person_id=chen_shu_id,
+                    fact_type=FactType.PREFERENCE,
+                    polarity=Polarity.POSITIVE,
+                    title="爱喝龙井",
+                    content="喜欢喝明前龙井",
+                    should_remind=False,
+                    reminder_recurrence="none",
+                    confidence=0.96,
+                ),
+            ],
+        )
+
+    gateway = ProgrammableV2Gateway(extract_handler=_extract)
+    app = _build_app(db_container, gateway)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        cap_resp = await client.post(
+            "/v1/captures?sync=true",
+            headers=_auth(token, idem="organ1-v2-homonym-journal-1"),
+            json={
+                "source": "text",
+                "routeMode": "global",
+                "text": f"{ming_body}{shu_body}",
+            },
+        )
+        assert cap_resp.status_code == 201, cap_resp.text
+        splits_by_name = {s["personName"]: s for s in cap_resp.json()["splits"]}
+        assert splits_by_name["陈明"]["body"] == ming_body
+        assert splits_by_name["陈叔"]["body"] == shu_body
+
+    # Also verify companion writeback on 陈叔:
+    # 1) skips journal bound to 陈明's UUID even though person_mention=="老陈" matches 陈叔's alias
+    # 2) matches alias-normalized `person_id=None` journal and strips forbidden dev jargon
+    msg_id = new_id()
+    thread_id = new_id()
+    wb_raw = "顺便记一下：陈叔平时最喜欢喝明前龙井，不喝浓普洱。"
+    async with db_container.db.user_session(scope) as sess:
+        now = db_container.clock.now()
+        sess.add(
+            ChatThreadRow(
+                id=thread_id,
+                user_id=scope.user_id,
+                person_id=chen_shu_id,
+                message_count=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await sess.flush()
+        sess.add(
+            ChatMessageRow(
+                id=msg_id,
+                user_id=scope.user_id,
+                thread_id=thread_id,
+                person_id=chen_shu_id,
+                role="user",
+                content_enc=db_container.cipher.encrypt_str(
+                    dek,
+                    wb_raw,
+                    user_id=scope.user_id,
+                    table="chat_messages",
+                    column="content_enc",
+                    row_id=msg_id,
+                ),
+                tier_snapshot=Tier.CRYSTAL.value,
+                safety_category=SafetyCategory.NORMAL.value,
+                has_unrecorded_gap=False,
+            )
+        )
+
+    wb_gateway = ProgrammableV2Gateway(
+        extract_handler=lambda _s, _p: ExtractRecordOutput(
+            persons=[
+                ExtractedPersonCandidate(
+                    mention="老陈", matched_person_id=chen_shu_id, confidence=0.97
+                )
+            ],
+            person_journals=[
+                ExtractedPersonJournal(
+                    person_mention="老陈",
+                    person_id=chen_ming_id,
+                    card_title="陈明专属错误卡片",
+                    journal_body="这条属于陈明的卡片绝不能落到陈叔名下。",
+                ),
+                ExtractedPersonJournal(
+                    person_mention="老陈",
+                    person_id=None,
+                    card_title="AI 提炼卡片：陈叔饮茶偏好",
+                    journal_body="系统自动归档：陈叔平时最爱喝明前龙井，不喝浓普洱。",
+                ),
+            ],
+            facts=[
+                ExtractedFactItem(
+                    person_mention="老陈",
+                    person_id=chen_shu_id,
+                    fact_type=FactType.PREFERENCE,
+                    polarity=Polarity.POSITIVE,
+                    title="饮茶偏好",
+                    content="平时最喜欢喝明前龙井",
+                    should_remind=False,
+                    reminder_recurrence="none",
+                    confidence=0.97,
+                )
+            ],
+        )
+    )
+    wb_res = await writeback_facts_from_chat_message(
+        db_container,
+        scope=PersonScope(user_id=scope.user_id, person_id=chen_shu_id),
+        message_id=msg_id,
+        model_gateway=wb_gateway,
+    )
+    assert wb_res.record_ids
+
+    async with db_container.db.user_session(scope) as sess:
+        wb_rec = await sess.get(RecordRow, wb_res.record_ids[0])
+        assert wb_rec is not None
+        wb_title, wb_body, _ = decrypt_record_fields(db_container.cipher, dek, wb_rec)
+        assert "陈明" not in wb_body
+        assert "系统自动归档" not in wb_body
+        assert "AI 提炼卡片" not in wb_title
+        assert wb_title == "陈叔饮茶偏好"
+        assert wb_body == "陈叔平时最爱喝明前龙井，不喝浓普洱。"

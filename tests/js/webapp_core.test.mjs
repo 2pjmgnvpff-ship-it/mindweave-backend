@@ -944,9 +944,17 @@ test('Organ-1 v2 WebApp zero-regex cold-start contract: zero regex person/tier f
               ],
             };
           }
-          return { items: [] };
+          return {
+            items: [
+              { id: 'inb-unassigned-fact', kind: 'fact_confirm', personId: null, summary: '未指定归属的随记' },
+              { id: 'inb-assigned-fact', kind: 'fact_confirm', personId: 'p-zhou-silver', summary: '周总监排期变更记录' },
+            ],
+          };
         }
         if (url === '/inbox/inb-zhou-1:resolve') {
+          return { targetPersonId: 'p-zhou-silver' };
+        }
+        if (url === '/inbox/inb-assigned-fact:resolve') {
           return { targetPersonId: 'p-zhou-silver' };
         }
         throw new Error(`Unexpected API call: ${opts.method || 'GET'} ${url}`);
@@ -969,6 +977,16 @@ test('Organ-1 v2 WebApp zero-regex cold-start contract: zero regex person/tier f
     tier: 'silver',
     roleTag: '部门总监',
   });
+  assert.equal(
+    silverCalls.some((c) => c.url === '/inbox/inb-unassigned-fact:resolve'),
+    false,
+    'Unassigned fact_confirm (personId: null) must NOT be auto-confirmed without a personId',
+  );
+  assert.equal(
+    silverCalls.some((c) => c.url === '/inbox/inb-assigned-fact:resolve'),
+    true,
+    'Assigned fact_confirm (Boolean(it.personId)) must be auto-confirmed',
+  );
   assert.deepEqual(
     pinModalOptions,
     { unlockAfterSetup: false },

@@ -16,6 +16,7 @@ from mindweave.ai.ports import ModelGatewayPort
 from mindweave.ai.schemas.contracts import ExtractRecordInput, KnownPersonRef
 from mindweave.core.clock import to_user_local
 from mindweave.core.dependencies import AppContainer, has_ai_processing_consent
+from mindweave.core.dto import strip_forbidden_dev_jargon
 from mindweave.core.errors import NotFoundError, UpstreamAIError
 from mindweave.core.ids import new_id
 from mindweave.core.orm import (
@@ -29,6 +30,8 @@ from mindweave.core.orm import (
     RecordRow,
     UserPreferenceRow,
 )
+from mindweave.modules.capture.domain.routing import normalize_mention
+from mindweave.modules.capture.domain.voice_fusion import normalize_to_simplified_zh
 from mindweave.modules.companion.domain.citation_processor import is_phantom_citation_person
 from mindweave.modules.companion.domain.output_guard import sanitize_text
 from mindweave.modules.companion.domain.tier_policy import (
@@ -145,6 +148,7 @@ async def writeback_facts_from_chat_message(
     person_names_by_id: dict[UUID, str] = {}
     person_tiers_by_id: dict[UUID, Tier] = {}
     person_states_by_id: dict[UUID, PersonState] = {}
+    aliases_by_person: dict[UUID, list[str]] = defaultdict(list)
     name_to_person_ids: dict[str, list[UUID]] = defaultdict(list)
     utterance_mentioned_pids: list[UUID] = []
 
@@ -303,7 +307,6 @@ async def writeback_facts_from_chat_message(
                 )
             ).all()
         )
-        aliases_by_person: dict[UUID, list[str]] = defaultdict(list)
         for arow in all_aliases:
             alias_str = container.cipher.decrypt_str(
                 dek,
@@ -691,7 +694,18 @@ async def writeback_facts_from_chat_message(
                     target_pid = matched_ids[0]
                     cands = [target_pid]
                 elif len(matched_ids) > 1:
-                    target_pid = matched_ids[0]
+                    if item.person_id is not None and item.person_id in matched_ids:
+                        target_pid = item.person_id
+                    elif (
+                        cand is not None
+                        and cand.matched_person_id is not None
+                        and cand.matched_person_id in matched_ids
+                    ):
+                        target_pid = cand.matched_person_id
+                    elif not is_global_chat and scope.person_id in matched_ids:
+                        target_pid = scope.person_id
+                    else:
+                        target_pid = matched_ids[0]
                     cands = matched_ids
                 else:
                     target_pid = (
@@ -758,30 +772,71 @@ async def writeback_facts_from_chat_message(
             rec_row_existing = records_by_person.get(target_pid)
             if rec_row_existing is None:
                 rec_id = new_id()
-                target_name_norm = (person_names_by_id.get(target_pid) or "").strip()
+                target_surface_forms = {
+                    normalize_mention(normalize_to_simplified_zh(lbl.strip()))
+                    for lbl in [
+                        person_names_by_id.get(target_pid, ""),
+                        *aliases_by_person.get(target_pid, []),
+                    ]
+                    if lbl and lbl.strip()
+                }
+                if item.person_mention and item.person_mention.strip():
+                    norm_item_mention = normalize_mention(
+                        normalize_to_simplified_zh(item.person_mention.strip())
+                    )
+                    if norm_item_mention:
+                        target_surface_forms.add(norm_item_mention)
+
                 matched_wb_journal = next(
                     (
                         j
                         for j in extract_out.person_journals
-                        if (j.person_id is not None and j.person_id == target_pid)
-                        or (target_name_norm and j.person_mention.strip() == target_name_norm)
+                        if j.person_id is not None and j.person_id == target_pid
                     ),
                     None,
                 )
+                if matched_wb_journal is None:
+                    matched_wb_journal = next(
+                        (
+                            j
+                            for j in extract_out.person_journals
+                            if j.person_id is None
+                            and normalize_mention(
+                                normalize_to_simplified_zh(j.person_mention.strip())
+                            )
+                            in target_surface_forms
+                        ),
+                        None,
+                    )
+                wb_journal_title = (
+                    strip_forbidden_dev_jargon(matched_wb_journal.card_title.strip())
+                    if matched_wb_journal is not None
+                    else ""
+                )
+                wb_journal_body = (
+                    strip_forbidden_dev_jargon(matched_wb_journal.journal_body.strip())
+                    if matched_wb_journal is not None
+                    else ""
+                )
                 raw_title = (
-                    (matched_wb_journal.card_title.strip() if matched_wb_journal else "")
-                    or item.title.strip()
-                    or item.content.strip()[:24]
+                    wb_journal_title
+                    or strip_forbidden_dev_jargon(item.title.strip())
+                    or strip_forbidden_dev_jargon(item.content.strip()[:24])
                     or "手帐便签"
                 )
-                clean_title = sanitize_text(raw_title, allow_empty=True).cleaned_text or "手帐便签"
-                raw_body_src = (
-                    matched_wb_journal.journal_body.strip()
-                    if (matched_wb_journal and matched_wb_journal.journal_body.strip())
-                    else raw_user_text
+                clean_title = (
+                    strip_forbidden_dev_jargon(
+                        sanitize_text(raw_title, allow_empty=True).cleaned_text
+                    )
+                    or "手帐便签"
                 )
+                raw_body_src = wb_journal_body or strip_forbidden_dev_jargon(raw_user_text)
                 clean_body = (
-                    sanitize_text(raw_body_src, allow_empty=True).cleaned_text or raw_user_text
+                    strip_forbidden_dev_jargon(
+                        sanitize_text(raw_body_src, allow_empty=True).cleaned_text
+                    )
+                    or strip_forbidden_dev_jargon(raw_user_text)
+                    or raw_user_text
                 )
                 clean_snippet = (
                     sanitize_text(clean_body[:80], allow_empty=True).cleaned_text

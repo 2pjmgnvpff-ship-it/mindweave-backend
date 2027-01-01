@@ -9624,16 +9624,17 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp, deps = {})
         logDebugError('autoPromoteColdStartFirstPerson.resolveInbox', err);
       }
     }
-    // Also auto-confirm any initial `fact_confirm` inbox items generated during 0-friend cold-start creation
+    // Also auto-confirm any initial `fact_confirm` inbox items already assigned to a person during 0-friend cold-start creation
     const followInbox = await callApi('/inbox?status=open&limit=20', { skipClearOffline: true }).catch(() => ({ items: [] }));
     const confirmFactItems = (Array.isArray(followInbox?.items) ? followInbox.items : []).filter(
-      (it) => it && it.kind === 'fact_confirm',
+      (it) => it && it.kind === 'fact_confirm' && Boolean(it.personId),
     );
     for (const fit of confirmFactItems) {
       try {
-        const body = { action: 'confirm' };
-        if (fit.personId) body.targetPersonId = fit.personId;
-        await callApi(`/inbox/${fit.id}:resolve`, { method: 'POST', body });
+        await callApi(`/inbox/${fit.id}:resolve`, {
+          method: 'POST',
+          body: { action: 'confirm', targetPersonId: fit.personId },
+        });
       } catch (err) {
         logDebugError('autoPromoteColdStartFirstPerson.confirmFact', err);
       }

@@ -1721,23 +1721,34 @@ class CapturePipelineService:
                         if norm_fm:
                             target_norm_forms.add(norm_fm)
 
-                matched_journal: ExtractedPersonJournal | None = None
-                for j_item in extract_out.person_journals:
-                    if j_item.person_id is not None and j_item.person_id == pid:
-                        matched_journal = j_item
-                        break
-                    j_norm = normalize_mention(
-                        normalize_to_simplified_zh(j_item.person_mention.strip())
+                matched_journal: ExtractedPersonJournal | None = next(
+                    (
+                        j_item
+                        for j_item in extract_out.person_journals
+                        if j_item.person_id is not None and j_item.person_id == pid
+                    ),
+                    None,
+                )
+                if matched_journal is None:
+                    matched_journal = next(
+                        (
+                            j_item
+                            for j_item in extract_out.person_journals
+                            if j_item.person_id is None
+                            and normalize_mention(
+                                normalize_to_simplified_zh(j_item.person_mention.strip())
+                            )
+                            in target_norm_forms
+                        ),
+                        None,
                     )
-                    if j_norm and j_norm in target_norm_forms:
-                        matched_journal = j_item
-                        break
                 if (
                     matched_journal is None
                     and total_person_buckets == 1
                     and len(extract_out.person_journals) == 1
                     and route_mode is RouteMode.CURRENT
                     and scoped_person_id == pid
+                    and extract_out.person_journals[0].person_id in (None, pid)
                 ):
                     matched_journal = extract_out.person_journals[0]
 
@@ -2228,7 +2239,8 @@ class CapturePipelineService:
                     (
                         j
                         for j in extract_out.person_journals
-                        if amb_norm
+                        if j.person_id is None
+                        and amb_norm
                         and normalize_mention(normalize_to_simplified_zh(j.person_mention.strip()))
                         == amb_norm
                     ),
