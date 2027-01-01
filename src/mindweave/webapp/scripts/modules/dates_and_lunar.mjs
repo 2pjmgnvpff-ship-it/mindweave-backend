@@ -172,9 +172,17 @@ function resolveReminderEventDate(r, { extraMeta = null, userTz = 'Asia/Shanghai
 /**
  * MW-073: Parse Chinese & ISO solar dates from Reminder capture text (e.g. "12月25日", "明天", "下周五", "2026-12-25").
  */
-function parseChineseReminderDate(text) {
+function parseChineseReminderDate(text, _allowCorrection = true) {
   const s = String(text || '').trim();
   if (!s) return null;
+  if (_allowCorrection) {
+    const corrMatches = [...s.matchAll(/(?:哦不对|啊不对|不对|不是|说错了|记错了|改到|改成|换成|推迟到|提前到|应该是|其实是)([^。！？!?\n]{1,28})/g)];
+    if (corrMatches.length) {
+      const lastTail = corrMatches[corrMatches.length - 1][1];
+      const corrected = parseChineseReminderDate(lastTail, false);
+      if (corrected) return corrected;
+    }
+  }
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const todayIso = formatLocalIsoDate(today);

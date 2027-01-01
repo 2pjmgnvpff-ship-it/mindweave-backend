@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>心络 MindWeave · Lumina 关系手帐</title>
+  <title>心络 MindWeave · 私人关系手帐</title>
   <link rel="icon" href="/favicon.ico?v=26" sizes="any" />
   <link rel="stylesheet" href="/styles/app.css?v=26" />
 </head>
@@ -39,7 +39,7 @@
     <!-- Minimalist Original Top Bar: [⚙ Settings] · [🔍 Search] [3D Gold/Crystal/Silver Pin] -->
     <header class="top-bar">
       <div class="top-bar-group">
-        <button class="lg-orb-btn" id="btnOpenSettings" type="button" aria-label="设置与数据主权" title="设置与数据主权">
+        <button class="lg-orb-btn" id="btnOpenSettings" type="button" aria-label="设置与数据主权" title="设置与隐私安全">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
         <div class="top-brand-pill desktop-only">
@@ -96,15 +96,15 @@
             </div>
             <h2 class="empty-welcome-title">你的私人关系手帐已就绪</h2>
             <p class="empty-welcome-desc">
-              直接随口记下一句朋友小事，心络会自动识别姓名并为你建档加密；也可先载入示范手帐体验。
+              随口说一段刚和朋友发生的小事，心络会自动识别姓名，为你整理成专属的私密关系手帐。
             </p>
-            <div class="seed-progress-track" id="seedProgressTrack">
+            <div class="seed-progress-track" id="seedProgressTrack" hidden>
               <div class="seed-progress-fill" id="seedProgressFill"></div>
             </div>
-            <div id="seedProgressLabel" class="seed-progress-label"></div>
+            <div id="seedProgressLabel" class="seed-progress-label" hidden></div>
             <div class="empty-welcome-actions">
               <button class="s-btn-primary empty-welcome-btn-primary" id="btnWelcomeQuickCapture" type="button">🎙 随口记下第一条朋友小事</button>
-              <button class="s-btn-ghost empty-welcome-btn-ghost" id="btnLoadDemoPack" type="button">✦ 载入示范手帐（真实日常体验）</button>
+              <button class="s-btn-ghost empty-welcome-btn-ghost" id="btnLoadDemoPack" type="button" hidden>✦ 载入示范手帐（真实日常体验）</button>
               <button class="s-btn-ghost empty-welcome-btn-ghost" id="btnWelcomeCreateFirst" type="button">＋ 手动添入第一位好友</button>
             </div>
           </div>
@@ -248,6 +248,9 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </button>
             <textarea class="cupid-input" id="cupidChatInput" rows="1" aria-label="向丘比特提问" placeholder="和丘比特说说…" autocomplete="off"></textarea>
+            <button class="cupid-voice-btn" id="btnCupidVoice" type="button" aria-label="语音提问" aria-pressed="false" title="语音和丘比特说说">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 10.8a6.5 6.5 0 0 0 13 0"/><line x1="12" y1="17.3" x2="12" y2="21"/></svg>
+            </button>
             <button class="cupid-send-btn" id="btnCupidSend" type="submit" aria-label="发送">↑</button>
           </form>
         </div>
@@ -339,7 +342,7 @@
           <div class="cap-wechat-drop-row">
             <img class="cap-wechat-preview" id="capWechatPreviewImg" src="" alt="微信聊天截图预览" hidden />
             <div class="cap-wechat-info">
-              <span id="capWechatFileName">可上传微信聊天截图（智能 OCR 拆解对话），或直接下方粘贴文本</span>
+              <span id="capWechatFileName">可上传微信聊天截图（自动识别拆解对话），或直接在下方粘贴文字</span>
               <label class="cap-keep-media-label" style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;opacity:0.88;">
                 <input type="checkbox" id="capWechatKeepOrig" checked />
                 <span>同时保留截图原图凭证</span>
@@ -366,7 +369,7 @@
         </div>
         <div class="cap-photo-drop" id="capPhotoDrop">
           <div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:0;">
-            <span id="capPhotoName">支持一次多选至多 9 张生活照片（自动剥离 EXIF 并提取色域）</span>
+            <span id="capPhotoName">支持一次多选至多 9 张生活相片（自动抹除拍摄位置隐私）</span>
             <label class="cap-keep-media-label" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;opacity:0.88;">
               <input type="checkbox" id="capPhotoAsWechatOcr" />
               <span>识别微信截图对话（同时保留原图）</span>
@@ -383,21 +386,17 @@
           <span class="cap-status-tag">私密加密保存</span>
         </div>
         <textarea class="cap-textarea" id="capTextarea" aria-label="随口记一笔内容" placeholder="随口说一句、粘贴一段微信聊天，或为照片写一句轻声备注…"></textarea>
-        <div class="s-pill-row cap-samples-row" id="capSamplesRow">
-          <button class="s-pill" data-cap-sample="今晚和老周、大壮、阿宁吃火锅，阿宁芒果过敏千万别点芒果甜品。" type="button">示例：多人语音</button>
-          <button class="s-pill" data-cap-sample="满子 11-15 23:47:12&#10;周末去安福路那家新开的糖水铺不&#10;我 11-15 23:48:05&#10;走起，我提前去排队" type="button">示例：微信粘贴</button>
-        </div>
         <div class="cap-submit-row">
           <button class="s-btn-primary cap-submit-btn" id="btnCapSaveDirect" type="button">记下来</button>
         </div>
       </div>
     </section>
 
-    <!-- Sheet 4: 设置 · 生物锁 · PIPL 数据主权 -->
+    <!-- Sheet 4: 设置与隐私安全 -->
     <section class="glass-sheet" id="settingsSheet" role="dialog" aria-modal="true" aria-labelledby="settingsSheetTitle" aria-hidden="true">
       <div class="sheet-handle"></div>
       <div class="sheet-head">
-        <h2 class="sheet-title" id="settingsSheetTitle">设置与数据主权</h2>
+        <h2 class="sheet-title" id="settingsSheetTitle">设置与隐私安全</h2>
         <button class="sheet-close-btn" data-close-sheet type="button" aria-label="关闭设置面板">✕</button>
       </div>
       <div class="sheet-scroll" id="settingsSheetBody"></div>
@@ -519,7 +518,7 @@
                 <div class="mw-ticket-back-body" id="mwTicketBackBody">
                   <div class="mw-ticket-back-text" id="mwTicketBackText"></div>
                   <div class="mw-ticket-back-editor" id="mwTicketBackEditor" hidden>
-                    <input class="mw-ticket-edit-title s-field-input" id="mwTicketEditTitleInput" type="text" maxlength="60" aria-label="编辑照片正面标题" placeholder="正面标题（如：深夜陪老周炫烧烤）" style="font-size:16px;" />
+                    <input class="mw-ticket-edit-title s-field-input" id="mwTicketEditTitleInput" type="text" maxlength="60" aria-label="编辑照片正面标题" placeholder="写个照片标题（选填）" style="font-size:16px;" />
                     <textarea class="mw-ticket-edit-textarea" id="mwTicketEditTextarea" rows="5" aria-label="编辑照片背面文字" placeholder="写下这张照片背后的故事、当时聊的话，或一点心情…" style="font-size:16px;"></textarea>
                     <div class="mw-ticket-edit-actions">
                       <button class="mw-ticket-edit-cancel" id="btnTicketEditCancel" type="button">取消</button>
@@ -616,7 +615,7 @@
           <button class="auth-consent-more" id="btnTogglePrivacyBrief" type="button" aria-expanded="false">查看隐私要点 ▾</button>
           <div class="auth-privacy-brief" id="authPrivacyBrief" hidden>
             · <strong>私人空间隔离</strong>：你的手帐、照片与聊天记录仅归本人加密保存，他人不可见。<br />
-            · <strong>随时可控可带走</strong>：在「设置」中可随时暂停 AI 处理、导出全部手帐（.zip），或彻底注销销毁数据。
+            · <strong>随时可控可带走</strong>：在「设置」中可随时暂停 AI 陪伴、打包导出全部手帐，或彻底注销销毁数据。
           </div>
         </div>
 
@@ -661,7 +660,7 @@
           <h2 class="stepup-modal-title" id="stepUpModalTitle">二次安全身份验证</h2>
           <button class="sheet-close-btn" id="btnStepUpClose" type="button" aria-label="关闭验证弹窗">✕</button>
         </div>
-        <p class="stepup-modal-desc" id="stepUpModalDesc">为保护你的敏感隐私与数据主权，请输入邮箱收到的 6 位一次性安全验证码。</p>
+        <p class="stepup-modal-desc" id="stepUpModalDesc">为保护你的账号与私密手帐安全，请输入邮箱收到的 6 位安全验证码。</p>
         <div class="stepup-email-pill" id="stepUpEmailLine"></div>
         <div class="stepup-dev-hint" id="stepUpDevHint" hidden>
           <span id="stepUpDevText"></span>
@@ -688,7 +687,7 @@
         </div>
         <p class="mw-confirm-desc" id="mwForgetScopeDesc">将同步抹除关联手帐原件、喜好玉签、对话引用、关系活页与提醒火花，不可恢复。</p>
         <form id="mwForgetForm" class="mw-forget-form">
-          <input class="s-field-input mw-forget-input" id="mwForgetTopicInput" type="text" maxlength="240" autocomplete="off" placeholder="输入要永久抹除的关键词或话题（如：芒果、前任、租房）…" aria-label="要永久遗忘的话题关键词" />
+          <input class="s-field-input mw-forget-input" id="mwForgetTopicInput" type="text" maxlength="240" autocomplete="off" placeholder="输入想要彻底抹除的关键词或话题…" aria-label="要永久遗忘的话题关键词" />
           <label class="mw-forget-check-row" for="mwForgetDeleteChatCheck">
             <input type="checkbox" id="mwForgetDeleteChatCheck" />
             <span>同时永久删除包含该话题的丘比特对话原句</span>

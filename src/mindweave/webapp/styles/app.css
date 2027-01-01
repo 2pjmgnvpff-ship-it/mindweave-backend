@@ -10499,12 +10499,59 @@ html:not([data-lighting="evening"]) #cupidFullscreen[data-arrow="crystal"] .cupi
   border-color: rgba(24, 36, 50, 0.18);
 }
 
+.cupid-voice-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 0.75px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.10);
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  opacity: 0.88;
+  transition: transform 0.16s ease, background 0.18s ease, opacity 0.16s ease;
+}
+.cupid-voice-btn.is-recording {
+  background: rgba(214, 72, 68, 0.90) !important;
+  border-color: rgba(255, 180, 176, 0.55) !important;
+  color: #FFFFFF !important;
+  opacity: 1;
+}
+.cupid-voice-btn.is-transcribing {
+  opacity: 0.58;
+  cursor: wait;
+}
+html[data-tier="silver"]:not([data-lighting="evening"]) .cupid-voice-btn,
+html[data-has-photo="false"]:not([data-lighting="evening"]) .cupid-voice-btn,
+html[data-photo-luma="bright"][data-has-photo="true"]:not([data-tier="silver"]):not([data-lighting="evening"]) .cupid-voice-btn,
+html:not([data-lighting="evening"]) #cupidFullscreen[data-arrow="crystal"] .cupid-voice-btn {
+  background: rgba(24, 36, 50, 0.06);
+  border-color: rgba(24, 36, 50, 0.16);
+  color: #1A242F;
+}
+html[data-lighting="evening"] .cupid-voice-btn {
+  background: rgba(255, 255, 255, 0.10);
+  color: var(--lg-ink);
+}
+@media (pointer: coarse), (max-width: 768px) {
+  .cupid-voice-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+html.v15-iphone-sim .cupid-voice-btn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .cupid-spark-btn:hover,
   .cupid-commentary-toggle:hover,
-  .cupid-forget-btn:hover {
+  .cupid-forget-btn:hover,
+  .cupid-voice-btn:hover {
     opacity: 1;
   }
 }
-
-

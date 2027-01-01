@@ -630,3 +630,54 @@ test('Round 2 P1/P2 UX craft regressions stay permanently locked in CSS & JS', (
   assert.match(js, /syncAuthOtpRequestBtnUi\(true\)/);
   assert.match(js, /const userIdx = threadList\.indexOf\(userMsg\);/);
 });
+
+test('Launch consumer purity, spoken date self-correction, and 0-friend/iOS voice contracts', () => {
+  const html = fs.readFileSync(path.join(WEBAPP_DIR, 'index.html'), 'utf-8');
+  const css = fs.readFileSync(path.join(WEBAPP_DIR, 'styles/app.css'), 'utf-8');
+  const js = fs.readFileSync(path.join(WEBAPP_DIR, 'scripts/app.mjs'), 'utf-8');
+
+  // 1. Spoken self-correction date resolution ("说是下周五，哦不对是下周六出发" -> next Saturday)
+  const friOnly = parseChineseReminderDate('说是下周五出发');
+  const satOnly = parseChineseReminderDate('是下周六出发');
+  const selfCorrected = parseChineseReminderDate('她打算去大理待一周，说是下周五，哦不对是下周六出发。');
+  assert.ok(friOnly && satOnly && selfCorrected);
+  assert.equal(selfCorrected.iso, satOnly.iso);
+  assert.notEqual(selfCorrected.iso, friOnly.iso);
+
+  // 2. Zero built-in sample chips & hidden demo pack by default in launch mode
+  assert.equal(html.includes('capSamplesRow'), false, '#capSamplesRow must be removed');
+  assert.equal(html.includes('data-cap-sample'), false, 'built-in capture sample chips must be removed');
+  assert.match(html, /id="btnLoadDemoPack"\s+type="button"\s+hidden/);
+  assert.equal(html.includes('也可先载入示范手帐体验'), false);
+  assert.equal(js.includes('DEMO_SEED_CANONICAL_NAMES'), false, 'real friends named 阿哲/妈妈 must never be falsely flagged as demo seed');
+  assert.match(js, /const isDemoSeed = Boolean\(rawVt\.isDemoSeed === true\);/);
+
+  // 3. Zero developer/compliance jargon in consumer UI
+  for (const banned of [
+    'GB 45438-2025',
+    '《个保法》',
+    '《个人信息保护法》',
+    '（DEK）',
+    '独立 DEK',
+    'Lumina 实时生效',
+    '同名消歧',
+    '自动剥离 EXIF',
+    '批量剥离 EXIF',
+    '已剥离 EXIF',
+    '智能 OCR',
+    '微信截图 OCR',
+    '真原图琉璃色域',
+  ]) {
+    assert.equal(html.includes(banned), false, `index.html must not expose jargon: ${banned}`);
+    assert.equal(js.includes(banned), false, `app.mjs must not expose jargon: ${banned}`);
+  }
+
+  // 4. Cupid voice dictation button + CaptureSheet Stop-then-Save .m4a + 0-friend backend-ASR promotion
+  assert.match(html, /id="btnCupidVoice"/);
+  assert.match(css, /\.cupid-voice-btn\s*\{/);
+  assert.match(js, /toggleCupidVoiceDictation/);
+  assert.match(js, /cvState\.mode === 'ios_native' && \(cvState\.sessionId \|\| cvState\.nativeAudioUrl\)/);
+  assert.match(js, /const resolvedCaptureText = finalRaw \|\| String\(res\?\.transcript \|\| ''\)\.trim\(\);/);
+  assert.match(js, /autoPromoteColdStartFirstPerson\(resolvedCaptureText,\s*res\)/);
+});
+

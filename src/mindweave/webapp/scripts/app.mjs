@@ -53,7 +53,6 @@ import {
   createSessionEpochController,
 } from './state_epoch.mjs?v=26';
 import {
-  DEMO_SEED_CANONICAL_NAMES,
   MONOGRAM_ROLE_PREFIX_RE,
   PHOTO_VISUAL_TOKEN_KEYS,
   assignCollisionFreeMonograms,
@@ -333,6 +332,7 @@ const state = {
     nativeAudioUrl: null,
     nativeAudioMime: 'audio/mp4',
     nativeDurationMs: 0,
+    isIosNativeSession: false,
     finalResolver: null,
     submitting: false,
   },
@@ -401,6 +401,19 @@ const state = {
   cupidCommentaryOpenByKey: new Set(),
   cupidEditingCardIds: new Set(),
   cupidAskedPromptsByPerson: new Map(), // personId -> Set<string>
+  cupidVoice: {
+    recording: false,
+    transcribing: false,
+    mode: 'idle',
+    sessionId: null,
+    baseText: '',
+    speechRec: null,
+    mediaRecorder: null,
+    mediaStream: null,
+    recordedChunks: [],
+    nativeAudioUrl: null,
+    finalResolver: null,
+  },
   livingPagesByPerson: new Map(), // personId -> PersonLivingPageDto
   livingPageLoadingIds: new Set(),
   livingPageEditOpen: false,
@@ -473,17 +486,17 @@ const PIPL_CONSENT_CATALOG = [
   {
     kind: 'privacy_policy',
     title: '隐私政策与基本服务条款',
-    desc: '账户认证、独立加密空间与本地会话保障（《个保法》第 14/15 条）',
+    desc: '账号登录保护、独立私密空间与本机安全会话',
   },
   {
     kind: 'sensitive_personal_info',
-    title: '敏感个人信息独立加密存储',
-    desc: '人际关系手帐、情绪备忘与相片采用每用户独立 DEK 信封加密存储',
+    title: '私人手帐独立加密保存',
+    desc: '朋友手帐、日常心情与相片均独立加密保存，仅你本人可见',
   },
   {
     kind: 'ai_processing',
     title: '丘比特 AI 伴侣与智能拆解',
-    desc: '仅在主动提问或随记分拣时向加密 AI 网关提交最小上下文',
+    desc: '仅在你主动对话或整理随记时读取相关片段，绝不用于模型训练',
   },
 ];
 
@@ -585,7 +598,7 @@ function formatCoolingRemaining(expiresAtIso, createdAtIso) {
     const crMs = Date.parse(createdAtIso);
     if (Number.isFinite(crMs)) expMs = crMs + 72 * 3600 * 1000;
   }
-  if (!Number.isFinite(expMs)) return '72h 情绪缓冲中';
+  if (!Number.isFinite(expMs)) return '72 小时情绪缓冲中';
   const remMs = expMs - Date.now();
   if (remMs <= 0) return '冷静期已满 · 待自动降级';
   const remHours = Math.max(1, Math.ceil(remMs / 3600000));
@@ -723,7 +736,7 @@ async function attemptNetworkRecovery(source = 'manual', { force = false } = {})
     retryBtn.textContent = '重连中…';
   }
   if (txt && state.offline) {
-    txt.textContent = '正在重新连接心络加密库…';
+    txt.textContent = '正在重新连接并同步你的手帐…';
   }
 
   try {
@@ -933,7 +946,7 @@ async function runForgetWorkflow({ dryRun = true } = {}) {
         previewBox.innerHTML = totalHits > 0
           ? `
             <strong>预览结果（尚未删除）</strong>
-            <div>将抹除：${recCnt} 条手帐原件 · ${factCnt} 条喜好玉签 · ${chatCnt} 条对话上下文 · ${sparkCnt} 条火花，并重建 ${pageCnt} 页关系活页。</div>
+            <div>将抹除：${recCnt} 条手帐原件 · ${factCnt} 条喜好玉签 · ${chatCnt} 条对话记录 · ${sparkCnt} 条火花，并重建 ${pageCnt} 页关系活页。</div>
             ${snippets.map((s) => `<div class="mw-forget-snippet">${escapeHtml(String(s).slice(0, 88))}</div>`).join('')}
           `
           : '<strong>未检索到与该关键词匹配的记录</strong><div>可换一个更短的关键词重试。</div>';
@@ -978,7 +991,7 @@ async function runForgetWorkflow({ dryRun = true } = {}) {
         loadCupidThreadHistory(getActiveCupidThreadKey());
         loadCompanionSparks({ force: true });
       }
-      showToast(`✓ 已彻底遗忘：抹除 ${recCnt} 条手帐、${factCnt} 条玉签与 ${chatCnt} 条对话上下文`);
+      showToast(`✓ 已彻底遗忘：抹除 ${recCnt} 条手帐、${factCnt} 条玉签与 ${chatCnt} 条对话记录`);
     }
   } catch (err) {
     if (statusEl) statusEl.textContent = err.message || '执行遗忘操作失败，请稍后重试';
@@ -1493,7 +1506,7 @@ function mapBootstrapPerson(dto, { reminderMetaById = null, userTz = 'Asia/Shang
   const subPhotoUrl = isSilver ? null : stabilizeSignedUrl(dto.subPhotoUrl || null);
   const backgroundHidden = !isSilver && Boolean(vt.backgroundHidden);
   const nameCn = dto.nameCn || '未命名';
-  const isDemoSeed = Boolean(rawVt.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(nameCn));
+  const isDemoSeed = Boolean(rawVt.isDemoSeed === true);
 
   return {
     id: dto.id,
@@ -2291,7 +2304,7 @@ async function uploadSilverEvidenceFiles(p, fileList) {
   const files = Array.from(fileList || []).filter(Boolean).slice(0, 9);
   if (!files.length) return;
 
-  showToast(`正在加密封存 ${files.length} 张凭证截图并计算 SHA-256…`);
+  showToast(`正在加密保存 ${files.length} 张凭证截图并生成防篡改校验码…`);
   let successCount = 0;
   const todayIso = formatLocalIsoDate(new Date());
   const shortDate = formatShortDate(todayIso);
@@ -2321,7 +2334,7 @@ async function uploadSilverEvidenceFiles(p, fileList) {
       fd.append('evidenceKind', 'transfer_receipt');
       fd.append('keepOriginalMedia', 'true');
       fd.append('title', `凭证留证 · ${cleanName}`);
-      fd.append('body', `电子凭证截图留证（${cleanName} · SHA-256 ${shaHex.slice(0, 12)}）`);
+      fd.append('body', `电子凭证截图留证（${cleanName} · 校验码 ${shaHex.slice(0, 12)}）`);
       fd.append('happenedOn', todayIso);
       fd.append('cardMeta', JSON.stringify(cardMetaObj));
 
@@ -2353,7 +2366,7 @@ async function uploadSilverEvidenceFiles(p, fileList) {
   if (successCount > 0) {
     markSilverVaultUnlocked();
     await refreshBootstrap({ keepPersonId: true });
-    showToast(`✓ 已加密存证 ${successCount} 份凭证（已剥离 GPS EXIF 并写入 SHA-256）`);
+    showToast(`✓ 已加密保存 ${successCount} 份凭证（已抹除拍摄位置并生成防篡改校验码）`);
   }
 }
 
@@ -2393,14 +2406,15 @@ function buildFallbackDisputeLedger(p) {
   const formattedTotalAmount = `¥${totalAmount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   const mdLines = [
     `# ${p.name} · 边界留痕与维权时间线清单`,
-    `- 生成时间 (UTC): ${new Date().toISOString()}`,
+    `- 生成时间: ${new Date().toISOString().slice(0, 19).replace('T', ' ')}`,
     `- 涉及总金额合计: ${formattedTotalAmount}`,
     `- 记录总数: ${entries.length} 条（含加密原始凭证 ${evidenceCount} 份）`,
     '',
     '## 时间线明细',
     ...entries.map((e, idx) => {
       const amtTag = e.amountTotal > 0 ? ` [涉事金额: ¥${e.amountTotal.toFixed(2)}]` : '';
-      const shaTag = e.evidenceSha256 ? `\n  - 凭证 SHA-256: \`${e.evidenceSha256}\` (UTC: ${e.evidenceIngestedAt || '-'})` : '';
+      const cleanTs = e.evidenceIngestedAt ? String(e.evidenceIngestedAt).slice(0, 19).replace('T', ' ') : '-';
+      const shaTag = e.evidenceSha256 ? `\n  - 防篡改校验码: \`${e.evidenceSha256}\` (存证时间: ${cleanTs})` : '';
       return `${idx + 1}. **${e.happenedOn}** · ${e.title}${amtTag}\n  - ${e.summary}${shaTag}`;
     }),
   ];
@@ -2456,12 +2470,12 @@ async function openDisputeLedgerModal(p) {
         </div>
         <div style="text-align:right;font-size:12px;opacity:0.82;">
           <div>共 ${Number(ledger.entryCount ?? entries.length)} 条边界事实</div>
-          <div>含 ${Number(ledger.evidenceCount || 0)} 份 SHA-256 凭证</div>
+          <div>含 ${Number(ledger.evidenceCount || 0)} 份防篡改凭证</div>
         </div>
       </div>
       <div class="mw-dispute-export-actions" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
         <button class="s-btn-primary" id="btnCopyDisputeLedger" type="button" style="flex:1;min-height:44px;">📋 一键复制维权清单</button>
-        <button class="s-btn-ghost" id="btnDownloadDisputeLedger" type="button" style="flex:1;min-height:44px;">⬇ 下载 .md 证据清单</button>
+        <button class="s-btn-ghost" id="btnDownloadDisputeLedger" type="button" style="flex:1;min-height:44px;">⬇ 导出维权时间线文档</button>
       </div>
     </div>
     <div class="mw-dispute-timeline" style="display:flex;flex-direction:column;gap:8px;">
@@ -2472,8 +2486,8 @@ async function openDisputeLedgerModal(p) {
             ${Number(ent.amountTotal || 0) > 0 ? `<strong style="color:#B43C38;font-variant-numeric:tabular-nums;">¥${Number(ent.amountTotal).toFixed(2)}</strong>` : ''}
           </div>
           <div style="font-size:13px;line-height:1.58;">${escapeHtml(ent.summary || '')}</div>
-          ${ent.evidenceSha256 ? `<div class="mw-evidence-sha-badge mw-evidence-sha" style="font-family:var(--font-mono);font-size:11px;opacity:0.82;word-break:break-all;">🔐 SHA-256: ${escapeHtml(ent.evidenceSha256)}</div>` : ''}
-          ${ent.evidenceIngestedAt ? `<div class="mw-evidence-ts-badge" style="font-family:var(--font-mono);font-size:11px;opacity:0.72;">🕒 UTC 存证: ${escapeHtml(ent.evidenceIngestedAt)}</div>` : ''}
+          ${ent.evidenceSha256 ? `<div class="mw-evidence-sha-badge mw-evidence-sha" style="font-family:var(--font-mono);font-size:11px;opacity:0.82;word-break:break-all;">🔐 防篡改校验码: ${escapeHtml(ent.evidenceSha256)}</div>` : ''}
+          ${ent.evidenceIngestedAt ? `<div class="mw-evidence-ts-badge" style="font-family:var(--font-mono);font-size:11px;opacity:0.72;">🕒 存证时间: ${escapeHtml(String(ent.evidenceIngestedAt).slice(0, 19).replace('T', ' '))}</div>` : ''}
         </div>
       `).join('') : `<div class="s-card" style="font-size:13px;opacity:0.78;">暂无留痕条目，可在主页添加文字留痕或上传转账/水电单截图。</div>`}
     </div>
@@ -2483,7 +2497,7 @@ async function openDisputeLedgerModal(p) {
     const res = await copyToClipboard(exportText, { localOnly: true, ttlSeconds: 300 });
     if (res?.ok) {
       triggerHaptic('selection');
-      showToast(res.localOnly ? '✓ 已复制维权清单（仅本机隐私剪贴板 · 5 分钟自动过期）' : '✓ 已复制完整维权时间线与 SHA-256 清单');
+      showToast(res.localOnly ? '✓ 已复制维权清单（仅本机隐私剪贴板 · 5 分钟自动过期）' : '✓ 已复制完整维权时间线与凭证清单');
     } else {
       showToast('当前环境暂不支持剪贴板复制');
     }
@@ -2503,7 +2517,7 @@ async function openDisputeLedgerModal(p) {
         if (shareRes && shareRes.ok) {
           if (shareRes.completed) {
             triggerHaptic('success');
-            showToast('✓ 已通过系统分享保存 .md 维权时间线清单');
+            showToast('✓ 已通过系统分享保存维权时间线清单');
           } else {
             showToast('已关闭系统分享面板');
           }
@@ -2523,13 +2537,12 @@ async function openDisputeLedgerModal(p) {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
-    showToast('✓ 已导出 .md 维权时间线清单');
+    showToast('✓ 已导出维权时间线清单');
   });
 }
 
 async function clearDemoDataFromBackend() {
-  const demoPeople = state.people.filter((p) => p.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(p.name));
-  const targets = demoPeople.length ? demoPeople : [...state.people];
+  const targets = state.people.filter((p) => p.isDemoSeed === true);
   if (!targets.length) {
     showToast('当前没有示范数据需要清空');
     return;
@@ -3148,8 +3161,8 @@ function renderFolioFeed(vp, p) {
                 <div class="mw-evidence-grid">
                   <div class="mw-evidence-card mw-evidence-thumb ${veiled ? 'is-veiled' : ''}" data-evidence-toggle="${escapeHtml(rec.id)}">
                     ${!veiled && safeEvidenceUrl ? `<img src="${escapeHtml(safeEvidenceUrl)}" alt="加密电子凭证截图" style="width:100%;max-height:220px;object-fit:contain;border-radius:10px;" />` : `<div style="padding:12px;font-size:12px;opacity:0.8;">📎 电子凭证附件（${veiled ? '解锁后轻触查看原图' : '已加密存证'}）</div>`}
-                    ${rec.evidenceSha256 ? `<div class="mw-evidence-sha-badge mw-evidence-sha">🔐 SHA-256: ${escapeHtml(rec.evidenceSha256.slice(0, 16))}…</div>` : ''}
-                    ${rec.evidenceIngestedAt ? `<div class="mw-evidence-ts-badge">🕒 UTC: ${escapeHtml(String(rec.evidenceIngestedAt).slice(0, 19).replace('T', ' '))}</div>` : ''}
+                    ${rec.evidenceSha256 ? `<div class="mw-evidence-sha-badge mw-evidence-sha">🔐 校验码: ${escapeHtml(rec.evidenceSha256.slice(0, 16))}…</div>` : ''}
+                    ${rec.evidenceIngestedAt ? `<div class="mw-evidence-ts-badge">🕒 存证: ${escapeHtml(String(rec.evidenceIngestedAt).slice(0, 19).replace('T', ' '))}</div>` : ''}
                   </div>
                 </div>
               ` : ''}
@@ -3339,12 +3352,12 @@ function renderFolioFeed(vp, p) {
   if (pendingPrimary) {
     const countSuffix = unreadInboxTotal > 1 ? `（共 ${unreadInboxTotal} 条待处理）` : '';
     if (pendingPrimary.kind === 'person_disambiguation') {
-      whisperText = `同名消歧待确认「${escapeHtml(pendingPrimary.mention || pendingPrimary.personName || '人物')}」${countSuffix} · 轻点归属`;
+      whisperText = `同名好友待确认「${escapeHtml(pendingPrimary.mention || pendingPrimary.personName || '人物')}」${countSuffix} · 轻点归属`;
     } else if (pendingPrimary.kind === 'fact_confirm' || pendingPrimary.kind === 'fact_conflict') {
       whisperText = `待确认档案更新「${escapeHtml(pendingPrimary.personName || pendingPrimary.mention || '档案')}」${countSuffix} · 轻点核对`;
     } else if (pendingPrimary.kind === 'venting_hold') {
       const remLabel = formatCoolingRemaining(pendingPrimary.expiresAt, pendingPrimary.createdAt);
-      whisperText = `72h 冷静区暂存 ${openInboxList.length} 条（${escapeHtml(remLabel)}）· 轻点查看`;
+      whisperText = `72 小时冷静区暂存 ${openInboxList.length} 条（${escapeHtml(remLabel)}）· 轻点查看`;
     } else {
       whisperText = `发现待确认新人物「${escapeHtml(pendingPrimary.mention || '新人物')}」${countSuffix} · 轻点归属`;
     }
@@ -3720,7 +3733,8 @@ function renderMomentsFeed(vp) {
   }
   crossMoments.sort((a, b) => b.sortKey - a.sortKey);
 
-  const hasDemo = state.people.some((p) => p.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(p.name));
+  const hasDemo = Boolean(state.authCapabilities?.devQuickLoginEnabled)
+    && state.people.some((p) => p.isDemoSeed === true);
 
   vp.innerHTML = `
     <div class="mw-moments-view mw-moments-stream" style="padding-top:68px;display:flex;flex-direction:column;gap:12px;">
@@ -4298,7 +4312,7 @@ async function promoteMaterialToBackground(p, materialId) {
       if (document.getElementById('mwTicketModal')?.classList.contains('is-open')) renderTicketModal();
       if (document.getElementById('lightboxOverlay')?.classList.contains('is-open')) renderLightbox();
       if (document.getElementById('dossierSheet')?.classList.contains('is-open')) openDossierSheet();
-      showToast('✦ 已映作背景并实时提取真原图琉璃色域');
+      showToast('✦ 已设为人物背景并融入相片光影色彩');
     }
   } catch (err) {
     showToast(err.message || '切换背景相纸失败');
@@ -4446,7 +4460,7 @@ async function uploadDirectHeroPhoto(p, file) {
       renderTriDockSeals();
       renderFeed();
       if (document.getElementById('dossierSheet').classList.contains('is-open')) openDossierSheet();
-      showToast('✦ 已上传背景摄影并自动重算琉璃色域');
+      showToast('✦ 已更新背景相片并融入光影色彩');
     }
   } catch (err) {
     showToast(err.message || '上传背景摄影失败');
@@ -4508,9 +4522,9 @@ async function switchPersonTier(tier) {
    ============================================================================ */
 const GLOBAL_CUPID_THREAD_KEY = '__global__';
 const GLOBAL_CUPID_STARTERS = [
-  '谁对芒果或海鲜过敏？聚餐有什么忌口要注意？',
-  '周末想约一个最近不喝酒的朋友散步，叫谁合适？',
-  '帮我盘点近期有哪些朋友的生日、记挂或涉事账务？',
+  '最近想约朋友们聚聚，吃什么或安排什么合适？',
+  '帮我看看近期有哪些朋友的重要日子或记挂的事？',
+  '最近大家各自在忙什么近况？帮我串起来看看',
 ];
 
 function autoResizeCupidInput(el = null) {
@@ -4782,7 +4796,280 @@ async function openCupid(requestedScope = null) {
   await loadCupidThreadHistory(getActiveCupidThreadKey());
 }
 
+function syncCupidVoiceBtnUi() {
+  const btn = document.getElementById('btnCupidVoice');
+  if (!btn) return;
+  const cv = state.cupidVoice;
+  const recording = Boolean(cv.recording);
+  const transcribing = Boolean(cv.transcribing);
+  btn.disabled = transcribing;
+  btn.classList.toggle('is-recording', recording);
+  btn.classList.toggle('is-transcribing', transcribing);
+  btn.setAttribute('aria-pressed', recording ? 'true' : 'false');
+  btn.setAttribute(
+    'aria-label',
+    transcribing ? '正在转写语音' : (recording ? '结束语音提问' : '语音提问'),
+  );
+  btn.title = transcribing ? '正在识别语音…' : (recording ? '轻点结束语音提问' : '语音和丘比特说说');
+}
+
+function stopCupidVoiceDictation({ skipCancelBridge = false } = {}) {
+  const cv = state.cupidVoice;
+  const prevSid = cv.sessionId;
+  const wasNative = cv.mode === 'ios_native';
+  cv.recording = false;
+  cv.mode = 'idle';
+  cv.sessionId = null;
+  cv.nativeAudioUrl = null;
+  if (typeof cv.finalResolver === 'function') {
+    const resolve = cv.finalResolver;
+    cv.finalResolver = null;
+    resolve(null);
+  }
+  if (cv.speechRec) {
+    const rec = cv.speechRec;
+    cv.speechRec = null;
+    try { rec.onresult = null; rec.onerror = null; rec.onend = null; rec.abort(); } catch (err) { logDebugError('cupidVoice.stopRec', err); }
+  }
+  if (cv.mediaRecorder) {
+    const mr = cv.mediaRecorder;
+    cv.mediaRecorder = null;
+    try { if (mr.state !== 'inactive') mr.stop(); } catch (err) { logDebugError('cupidVoice.stopMr', err); }
+  }
+  if (cv.mediaStream) {
+    try { cv.mediaStream.getTracks().forEach((tr) => tr.stop()); } catch (err) { logDebugError('cupidVoice.stopStream', err); }
+    cv.mediaStream = null;
+  }
+  cv.recordedChunks = [];
+  if (wasNative && !skipCancelBridge && prevSid) {
+    cancelNativeSpeech(prevSid);
+  }
+  if (isNativeIos() && wasNative) {
+    setNativeIdleTimer(false);
+  }
+  syncCupidVoiceBtnUi();
+}
+
+async function transcribeCupidAudioBlob(audioBlob, filename = 'cupid_query.m4a', speechSessionId = null) {
+  if (!audioBlob || audioBlob.size <= 64) return '';
+  const cv = state.cupidVoice;
+  const inp = document.getElementById('cupidChatInput');
+  const prevPlaceholder = inp?.placeholder || '和丘比特说说…';
+  cv.transcribing = true;
+  syncCupidVoiceBtnUi();
+  if (inp) inp.placeholder = '正在识别你刚说的话…';
+  try {
+    const fd = new FormData();
+    fd.append('audio', audioBlob, filename);
+    fd.append('source', 'voice');
+    fd.append('routeMode', 'global');
+    fd.append('keepOriginalMedia', 'false');
+    const res = await apiJson('/captures?sync=true', { method: 'POST', body: fd });
+    if (res?.captureId) {
+      await apiJson(`/captures/${res.captureId}:undo`, { method: 'POST', body: {} }).catch((err) => {
+        logDebugError('transcribeCupidAudioBlob.undo', err);
+      });
+    }
+    if (speechSessionId && isNativeIos()) {
+      acknowledgeSpeechDraftUploaded(speechSessionId);
+    }
+    return String(res?.transcript || '').trim();
+  } catch (err) {
+    logDebugError('transcribeCupidAudioBlob', err);
+    showToast(err.message || '语音转写失败，请重试或直接输入');
+    return '';
+  } finally {
+    cv.transcribing = false;
+    if (inp && inp.placeholder === '正在识别你刚说的话…') {
+      inp.placeholder = prevPlaceholder;
+    }
+    syncCupidVoiceBtnUi();
+  }
+}
+
+async function toggleCupidVoiceDictation() {
+  const cv = state.cupidVoice;
+  if (cv.transcribing) return;
+  const inp = document.getElementById('cupidChatInput');
+
+  if (cv.recording) {
+    const sid = cv.sessionId;
+    const basePrefix = cv.baseText ? `${cv.baseText} ` : '';
+    if (cv.mode === 'ios_native' && sid) {
+      cv.recording = false;
+      syncCupidVoiceBtnUi();
+      const waitFinal = new Promise((resolve) => {
+        if (cv.nativeAudioUrl) {
+          resolve({ audioUrl: cv.nativeAudioUrl, transcript: inp?.value || '' });
+          return;
+        }
+        const t = setTimeout(() => {
+          cv.finalResolver = null;
+          resolve(null);
+        }, 3000);
+        cv.finalResolver = (ev) => {
+          clearTimeout(t);
+          resolve(ev);
+        };
+      });
+      stopNativeSpeech(sid);
+      setNativeIdleTimer(false);
+      const finalEv = await waitFinal;
+      const audioUrl = finalEv?.audioUrl || cv.nativeAudioUrl || null;
+      const currentTxt = String(inp?.value || '').trim();
+      const nativeTxt = String(finalEv?.transcript || '').trim();
+      stopCupidVoiceDictation({ skipCancelBridge: true });
+
+      if (nativeTxt && inp) {
+        inp.value = `${basePrefix}${nativeTxt}`.trim();
+        autoResizeCupidInput(inp);
+        return;
+      }
+      if (!currentTxt && audioUrl) {
+        try {
+          const fetchUrl = withNativeAudioToken(audioUrl);
+          const token = getNativeAudioToken();
+          const headers = token ? { 'X-MW-Audio-Token': token } : {};
+          const audioResp = await fetch(fetchUrl, { headers });
+          if (audioResp.ok) {
+            const blob = await audioResp.blob();
+            const transcribed = await transcribeCupidAudioBlob(blob, `cupid_${sid.slice(0, 8)}.m4a`, sid);
+            if (transcribed && inp) {
+              inp.value = `${basePrefix}${transcribed}`.trim();
+              autoResizeCupidInput(inp);
+            }
+          }
+        } catch (err) {
+          logDebugError('toggleCupidVoiceDictation.fetchNative', err);
+        }
+      }
+      return;
+    }
+
+    let webBlob = null;
+    if (cv.mediaRecorder && cv.mediaRecorder.state !== 'inactive') {
+      await new Promise((resolve) => {
+        const mr = cv.mediaRecorder;
+        const t = setTimeout(resolve, 600);
+        mr.onstop = () => {
+          clearTimeout(t);
+          if (cv.recordedChunks.length) {
+            webBlob = new Blob(cv.recordedChunks, { type: mr.mimeType || 'audio/webm' });
+          }
+          resolve();
+        };
+        try { mr.stop(); } catch (_) { clearTimeout(t); resolve(); }
+      });
+    }
+    stopCupidVoiceDictation({ skipCancelBridge: true });
+    if (!(inp?.value || '').trim() && webBlob && webBlob.size > 256) {
+      const ext = String(webBlob.type || '').includes('mp4') ? 'm4a' : 'webm';
+      const transcribed = await transcribeCupidAudioBlob(webBlob, `cupid.${ext}`);
+      if (transcribed && inp) {
+        inp.value = `${basePrefix}${transcribed}`.trim();
+        autoResizeCupidInput(inp);
+      }
+    }
+    return;
+  }
+
+  stopCupidVoiceDictation();
+  cv.recording = true;
+  cv.sessionId = makeUuid();
+  cv.baseText = (inp?.value || '').trim();
+  cv.nativeAudioUrl = null;
+  cv.recordedChunks = [];
+  triggerHaptic('voiceArm');
+
+  if (isNativeIos() && hasNativeChannel('mwSpeech')) {
+    cv.mode = 'ios_native';
+    setNativeIdleTimer(true);
+    const contextualStrings = ['丘比特', ...state.people.map((x) => x.name).filter(Boolean)].slice(0, 60);
+    const ok = startNativeSpeech({
+      sessionId: cv.sessionId,
+      mode: 'dictation',
+      locale: 'zh-CN',
+      contextualStrings,
+      recordAudio: true,
+      maxDurationSec: 90,
+      preferOnDevice: true,
+    });
+    if (!ok) {
+      stopCupidVoiceDictation();
+      showToast('当前环境暂不支持语音提问，请直接键入');
+      return;
+    }
+    syncCupidVoiceBtnUi();
+    return;
+  }
+
+  const SpeechRecCtor = typeof window !== 'undefined'
+    ? (window.SpeechRecognition || window.webkitSpeechRecognition || null)
+    : null;
+  let startedAny = false;
+  if (SpeechRecCtor) {
+    try {
+      const rec = new SpeechRecCtor();
+      rec.lang = 'zh-CN';
+      rec.continuous = true;
+      rec.interimResults = true;
+      cv.speechRec = rec;
+      let sessionFinal = '';
+      rec.onresult = (event) => {
+        if (!cv.recording) return;
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const chunk = event.results[i]?.[0]?.transcript || '';
+          if (event.results[i].isFinal) sessionFinal += chunk;
+          else interim += chunk;
+        }
+        const prefix = cv.baseText ? `${cv.baseText} ` : '';
+        const combined = `${prefix}${sessionFinal}${interim}`.trim();
+        if (inp && combined) {
+          inp.value = combined;
+          autoResizeCupidInput(inp);
+        }
+      };
+      rec.start();
+      startedAny = true;
+      cv.mode = 'web_asr';
+    } catch (err) {
+      logDebugError('cupidVoice.speechRec', err);
+      cv.speechRec = null;
+    }
+  }
+  if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
+    navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+      if (!cv.recording) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
+      cv.mediaStream = stream;
+      const mr = new MediaRecorder(stream);
+      cv.mediaRecorder = mr;
+      mr.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) cv.recordedChunks.push(ev.data);
+      };
+      mr.start(250);
+      cv.mode = 'web_asr';
+      syncCupidVoiceBtnUi();
+    }).catch((err) => {
+      logDebugError('cupidVoice.getUserMedia', err);
+      if (!startedAny) {
+        stopCupidVoiceDictation();
+        showToast('未检测到可用麦克风权限，请直接键入提问');
+      }
+    });
+  } else if (!startedAny) {
+    stopCupidVoiceDictation();
+    showToast('当前环境暂不支持语音提问，请直接键入');
+    return;
+  }
+  syncCupidVoiceBtnUi();
+}
+
 function closeCupid() {
+  stopCupidVoiceDictation();
   abortCupidStream('close_cupid');
   state.cupidClearConfirmOpen = false;
   document.getElementById('cupidFullscreen').classList.remove('is-open');
@@ -5028,8 +5315,8 @@ function renderCupidChat({ forceScroll = false, preserveScroll = false } = {}) {
   if (isGlobal) {
     metaLine = `${totalFriends} 位朋友 · ${totalRecords} 段手帐`;
     introLetter = totalFriends === 0
-      ? '这里是你的**全局友圈伴侣**。随口说说朋友的小习惯或聚会想法，我会帮你记入对应手帐，也能帮你跨好友回想细节。'
-      : `已经串起 **${totalFriends} 位朋友** 的日常记忆。可以直接跨好友提问（比如「谁对芒果过敏？」「周末约不喝酒的朋友叫谁？」），有新细节我也会顺手记回档案。`;
+      ? '这里是你的**全局友圈伴侣**。随口说说朋友的小故事或聚会想法，我会帮你记入对应手帐，也能帮你跨好友回想细节。'
+      : `已经串起 **${totalFriends} 位朋友** 的日常点滴。想约大家聚聚、回想某件共同小事，或者看看近期有哪些重要日子，直接问我就好。`;
   } else if (p.records.length === 0) {
     metaLine = p.tier === 'silver'
       ? `边界留痕 0 条 · 边界线索 ${p.facts.length} 条`
@@ -6024,7 +6311,7 @@ function buildDossierLivingPageInnerHtml(p, dossierVeiled) {
       <span>关系活页 · 自动沉淀</span>
       ${!dossierVeiled && livingPage ? `
         <button class="dossier-mini-btn" id="btnDossierEditLivingPage" type="button">${state.livingPageEditOpen ? '收起编辑' : '编辑置顶'}</button>
-      ` : `<span>${livingLoading ? '整理中…' : (livingPage ? `v${livingPage.version || 1}` : '手帐同步')}</span>`}
+      ` : `<span>${livingLoading ? '整理中…' : (livingPage ? '自动更新' : '手帐同步')}</span>`}
     </div>
     ${dossierVeiled ? `
       <div class="fluted-veil-box is-veiled is-compact">
@@ -6235,7 +6522,7 @@ function openDossierSheet() {
               </button>
             `).join('')}
           </div>
-        ` : `<div style="font-size:12px;opacity:0.78;">上传一张人物摄影或生活留影，心络将实时提取真原图琉璃色域。</div>`}
+        ` : `<div style="font-size:12px;opacity:0.78;">上传一张人物相片或生活留影，页面会自动融入照片里的柔和光影。</div>`}
       </div>
     ` : `
       <div class="s-card">
@@ -6806,7 +7093,8 @@ function renderDirectorySheet() {
   const coolingItems = state.inboxItems.filter((it) => it.kind === 'venting_hold');
   const pendingItems = state.inboxItems.filter((it) => it.kind !== 'venting_hold');
   const totalInboxItems = pendingItems.length + coolingItems.length;
-  const hasDemo = state.people.some((p) => p.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(p.name));
+  const hasDemo = Boolean(state.authCapabilities?.devQuickLoginEnabled)
+    && state.people.some((p) => p.isDemoSeed === true);
 
   const renderTierPickerHtml = (itemId) => {
     const chosen = state.inboxTierDraftById.get(itemId) || 'crystal';
@@ -6902,7 +7190,7 @@ function renderDirectorySheet() {
     if (isDisambig) {
       return `
         <div class="s-card inbox-card is-disambig-card" data-inbox-kind="person_disambiguation">
-          <div class="s-label"><span>同名消歧 · 选择归属</span><span>${escapeHtml(it.mention || labelTarget)}</span></div>
+          <div class="s-label"><span>同名好友 · 选择归属</span><span>${escapeHtml(it.mention || labelTarget)}</span></div>
           ${renderInboxContentBlock('检测到多位同名或相近称呼人物，请选择本次记录归属对象。')}
           ${visibleCandidates.length ? `
             <div class="s-pill-row" role="group" aria-label="候选人物列表">
@@ -6936,7 +7224,7 @@ function renderDirectorySheet() {
 
   const coolingHtml = coolingItems.length ? `
     <div class="s-card" id="dirCoolingCard">
-      <div class="s-label"><span>72h 冷静区 · 金箭关系保护</span><span>${coolingItems.length} 条</span></div>
+      <div class="s-label"><span>72 小时冷静区 · 金箭关系保护</span><span>${coolingItems.length} 条</span></div>
       ${coolingItems.map((cz) => {
         const remText = formatCoolingRemaining(cz.expiresAt, cz.createdAt);
         const czOwner = cz.personId
@@ -6946,7 +7234,7 @@ function renderDirectorySheet() {
         return `
           <div class="inbox-cooling-item" data-cooling-id="${escapeHtml(cz.id)}" style="font-size:12.5px;line-height:1.58;opacity:0.92;padding-top:6px;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;margin-bottom:4px;">
-              <span style="opacity:0.80;">${escapeHtml(cz.personName || '金箭保护')} · 72h 情绪缓冲</span>
+              <span style="opacity:0.80;">${escapeHtml(cz.personName || '金箭保护')} · 72 小时情绪缓冲</span>
               <span class="inbox-cooling-countdown" data-expires-at="${escapeHtml(cz.expiresAt || '')}">${escapeHtml(remText)}</span>
             </div>
             ${czVeiled ? `
@@ -6972,8 +7260,8 @@ function renderDirectorySheet() {
     ${state.showNewPersonForm ? `
       <form class="s-card" id="newPersonForm">
         <div class="s-label"><span>新添一页手帐好友</span><button type="button" id="btnCancelNewP" aria-label="收起新建人物表单" style="opacity:0.78;">收起</button></div>
-        <input class="s-field-input" id="newPName" type="text" aria-label="人物姓名" placeholder="姓名（例如：妈妈 / 老周 / 张学长）" required style="font-size:16px;" />
-        <input class="s-field-input" id="newPRole" type="text" aria-label="关系身份" placeholder="关系身份（选填，如：母亲 / 伴侣 / 同事）" style="font-size:16px;" />
+        <input class="s-field-input" id="newPName" type="text" aria-label="人物姓名" placeholder="输入朋友称呼或姓名…" required style="font-size:16px;" />
+        <input class="s-field-input" id="newPRole" type="text" aria-label="关系身份" placeholder="关系身份（选填，如：好友 / 家人 / 同事）" style="font-size:16px;" />
         <input class="s-field-input" id="newPMemo" type="text" aria-label="初印象或小习惯" placeholder="一句初印象或小习惯（选填）" style="font-size:16px;" />
         <div class="s-pill-row" id="newPTierRow" role="radiogroup" aria-label="选择关系分层级别">
           <button class="s-pill is-active" data-new-tier="gold" type="button" role="radio" aria-checked="true">金箭 · 记爱</button>
@@ -6984,10 +7272,10 @@ function renderDirectorySheet() {
       </form>
     ` : ''}
 
-    <!-- cmdk Instant Search Bar (16px font-size prevents iOS Safari auto-zoom! Supports Chinese + Pinyin initials e.g. mz / lz) -->
+    <!-- cmdk Instant Search Bar (16px font-size prevents iOS Safari auto-zoom! Supports Chinese + Pinyin initials) -->
     <div class="dir-search-sticky-dock">
       <div class="dir-search-wrap dir-search-bar">
-        <input class="s-field-input dir-search-input" id="dirSearchInput" type="search" value="${escapeHtml(state.dirSearchQuery)}" placeholder="搜索姓名、拼音首字母 (如 mz / lz) 或身份…" aria-label="搜索好友姓名或拼音首字母" autocomplete="off" style="font-size:16px;" />
+        <input class="s-field-input dir-search-input" id="dirSearchInput" type="search" value="${escapeHtml(state.dirSearchQuery)}" placeholder="搜索姓名、拼音首字母或身份…" aria-label="搜索好友姓名或拼音首字母" autocomplete="off" style="font-size:16px;" />
       </div>
     </div>
 
@@ -7426,7 +7714,7 @@ function renderDirectorySheet() {
         await refreshBootstrap({ keepPersonId: false });
         if (created?.id) selectPerson(created.id);
         closeAllSheets();
-        showToast(`已为「${nm}」建页并写入加密库`);
+        showToast(`✦ 已为「${nm}」建好专属手帐页`);
       } catch (err) {
         showToast(err.message || '新建人物失败');
       }
@@ -7805,7 +8093,7 @@ function clearCapturePhotoBatch({ resetInput = true } = {}) {
     grid.hidden = true;
   }
   const nameEl = document.getElementById('capPhotoName');
-  if (nameEl) nameEl.textContent = '支持一次多选至多 9 张生活照片（自动剥离 EXIF 并提取色域）';
+  if (nameEl) nameEl.textContent = '支持一次多选至多 9 张生活相片（自动抹除拍摄位置隐私）';
 }
 
 function setCapturePhotoBatch(fileList) {
@@ -7822,7 +8110,7 @@ function setCapturePhotoBatch(fileList) {
   if (nameEl) {
     nameEl.textContent = files.length === 1
       ? `✓ 已选相片：${files[0].name || 'capture.jpg'}`
-      : `✓ 已选 ${files.length} 张相片（批量剥离 EXIF 归档）`;
+      : `✓ 已选 ${files.length} 张相片（自动抹除拍摄位置隐私）`;
   }
   const grid = document.getElementById('capPhotoBatchGrid');
   if (grid) {
@@ -7867,7 +8155,7 @@ function clearCaptureWechatFile({ resetInput = true } = {}) {
     img.hidden = true;
   }
   const nameEl = document.getElementById('capWechatFileName');
-  if (nameEl) nameEl.textContent = '可上传微信聊天截图（智能 OCR 拆解对话），或直接下方粘贴文本';
+  if (nameEl) nameEl.textContent = '可上传微信聊天截图（自动识别拆解对话），或直接在下方粘贴文字';
   const clearBtn = document.getElementById('btnClearWechatFile');
   if (clearBtn) clearBtn.hidden = true;
 }
@@ -8005,7 +8293,7 @@ function updateCapturePreview() {
     capTa.placeholder = state.capMode === 'photo'
       ? '为这组照片写一段背面文字（正面留白，翻转照片即可阅读）…'
       : (!state.people.length
-        ? '直接写下第一条朋友小事（如：刚认识的小林不吃香菜，约好下周喝咖啡）…'
+        ? '随口说一段刚和朋友发生的小事，会自动为你识别姓名并建页…'
         : '随口说一句、粘贴一段微信聊天，或记下多人聚会小事…');
   }
 
@@ -8047,7 +8335,7 @@ function updateCapturePreview() {
 
   const modeLbl =
     state.capMode === 'voice' ? (hasRealVoice ? '语音声囊' : '文字速记')
-      : state.capMode === 'wechat' ? (hasWechatShot ? '微信截图 OCR 对话' : '微信对话卡')
+      : state.capMode === 'wechat' ? (hasWechatShot ? '微信截图智能拆解' : '微信对话卡')
         : state.capMode === 'photo' ? '留影票根（文字存背面）'
           : `记挂提醒（${document.getElementById('capReminderDate')?.value || formatLocalIsoDate(getDefaultFutureSolarDate(1))}）`;
 
@@ -8065,12 +8353,6 @@ function updateCapturePreview() {
         ? `锁定归入 →「${p.name}」· 银箭加密边界留痕`
         : `锁定归入 →「${p.name}」· ${modeLbl}`;
     }
-  }
-
-  const samplesRow = document.getElementById('capSamplesRow');
-  if (samplesRow) {
-    const hasTxt = Boolean((document.getElementById('capTextarea')?.value || '').trim());
-    samplesRow.hidden = hasTxt || state.capMode === 'photo' || state.capMode === 'care';
   }
 
   setCaptureSubmittingUi(state.captureSubmitting);
@@ -8125,28 +8407,44 @@ function setCaptureSubmittingUi(submitting) {
   }
 }
 
-function inferFirstFriendNameFromColdStartText(rawText) {
+function inferColdStartFriendNames(rawText) {
   const s = String(rawText || '').trim();
-  if (!s) return '新朋友';
+  if (!s) return [];
+  const stopWords = new Set(['今天', '明天', '周末', '下周', '刚才', '昨晚', '今晚', '我们', '自己', '那个', '大家', '朋友', '同事', '同学', '室友']);
+  const found = [];
+  const addCand = (rawCand) => {
+    const c = String(rawCand || '').trim();
+    if (!c || c.length > 6 || stopWords.has(c) || found.includes(c)) return;
+    found.push(c);
+  };
+
+  // Multi-friend colloquial intro: "刚跟阿哲还有小鹿从...", "和老周、大壮一起..."
+  const pairMatch = s.match(/(?:和|跟|陪|约了|约好和)([\u4e00-\u9fa5A-Za-z]{2,4})(?:还有|和|跟|以及|、)([\u4e00-\u9fa5A-Za-z]{2,4})(?=从|去|在|一起|吃|喝|聊|看|出来|商量|，|,)/);
+  if (pairMatch) {
+    addCand(pairMatch[1]);
+    addCand(pairMatch[2]);
+  }
   const patterns = [
-    /(?:刚认识的|新认识的|朋友|同事|同学|室友)([\u4e00-\u9fa5A-Za-z0-9]{1,6}?)(?=不吃|喜欢|最爱|讨厌|对|过敏|忌口|约好|约了|说|聊|今天|明天|下周|周末|生日|，|,|。)/,
-    /(?:和|跟|陪|约了|约好和)([\u4e00-\u9fa5A-Za-z0-9]{2,4}?)(?=一起|吃|喝|聊|去|看|不吃|喜欢|对|约好|，|,)/,
-    /^([\u4e00-\u9fa5]{2,3})(?=不吃|喜欢|最爱|讨厌|对.{1,8}过敏|约好|今天|最近)/,
+    /(?:刚认识的|新认识的|朋友|同事|同学|室友)([\u4e00-\u9fa5A-Za-z0-9]{1,6}?)(?=不吃|喜欢|最爱|讨厌|对|过敏|忌口|约好|约了|说|聊|今天|明天|下周|周末|生日|，|,|。)/g,
+    /(?:和|跟|陪|约了|约好和)([\u4e00-\u9fa5A-Za-z0-9]{2,4}?)(?=从|一起|吃|喝|聊|去|看|通了|不吃|喜欢|对|约好|，|,)/g,
+    /(?:^|[，,。！？!?\s])([\u4e00-\u9fa5]{2,3})(?=最近|不吃|喜欢|最爱|讨厌|把.{1,10}借我|生日|对.{1,8}过敏|约好)/g,
   ];
   for (const re of patterns) {
-    const m = s.match(re);
-    if (m && m[1]) {
-      const cand = m[1].trim();
-      if (cand && !['今天', '明天', '周末', '下周', '我们', '自己'].includes(cand)) {
-        return cand;
-      }
+    for (const m of s.matchAll(re)) {
+      if (m && m[1]) addCand(m[1]);
     }
   }
-  return '新朋友';
+  return found;
+}
+
+function inferFirstFriendNameFromColdStartText(rawText) {
+  const names = inferColdStartFriendNames(rawText);
+  return names[0] || '新朋友';
 }
 
 async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
-  // UX-P1-01: On a 0-person account, Stream-First capture MUST auto-create the mentioned friend + fact + note!
+  // UX-P1-01: On a 0-person account, Stream-First capture (including pure-.m4a backend ASR) MUST auto-create mentioned friends!
+  const resolvedRaw = String(finalRaw || captureResp?.transcript || '').trim();
   const inboxPage = await apiJson('/inbox?status=open&limit=20', { skipClearOffline: true }).catch(() => ({ items: [] }));
   const openItems = Array.isArray(inboxPage?.items) ? inboxPage.items : [];
   const newPersonItems = openItems.filter(
@@ -8155,18 +8453,40 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
 
   const createdPersonIds = [];
   if (newPersonItems.length) {
+    const summaryByMention = new Map();
     for (const it of newPersonItems) {
+      if (it.mention && it.summary) summaryByMention.set(String(it.mention).trim(), String(it.summary).trim());
+      const mentionText = `${it.mention || ''} ${it.summary || ''}`;
+      const inferredTier = /(总监|主管|老板|领导|房东|前任|催收|违约|推翻|留痕|抄送)/.test(mentionText)
+        ? 'silver'
+        : 'gold';
       try {
         await apiJson(`/inbox/${it.id}:resolve`, {
           method: 'POST',
-          body: { action: 'create_person', displayName: it.mention, tier: 'gold' },
+          body: { action: 'create_person', displayName: it.mention, tier: inferredTier },
         });
+        if (inferredTier === 'silver') markSilverVaultUnlocked();
       } catch (err) {
         logDebugError('autoPromoteColdStartFirstPerson.resolveInbox', err);
       }
     }
+    // Also auto-confirm any initial `fact_confirm` inbox items generated during 0-friend cold-start creation
+    const followInbox = await apiJson('/inbox?status=open&limit=20', { skipClearOffline: true }).catch(() => ({ items: [] }));
+    const confirmFactItems = (Array.isArray(followInbox?.items) ? followInbox.items : []).filter(
+      (it) => it && it.kind === 'fact_confirm',
+    );
+    for (const fit of confirmFactItems) {
+      try {
+        const body = { action: 'confirm' };
+        if (fit.personId) body.targetPersonId = fit.personId;
+        await apiJson(`/inbox/${fit.id}:resolve`, { method: 'POST', body });
+      } catch (err) {
+        logDebugError('autoPromoteColdStartFirstPerson.confirmFact', err);
+      }
+    }
     await refreshBootstrap({ keepPersonId: false });
     if (state.people.length) {
+      const snapshotIds = state.people.map((sp) => sp.id);
       return {
         promoted: true,
         splits: state.people.map((sp) => ({
@@ -8174,65 +8494,80 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
           personName: sp.name,
           tier: sp.tier,
           recordId: sp.records?.[0]?.id || null,
-          body: finalRaw,
+          body: stripMachinePrefixes(
+            sp.records?.[0]?.summary
+            || sp.records?.[0]?.text
+            || summaryByMention.get(sp.name)
+            || resolvedRaw
+            || '已建页归档',
+          ),
         })),
         cleanupUndo: async () => {
           if (captureResp?.captureId) {
             await apiJson(`/captures/${captureResp.captureId}:undo`, { method: 'POST', body: {} }).catch(() => {});
           }
           await Promise.allSettled(
-            state.people.map((sp) => apiJson(`/persons/${sp.id}`, { method: 'DELETE' })),
+            snapshotIds.map((pid) => apiJson(`/persons/${pid}`, { method: 'DELETE' })),
           );
         },
       };
     }
   }
 
+  if (!resolvedRaw) {
+    return { promoted: false, splits: [], cleanupUndo: null };
+  }
+
   // Fallback direct creation when LLM extractor had 0 existing names to match against
-  const friendName = inferFirstFriendNameFromColdStartText(finalRaw);
-  const createdPerson = await apiJson('/persons', {
-    method: 'POST',
-    body: {
-      nameCn: friendName,
-      roleTag: '朋友',
-      shortMemo: finalRaw.slice(0, 120),
-      tier: 'gold',
-    },
-  });
-  if (createdPerson?.id) {
-    createdPersonIds.push(createdPerson.id);
-    const mat = await apiJson(`/persons/${createdPerson.id}/materials`, {
+  const friendNames = inferColdStartFriendNames(resolvedRaw);
+  const targetNames = friendNames.length ? friendNames.slice(0, 3) : ['新朋友'];
+  const splits = [];
+  for (const friendName of targetNames) {
+    const createdPerson = await apiJson('/persons', {
       method: 'POST',
       body: {
-        kind: 'note',
-        title: `${friendName} · 初识随记`,
-        body: finalRaw,
-        happenedOn: formatLocalIsoDate(new Date()),
+        nameCn: friendName,
+        roleTag: '朋友',
+        shortMemo: resolvedRaw.slice(0, 120),
+        tier: 'gold',
       },
     });
-    if (TABOO_KEYWORD_RE.test(finalRaw) || /(喜欢|爱吃|爱喝|偏好)/.test(finalRaw)) {
-      const catKey = detectFactCategoryKey(finalRaw, 'gold');
-      const spec = getFactCategorySpec(catKey);
-      await apiJson(`/persons/${createdPerson.id}/facts`, {
+    if (createdPerson?.id) {
+      createdPersonIds.push(createdPerson.id);
+      const mat = await apiJson(`/persons/${createdPerson.id}/materials`, {
         method: 'POST',
         body: {
-          type: spec.type,
-          polarity: spec.polarity,
-          content: finalRaw.slice(0, 140),
+          kind: 'note',
+          title: '随手记',
+          body: resolvedRaw,
+          happenedOn: formatLocalIsoDate(new Date()),
         },
-      }).catch((err) => logDebugError('autoPromoteColdStart.fact', err));
+      });
+      if (TABOO_KEYWORD_RE.test(resolvedRaw) || /(喜欢|爱吃|爱喝|偏好)/.test(resolvedRaw)) {
+        const catKey = detectFactCategoryKey(resolvedRaw, 'gold');
+        const spec = getFactCategorySpec(catKey);
+        await apiJson(`/persons/${createdPerson.id}/facts`, {
+          method: 'POST',
+          body: {
+            type: spec.type,
+            polarity: spec.polarity,
+            content: resolvedRaw.slice(0, 140),
+          },
+        }).catch((err) => logDebugError('autoPromoteColdStart.fact', err));
+      }
+      splits.push({
+        personId: createdPerson.id,
+        personName: friendName,
+        tier: 'gold',
+        recordId: mat?.id || null,
+        body: resolvedRaw,
+      });
     }
+  }
+  if (splits.length) {
     return {
       promoted: true,
-      splits: [
-        {
-          personId: createdPerson.id,
-          personName: friendName,
-          tier: 'gold',
-          recordId: mat?.id || null,
-          body: finalRaw,
-        },
-      ],
+      splits,
       cleanupUndo: async () => {
         if (captureResp?.captureId) {
           await apiJson(`/captures/${captureResp.captureId}:undo`, { method: 'POST', body: {} }).catch(() => {});
@@ -8273,7 +8608,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       ? [state.capWechatFile]
       : (wechatInput && wechatInput.files && wechatInput.files.length ? Array.from(wechatInput.files).slice(0, 9) : []));
 
-  // UX-P1-04 & UX-P0-04: Multi-photo batch upload (up to 9 photos) OR 1-tap WeChat Screenshot OCR from Photo tab!
+  // UX-P1-04 & UX-P0-04: Multi-photo batch upload (up to 9 photos) OR 1-tap WeChat Screenshot from Photo tab!
   if (state.capMode === 'photo' && !options.fromVoiceArc && !photoAsWechatOcr) {
     const targetP = p || currentPerson();
     if (!targetP) {
@@ -8346,7 +8681,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
             personName: targetP.name,
             tier: targetP.tier,
             recordId: createdMatIds[0] || null,
-            body: raw || `共 ${createdMatIds.length} 张照片（已剥离 EXIF）`,
+            body: raw || `共 ${createdMatIds.length} 张生活相片`,
           },
         ],
         undoDeadline: new Date(Date.now() + 6000).toISOString(),
@@ -8365,24 +8700,33 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
     }
   }
 
-  // Gather any live Capture Sheet voice recording before submission
+  // Gather any live or just-stopped Capture Sheet voice recording before submission
   let audioBlob = options.audioBlob || null;
   let audioFilename = options.audioFilename || null;
   let speechSessionId = options.speechSessionId || null;
 
   if (!options.fromVoiceArc && state.capMode === 'voice') {
     const cvState = state.capVoice;
-    if (cvState.recording && cvState.mode === 'ios_native' && cvState.sessionId) {
+    if (cvState.mode === 'ios_native' && (cvState.sessionId || cvState.nativeAudioUrl)) {
       const sid = cvState.sessionId;
-      speechSessionId = sid;
-      const waitFinal = new Promise((resolve) => {
-        if (cvState.nativeAudioUrl) { resolve({ audioUrl: cvState.nativeAudioUrl }); return; }
-        const t = setTimeout(() => { cvState.finalResolver = null; resolve(null); }, 2000);
-        cvState.finalResolver = (ev) => { clearTimeout(t); resolve(ev); };
-      });
-      stopNativeSpeech(sid);
-      setNativeIdleTimer(false);
-      await waitFinal;
+      if (sid) speechSessionId = sid;
+      if (cvState.recording && sid) {
+        const waitFinal = new Promise((resolve) => {
+          if (cvState.nativeAudioUrl) { resolve({ audioUrl: cvState.nativeAudioUrl }); return; }
+          const t = setTimeout(() => { cvState.finalResolver = null; resolve(null); }, 3000);
+          cvState.finalResolver = (ev) => { clearTimeout(t); resolve(ev); };
+        });
+        stopNativeSpeech(sid);
+        setNativeIdleTimer(false);
+        await waitFinal;
+      } else if (!cvState.nativeAudioUrl && sid) {
+        // User tapped "结束录音" moments earlier; wait briefly if speech.final .m4a flush is still arriving
+        await new Promise((resolve) => {
+          if (cvState.nativeAudioUrl) { resolve({ audioUrl: cvState.nativeAudioUrl }); return; }
+          const t = setTimeout(() => { cvState.finalResolver = null; resolve(null); }, 2500);
+          cvState.finalResolver = (ev) => { clearTimeout(t); resolve(ev); };
+        });
+      }
       if (cvState.nativeAudioUrl) {
         try {
           const fetchUrl = withNativeAudioToken(cvState.nativeAudioUrl);
@@ -8393,7 +8737,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
             const b = await audioResp.blob();
             if (b && b.size > 64) {
               audioBlob = b;
-              audioFilename = `voice_${sid.slice(0, 8)}.m4a`;
+              audioFilename = `voice_${(sid || 'cap').slice(0, 8)}.m4a`;
             }
           }
         } catch (err) {
@@ -8595,9 +8939,19 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       });
     }
 
-    // UX-P1-01: Stream-First 0-Person Cold-Start Auto-Create!
-    if (hadZeroPeopleBefore && finalRaw && (!res || !Array.isArray(res.splits) || res.splits.length === 0)) {
-      const promoted = await autoPromoteColdStartFirstPerson(finalRaw, res);
+    const resolvedCaptureText = finalRaw || String(res?.transcript || '').trim();
+    const hasPendingColdStartInbox = Boolean(
+      (Array.isArray(res?.inboxItemIds) && res.inboxItemIds.length > 0)
+      || Number(res?.pendingCount || 0) > 0,
+    );
+
+    // UX-P1-01: Stream-First 0-Person Cold-Start Auto-Create (works for both text & pure-.m4a backend ASR)!
+    if (
+      hadZeroPeopleBefore
+      && (resolvedCaptureText || hasPendingColdStartInbox)
+      && (!res || !Array.isArray(res.splits) || res.splits.length === 0)
+    ) {
+      const promoted = await autoPromoteColdStartFirstPerson(resolvedCaptureText, res);
       if (promoted.promoted) {
         res = {
           ...(res || {}),
@@ -8617,7 +8971,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
     if (taEl) taEl.value = '';
     closeAllSheets();
     closeVoiceArc({ clearDraft: true, skipCancelBridge: Boolean(speechSessionId) });
-    showDispatchReceipt(res, { draftText: finalRaw });
+    showDispatchReceipt(res, { draftText: resolvedCaptureText });
     const keepCurrent = !hadZeroPeopleBefore;
     const receiptEl = document.getElementById('dispatchReceipt');
     if (receiptEl) {
@@ -9187,6 +9541,60 @@ function startWebVoiceCapture() {
 
 function handleNativeSpeechEvent(ev) {
   if (!ev || typeof ev !== 'object') return;
+
+  const cupV = state.cupidVoice;
+  if (cupV.sessionId && ev.sessionId && ev.sessionId === cupV.sessionId) {
+    if (ev.type === 'speech.ready') {
+      cupV.mode = 'ios_native';
+      syncCupidVoiceBtnUi();
+      return;
+    }
+    if (ev.type === 'speech.level') {
+      return;
+    }
+    if (ev.type === 'speech.partial') {
+      if (!cupV.recording) return;
+      const text = [ev.transcript || '', ev.volatileTail || ''].filter(Boolean).join('').trim();
+      const inp = document.getElementById('cupidChatInput');
+      if (inp && text) {
+        const prefix = cupV.baseText ? `${cupV.baseText} ` : '';
+        inp.value = `${prefix}${text}`.trim();
+        autoResizeCupidInput(inp);
+      }
+      return;
+    }
+    if (ev.type === 'speech.final') {
+      cupV.nativeAudioUrl = ev.audioUrl || null;
+      const finalTranscript = String(ev.transcript || '').trim();
+      const inp = document.getElementById('cupidChatInput');
+      if (inp && finalTranscript) {
+        const prefix = cupV.baseText ? `${cupV.baseText} ` : '';
+        inp.value = `${prefix}${finalTranscript}`.trim();
+        autoResizeCupidInput(inp);
+      }
+      if (typeof cupV.finalResolver === 'function') {
+        const done = cupV.finalResolver;
+        cupV.finalResolver = null;
+        done(ev);
+      }
+      return;
+    }
+    if (ev.type === 'speech.error' || ev.type === 'audio.interrupted') {
+      const fatalAudio = ev.type === 'audio.interrupted' || ev.fatal === true || ev.audioStopped === true;
+      if (!fatalAudio && cupV.recording) {
+        return;
+      }
+      setNativeIdleTimer(false);
+      if (typeof cupV.finalResolver === 'function') {
+        const done = cupV.finalResolver;
+        cupV.finalResolver = null;
+        done(null);
+      }
+      stopCupidVoiceDictation({ skipCancelBridge: true });
+      return;
+    }
+  }
+
   const cv = state.capVoice;
   if (cv.sessionId && ev.sessionId && ev.sessionId === cv.sessionId) {
     if (ev.type === 'speech.ready') {
@@ -9231,6 +9639,11 @@ function handleNativeSpeechEvent(ev) {
       return;
     }
     if (ev.type === 'speech.error' || ev.type === 'audio.interrupted') {
+      const fatalAudio = ev.type === 'audio.interrupted' || ev.fatal === true || ev.audioStopped === true;
+      if (!fatalAudio && cv.recording) {
+        syncCaptureVoiceUi('正在录制原声语音 · 结束后自动智能转写');
+        return;
+      }
       setNativeIdleTimer(false);
       if (typeof cv.finalResolver === 'function') {
         const done = cv.finalResolver;
@@ -9249,6 +9662,7 @@ function handleNativeSpeechEvent(ev) {
   if (ev.type === 'speech.ready') {
     if (!va.open) return;
     va.mode = 'ios_native';
+    va.isIosNativeSession = true;
     triggerHaptic('voiceArm');
     updateVoiceArcTimerText();
     return;
@@ -9285,12 +9699,20 @@ function handleNativeSpeechEvent(ev) {
     return;
   }
   if (ev.type === 'speech.error' || ev.type === 'audio.interrupted') {
-    setNativeIdleTimer(false);
     const partial = String(ev.partialTranscript || '').trim();
     const inp = document.getElementById('voiceArcInput');
     if (inp && partial && !inp.value.trim()) {
       inp.value = partial;
     }
+    const fatalAudio = ev.type === 'audio.interrupted' || ev.fatal === true || ev.audioStopped === true;
+    if (!fatalAudio && va.open && va.isIosNativeSession) {
+      if (inp && !inp.value.trim()) {
+        inp.placeholder = '正在录制原声语音，说完点下方按钮自动智能识别…';
+      }
+      return;
+    }
+    setNativeIdleTimer(false);
+    va.isIosNativeSession = false;
     if (typeof va.finalResolver === 'function') {
       const done = va.finalResolver;
       va.finalResolver = null;
@@ -9329,6 +9751,7 @@ function openVoiceArc() {
   va.recordedBlob = null;
   va.nativeAudioUrl = null;
   va.nativeDurationMs = 0;
+  va.isIosNativeSession = false;
   va.finalResolver = null;
   va.sessionId = makeUuid();
   va.startedAt = Date.now();
@@ -9353,6 +9776,7 @@ function openVoiceArc() {
 
   if (isNativeIos() && hasNativeChannel('mwSpeech')) {
     va.mode = 'ios_native';
+    va.isIosNativeSession = true;
     setNativeIdleTimer(true);
     const contextualStrings = state.people.map((x) => x.name).filter(Boolean).slice(0, 60);
     const started = startNativeSpeech({
@@ -9365,6 +9789,7 @@ function openVoiceArc() {
       preferOnDevice: true,
     });
     if (!started) {
+      va.isIosNativeSession = false;
       setNativeIdleTimer(false);
       enterVoiceArcManualMode('原生语音通道暂不可用，可直接键入或粘贴随记…');
     }
@@ -9377,10 +9802,11 @@ function openVoiceArc() {
 function closeVoiceArc({ clearDraft = true, skipCancelBridge = false } = {}) {
   const va = state.voiceArc;
   const prevSessionId = va.sessionId;
-  const wasIosNative = va.mode === 'ios_native';
+  const wasIosNative = va.mode === 'ios_native' || va.isIosNativeSession;
 
   va.open = false;
   va.mode = 'idle';
+  va.isIosNativeSession = false;
   va.submitting = false;
   va.paused = false;
   va.pausedElapsedMs = 0;
@@ -9443,7 +9869,7 @@ async function submitVoiceArc(autoMulti) {
     let audioFilename = 'voice.m4a';
     const sessionId = va.sessionId;
 
-    if (va.mode === 'ios_native' && sessionId) {
+    if ((va.mode === 'ios_native' || va.isIosNativeSession) && sessionId) {
       const waitFinal = new Promise((resolve) => {
         if (va.nativeAudioUrl) {
           resolve({ audioUrl: va.nativeAudioUrl });
@@ -9452,7 +9878,7 @@ async function submitVoiceArc(autoMulti) {
         const t = setTimeout(() => {
           va.finalResolver = null;
           resolve(null);
-        }, 2500);
+        }, 3000);
         va.finalResolver = (ev) => {
           clearTimeout(t);
           resolve(ev);
@@ -9568,12 +9994,12 @@ async function sendStepUpOtpChallenge() {
     });
     if (!state.stepUpState) return;
     ctx.challengeId = ch?.challengeId || null;
-    ctx.devOtpCode = ch?.devOtpCode || null;
+    ctx.devOtpCode = (ch?.devOtpCode && state.authCapabilities?.devQuickLoginEnabled) ? ch.devOtpCode : null;
     if (ctx.devOtpCode) {
-      if (devText) devText.textContent = `本地开发验证码：${ctx.devOtpCode}`;
+      if (devText) devText.textContent = `测试环境验证码：${ctx.devOtpCode}`;
       if (devHint) devHint.hidden = false;
       if (inp) inp.value = ctx.devOtpCode;
-      if (statusEl) statusEl.textContent = '开发模式已预填验证码，轻点下方按钮完成验证。';
+      if (statusEl) statusEl.textContent = '已填入测试验证码，轻点下方按钮完成验证。';
     } else {
       if (inp) {
         inp.value = '';
@@ -9610,7 +10036,7 @@ async function handleStepUpOtpSubmit(e) {
 
   ctx.verifying = true;
   if (confirmBtn) confirmBtn.disabled = true;
-  if (statusEl) statusEl.textContent = '正在核验二次身份授权…';
+  if (statusEl) statusEl.textContent = '正在核验安全验证码…';
   try {
     const verified = await apiJson('/auth/email/otp:verify', {
       method: 'POST',
@@ -9622,7 +10048,7 @@ async function handleStepUpOtpSubmit(e) {
       },
     });
     if (!verified || !verified.reauthToken) {
-      throw new Error('未获取到有效二次验证令牌，请重新发送验证码');
+      throw new Error('安全验证未完成，请重新发送验证码');
     }
     closeStepUpModal(verified.reauthToken);
   } catch (err) {
@@ -9677,7 +10103,7 @@ function requestStepUpReauthToken({
   });
 }
 
-/* PIPL Art. 14/15 Consent Management Helpers */
+/* Privacy Consent Management Helpers */
 function latestConsentMap(items) {
   const map = new Map();
   (items || []).forEach((rec) => {
@@ -9708,7 +10134,7 @@ function renderSettingsConsentsList(container, items) {
         <div style="min-width:0;flex:1;">
           <div style="font-size:13px;font-weight:600;">${escapeHtml(spec.title)}</div>
           <div style="font-size:11.5px;opacity:0.74;margin-top:2px;">${escapeHtml(spec.desc)}</div>
-          <div style="font-size:11px;opacity:0.62;margin-top:2px;">版本 ${PIPL_POLICY_VERSION} · ${escapeHtml(statusLabel)}</div>
+          <div style="font-size:11px;opacity:0.62;margin-top:2px;">${escapeHtml(statusLabel)}</div>
         </div>
         <button class="s-pill ${granted ? 'is-active' : ''}" data-consent-kind="${escapeHtml(spec.kind)}" data-consent-granted="${granted ? '1' : '0'}" type="button" aria-pressed="${granted ? 'true' : 'false'}">${granted ? '已同意' : '重新同意'}</button>
       </div>
@@ -9756,7 +10182,6 @@ async function loadAndRenderConsents(container) {
 function renderSettingsAiConsentBox(container, consentsContainer, aiConsent) {
   if (!container) return;
   const granted = Boolean(aiConsent && aiConsent.granted);
-  const stdLabel = aiConsent?.aigcStandard || 'GB 45438-2025';
   const verLabel = aiConsent?.policyVersion || PIPL_POLICY_VERSION;
   const noTrain = aiConsent?.trainAiOptOut !== false;
   container.innerHTML = `
@@ -9765,8 +10190,8 @@ function renderSettingsAiConsentBox(container, consentsContainer, aiConsent) {
         <div style="font-size:13.5px;font-weight:600;">${granted ? '已开启 AI 陪伴与整理' : '已暂停 AI 处理'}</div>
         <div style="font-size:11.5px;opacity:0.80;margin-top:3px;line-height:1.5;">
           ${granted
-            ? `丘比特与智能整理仅在主动使用时处理必要上下文，${noTrain ? '默认永不用于模型训练' : '受隐私协议约束'}（${escapeHtml(stdLabel)} · ${escapeHtml(verLabel)}）。`
-            : `已暂停丘比特对话与 AI 整理；你的私人手帐仍可正常浏览与手动保存，随时可重新开启（${escapeHtml(stdLabel)}）。`}
+            ? `丘比特陪伴与智能整理仅在你主动使用时开启，${noTrain ? '默认永不用于任何 AI 模型训练' : '严格遵守隐私协议保护'}。`
+            : '已暂停丘比特对话与智能整理；你的私人手帐仍可正常浏览与手动记录，随时可重新开启。'}
         </div>
       </div>
       <button class="s-pill ${granted ? 'is-active' : ''}" id="btnToggleAiConsent" type="button" aria-pressed="${granted ? 'true' : 'false'}">${granted ? '已开启 AI 陪伴与整理' : '已暂停 AI 处理'}</button>
@@ -9866,21 +10291,21 @@ function renderBiometricsSettingsRow(rootEl) {
 }
 
 const SETTINGS_TIMEZONE_OPTIONS = [
-  { value: 'Asia/Shanghai', label: '北京时间（Asia/Shanghai）' },
-  { value: 'Asia/Hong_Kong', label: '香港时间（Asia/Hong_Kong）' },
-  { value: 'Asia/Taipei', label: '台北时间（Asia/Taipei）' },
-  { value: 'Asia/Singapore', label: '新加坡（Asia/Singapore）' },
-  { value: 'Asia/Tokyo', label: '东京（Asia/Tokyo）' },
-  { value: 'Europe/London', label: '伦敦（Europe/London）' },
-  { value: 'America/New_York', label: '纽约（America/New_York）' },
-  { value: 'America/Los_Angeles', label: '洛杉矶（America/Los_Angeles）' },
-  { value: 'UTC', label: '协调世界时（UTC）' },
+  { value: 'Asia/Shanghai', label: '北京时间' },
+  { value: 'Asia/Hong_Kong', label: '香港时间' },
+  { value: 'Asia/Taipei', label: '台北时间' },
+  { value: 'Asia/Singapore', label: '新加坡时间' },
+  { value: 'Asia/Tokyo', label: '东京时间' },
+  { value: 'Europe/London', label: '伦敦时间' },
+  { value: 'America/New_York', label: '纽约时间' },
+  { value: 'America/Los_Angeles', label: '洛杉矶时间' },
+  { value: 'UTC', label: '标准世界时间' },
 ];
 
 function renderExportHistoryList(container, items) {
   if (!container) return;
   if (!Array.isArray(items) || !items.length) {
-    container.innerHTML = '<div style="font-size:11.5px;opacity:0.78;">暂未导出过数据归档，需要时可随时发起实时导出。</div>';
+    container.innerHTML = '<div style="font-size:11.5px;opacity:0.78;">暂未导出过手帐备份，需要时可随时打包保存。</div>';
     return;
   }
   const statusMap = {
@@ -9895,7 +10320,7 @@ function renderExportHistoryList(container, items) {
     const dtStr = formatShortDate(item.completedAt || item.createdAt || '');
     const st = statusMap[String(item.status || '').toLowerCase()] || '已归档';
     const kb = item.byteSize ? `${Math.max(1, Math.round(Number(item.byteSize) / 1024))} KB` : '';
-    const sha = item.sha256Hex ? `SHA-256 ${String(item.sha256Hex).slice(0, 10)}…` : '';
+    const sha = item.sha256Hex ? `校验码 ${String(item.sha256Hex).slice(0, 8)}…` : '';
     return `
       <div class="export-history-row">
         <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(dtStr || '近期')} · ${escapeHtml(st)}${kb ? ` · ${escapeHtml(kb)}` : ''}</span>
@@ -9965,10 +10390,10 @@ async function handleBiometricsToggleClick(rootEl) {
   }
 }
 
-/* Sheet 4: 设置 · 关怀偏好 · 时区 · 生物锁 · 真实 PIPL 数据主权导出 · 导出历史 · 同意管理 · 账号注销 */
+/* Sheet 4: 设置与隐私安全 */
 function openSettingsSheet() {
   const body = document.getElementById('settingsSheetBody');
-  const email = state.session?.email || '当前加密会话';
+  const email = state.session?.email || '当前私密会话';
   const nativeBio = isNativeIos() && hasNativeChannel('mwBiometrics');
   const lateNightOn = state.preferences?.lateNightCareEnabled !== false;
   const currentTz = state.preferences?.timezone || 'Asia/Shanghai';
@@ -9985,11 +10410,12 @@ function openSettingsSheet() {
     }
   });
 
-  const hasDemoInSettings = state.people.some((p) => p.isDemoSeed || DEMO_SEED_CANONICAL_NAMES.has(p.name));
+  const hasDemoInSettings = Boolean(state.authCapabilities?.devQuickLoginEnabled)
+    && state.people.some((p) => p.isDemoSeed === true);
 
   body.innerHTML = `
     <div class="s-card">
-      <div class="s-label"><span>光影与琉璃氛围</span><span>Lumina 实时生效</span></div>
+      <div class="s-label"><span>光影与琉璃氛围</span><span>实时切换</span></div>
       <div class="s-pill-row">
         <button class="s-pill ${state.lighting === 'daylight' ? 'is-active' : ''}" data-set-light="daylight" type="button">晨光通透（原图不虚化）</button>
         <button class="s-pill ${state.lighting === 'evening' ? 'is-active' : ''}" data-set-light="evening" type="button">暮色深琉璃</button>
@@ -9997,7 +10423,7 @@ function openSettingsSheet() {
     </div>
 
     <div class="s-card">
-      <div class="s-label"><span>隐私与账户安全</span><span>独立加密空间</span></div>
+      <div class="s-label"><span>隐私与账户安全</span><span>专属私密空间</span></div>
       <div style="font-size:12.5px;opacity:0.82;">已登录：${escapeHtml(email)}</div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
         <div>
@@ -10014,11 +10440,11 @@ function openSettingsSheet() {
     </div>
 
     <div class="s-card">
-      <div class="s-label"><span>数据主权（《个保法》第 45/47 条）</span><span>GB 45438-2025</span></div>
+      <div class="s-label"><span>手帐导出与备份</span><span>完整归你所有</span></div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
         <div>
-          <div style="font-size:13px;font-weight:600;">导出全部加密手帐（.zip + SHA-256）</div>
-          <div style="font-size:11.5px;opacity:0.78;">需通过邮箱二次验证，含原文、照片、喜好忌口与同意记录</div>
+          <div style="font-size:13px;font-weight:600;">打包导出全部私人手帐</div>
+          <div style="font-size:11.5px;opacity:0.78;">需通过邮箱安全验证，包含全部手帐原文、相片、喜好忌口与提醒</div>
         </div>
         <button class="s-pill is-active" id="btnExportData" type="button">实时导出</button>
       </div>
@@ -10052,7 +10478,7 @@ function openSettingsSheet() {
     </div>
 
     <div class="s-card">
-      <div class="s-label"><span>隐私同意管理（《个保法》第 14/15 条）</span><span>可随时撤回</span></div>
+      <div class="s-label"><span>隐私与 AI 权限管理</span><span>可随时开关</span></div>
       <div id="settingsAiConsentMount"></div>
       <div id="settingsConsentsList" style="display:flex;flex-direction:column;gap:4px;">
         <div style="font-size:12px;opacity:0.78;">正在读取你的隐私同意记录…</div>
@@ -10060,12 +10486,12 @@ function openSettingsSheet() {
     </div>
 
     <div class="s-card is-danger-card">
-      <div class="s-label"><span>永久注销与密钥粉碎（《个保法》第 47 条）</span><span>不可撤销</span></div>
-      <div style="font-size:12px;line-height:1.58;opacity:0.86;">注销将通过加密粉碎立即销毁你的独立账户主密钥（DEK）并清空全部手帐、照片、语音与聊天记录，无法找回。</div>
-      <button class="s-btn-danger" id="btnDeleteAccount" type="button">永久注销账号并粉碎全部数据</button>
+      <div class="s-label"><span>永久注销账号</span><span>不可恢复</span></div>
+      <div style="font-size:12px;line-height:1.58;opacity:0.86;">注销账号将立即永久销毁你的专属加密密钥并清空全部手帐、相片、语音与聊天记录，无法找回。</div>
+      <button class="s-btn-danger" id="btnDeleteAccount" type="button">永久注销账号并清空全部数据</button>
       <div class="delete-confirm-box" id="deleteAccountConfirmBox" hidden>
         <strong>确认永久注销账号？</strong>
-        <span>点击下方按钮后将发送 6 位邮箱安全验证码完成二次身份核验，验证通过后立即执行不可逆加密粉碎。</span>
+        <span>点击下方按钮后将发送 6 位邮箱安全验证码核验身份，验证通过后立即彻底清空数据。</span>
         <div style="display:flex;gap:8px;margin-top:2px;">
           <button class="s-btn-danger" id="btnConfirmDeleteProceed" type="button" style="flex:1;">确认并发送验证码</button>
           <button class="s-pill" id="btnCancelDeleteProceed" type="button">暂不注销</button>
@@ -10183,16 +10609,16 @@ function openSettingsSheet() {
 async function handleLivePiplExport(statusEl, historyContainer = null) {
   if (!state.session?.email) return;
   const reauthToken = await requestStepUpReauthToken({
-    title: '二次安全验证 · 数据主权导出',
-    description: '依据《个人信息保护法》第 45 条，打包导出解密手帐前需完成邮箱一次性验证码校验。',
-    confirmLabel: '验证并导出 (.zip)',
+    title: '邮箱安全验证 · 导出全部手帐',
+    description: '为保护你的私人手帐不被他人导出，打包前请输入邮箱收到的 6 位安全验证码。',
+    confirmLabel: '验证并导出',
     danger: false,
   });
   if (!reauthToken) {
     if (statusEl) statusEl.textContent = '已取消数据导出';
     return;
   }
-  if (statusEl) statusEl.textContent = '二次授权已通过，正在打包解密归档…';
+  if (statusEl) statusEl.textContent = '验证已通过，正在打包手帐备份…';
   try {
     const exp = await apiJson('/me/exports', {
       method: 'POST',
@@ -10221,16 +10647,16 @@ async function handleLivePiplExport(statusEl, historyContainer = null) {
     const blob = await dlResp.blob();
     const kbText = ` · ${Math.max(1, Math.round(blob.size / 1024))} KB`;
     const filename = `mindweave_export_${String(exp.exportId || 'archive').slice(0, 8)}.zip`;
-    const shaShort = (exp.sha256Hex || '').slice(0, 20);
+    const shaShort = (exp.sha256Hex || '').slice(0, 16);
 
     if (isNativeIos() && hasNativeChannel('mwShare')) {
-      if (statusEl) statusEl.textContent = `归档已就绪${kbText}，正在唤起 iOS 系统分享保存…`;
+      if (statusEl) statusEl.textContent = `归档已就绪${kbText}，正在唤起系统分享保存…`;
       const base64Data = await blobToBase64(blob);
       const shareRes = await shareNativeFile({
         filename,
         mimeType: 'application/zip',
         base64Data,
-        title: '心络 MindWeave 数据主权归档包',
+        title: '心络 MindWeave 手帐完整备份包',
       });
       if (!shareRes || !shareRes.ok) {
         const reason = shareRes?.error || '系统分享面板调用失败';
@@ -10240,10 +10666,10 @@ async function handleLivePiplExport(statusEl, historyContainer = null) {
       }
       if (shareRes.completed) {
         triggerHaptic('success');
-        if (statusEl) statusEl.textContent = `✓ 已通过系统分享保存${kbText} · SHA-256: ${shaShort}…`;
-        showToast('✓ 已通过系统分享交付完整 GB 45438-2025 归档包');
+        if (statusEl) statusEl.textContent = `✓ 已通过系统分享保存${kbText}${shaShort ? ` · 校验码 ${shaShort}…` : ''}`;
+        showToast('✓ 已通过系统分享保存完整手帐备份包');
       } else {
-        if (statusEl) statusEl.textContent = `已关闭系统分享面板（未保存）${kbText} · SHA-256: ${shaShort}…`;
+        if (statusEl) statusEl.textContent = `已关闭系统分享面板（未保存）${kbText}${shaShort ? ` · 校验码 ${shaShort}…` : ''}`;
         showToast('已取消保存，可再次点击导出');
       }
     } else {
@@ -10261,8 +10687,8 @@ async function handleLivePiplExport(statusEl, historyContainer = null) {
         state.objectUrls.delete(url);
       }, 60000);
       state.objectUrlTimers.add(revokeTimer);
-      if (statusEl) statusEl.textContent = `✓ 导出包已开始下载${kbText} · SHA-256: ${shaShort}…`;
-      showToast('✓ 已生成完整 GB 45438-2025 数据主权归档包');
+      if (statusEl) statusEl.textContent = `✓ 导出包已开始下载${kbText}${shaShort ? ` · 校验码 ${shaShort}…` : ''}`;
+      showToast('✓ 已生成完整手帐备份包');
     }
 
     if (statusEl && exp.sha256Hex) {
@@ -10270,10 +10696,10 @@ async function handleLivePiplExport(statusEl, historyContainer = null) {
       copyBtn.type = 'button';
       copyBtn.className = 's-pill';
       copyBtn.style.marginLeft = '8px';
-      copyBtn.textContent = '复制 SHA-256';
+      copyBtn.textContent = '复制校验码';
       copyBtn.addEventListener('click', async () => {
         const res = await copyToClipboard(exp.sha256Hex, { localOnly: false });
-        if (res?.ok) showToast('✓ 已复制归档包 SHA-256 校验值');
+        if (res?.ok) showToast('✓ 已复制备份包防篡改校验码');
       });
       statusEl.appendChild(copyBtn);
     }
@@ -10289,16 +10715,16 @@ async function handleLivePiplExport(statusEl, historyContainer = null) {
 async function handleLiveAccountDelete(statusEl) {
   if (!state.session?.email) return;
   const reauthToken = await requestStepUpReauthToken({
-    title: '最终安全验证 · 永久注销并粉碎数据',
-    description: '此操作不可撤销：验证通过后将立即销毁你的独立加密主密钥（DEK）并清空全部手帐数据。',
-    confirmLabel: '确认永久注销并粉碎',
+    title: '最终安全验证 · 永久注销账号',
+    description: '此操作不可恢复：验证通过后将立即永久销毁你的专属加密密钥并清空全部手帐数据。',
+    confirmLabel: '确认永久注销',
     danger: true,
   });
   if (!reauthToken) {
     if (statusEl) statusEl.textContent = '已取消账号注销';
     return;
   }
-  if (statusEl) statusEl.textContent = '正在执行密钥粉碎与账号注销…';
+  if (statusEl) statusEl.textContent = '正在永久清空数据并注销账号…';
   try {
     await apiJson('/me', {
       method: 'DELETE',
@@ -10307,7 +10733,7 @@ async function handleLiveAccountDelete(statusEl) {
     await purgeAllNativeData();
     resetAllAccountState({ skipNativePurge: true });
     openAuthGate();
-    showToast('✓ 账号已永久注销，加密主密钥与全部数据已粉碎');
+    showToast('✓ 账号已永久注销，全部手帐数据已彻底清空');
   } catch (err) {
     if (statusEl) statusEl.textContent = `注销未完成：${err.message || '请稍后重试'}`;
     showToast(err.message || '注销账号失败');
@@ -10757,7 +11183,7 @@ function renderSpotlight() {
     box.innerHTML = `
       <div class="spot-empty-state">
         <div>还没有建立人物手帐</div>
-        <div class="spot-empty-sub">在欢迎页随口记下第一条朋友小事或载入示范手帐后，即可随时全局检索。</div>
+        <div class="spot-empty-sub">随口记下第一条朋友小事后，就能在这里随时按姓名或记忆检索。</div>
       </div>
     `;
     return;
@@ -10893,7 +11319,7 @@ function renderSpotlight() {
       box.innerHTML = `
         <div class="spot-empty-state">
           <div>${state.spotFilter === 'all' ? '输入人名、拼音首字母、忌口或关键词检索' : '当前分类下暂无记录'}</div>
-          <div class="spot-empty-sub">${state.spotFilter === 'all' ? '支持搜索好友姓名（或 mz/lz 等拼音首字母）、微信对话、喜好忌口与记挂日程。' : '可切换上方「全部」标签，或回到主页随手记一笔。'}</div>
+          <div class="spot-empty-sub">${state.spotFilter === 'all' ? '支持搜索好友姓名、拼音首字母、微信对话、喜好忌口与记挂日程。' : '可切换上方「全部」标签，或回到主页随手记一笔。'}</div>
         </div>
       `;
     } else {
@@ -10904,7 +11330,7 @@ function renderSpotlight() {
 
   const visibleItems = items.slice(0, 60);
   const hintBarHtml = !q
-    ? '<div class="spot-hint-bar">输入人名、拼音首字母 (如 mz / lz)、喜好忌口或对话关键词</div>'
+    ? '<div class="spot-hint-bar">输入人名、拼音首字母、喜好忌口或对话关键词</div>'
     : '';
   box.innerHTML = hintBarHtml + visibleItems.map((it, i) => `
     <button class="spot-item" data-sp-i="${i}" type="button">
@@ -11461,7 +11887,11 @@ async function seedDemoPackIntoBackend() {
   const fill = document.getElementById('seedProgressFill');
   const lbl = document.getElementById('seedProgressLabel');
   if (btn) btn.disabled = true;
-  track.classList.add('is-active');
+  if (track) {
+    track.hidden = false;
+    track.classList.add('is-active');
+  }
+  if (lbl) lbl.hidden = false;
 
   try {
     fill.style.width = '6%';
@@ -11960,6 +12390,7 @@ function resetAllAccountState({ skipNativePurge = false } = {}) {
   state.inboxTierDraftById.clear();
   state.inboxRevealedIds.clear();
   stopCaptureVoice({ keepBlob: false, skipCancelBridge: false });
+  stopCupidVoiceDictation();
   clearCapturePhotoBatch();
   clearCaptureWechatFile();
   clearAllDispatchReceipts();
@@ -12002,7 +12433,7 @@ function resetAllAccountState({ skipNativePurge = false } = {}) {
     try { inp.value = ''; } catch (err) { logDebugError('reset.clearFileInput', err); }
   });
   const capPhotoName = document.getElementById('capPhotoName');
-  if (capPhotoName) capPhotoName.textContent = '支持一次多选至多 9 张生活照片（自动剥离 EXIF 并提取色域）';
+  if (capPhotoName) capPhotoName.textContent = '支持一次多选至多 9 张生活相片（自动抹除拍摄位置隐私）';
   const capPhotoDrop = document.getElementById('capPhotoDrop');
   if (capPhotoDrop) capPhotoDrop.classList.remove('is-show');
   const cap = document.getElementById('capTextarea');
@@ -12061,12 +12492,12 @@ const POLICY_DOCUMENTS = {
         body: '你在心络中写下的朋友手帐、语音转写、生活相片与银箭边界记录，均保存在你专属的加密私人空间中。他人无法查看，平台也不会向第三方出售或共享你的个人记录。',
       },
       {
-        heading: '2. AI 陪伴零训练承诺（GB 45438-2025）',
-        body: '丘比特仅在你主动发起对话或智能整理时，读取与当前问题相关的最小必要上下文，永不将你的私人手帐与聊天内容用于通用大模型训练。你可随时在「设置」中一键暂停 AI 处理。',
+        heading: '2. AI 陪伴零训练承诺',
+        body: '丘比特仅在你主动发起对话或整理随记时读取与当前问题相关的手帐片段，永不将你的私人手帐与对话内容用于任何通用大模型训练。你可随时在「设置」中一键暂停 AI 陪伴与整理。',
       },
       {
-        heading: '3. 随时带走或彻底抹除（《个保法》第 15/45/47 条）',
-        body: '你可以随时在「设置」中撤回隐私授权、通过邮箱二次验证导出完整数据压缩包（含 SHA-256 校验），使用「彻底遗忘」抹除指定话题，或永久注销账号并销毁全部加密密钥。',
+        heading: '3. 随时带走或彻底清空',
+        body: '你可以随时在「设置」中管理隐私授权、通过邮箱安全验证打包导出完整手帐备份包、使用「彻底遗忘」抹除指定话题，或永久注销账号并清空全部数据。',
       },
     ],
   },
@@ -12135,6 +12566,9 @@ function applyAuthCapabilitiesToUi() {
 
   const quickBtn = document.getElementById('btnQuickGuestLogin');
   const guestNote = document.getElementById('authGuestNote');
+  const demoBtn = document.getElementById('btnLoadDemoPack');
+  const seedTrack = document.getElementById('seedProgressTrack');
+  const seedLabel = document.getElementById('seedProgressLabel');
   const appleBtn = document.getElementById('btnAppleSignIn');
   const divider = document.getElementById('authDivider');
   const otpForm = document.getElementById('authOtpForm');
@@ -12142,6 +12576,9 @@ function applyAuthCapabilitiesToUi() {
 
   if (quickBtn) quickBtn.hidden = !showQuick;
   if (guestNote) guestNote.hidden = !showQuick;
+  if (demoBtn) demoBtn.hidden = !showQuick;
+  if (seedTrack && !state.seeding) seedTrack.hidden = !showQuick;
+  if (seedLabel && !state.seeding) seedLabel.hidden = !showQuick;
   if (appleBtn) appleBtn.hidden = !showApple;
   if (otpForm) otpForm.hidden = !showEmail;
   if (divider) divider.hidden = !((showQuick || showApple) && showEmail);
@@ -12338,9 +12775,9 @@ async function handleManualRequestOtp() {
     state.otpChallenge = { challengeId: ch.challengeId, email };
     document.getElementById('authOtpRow').style.display = 'flex';
     syncAuthOtpRequestBtnUi(true);
-    if (ch.devOtpCode) {
+    if (ch.devOtpCode && state.authCapabilities?.devQuickLoginEnabled) {
       document.getElementById('authOtpInput').value = ch.devOtpCode;
-      hint.textContent = '开发验证码已自动填入，轻点登录即可';
+      hint.textContent = '测试验证码已自动填入，轻点登录即可';
     } else {
       hint.textContent = '验证码已发送，请查收邮箱';
       document.getElementById('authOtpInput').focus();
@@ -12886,11 +13323,22 @@ function wireEvents() {
       return;
     }
     const txt = (document.getElementById('voiceArcInput')?.value || '').trim();
-    const hasRec = Boolean(state.voiceArc.nativeAudioUrl || state.voiceArc.recordedChunks.length || state.voiceArc.mode === 'ios_native');
+    const hasRec = Boolean(
+      state.voiceArc.nativeAudioUrl
+      || state.voiceArc.recordedChunks.length
+      || state.voiceArc.mode === 'ios_native'
+      || state.voiceArc.isIosNativeSession,
+    );
+    const holdOpenMs = state.voiceArc.startedAt ? Math.max(0, Date.now() - state.voiceArc.startedAt) : 0;
     if (chosenRoute === 'current' && (txt || hasRec)) {
       submitVoiceArc(false);
-    } else if (chosenRoute === 'auto' && (txt || hasRec)) {
-      submitVoiceArc(true);
+    } else if (!state.voiceArc.lockedHandsFree && (chosenRoute === 'auto' || chosenRoute === null)) {
+      if (txt || (hasRec && holdOpenMs >= 1500)) {
+        submitVoiceArc(true);
+      } else {
+        state.voiceArc.lockedHandsFree = true;
+        updateVoiceArcTimerText();
+      }
     }
   };
   voiceOrb.addEventListener('pointerdown', (e) => {
@@ -12944,13 +13392,14 @@ function wireEvents() {
       va.userEdited = true;
       if (
         va.open &&
-        va.mode === 'ios_native' &&
+        (va.mode === 'ios_native' || va.isIosNativeSession) &&
         va.sessionId &&
         !va.committedText &&
         voiceArcInput.value.trim()
       ) {
         const sid = va.sessionId;
         va.sessionId = null;
+        va.isIosNativeSession = false;
         cancelNativeSpeech(sid);
         setNativeIdleTimer(false);
         enterVoiceArcManualMode('已切换为手动文字编辑 · 点下方按钮立即分拣');
@@ -13026,6 +13475,9 @@ function wireEvents() {
   document.getElementById('cupidMatScrim').addEventListener('click', closeMatDrawer);
   document.getElementById('btnCloseCitePeek')?.addEventListener('click', closeCitePeekDrawer);
   document.getElementById('cupidCitePeekScrim')?.addEventListener('click', closeCitePeekDrawer);
+  document.getElementById('btnCupidVoice')?.addEventListener('click', () => {
+    toggleCupidVoiceDictation();
+  });
   document.getElementById('btnCupidSend')?.addEventListener('click', (e) => {
     if (state.cupidThinking) {
       e.preventDefault();
@@ -13045,6 +13497,9 @@ function wireEvents() {
   }
   document.getElementById('cupidChatForm').addEventListener('submit', (e) => {
     e.preventDefault();
+    if (state.cupidVoice.recording) {
+      stopCupidVoiceDictation();
+    }
     const inp = document.getElementById('cupidChatInput');
     if (state.cupidThinking) {
       showToast('丘比特正在回复中，可点右侧「停止」或稍候再发');
@@ -13148,10 +13603,6 @@ function wireEvents() {
   const capTextareaEl = document.getElementById('capTextarea');
   attachImeEnterGuard(capTextareaEl);
   capTextareaEl.addEventListener('input', updateCapturePreview);
-  document.querySelectorAll('[data-cap-sample]').forEach((b) => b.addEventListener('click', () => {
-    document.getElementById('capTextarea').value = b.dataset.capSample;
-    updateCapturePreview();
-  }));
   document.getElementById('btnCapSaveDirect')?.addEventListener('click', () => commitSmartCapture(document.getElementById('capTextarea').value, null));
 
   // Sheets close (debounced against iOS touch ghost-clicks right after openSheet)
@@ -13651,8 +14102,10 @@ async function boot() {
     syncNativeStatusBar();
   }
 
+  applyAuthCapabilitiesToUi();
   try {
     if (state.session && state.session.accessToken) {
+      loadAuthCapabilities().catch((err) => logDebugError('boot.capabilities', err));
       try {
         await refreshBootstrap({ keepPersonId: false });
         closeAuthGate();

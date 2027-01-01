@@ -64,7 +64,8 @@ def test_organ2_all_six_backend_apis_wired_in_webapp() -> None:
     assert "apiJson('/me/ai-consent', {" in js
     assert "method: 'PUT'" in js
     assert "btnToggleAiConsent" in js
-    assert "GB 45438-2025" in js
+    assert "永不用于任何 AI 模型训练" in js
+    assert "GB 45438-2025" not in js
 
 
 def test_organ2_silver_shield_zero_leak_and_modal_lifecycle_invariants() -> None:
