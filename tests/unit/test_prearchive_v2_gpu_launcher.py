@@ -425,7 +425,7 @@ def test_run_llamafactory_cli_executes_via_mw_python_module_and_checks_greenlet(
     runner_path = ML_LORA_DIR / "run_prearchive_v2_gpu.sh"
     sh_text = runner_path.read_text(encoding="utf-8")
 
-    for required_async_mod in ("greenlet", "cryptography", "jwt", "h2"):
+    for required_async_mod in ("greenlet", "cryptography", "jwt", "h2", "email_validator"):
         assert f'"{required_async_mod}"' in sh_text, (
             f"Missing helper preflight check for {required_async_mod}"
         )

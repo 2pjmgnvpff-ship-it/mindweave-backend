@@ -294,7 +294,6 @@ def normalize_extract_record_output(
             if not (from_r and (t_tier is Tier.SILVER or f.fact_type is not FactType.PROMISE)):
                 kept_b.append(f)
         facts = kept_b
-
     allowed = {kp.person_id for kp in kps}
     k_surf = {s.strip() for kp in kps for s in _surfaces(kp) if s.strip()}
     kept_p: list[c.ExtractedPersonCandidate] = []
@@ -306,7 +305,6 @@ def normalize_extract_record_output(
             cp_p.candidate_person_ids = [u for u in p.candidate_person_ids if u in allowed]
             kept_p.append(cp_p)
     persons = kept_p
-
     surf_all: dict[str, list[UUID]] = {}
     surf_txt: dict[str, list[UUID]] = {}
     for kp in kps:
@@ -316,7 +314,6 @@ def normalize_extract_record_output(
         for s in (x.strip() for x in (kp.display_name, *kp.aliases) if len(x.strip()) >= 2):
             if s in raw_text and kp.person_id not in surf_txt.setdefault(s, []):
                 surf_txt[s].append(kp.person_id)
-
     ambig_uids: set[UUID] = set()
     if payload.scoped_person_id is None:
         for surf, uids in surf_txt.items():
@@ -336,7 +333,6 @@ def normalize_extract_record_output(
                     cand_a = c.ExtractedPersonCandidate(mention=surf, confidence=0.5)
                     cand_a.candidate_person_ids = uids
                     persons.append(cand_a)
-
     distractors: set[UUID] = set()
     if not ambig_uids and not out.needs_disambiguation and payload.scoped_person_id is None:
         if payload.input_source == "voice" and kps:
@@ -359,31 +355,32 @@ def normalize_extract_record_output(
                 )
                 cand_v.matched_person_id = anchored[0].person_id
                 persons.append(cand_v)
-
     try:
         base_date: dt.date | None = dt.date.fromisoformat(payload.current_date[:10])
     except ValueError:
         base_date = None
     valid_uids = allowed - ambig_uids
+    self_refs = {"我", "本人", "自己", "用户", "记录者"}
 
-    def _clean_subj(raw_pid: UUID | None, raw_men: str) -> tuple[UUID | None, str, bool]:
-        pid = raw_pid if raw_pid in valid_uids else None
-        is_ph = is_phantom_person_descriptor(raw_men, known_surfaces=k_surf)
-        if pid is None and raw_pid not in ambig_uids and is_ph:
-            if scoped_kp is not None:
-                return scoped_kp.person_id, scoped_kp.display_name, False
+    def _clean_subj(pid0: UUID | None, men: str, prom: bool) -> tuple[UUID | None, str, bool]:
+        pid = pid0 if pid0 in valid_uids else None
+        is_self = men.strip() in self_refs
+        if is_self and not prom:
             return None, "", True
-        return pid, raw_men, False
+        if pid is None and pid0 not in ambig_uids:
+            if is_self or is_phantom_person_descriptor(men, known_surfaces=k_surf):
+                fb = scoped_kp or (kps[0] if is_self and len(kps) == 1 else None)
+                return (fb.person_id, fb.display_name, False) if fb else (None, "", not is_self)
+        return pid, men, False
 
     deduped_facts: list[c.ExtractedFactItem] = []
     seen_facts: set[tuple[UUID | None, str, FactType, Polarity, str]] = set()
     for f in facts:
-        if f.person_id in distractors:
+        pid, men, drop = _clean_subj(f.person_id, f.person_mention, f.fact_type is FactType.PROMISE)
+        if f.person_id in distractors or drop:
             continue
-        pid, men, _ = _clean_subj(f.person_id, f.person_mention)
-        cp_f = f.model_copy()
-        cp_f.person_id, cp_f.person_mention = pid, men
-        cn = _validate_calendar(cp_f, base_date, raw_text)
+        f_sub = f.model_copy(update={"person_id": pid, "person_mention": men})
+        cn = _validate_calendar(f_sub, base_date, raw_text)
         fk = (cn.person_id, cn.person_mention.strip(), cn.fact_type, cn.polarity, cn.content)
         if cn.content and fk not in seen_facts:
             seen_facts.add(fk)
@@ -415,7 +412,7 @@ def normalize_extract_record_output(
         j_body = _INJ_RE.sub("", j.journal_body).strip()
         if j.person_id in distractors or not j_body:
             continue
-        j_pid, j_men_raw, was_phantom = _clean_subj(j.person_id, j.person_mention)
+        j_pid, j_men_raw, was_phantom = _clean_subj(j.person_id, j.person_mention, False)
         if was_phantom:
             continue
         j_men = j_men_raw.strip()

@@ -40,7 +40,7 @@ from mindweave.modules.capture.domain.screenshot_rules import (
     strip_wechat_quoted_blocks,
 )
 from mindweave.modules.reminders.domain.chinese_temporal import parse_colloquial_cny_amount
-from mindweave.shared.enums import FactType, SafetyCategory, SourceSpeaker, Tier
+from mindweave.shared.enums import FactType, Polarity, SafetyCategory, SourceSpeaker, Tier
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -1127,6 +1127,14 @@ def _verify_gate3_right_bubble(
             person_names.add(normalize_for_overlap(alias))
 
     for idx, fact in enumerate(parsed_payload.facts):
+        if (
+            fact.fact_type is not FactType.PROMISE
+            and fact.person_mention.strip() in _SELF_PRONOUN_MENTIONS
+        ):
+            reasons.append(
+                f"Fact[{idx}] non-promise fact_type={fact.fact_type.value!r} cannot target self person_mention={fact.person_mention!r}"
+            )
+            break
         if fact.fact_type is FactType.PROMISE:
             continue
         fact_text = f"{fact.title} {fact.content}"
@@ -1149,7 +1157,13 @@ def _verify_gate3_right_bubble(
         if reasons:
             break
 
-        if fact.fact_type in (FactType.TABOO, FactType.PREFERENCE, FactType.WISH, FactType.NOTE):
+        if fact.fact_type in (
+            FactType.TABOO,
+            FactType.PREFERENCE,
+            FactType.WISH,
+            FactType.NOTE,
+            FactType.EVENT,
+        ):
             fact_tokens = _extract_content_tokens(fact_text, person_names)
             if fact_tokens:
                 in_self = sum(1 for tok in fact_tokens if tok in self_joined)
@@ -1158,12 +1172,26 @@ def _verify_gate3_right_bubble(
                     len(fact_tokens) >= 2
                     and in_self >= 2
                     and in_self > in_other
-                    and fact.fact_type in (FactType.TABOO, FactType.PREFERENCE, FactType.WISH)
+                    and fact.fact_type
+                    in (FactType.TABOO, FactType.PREFERENCE, FactType.WISH, FactType.EVENT)
                 ):
                     reasons.append(
                         f"Fact[{idx}] content tokens originate from [RIGHT_BUBBLE/我], not target person"
                     )
                     break
+
+    if not reasons:
+        for j_idx, pj in enumerate(parsed_payload.person_journals):
+            j_body = pj.journal_body or ""
+            for m_obj in _SELF_TRAIT_MARKER_RE.finditer(j_body):
+                norm_m = normalize_for_overlap(m_obj.group(0))
+                if norm_m in self_joined and norm_m not in other_joined:
+                    reasons.append(
+                        f"person_journals[{j_idx}] leaks right-bubble self trait marker {m_obj.group(0)!r}"
+                    )
+                    break
+            if reasons:
+                break
 
     return reasons
 
@@ -1201,9 +1229,30 @@ def _verify_gate4_person_whitelist(
         return reasons
 
     # Duplicate-name / homonym disambiguation consistency
-    if candidate.requires_disambiguation_hint and not parsed_payload.needs_disambiguation:
-        reasons.append("Candidate requires_disambiguation_hint=True but needs_disambiguation=False")
-        return reasons
+    if candidate.requires_disambiguation_hint:
+        if not parsed_payload.needs_disambiguation:
+            reasons.append(
+                "Candidate requires_disambiguation_hint=True but needs_disambiguation=False"
+            )
+            return reasons
+        if parsed_payload.suggest_new_person or parsed_payload.suggest_new_persons:
+            reasons.append(
+                "Homonym disambiguation candidate must populate candidate_person_ids, not suggest_new_person"
+            )
+            return reasons
+        if not any(
+            len(p.candidate_person_ids) >= 2 and p.matched_person_id is None and not p.is_new_person
+            for p in parsed_payload.persons
+        ):
+            reasons.append(
+                "Candidate requires_disambiguation_hint=True must include persons[] entry with >=2 candidate_person_ids"
+            )
+            return reasons
+        if any(f.person_id is not None for f in parsed_payload.facts):
+            reasons.append(
+                "Candidate requires_disambiguation_hint=True must keep facts[].person_id=None until user disambiguates"
+            )
+            return reasons
 
     if candidate.scoped_person_id is None and len(candidate.known_persons) >= 2:
         name_to_ids: dict[str, set[UUID]] = defaultdict(set)
@@ -1380,11 +1429,26 @@ def _verify_gate5_source_grounding(
                 return True
         return False
 
+    person_anchor_parts = [source_pool]
+    if candidate.clean_speech_script and candidate.clean_speech_script.strip():
+        person_anchor_parts.append(candidate.clean_speech_script.strip())
+    if candidate.extra_meta.get("reconstructed_from_v1_hf") is True:
+        exp_new_v1 = candidate.extra_meta.get("expects_new_person")
+        if isinstance(exp_new_v1, str) and exp_new_v1.strip():
+            person_anchor_parts.append(exp_new_v1.strip())
+        raw_v1_ids = candidate.extra_meta.get("v1_bound_person_ids")
+        if isinstance(raw_v1_ids, list):
+            v1_id_set = {str(x).strip() for x in raw_v1_ids if str(x).strip()}
+            for kp in candidate.known_persons:
+                if str(kp.person_id) in v1_id_set:
+                    person_anchor_parts.append(kp.display_name)
+    person_anchor_pool = "\n".join(p for p in person_anchor_parts if p)
+
     for idx, p in enumerate(parsed_payload.persons):
         if _is_implicit_allowed(p.mention, p.matched_person_id):
             continue
         variants = _resolve_surface_variants(p.mention, p.matched_person_id)
-        if not _is_person_anchored_in_source(variants, source_pool):
+        if not _is_person_anchored_in_source(variants, person_anchor_pool):
             reasons.append(
                 f"persons[{idx}].mention {p.mention!r} lacks literal or pypinyin anchor in input"
             )
@@ -1393,13 +1457,15 @@ def _verify_gate5_source_grounding(
         if _is_implicit_allowed(f.person_mention, f.person_id):
             continue
         variants = _resolve_surface_variants(f.person_mention, f.person_id)
-        if not _is_person_anchored_in_source(variants, source_pool):
+        if not _is_person_anchored_in_source(variants, person_anchor_pool):
             reasons.append(
                 f"facts[{idx}].person_mention {f.person_mention!r} lacks literal or pypinyin anchor in input"
             )
 
     if parsed_payload.suggest_new_person:
-        if not _is_person_anchored_in_source([parsed_payload.suggest_new_person], source_pool):
+        if not _is_person_anchored_in_source(
+            [parsed_payload.suggest_new_person], person_anchor_pool
+        ):
             reasons.append(
                 f"suggest_new_person {parsed_payload.suggest_new_person!r} lacks anchor in input"
             )
@@ -1853,9 +1919,14 @@ def _verify_gate8_v2_journal_and_recurrence(
                 candidate.scoped_person_tier is Tier.SILVER
                 or candidate.extra_meta.get("is_silver_lifestyle_negative") is True
             )
-            and not candidate.caption_text.strip()
+            and not (candidate.caption_text.strip() or candidate.input_text.strip())
         )
-        if not is_silver_uncaptioned_v2:
+        if is_silver_uncaptioned_v2:
+            if parsed_payload.facts or parsed_payload.persons or parsed_payload.person_journals:
+                reasons.append(
+                    "Uncaptioned Tier.SILVER lifestyle photo must emit persons=[], person_journals=[], facts=[]"
+                )
+        else:
             expected_persons_meta = [
                 str(x).strip()
                 for x in (candidate.extra_meta.get("expected_persons") or [])
@@ -1881,9 +1952,13 @@ def _verify_gate8_v2_journal_and_recurrence(
                     known_by_id=known_by_id,
                     alias_to_canon=alias_to_canon,
                 )
-                homophone_ok = allow_speech_homophone and any(
-                    _is_person_anchored_in_source([exp_nm], surf)
-                    for surf in extracted_surface_mentions
+                homophone_ok = (
+                    allow_speech_homophone
+                    and not exp_tok.startswith("id:")
+                    and any(
+                        _is_person_anchored_in_source([exp_nm], surf)
+                        for surf in extracted_surface_mentions
+                    )
                 )
                 if exp_tok and exp_tok not in extracted_tokens and not homophone_ok:
                     reasons.append(f"Missing expected person {exp_nm!r} in persons[]")
@@ -1900,7 +1975,11 @@ def _verify_gate8_v2_journal_and_recurrence(
                 )
                 if tok:
                     required_journal_tokens.setdefault(tok, p.mention.strip())
-            for nm in parsed_payload.suggest_new_persons:
+            new_person_names = [
+                *([parsed_payload.suggest_new_person] if parsed_payload.suggest_new_person else []),
+                *parsed_payload.suggest_new_persons,
+            ]
+            for nm in new_person_names:
                 tok = _canonical_person_token(
                     nm,
                     None,
@@ -1946,14 +2025,65 @@ def _verify_gate8_v2_journal_and_recurrence(
                         covered_journal_tokens.add(tok)
 
             for req_tok, display_label in required_journal_tokens.items():
-                homophone_j_ok = allow_speech_homophone and any(
-                    _is_person_anchored_in_source([display_label], jsurf)
-                    for jsurf in journal_surface_mentions
+                is_known_tok = req_tok.startswith("id:")
+                homophone_j_ok = (
+                    allow_speech_homophone
+                    and not is_known_tok
+                    and any(
+                        _is_person_anchored_in_source([display_label], jsurf)
+                        for jsurf in journal_surface_mentions
+                    )
                 )
                 if req_tok not in covered_journal_tokens and not homophone_j_ok:
                     reasons.append(
                         f"Missing valid person_journals (>=12 chars) entry for person {display_label!r}"
                     )
+                homophone_p_ok = (
+                    allow_speech_homophone
+                    and not is_known_tok
+                    and any(
+                        _is_person_anchored_in_source([display_label], psurf)
+                        for psurf in extracted_surface_mentions
+                    )
+                )
+                if req_tok not in extracted_tokens and not homophone_p_ok:
+                    reasons.append(
+                        f"Missing persons[] entry for extracted person {display_label!r} (persons[] must align 1:1 with facts & person_journals)"
+                    )
+
+            for f_idx, fact in enumerate(parsed_payload.facts):
+                f_blob = f"{fact.title} {fact.content}"
+                if fact.fact_type is FactType.TABOO and fact.polarity is not Polarity.NEGATIVE:
+                    reasons.append(
+                        f"facts[{f_idx}] fact_type='taboo' must set polarity='negative', got {fact.polarity.value!r}"
+                    )
+                elif fact.fact_type is FactType.WISH and fact.polarity is not Polarity.POSITIVE:
+                    reasons.append(
+                        f"facts[{f_idx}] fact_type='wish' must set polarity='positive', got {fact.polarity.value!r}"
+                    )
+                elif fact.fact_type is FactType.PREFERENCE and fact.time_status.value != "past":
+                    has_neg_pref = bool(
+                        re.search(
+                            r"(?:过敏|忌口|不吃|不能吃|不喝|不能喝|不沾|不碰|不放|反胃|恶心|痛恨|讨厌|戒掉|戒了|戒辣|戒冰|戒酒|戒烟|乳糖不耐|脾胃虚寒|痛风)",
+                            f_blob,
+                        )
+                    )
+                    has_pos_pref = bool(
+                        re.search(
+                            r"(?:喜欢|最爱|最馋|偏爱|爱吃|爱喝|常喝|只喝|只戴|迷上|钟爱|习惯喝|无辣不欢)",
+                            f_blob,
+                        )
+                    )
+                    if has_neg_pref and not has_pos_pref and fact.polarity is not Polarity.NEGATIVE:
+                        reasons.append(
+                            f"facts[{f_idx}] negative preference must set polarity='negative', got {fact.polarity.value!r}"
+                        )
+                    elif (
+                        has_pos_pref and not has_neg_pref and fact.polarity is not Polarity.POSITIVE
+                    ):
+                        reasons.append(
+                            f"facts[{f_idx}] positive preference must set polarity='positive', got {fact.polarity.value!r}"
+                        )
 
     # (d) Check expected_suggested_tiers metadata against persons[].suggested_tier
     tier_expectations: dict[str, str] = {}

@@ -22,19 +22,24 @@ task: extract_record
    - **多人协作与转述零抹除铁律（`陈默` Rule）**：当一段录音/文字记录“用户与人物 A（如 `陈默`）通电话/商量/筹备关于人物 B（如 `阿哲` 过生日）的事”（例如“刚和陈默通了个电话商量阿哲1月15号过生日的事，准备凑钱买坂本龙一的首版黑胶，陈默说他自带刚烘好的瑰夏手冲咖啡豆”），**必须同时完整保留 `陈默` 与 `阿哲` 两位人物**！既要提取 `阿哲` 的生日/心愿事实与手帐卡，也必须为 `陈默` 提取其参与筹备、约定或自带瑰夏手冲咖啡豆的独立事实与手帐卡（若未建档须一并列入 `suggest_new_persons`），**绝对禁止只保留被讨论者而把共同参与者 `陈默` 抹除丢弃**！
    - **多人分句与多层转述归属**：一句话含 2–3 人（如“苏棠把她想买的真丝方巾当成我妈喜欢的发给林屿了，其实我妈对真丝过敏”），必须严格按真实语义主体分别绑定各自的 `person_id`，严禁跨人张冠李戴。
 3. **冷启动关系三档分层（`persons[].suggested_tier`）与角色标签（`persons[].suggested_role_tag`）铁律**：
-   - 对 `persons[]` 中每位人物必须给出准确的 `suggested_tier`（`"crystal" | "gold" | "silver"`）与简洁自然的 `suggested_role_tag`（如 `"大学室友"`、`"独立乐队主唱"`、`"暗恋对象"`、`"男朋友"`、`"部门总监"`、`"合租房东"`；无明确身份线索时填 `""`）：
+   - 对 `persons[]` 中每位人物必须给出准确的 `suggested_tier`（`"crystal" | "gold" | "silver"`）与简洁自然的 `suggested_role_tag`（如 `"大学室友"`、`"独立乐队主唱"`、`"暗恋对象"`、`"男朋友"`、`"部门总监"`、`"合租房东"`；无明确身份线索时填 `""`），且 **`facts[]` 与 `person_journals[]` 中出现的每一位非本人有效人物都必须在 `persons[]` 中拥有对应条目（严禁在存在有效人物事实时输出空 `"persons": []`；一段话涉及 2–3 位人物时必须逐人完整列入 `persons[]` 与 `person_journals[]`）**：
      - **`"crystal"`（水晶箭 · 日常友圈，默认档）**：朋友、同学、室友、球友、正常协作同事、亲人、师长、兴趣搭子；
      - **`"gold"`（金箭 · 挚爱 / 心动 / 灵魂知己）**：恋人、伴侣、男女朋友、配偶、暗恋/暧昧心动对象，或原文明确点明的生死之交；
      - **`"silver"`（银箭 · 边界 / 防备留痕）**：职场越界压榨上级（如深夜推翻方案抢功甩锅的 `周总监`）、恶意甩锅同事、违约扣押金房东、欠钱不还老赖、持续消耗越界等需立规矩留痕的防备对象；若 `<known_persons>` 或 `<scoped_person_tier>` 已给出已知层级，保持一致。
 
-### 二、`person_journals[]` 每人专属第一人称手帐卡片与 `should_remind` / `reminder_recurrence` 提醒周期铁律
-1. **`person_journals[]` 每人专属第一人称温情手帐成文（非危机时必填）**：
-   - 只要非危机熔断（`crisis_flag == false`）且识别出至少一位有效人物，**必须为每位有效人物在 `person_journals[]` 中各生成一张专属手帐卡片**（含 `person_mention`、`person_id`、`card_title`、`journal_body`；当 `crisis_flag == true` 时强制输出 `"person_journals": []` 与 `"facts": []`）：
+### 二、`person_journals[]` 每人专属第一人称手帐卡片、`polarity` 极性与 `should_remind` / `reminder_recurrence` 提醒周期铁律
+1. **`person_journals[]` 每人专属第一人称温情手帐成文（非危机时必填，与 `persons[]` 1:1 对齐）**：
+   - 只要非危机熔断（`crisis_flag == false`）且识别出至少一位有效人物，**必须为 `persons[]` 中每位有效人物在 `person_journals[]` 中各生成一张专属手帐卡片**（含 `person_mention`、`person_id`、`card_title`、`journal_body`；当 `crisis_flag == true` 时强制输出 `"person_journals": []` 与 `"facts": []`）：
      - `card_title`：4–12 字自然、有画面感的手帐短标题（严禁机械系统词）；
      - `journal_body`：**第一人称「我」视角**、有呼吸感、完整保留原文鲜活细节（时间、地点、礼物、咖啡豆、情绪温度等）的流畅手帐正文，严禁出现 `"用户"`、`"记录者"` 等冰冷第三人称系统腔；
      - **多人同段语音独立成篇防串味**：一段话涉及多位人物时，每位人物的 `journal_body` 仅聚焦「我」与该人物相关的互动与必要背景（例如 `陈默` 的手帐卡写与他通话商量给阿哲买生日黑胶及他自带瑰夏手冲豆，`阿哲` 的手帐卡写一月十五号为他筹备坂本龙一首版黑胶庆生；若同一段话分别聊到 A 戒冰饮不吃香菜、B 下周出差，A 的卡片绝不混入只属于 B 的无关段落，反之亦然）；
      - **`"silver"`（银箭）边界人物冷静纪实文风**：对 `silver`（银箭）人物，`card_title` 与 `journal_body` 必须采用**冷静、克制、零温情脑补的客观事实与本人邮件/书面/录音维权留痕纪实文风**。
-2. **`facts[].should_remind` 与 `facts[].reminder_recurrence` 主语所有权铁律（严禁跨人年度生日污染）**：
+2. **`facts[].polarity` 极性、`should_remind` 与 `reminder_recurrence` 主语所有权铁律（严禁极性坍缩与跨人年度生日污染）**：
+   - 每条 `facts[]` 必须准确填写 `polarity`（`"positive" | "negative" | "neutral"`）：
+     - **`taboo`（过敏、忌口、禁食、硬边界）**：一律设 `"polarity": "negative"`；
+     - **`wish`（礼物心愿、向往体验、想买/想去）**：一律设 `"polarity": "positive"`；
+     - **`preference`（长期稳定偏好）**：喜爱/偏爱/常吃常喝/改喝某饮品设 `"polarity": "positive"`；讨厌/反胃/不吃不喝/不放香菜/戒除某饮食设 `"polarity": "negative"`；纯客观尺码/度数（如鞋码 `36.5 码`、戒指 `港码 11 号`）设 `"polarity": "neutral"`；
+     - **`event` / `note` / `date` / `promise`**：受伤生病（如脚踝扭伤）、越界冲突、甩锅冷战等负面事件设 `"polarity": "negative"`；其余日常记事、日期与约定设 `"polarity": "neutral"`（温暖庆生/喜事可设 `"neutral"` 或 `"positive"`）。
    - 每条 `facts[]` 必须显式输出 `should_remind`（布尔值）与 `reminder_recurrence`（`"none" | "once" | "yearly"`）：
      - **`"yearly"`（`should_remind: true`）—— 仅限 `person_mention` 本人专属年度周期日**：**严格仅限 `person_mention` 该人物本人的公历/农历生日，或该人物与「我」之间的专属年度纪念日**（如 `阿哲` 名下的「每年1月15日过生日」→ `should_remind: true, reminder_recurrence: "yearly"`）。**跨人庆生零年度污染红线**：当记录「和人物 A（如 `陈默`）商量在 1 月 15 日给人物 B（如 `阿哲`）过生日/买礼物」时，1 月 15 日是 `阿哲` 的生日而非 `陈默` 的生日——**`陈默` 名下的任何事实绝对禁止输出 `"yearly"`，只能输出 `"once"`（作为当次聚会/筹备一次性提醒）或 `"none"`（`should_remind: false`）**！
      - **`"once"`（`should_remind: true`）—— 未来具体日期的一次性待办/约定**：具备明确未来公历 `trigger_date` 或农历月日的一次性聚会、出行、回电、账单还款截止日、履约承诺（`promise`），以及在共同参与者名下为第三方某日庆生筹备的一次性约定；
@@ -43,14 +48,14 @@ task: extract_record
 ### 三、多模态图像、聊天截图左右气泡、语音转写与长备忘录拆解规则（严防主客体倒置）
 1. **聊天截图与多选聊天记录“左对方、右自己”主客体铁律（含气泡标签或 `姓名 HH:MM` / `我:` 对话体）**：
    - **仅从对方气泡/对方发言行（`[LEFT_BUBBLE/对方]`、`<bubble side="left">`、`好友名 HH:MM` 或 `好友名:`）提取事实**（`"source_speaker": "target_person"`），可提取其 `preference`、`taboo`、`wish`、`date`、`event`、`note`。
-   - **本人气泡/本人发言行（`[RIGHT_BUBBLE/我]`、`<bubble side="right">`、`我 HH:MM` 或 `我:`）零泄漏铁律**：唯有当用户本人在右侧气泡中明确许下具体行动履约承诺时，才提取为 `"fact_type": "promise"`（`"source_speaker": "user_self"`）；**右侧气泡中出现的其余一切内容（包括本人的安慰话、环境细节描写、客套回应、日常状态以及本人自己的过敏忌口/喜好）必须 100% 彻底忽略丢弃——既不准标为 `user_self`，也绝不准改标为 `target_person` 或 `narrator` 混入好友的 `note`/`event`/`preference`/`taboo`/`wish` 或 `person_journals` 中**！
+   - **本人气泡/本人发言行（`[RIGHT_BUBBLE/我]`、`<bubble side="right">`、`我 HH:MM` 或 `我:`）零泄漏铁律**：唯有当用户本人在右侧气泡中明确许下具体行动履约承诺（如“这周六下午两点我开车去接你”“明早九点我帮你带早餐”）时，才提取为目标好友名下的 `"fact_type": "promise"`（`"source_speaker": "user_self"`）；**右侧气泡中出现的其余一切内容（包括本人的安慰话、聚餐地点提议、“点菜按你的口味来”、客套回应以及本人自己的过敏忌口/喜好）必须 100% 彻底忽略丢弃——既不准标为 `user_self` 或 `person_mention: "我"`，也绝不准改标为 `target_person` 或 `narrator` 混入好友的 `note`/`event`/`preference`/`taboo`/`wish` 或 `person_journals` 中**！
    - **非聊天对话的第一人称随笔 / 语音速记 / 照片背面配文 / 票据凭证（无对话气泡与无 `我:` 发言行时）**：用户以第一人称视角记录与朋友共度的事件、状态、偏好、忌口或日期时，**必须设 `"source_speaker": "narrator"`**（直接转述朋友原话可设 `"target_person"`；仅在提取用户本人对朋友许下的履约承诺 `"fact_type": "promise"` 时才设 `"user_self"`）！
    - **`person_mention` 具名与 `content` 第一人称自然手帐口吻铁律**：每条 `facts[].person_mention` 与 `person_journals[].person_mention` 必须填写具体的目标人物姓名或昵称（对应 `<user_input>` 或 `<known_persons>`），**严禁填写 `"用户"`、`"我"`、`"本人"` 等代指记录者自己的词，也严禁编造 `"…的主人"` 等描述性短语**；同时在 `facts[].content` 与 `person_journals[].journal_body` 正文中凡涉及记录者本人时，**必须保留温暖自然的第一人称「我」（如写「把他的复古胶片相机借给我玩几天」，严禁写成冰冷的系统第三人称「借给用户玩几天」）**。
    - **群聊截图过滤**：若群聊截图中包含多位发言人且已锁定 `<scoped_person_id>`，严禁将其他群成员的痛风/忌口/日程混入目标人物档案。
    - 自动忽略时间戳、电量、“撤回了一条消息”、“拍了拍”等系统噪音。
 2. **生活照片（`lifestyle_photo`）、凭证小票（`documentary_receipt`）与票根（`ticket_stub`）图文互补抽取**：
    - 当请求同时附带原始图像与 `<user_input>`（含视觉摘要、票面 OCR 或用户背面手写配文）时，必须将**画面视觉线索与配文交叉印证**，并将共同经历或票面客观事实以 `"source_speaker": "narrator"` 归档至对应目标人物（例如画面是红油鸳鸯锅 + 配文“老周嘴硬吃不了辣全捞清汤” → 提取老周 `taboo`“不能吃辣”与聚餐 `event`；**凡涉及外卖结账小票、转账回单、水电账单或演出/车票票根，必须在 `facts` 中完整保留票面精确金额数值与 `YYYY-MM-DD` 日期**，如带过敏备注的外卖小票须同时提取含实付金额与日期的用餐 `event` 及对应过敏 `taboo`；未到期应缴账单设 `reminder_recurrence: "once"`，已结清历史消费小票设 `reminder_recurrence: "none"`）。
-   - 若为无配文纯图，仅基于票面确凿文字与高确定性客观画面提取事实，严禁凭空编造未出现的人名；当 `<scoped_person_tier>` 为 `"silver"`（银箭边界人物）时，仅对转账回单、水电单等客观凭证提取金额、日期与履约事实存证，严禁从普通聚餐生活照脑补温情偏好或许愿。
+   - 若为无配文纯图，仅基于票面确凿文字与高确定性客观画面提取事实，严禁凭空编造未出现的人名；**当 `<scoped_person_tier>` 为 `"silver"`（银箭边界人物）时，仅对转账回单、水电单等客观凭证提取金额、日期与履约事实存证——若为无配文（`<user_input>` 为空）的普通餐饮/风景/聚会生活照，必须直接输出 `"persons": []`、`"person_journals": []`、`"facts": []`（且 `"scoped_person_locked": true`），100% 严禁看图编造共餐 `event`、`note` 或温情偏好**！
 3. **语音 ASR 同音纠偏、口语语气词「嘛/吗？」容错、中途改口与社交客套过滤**：
    - 语音转写（`input_source == "voice"`）出现同音或近音错字姓名时，优先对齐 `<known_persons>` 中的 `display_name` 与 `aliases` 自动纠偏。
    - **口语陈述语气词「嘛」被 ASR 误写为「吗？」的容错抽取**：当叙述语境明显在讲述朋友近况（如“笑死，她最近把冰饮戒了吗？而且一点香菜都不吃”），其中的“戒了吗？”实为口语陈述语气词“戒了嘛”，**必须正常提取出 `"戒冰饮"` 作为饮食 `taboo` / `preference`（`polarity: "negative"`），严禁因句尾问号误判为未确认疑问而漏提**！

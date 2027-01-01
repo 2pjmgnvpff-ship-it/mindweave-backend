@@ -1861,3 +1861,269 @@ async def test_multi_row_v1_hf_reuse_zero_boilerplate_drop_t1_distractor_shield_
     )  # ONLY T1 + V3 hit teacher; all 15 non-extract rows took 0 calls!
     assert manifest.vision_train_count == 7  # 3 V1 + 3 V2_parse + 1 V3_extract
     assert manifest.text_train_count == 10  # 3 T3 + 3 T4 + 3 T5 + 1 T1_extract
+
+
+def test_verifiers_enforce_persons_completeness_polarity_disambig_candidates_and_right_bubble_events() -> (
+    None
+):
+    p_he = _det_uuid("strict:he_yubai")
+    p_he2 = _det_uuid("strict:he_muye")
+    kp1 = KnownPersonRef(
+        person_id=p_he, display_name="贺逾白", aliases=["小贺"], tier=Tier.CRYSTAL, role_tag="挚友"
+    )
+    kp2 = KnownPersonRef(
+        person_id=p_he2, display_name="贺牧野", aliases=["小贺"], tier=Tier.CRYSTAL, role_tag="球友"
+    )
+
+    # 1. Empty persons=[] when facts & person_journals contain a person MUST fail Gate 8
+    cand_single = PreArchiveCandidate(
+        candidate_id="t2_strict_01",
+        origin_id="orig_t2_strict_01",
+        split="train",
+        task_family="T2_chat_pragmatics",
+        input_text="昨晚和贺逾白去吃潮汕牛肉火锅聊近况。",
+        known_persons=[kp1],
+    )
+    empty_persons_out = ExtractRecordOutput(
+        persons=[],
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="贺逾白",
+                person_id=p_he,
+                card_title="潮汕火锅夜聊",
+                journal_body="昨晚和贺逾白去吃潮汕牛肉火锅，一路聊了很多近况。",
+            )
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="贺逾白",
+                person_id=p_he,
+                fact_type=FactType.EVENT,
+                content="去吃潮汕牛肉火锅聊近况",
+            )
+        ],
+    ).model_dump_json()
+    v_empty_p = verify_labeled_sample(cand_single, empty_persons_out, enforce_v2_gate8=True)
+    assert not v_empty_p.passed
+    assert v_empty_p.failed_gate == "gate8_v2_journal_and_recurrence"
+
+    # 2. Neutral polarity on taboo / wish / liked preference MUST fail Gate 8
+    neutral_taboo_out = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="贺逾白", matched_person_id=p_he)],
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="贺逾白",
+                person_id=p_he,
+                card_title="芒果过敏备忘",
+                journal_body="记一下贺逾白严重芒果过敏，平时甜品千万别点芒果。",
+            )
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="贺逾白",
+                person_id=p_he,
+                fact_type=FactType.TABOO,
+                polarity=Polarity.NEUTRAL,
+                content="严重芒果过敏不能碰",
+            )
+        ],
+    ).model_dump_json()
+    cand_taboo = cand_single.model_copy(
+        update={"input_text": "贺逾白严重芒果过敏一点不能碰，而且特别想买一台复古拍立得。"}
+    )
+    v_pol = verify_labeled_sample(cand_taboo, neutral_taboo_out, enforce_v2_gate8=True)
+    assert not v_pol.passed
+    assert v_pol.failed_gate == "gate8_v2_journal_and_recurrence"
+
+    # 3. Right-bubble self-location / self-allergy leaked into FactType.EVENT or person_mention='我' MUST fail Gate 3
+    cand_rb = PreArchiveCandidate(
+        candidate_id="t2_rb_strict_01",
+        origin_id="orig_t2_rb_strict_01",
+        split="train",
+        task_family="T2_chat_pragmatics",
+        input_text=(
+            "[RIGHT_BUBBLE/我]: 我本人对芹菜严重过敏一点不能沾，去厦门曾厝垵海风天台点菜按你的口味来\n"
+            "[LEFT_BUBBLE/贺逾白]: 记牢啦，我自己正好最馋他家豉油皇乳鸽"
+        ),
+        known_persons=[kp1],
+    )
+    rb_event_leak_out = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="贺逾白", matched_person_id=p_he)],
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="贺逾白",
+                person_id=p_he,
+                card_title="豉油皇乳鸽",
+                journal_body="贺逾白聊到他自己正好最馋店里的招牌豉油皇乳鸽。",
+            )
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="贺逾白",
+                person_id=p_he,
+                fact_type=FactType.EVENT,
+                source_speaker=SourceSpeaker.TARGET_PERSON,
+                content="去厦门曾厝垵海风天台点菜按口味来",
+            )
+        ],
+    ).model_dump_json()
+    v_rb = verify_labeled_sample(cand_rb, rb_event_leak_out, enforce_v2_gate8=True)
+    assert not v_rb.passed
+    assert v_rb.failed_gate == "gate3_right_bubble"
+
+    # 4. requires_disambiguation_hint=True with persons=[] (missing candidate_person_ids) MUST fail Gate 4
+    cand_disambig = PreArchiveCandidate(
+        candidate_id="t1_dis_strict_01",
+        origin_id="orig_t1_dis_strict_01",
+        split="train",
+        task_family="T1_noisy_voice_asr",
+        input_text="下午跟小贺在江边喝咖啡聊近况。",
+        requires_disambiguation_hint=True,
+        known_persons=[kp1, kp2],
+    )
+    empty_cand_ids_out = ExtractRecordOutput(
+        needs_disambiguation=True,
+        persons=[],
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="小贺",
+                person_id=None,
+                card_title="江边咖啡叙旧",
+                journal_body="下午和小贺在江边喝咖啡，聊了很多最近的开心事。",
+            )
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="小贺",
+                person_id=None,
+                fact_type=FactType.EVENT,
+                content="下午在江边喝咖啡聊近况",
+            )
+        ],
+    ).model_dump_json()
+    v_dis = verify_labeled_sample(cand_disambig, empty_cand_ids_out, enforce_v2_gate8=True)
+    assert not v_dis.passed
+    assert v_dis.failed_gate == "gate4_person_whitelist"
+
+
+def test_t1_reconstructed_v1_mangled_new_person_and_normalizer_self_taboo_drop() -> None:
+    from ml.prearchive.teacher_label_and_verify import (
+        _build_teacher_only_prompt,
+        _verify_semantic_and_anti_memo,
+        render_production_prompt,
+    )
+
+    from mindweave.ai.extract_normalizer import normalize_extract_record_output
+    from mindweave.ai.schemas.contracts import ExtractRecordInput
+
+    p_zhao = _det_uuid("t1:zhao_yubai")
+    kp_zhao = KnownPersonRef(person_id=p_zhao, display_name="赵逾白", tier=Tier.CRYSTAL)
+    cand_t1_new = PreArchiveCandidate(
+        candidate_id="t1_train_0022",
+        origin_id="v1_hf:t1_train_0022",
+        split="train",
+        task_family="T1_noisy_voice_asr",
+        # Severely mangled Whisper ASR ('信清河' vs '谢清禾'), clean_speech_script=None from V1_HF
+        input_text="跟赵宇白打完羽毛球还结识了赵宇白带来的乐队被撕手信清河一起听新专辑。",
+        clean_speech_script=None,
+        known_persons=[kp_zhao],
+        extra_meta={
+            "reconstructed_from_v1_hf": True,
+            "expects_new_person": "谢清禾",
+            "v1_bound_person_ids": [str(p_zhao)],
+        },
+    )
+    reg = PromptRegistry()
+    prod_p = render_production_prompt(cand_t1_new, reg)
+    teacher_p = _build_teacher_only_prompt(cand_t1_new, prod_p, enforce_v2_gate8=True)
+    rubric_tail = teacher_p.split("[TEACHER_ONLY_RUBRIC]")[-1]
+    assert '"suggest_new_person": "谢清禾"' in rubric_tail
+    assert '"suggest_new_person": null' not in rubric_tail
+
+    # Missing 谢清禾 must be rejected by _verify_semantic_and_anti_memo
+    missing_new = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="赵逾白", matched_person_id=p_zhao)],
+        facts=[
+            ExtractedFactItem(
+                person_mention="赵逾白",
+                person_id=p_zhao,
+                fact_type=FactType.EVENT,
+                content="和赵逾白打羽毛球听新专辑",
+            )
+        ],
+    )
+    sem_ok, _, _ = _verify_semantic_and_anti_memo(cand_t1_new, missing_new)
+    assert not sem_ok
+
+    # Normalizer must drop non-promise facts whose subject is '我' even when scoped, and stay <= 450 LOC
+    norm_src = (REPO_ROOT / "src" / "mindweave" / "ai" / "extract_normalizer.py").read_text("utf-8")
+    assert len(norm_src.splitlines()) <= 450
+
+    inp_scoped = ExtractRecordInput(
+        text="今天跟赵逾白吃饭，我对香菜过敏，明早九点我帮他带早餐。",
+        current_date="2026-11-15",
+        route_mode="current",
+        scoped_person_id=p_zhao,
+        scoped_person_tier=Tier.CRYSTAL,
+        known_persons=[kp_zhao],
+    )
+    raw_out = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="赵逾白", matched_person_id=p_zhao)],
+        facts=[
+            ExtractedFactItem(
+                person_mention="我",
+                person_id=None,
+                fact_type=FactType.TABOO,
+                polarity=Polarity.NEGATIVE,
+                content="我对香菜过敏",
+            ),
+            ExtractedFactItem(
+                person_mention="赵逾白",
+                person_id=p_zhao,
+                fact_type=FactType.PROMISE,
+                source_speaker=SourceSpeaker.USER_SELF,
+                content="明早九点帮他带早餐",
+            ),
+        ],
+    )
+    cleaned = normalize_extract_record_output(inp_scoped, raw_out)
+    assert len(cleaned.facts) == 1
+    assert cleaned.facts[0].fact_type is FactType.PROMISE
+
+
+def test_build_v2_auxiliary_pragmatic_and_boundary_seeds_zero_leakage_and_holdout_invariant(
+    tmp_path: Path,
+) -> None:
+    from ml.prearchive.build_v2_t6_seeds import generate_auxiliary_v2_alignment_candidates
+
+    holdout_path = REPO_ROOT / "evals" / "cases" / "prearchive_multimodal_holdout_288_v2.jsonl"
+    before_sha = hashlib.sha256(holdout_path.read_bytes()).hexdigest()
+
+    blocker = BenchmarkLeakageBlocker.from_repo_defaults()
+    aux = generate_auxiliary_v2_alignment_candidates(blocker=blocker)
+    assert len(aux["train"]) >= 240
+    assert len(aux["val"]) >= 28
+
+    fams_train = Counter(c.task_family for c in aux["train"])
+    assert fams_train["T2_chat_pragmatics"] >= 200
+    assert fams_train["T4_safety_classify"] >= 30
+
+    t2_subs = Counter(
+        str(c.extra_meta.get("t2_subslice"))
+        for c in aux["train"]
+        if c.task_family == "T2_chat_pragmatics"
+    )
+    for required_sub in (
+        "right_bubble_promise_and_self_allergy",
+        "scoped_group_chat_filter",
+        "bitemporal_memo_and_ex_filter",
+        "scoped_cross_page_and_irony",
+    ):
+        assert t2_subs[required_sub] >= 40, f"Insufficient {required_sub}: {t2_subs}"
+
+    for sp in ("train", "val"):
+        for c in aux[sp]:
+            assert not blocker.is_leaked(c.dedup_text()), f"Benchmark leakage in {c.candidate_id}"
+
+    after_sha = hashlib.sha256(holdout_path.read_bytes()).hexdigest()
+    assert before_sha == after_sha

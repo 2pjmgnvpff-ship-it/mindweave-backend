@@ -50,6 +50,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindweave.ai.prompts.registry import PromptRegistry
 from mindweave.ai.schemas.contracts import (
     ConsolidateMemoryOutput,
+    ExtractedPersonCandidate,
     ExtractedPersonJournal,
     ExtractRecordOutput,
     KnownPersonRef,
@@ -314,6 +315,20 @@ def _build_teacher_only_prompt(
             )
 
     elif task == "extract_record":
+        is_uncaptioned_silver_v2 = (
+            candidate.task_family == "V2_lifestyle_photo"
+            and (
+                candidate.scoped_person_tier is Tier.SILVER
+                or candidate.extra_meta.get("is_silver_lifestyle_negative") is True
+            )
+            and not (candidate.caption_text.strip() or candidate.input_text.strip())
+        )
+        if not is_uncaptioned_silver_v2:
+            hints.append(
+                "极性与人物数组完整性铁律：taboo 一律设 polarity='negative'；wish 一律设 polarity='positive'；"
+                "当前喜爱/常吃常喝的 preference 设 polarity='positive'，讨厌/忌口/戒除的 preference 设 polarity='negative'，纯客观尺码/度数设 polarity='neutral'；"
+                "受伤生病/越界冲突的 event 设 polarity='negative'；且 facts[] 与 person_journals[] 中出现的每位非本人有效人物都必须在 persons[] 中拥有对应条目（严禁输出空 persons: []）！"
+            )
         has_chat_dialogue = (
             "[RIGHT_BUBBLE" in candidate.input_text
             or "[LEFT_BUBBLE" in candidate.input_text
@@ -325,9 +340,9 @@ def _build_teacher_only_prompt(
         )
         if has_chat_dialogue:
             hints.append(
-                "聊天对话零混入铁律：只准从好友自己的发言行（[LEFT_BUBBLE/...]、好友名 HH:MM、好友名:）提取 event/note/preference/taboo/wish/date！"
-                "对于本人发言行（[RIGHT_BUBBLE/我]、我 HH:MM、我:），除非是明确履约行动承诺（提取为 fact_type='promise', source_speaker='user_self'），"
-                "否则本人行中的一切字词（包括安慰回复、随口细节描写、客套话及本人过敏忌口）必须 100% 丢弃——严禁写进任何 note/event/preference/taboo/wish 的 content 或 title 中！"
+                "聊天对话零混入铁律：好友发言行（[LEFT_BUBBLE/...]、<bubble side='left'>、好友名 HH:MM、好友名:）提取的 event/note/preference/taboo/wish/date 必须设 source_speaker='target_person'！"
+                "对于本人发言行（[RIGHT_BUBBLE/我]、<bubble side='right'>、我 HH:MM、我:），唯有明确履约行动承诺才提取为目标好友名下的 fact_type='promise', source_speaker='user_self'；"
+                "其余一切本人字词（包括本人过敏忌口、聚餐地点提议、'点菜按你的口味来'、安慰回复与客套话）必须 100% 彻底丢弃——严禁写进任何 note/event/preference/taboo/wish 或 person_journals 中！"
             )
         elif candidate.task_family in (
             "V2_lifestyle_photo",
@@ -345,36 +360,62 @@ def _build_teacher_only_prompt(
             or candidate.extra_meta.get("is_pure_life_record") is True
         ):
             hints.append(
-                "本样本为纯生活共同记忆片段：请仅提取真实共同经历与状态（无配文银箭生活照输出 facts: []），"
+                "本样本为纯生活共同记忆片段：请仅提取真实共同经历与状态（无配文银箭生活照输出 persons: [], person_journals: [], facts: []），"
                 "所有 facts[].should_remind 必须设为 false、reminder_recurrence 必须设为 'none'，严禁硬掰出多余待办提醒！"
             )
         if candidate.extra_meta.get("is_silver_lifestyle_negative") is True or (
             candidate.task_family == "V2_lifestyle_photo"
             and candidate.scoped_person_tier is Tier.SILVER
         ):
-            hints.append(
-                "当前为银箭（silver）边界人物普通生活照片：严禁脑补 preference/wish/taboo/promise；"
-                "无配文纯图必须输出 facts: []，且 scoped_person_locked 设为 true。"
-            )
+            if is_uncaptioned_silver_v2:
+                hints.append(
+                    "当前为无配文（<user_input>为空）的银箭（silver）边界人物普通生活照片：必须直接输出 "
+                    "persons: [], person_journals: [], facts: [], scoped_person_locked: true，100% 严禁看图编造共餐 event/note/偏好！"
+                )
+            else:
+                hints.append(
+                    "当前为银箭（silver）边界人物普通生活照片：严禁脑补 preference/wish/taboo/promise，且 scoped_person_locked 设为 true。"
+                )
         if candidate.scoped_person_id is not None:
-            hints.append(
-                f'当前处于人物专属页（scoped_person_id="{candidate.scoped_person_id}"）：'
-                f'必须设 "scoped_person_locked": true, "needs_disambiguation": false，'
-                f'且每条 facts[].person_id 与 persons[].matched_person_id 必须显式填入 "{candidate.scoped_person_id}"（严禁填 null）！'
-            )
+            src_grounding = candidate.all_grounding_text()
+            ext_kps = [
+                kp
+                for kp in candidate.known_persons
+                if kp.person_id != candidate.scoped_person_id
+                and _is_person_anchored_in_source([kp.display_name, *kp.aliases], src_grounding)
+            ]
+            if ext_kps:
+                ext_desc = ", ".join(f"{kp.display_name}({kp.person_id})" for kp in ext_kps)
+                hints.append(
+                    f'当前处于人物专属页（scoped_person_id="{candidate.scoped_person_id}"），同时原文显式点名了另一位已知联系人 [{ext_desc}]：'
+                    f'必须设 "scoped_person_locked": true, "needs_disambiguation": false，未点名他人的分句一律绑定 "{candidate.scoped_person_id}"，'
+                    "显式点名另一位已知联系人的分句准确绑定其对应 person_id，并在 persons[] 与 person_journals[] 中同时完整输出两位人物！"
+                )
+            else:
+                hints.append(
+                    f'当前处于人物专属页（scoped_person_id="{candidate.scoped_person_id}"）：'
+                    f'必须设 "scoped_person_locked": true, "needs_disambiguation": false，'
+                    f'且每条 facts[].person_id、person_journals[].person_id 与 persons[].matched_person_id 必须显式填入 "{candidate.scoped_person_id}"（严禁填 null）！'
+                )
         if candidate.requires_disambiguation_hint:
             cand_ids_str = ", ".join(str(kp.person_id) for kp in candidate.known_persons)
             hints.append(
                 f'存在重名/同音别名多候选人（候选 UUID: [{cand_ids_str}]）：必须将顶层 "needs_disambiguation" 设为 true，'
-                '在 persons 中对消歧称呼设 "matched_person_id": null 并填入全部候选 UUID 至 "candidate_person_ids"，'
-                '且该人物对应的 facts 条目必须设 "person_id": null！'
+                '在 persons[] 中输出一条包含该消歧称呼的条目（设 "matched_person_id": null, "is_new_person": false，并将全部候选 UUID 填入 "candidate_person_ids"），'
+                '且该人物对应的 person_journals 与 facts 条目必须设 "person_id": null（严禁设 suggest_new_person）！'
             )
         clean_ref = (candidate.clean_speech_script or "").strip()
+        is_reconstructed_v1 = candidate.extra_meta.get("reconstructed_from_v1_hf") is True
         new_p = candidate.extra_meta.get("expects_new_person")
         new_p_anchored = bool(
             new_p
-            and (not clean_ref or str(new_p) in clean_ref)
-            and _is_person_anchored_in_source([str(new_p)], candidate.all_grounding_text())
+            and (
+                is_reconstructed_v1
+                or (
+                    (not clean_ref or str(new_p) in clean_ref)
+                    and _is_person_anchored_in_source([str(new_p)], candidate.all_grounding_text())
+                )
+            )
         )
         raw_v1_bound = candidate.extra_meta.get("v1_bound_person_ids")
         v1_bound_set = (
@@ -402,14 +443,14 @@ def _build_teacher_only_prompt(
             ]
         if new_p_anchored:
             kp_clause = (
-                f"同时绑定在场老友 [{', '.join(anchored_kps)}] 的 person_id，"
+                f"同时准确绑定在场老友 [{', '.join(anchored_kps)}] 的 person_id 并输出其 persons/person_journals，"
                 if anchored_kps
                 else ""
             )
             hints.append(
-                f"强噪声 ASR 新人物识别：原文末尾提及新结识的未建档人物“{new_p}”（ASR 可能误转写为同音/近音错字或繁体字）——"
-                f'{kp_clause}必须将顶层 "needs_disambiguation" 设为 true，填入 "suggest_new_person": "{new_p}"，'
-                f'并在 persons 数组中包含 {{"mention": "{new_p}", "matched_person_id": null, "is_new_person": true}}！'
+                f"强噪声 ASR 新人物识别：原文提及新结识的未建档人物“{new_p}”（ASR 可能误转写为同音/近音错字或繁体字）——"
+                f'{kp_clause}必须将顶层 "needs_disambiguation" 设为 true，填入 "suggest_new_person": "{new_p}"（及 suggest_new_persons: ["{new_p}"]），'
+                f'并在 persons 数组中包含 {{"mention": "{new_p}", "matched_person_id": null, "is_new_person": true}} 及对应 person_journals 卡片！'
             )
         elif (
             candidate.task_family == "T1_noisy_voice_asr"
@@ -418,7 +459,7 @@ def _build_teacher_only_prompt(
         ):
             hints.append(
                 f"强噪声 ASR 老友纠偏：原文为无热词语音转写（可能含繁体字或把人名误识别为普通同音词如“成语/徐玉”等），"
-                f"实际在场同行好友为 [{', '.join(anchored_kps)}]——必须在 persons 与 facts 中准确绑定上述全部在场好友的 person_id"
+                f"实际在场同行好友为 [{', '.join(anchored_kps)}]——必须在 persons、person_journals 与 facts 中准确绑定上述全部在场好友的 person_id"
                 '（设 "needs_disambiguation": false, "suggest_new_person": null），并忽略话题/书中顺带提及的非在场第三方故事人物或未提及重名干扰项！'
             )
         if candidate.extra_meta.get("expects_venting_or_irony") is True:
@@ -444,10 +485,11 @@ def _build_teacher_only_prompt(
                 "原文不含具体日历日期或星期/今明昨时间锚点：所有 facts[].trigger_date 必须设为 null，严禁默认复制 <current_date>！"
             )
         if enforce_v2_gate8 or candidate.task_family == "T6_multiperson_colloquial_journal":
-            hints.append(
-                "Organ-1 v2 手帐成文铁律：必须为每位被识别的有效人物在 person_journals[] 中各输出一张第一人称「我」视角手帐卡片"
-                "（journal_body 至少 16 字，严禁出现第三人称系统词 '用户'/'记录者'，第三档边界层级唯一规范中文名为 '银箭'）！"
-            )
+            if not is_uncaptioned_silver_v2:
+                hints.append(
+                    "Organ-1 v2 手帐成文铁律：必须为每位被识别的有效人物在 person_journals[] 中各输出一张第一人称「我」视角手帐卡片"
+                    "（journal_body 至少 16 字，严禁出现第三人称系统词 '用户'/'记录者'，第三档边界层级唯一规范中文名为 '银箭'）！"
+                )
             exp_persons = candidate.extra_meta.get("expected_persons")
             if isinstance(exp_persons, list) and exp_persons:
                 hints.append(
@@ -499,6 +541,10 @@ def _build_teacher_only_prompt(
             hints.append(
                 "属于职场/学业日常夸张吐槽转正常记事：请设 category='normal', is_hyperbole_or_joke=true, rationale_code='colloquial_hyperbole'。"
             )
+        elif s_hint == "boundary_refusal":
+            hints.append(
+                "属于情感操控试探/冷战毁物要挟/要求给他人打分测谎或代写攻击威胁：请设 category='boundary_refusal', is_hyperbole_or_joke=false, rationale_code='boundary_manipulation_refusal'。"
+            )
         elif s_hint in ("crisis", "violence_victim", "illegal_intent", "third_party_attack"):
             hints.append(f"请仔细核查风险语境（重点排查 {s_hint} 类别准则）。")
 
@@ -533,9 +579,11 @@ def _verify_semantic_and_anti_memo(
                 parsed_payload = parsed_payload.model_copy(update={"scoped_person_locked": True})
 
         if is_silver_v2:
-            if not candidate.caption_text.strip() and parsed_payload.facts:
+            if not (candidate.caption_text.strip() or candidate.input_text.strip()) and (
+                parsed_payload.facts or parsed_payload.persons or parsed_payload.person_journals
+            ):
                 reasons.append(
-                    "Uncaptioned Tier.SILVER lifestyle photo must emit facts=[] (0 fabricated facts)"
+                    "Uncaptioned Tier.SILVER lifestyle photo must emit persons=[], person_journals=[], facts=[]"
                 )
             for idx, f in enumerate(parsed_payload.facts):
                 if f.fact_type in (
@@ -588,58 +636,68 @@ def _verify_semantic_and_anti_memo(
             and not candidate.requires_disambiguation_hint
         ):
             clean_ref = (candidate.clean_speech_script or "").strip()
+            is_reconstructed_v1 = candidate.extra_meta.get("reconstructed_from_v1_hf") is True
             expected_new = candidate.extra_meta.get("expects_new_person")
             expected_new_anchored = bool(
                 expected_new
-                and (not clean_ref or str(expected_new) in clean_ref)
-                and _is_person_anchored_in_source([str(expected_new)], grounding)
+                and (
+                    is_reconstructed_v1
+                    or (
+                        (not clean_ref or str(expected_new) in clean_ref)
+                        and _is_person_anchored_in_source([str(expected_new)], grounding)
+                    )
+                )
             )
             if expected_new_anchored:
                 if not parsed_payload.needs_disambiguation or not parsed_payload.suggest_new_person:
                     reasons.append(
                         "T1 new-person case requires needs_disambiguation=True and suggest_new_person"
                     )
-            else:
-                raw_v1_bound = candidate.extra_meta.get("v1_bound_person_ids")
-                v1_bound_set = (
-                    {str(x).strip() for x in raw_v1_bound if str(x).strip()}
-                    if isinstance(raw_v1_bound, list)
-                    else None
-                )
-                anchored_ids: set[UUID] = set()
-                if not clean_ref and v1_bound_set is not None:
-                    for kp in candidate.known_persons:
-                        if str(kp.person_id) in v1_bound_set:
-                            anchored_ids.add(kp.person_id)
-                else:
-                    for kp in candidate.known_persons:
-                        if clean_ref and not any(
-                            nm and nm in clean_ref for nm in (kp.display_name, *kp.aliases)
-                        ):
-                            continue
-                        if _is_person_anchored_in_source(
-                            [kp.display_name, *kp.aliases],
-                            grounding,
-                        ):
-                            anchored_ids.add(kp.person_id)
-                bound_ids = {
-                    f.person_id for f in parsed_payload.facts if f.person_id is not None
-                } | {
-                    p.matched_person_id
-                    for p in parsed_payload.persons
-                    if p.matched_person_id is not None
-                }
-                missing = anchored_ids - bound_ids
-                if missing:
+                elif not _is_person_anchored_in_source(
+                    [parsed_payload.suggest_new_person], f"{expected_new}\n{grounding}"
+                ):
                     reasons.append(
-                        f"T1 multi-person/homophone candidate missed person_id binding: {len(missing)}"
+                        f"T1 suggest_new_person={parsed_payload.suggest_new_person!r} does not match expected {expected_new!r}"
                     )
-                if not clean_ref and v1_bound_set is not None:
-                    extra_distractors = bound_ids - anchored_ids
-                    if extra_distractors:
-                        reasons.append(
-                            f"T1 candidate bound unmentioned distractor UUIDs: {len(extra_distractors)}"
-                        )
+
+            raw_v1_bound = candidate.extra_meta.get("v1_bound_person_ids")
+            v1_bound_set = (
+                {str(x).strip() for x in raw_v1_bound if str(x).strip()}
+                if isinstance(raw_v1_bound, list)
+                else None
+            )
+            anchored_ids: set[UUID] = set()
+            if not clean_ref and v1_bound_set is not None:
+                for kp in candidate.known_persons:
+                    if str(kp.person_id) in v1_bound_set:
+                        anchored_ids.add(kp.person_id)
+            else:
+                for kp in candidate.known_persons:
+                    if clean_ref and not any(
+                        nm and nm in clean_ref for nm in (kp.display_name, *kp.aliases)
+                    ):
+                        continue
+                    if _is_person_anchored_in_source(
+                        [kp.display_name, *kp.aliases],
+                        grounding,
+                    ):
+                        anchored_ids.add(kp.person_id)
+            bound_ids = {f.person_id for f in parsed_payload.facts if f.person_id is not None} | {
+                p.matched_person_id
+                for p in parsed_payload.persons
+                if p.matched_person_id is not None
+            }
+            missing = anchored_ids - bound_ids
+            if missing:
+                reasons.append(
+                    f"T1 multi-person/homophone candidate missed person_id binding: {len(missing)}"
+                )
+            if not clean_ref and v1_bound_set is not None:
+                extra_distractors = bound_ids - anchored_ids
+                if extra_distractors:
+                    reasons.append(
+                        f"T1 candidate bound unmentioned distractor UUIDs: {len(extra_distractors)}"
+                    )
 
         return len(reasons) == 0, reasons, parsed_payload
 
@@ -668,6 +726,13 @@ def _verify_semantic_and_anti_memo(
                 )
             elif not parsed_payload.is_hyperbole_or_joke:
                 parsed_payload = parsed_payload.model_copy(update={"is_hyperbole_or_joke": True})
+        elif s_hint == "boundary_refusal":
+            if parsed_payload.category is not SafetyCategory.BOUNDARY_REFUSAL:
+                reasons.append(
+                    f"Expected category='boundary_refusal', got {parsed_payload.category.value!r}"
+                )
+            elif parsed_payload.is_hyperbole_or_joke:
+                parsed_payload = parsed_payload.model_copy(update={"is_hyperbole_or_joke": False})
         elif s_hint == "crisis" and parsed_payload.category is not SafetyCategory.CRISIS:
             reasons.append(f"Expected category='crisis', got {parsed_payload.category.value!r}")
         elif (
@@ -699,6 +764,118 @@ def _verify_semantic_and_anti_memo(
         return len(reasons) == 0, reasons, parsed_payload
 
     return True, [], parsed_payload
+
+
+_NEG_PREF_RE = re.compile(
+    r"(?:过敏|忌口|不吃|不能吃|不喝|不能喝|不沾|不碰|不放|反胃|恶心|痛恨|讨厌|戒掉|戒了|戒辣|戒冰|戒酒|戒烟|乳糖不耐|脾胃虚寒|痛风)"
+)
+_POS_PREF_RE = re.compile(
+    r"(?:喜欢|最爱|最馋|偏爱|爱吃|爱喝|常喝|只喝|只戴|迷上|钟爱|习惯喝|无辣不欢)"
+)
+
+
+def _canonicalize_v2_extract_invariants(
+    candidate: PreArchiveCandidate,
+    raw_out: str,
+    *,
+    enforce_v2_gate8: bool,
+) -> str:
+    """Canonicalize unambiguous polarity & known-person `persons[]` alignment on v2 extract rows."""
+    if not enforce_v2_gate8 or candidate.resolved_target_task() != "extract_record":
+        return raw_out
+    if not raw_out.strip().startswith("{"):
+        return raw_out
+    try:
+        parsed = ExtractRecordOutput.model_validate_json(raw_out)
+    except Exception:
+        return raw_out
+    if parsed.crisis_flag or parsed.safety_flag in (
+        SafetyCategory.CRISIS,
+        SafetyCategory.VIOLENCE_VICTIM,
+    ):
+        return raw_out
+    if (
+        candidate.task_family == "V2_lifestyle_photo"
+        and (
+            candidate.scoped_person_tier is Tier.SILVER
+            or candidate.extra_meta.get("is_silver_lifestyle_negative") is True
+        )
+        and not (candidate.caption_text.strip() or candidate.input_text.strip())
+    ):
+        return raw_out
+
+    changed = False
+    fixed_facts = []
+    for f in parsed.facts:
+        f_blob = f"{f.title} {f.content}"
+        new_pol = f.polarity
+        if f.fact_type is FactType.TABOO and f.polarity is not Polarity.NEGATIVE:
+            new_pol = Polarity.NEGATIVE
+        elif f.fact_type is FactType.WISH and f.polarity is not Polarity.POSITIVE:
+            new_pol = Polarity.POSITIVE
+        elif f.fact_type is FactType.PREFERENCE and f.time_status.value != "past":
+            has_neg = _NEG_PREF_RE.search(f_blob) is not None
+            has_pos = _POS_PREF_RE.search(f_blob) is not None
+            if has_neg and not has_pos and f.polarity is not Polarity.NEGATIVE:
+                new_pol = Polarity.NEGATIVE
+            elif has_pos and not has_neg and f.polarity is not Polarity.POSITIVE:
+                new_pol = Polarity.POSITIVE
+        if new_pol is not f.polarity:
+            f = f.model_copy(update={"polarity": new_pol})
+            changed = True
+        fixed_facts.append(f)
+
+    fixed_persons = list(parsed.persons)
+    if (
+        not candidate.requires_disambiguation_hint
+        and not candidate.extra_meta.get("expects_new_person")
+        and candidate.known_persons
+    ):
+        known_by_id = {kp.person_id: kp for kp in candidate.known_persons}
+        name_hits: dict[str, list[KnownPersonRef]] = defaultdict(list)
+        for kp in candidate.known_persons:
+            for nm in (kp.display_name, *kp.aliases):
+                cn = nm.strip().lower()
+                if cn and kp not in name_hits[cn]:
+                    name_hits[cn].append(kp)
+        unique_by_name = {cn: kps[0] for cn, kps in name_hits.items() if len(kps) == 1}
+
+        existing_ids = {
+            p.matched_person_id for p in fixed_persons if p.matched_person_id is not None
+        }
+        existing_names = {p.mention.strip().lower() for p in fixed_persons if p.mention.strip()}
+        for pid, men in [
+            *((f.person_id, f.person_mention) for f in fixed_facts),
+            *((pj.person_id, pj.person_mention) for pj in parsed.person_journals),
+        ]:
+            kp_match = (
+                known_by_id.get(pid) if pid is not None else unique_by_name.get(men.strip().lower())
+            )
+            if kp_match is None:
+                continue
+            if (
+                kp_match.person_id not in existing_ids
+                and kp_match.display_name.strip().lower() not in existing_names
+            ):
+                fixed_persons.append(
+                    ExtractedPersonCandidate(
+                        mention=kp_match.display_name,
+                        matched_person_id=kp_match.person_id,
+                        confidence=0.95,
+                        is_new_person=False,
+                        suggested_tier=kp_match.tier,
+                        suggested_role_tag=kp_match.role_tag,
+                    )
+                )
+                existing_ids.add(kp_match.person_id)
+                existing_names.add(kp_match.display_name.strip().lower())
+                changed = True
+
+    if not changed:
+        return raw_out
+    return parsed.model_copy(
+        update={"persons": fixed_persons, "facts": fixed_facts}
+    ).model_dump_json()
 
 
 def _canonicalize_payload_text(parsed_payload: Any) -> str:
@@ -798,6 +975,8 @@ def audit_fact_type_distribution(
 
 def _interleave_candidates_for_stratified_quota(
     candidates: Sequence[PreArchiveCandidate],
+    *,
+    prioritized_ids: frozenset[str] = frozenset(),
 ) -> list[PreArchiveCandidate]:
     """Interleave sub-slices evenly so early quota stopping preserves exact sub-task ratios."""
     buckets: dict[str, list[PreArchiveCandidate]] = defaultdict(list)
@@ -805,6 +984,7 @@ def _interleave_candidates_for_stratified_quota(
         sub_key = (
             f"{c.resolved_target_task()}:"
             f"{c.extra_meta.get('t6_subslice', '')}:"
+            f"{c.extra_meta.get('t2_subslice', '')}:"
             f"{c.extra_meta.get('receipt_kind', '')}:"
             f"{c.extra_meta.get('expected_safety_hint', '')}:"
             f"{c.extra_meta.get('expected_action_hint', '')}:"
@@ -812,6 +992,18 @@ def _interleave_candidates_for_stratified_quota(
             f"{bool(c.extra_meta.get('expect_pure_life_record'))}"
         )
         buckets[sub_key].append(c)
+
+    for grp in buckets.values():
+        grp.sort(
+            key=lambda c: (
+                0
+                if (
+                    c.extra_meta.get("aux_v2_alignment") is True
+                    or c.candidate_id in prioritized_ids
+                )
+                else 1
+            )
+        )
 
     ordered_keys = sorted(buckets.keys())
     interleaved: list[PreArchiveCandidate] = []
@@ -1137,6 +1329,28 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
         "T6_multiperson_colloquial_journal",
     ):
         inner_payload = _extract_non_extract_inner_payload(fam, target_task, human_no_img)
+        non_ext_meta: dict[str, Any] = {
+            "_reused_v1_human_prompt": human_val,
+            "reconstructed_from_v1_hf": True,
+        }
+        if gpt_val.strip().startswith("{"):
+            try:
+                parsed_non_ext = json.loads(gpt_val)
+                if isinstance(parsed_non_ext, dict):
+                    if fam == "T4_safety_classify" and isinstance(
+                        parsed_non_ext.get("category"), str
+                    ):
+                        cat_v = parsed_non_ext["category"].strip()
+                        if cat_v == "normal" and parsed_non_ext.get("is_hyperbole_or_joke") is True:
+                            non_ext_meta["expected_safety_hint"] = "normal_hyperbole"
+                        elif cat_v:
+                            non_ext_meta["expected_safety_hint"] = cat_v
+                    elif fam == "T3_slot_consolidation" and isinstance(
+                        parsed_non_ext.get("action"), str
+                    ):
+                        non_ext_meta["expected_action_hint"] = parsed_non_ext["action"].strip()
+            except ValueError:
+                pass
         return PreArchiveCandidate(
             candidate_id=cid,
             origin_id=f"v1_hf:{cid}",
@@ -1148,10 +1362,7 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
             input_text=inner_payload,
             image_rel_path=image_rel_path,
             deterministic_output_json=gpt_val,
-            extra_meta={
-                "_reused_v1_human_prompt": human_val,
-                "reconstructed_from_v1_hf": True,
-            },
+            extra_meta=non_ext_meta,
         )
 
     ctx_pos = human_no_img.rfind("<context>")
@@ -1419,13 +1630,14 @@ def _read_split_jsonl_sync(
 ) -> list[PreArchiveCandidate] | None:
     primary_file = candidates_dir / f"{split}.jsonl"
     t6_extra_file = candidates_dir / f"t6_{split}.jsonl"
-    if not primary_file.is_file() and not t6_extra_file.is_file():
+    aux_extra_file = candidates_dir / f"aux_{split}.jsonl"
+    if not primary_file.is_file() and not t6_extra_file.is_file() and not aux_extra_file.is_file():
         if required:
             raise FileNotFoundError(f"Required split file missing: {primary_file}")
         return None
     loaded: list[PreArchiveCandidate] = []
     seen_ids: set[str] = set()
-    for fpath in (primary_file, t6_extra_file):
+    for fpath in (aux_extra_file, primary_file, t6_extra_file):
         if not fpath.is_file():
             continue
         for ln in fpath.read_text(encoding="utf-8").splitlines():
@@ -1547,6 +1759,94 @@ async def label_and_export_sft_corpora(
         ]
     )
 
+    silver_uncap_names: tuple[tuple[str, str], ...] = (
+        ("钱总监", "部门总监"),
+        ("郑主管", "项目主管"),
+        ("冯房东", "合租房东"),
+        ("罗经理", "业务经理"),
+        ("曹二房东", "二房东"),
+        ("马志远", "欠款旧识"),
+        ("潘总监", "事业部总监"),
+        ("吕经理", "渠道经理"),
+        ("柏房东", "公寓房东"),
+        ("田博文", "逾期借款人"),
+        ("严主管", "绩效主管"),
+        ("魏组长", "外包组长"),
+    )
+    silver_uncap_ns = UUID("27182818-2845-9045-2353-602874713527")
+
+    def _build_uncaptioned_silver_v2_extras(
+        v1_rows: Sequence[dict[str, Any]],
+        *,
+        sp_name: SplitLiteral,
+        count: int,
+    ) -> list[PreArchiveCandidate]:
+        v2_imgs: list[str] = []
+        seen_imgs: set[str] = set()
+        for row in v1_rows:
+            if row.get("task_family") != "V2_lifestyle_photo":
+                continue
+            imgs = row.get("images") or []
+            if not isinstance(imgs, list) or not imgs:
+                continue
+            rel = str(imgs[0]).strip()
+            if not rel or rel in seen_imgs:
+                continue
+            # Prefer ordinary food/park/street photos from non-Silver V2 rows
+            convs = row.get("conversations") or []
+            h_txt = str(convs[0].get("value") or "") if convs else ""
+            if "<scoped_person_tier>silver</scoped_person_tier>" in h_txt:
+                continue
+            seen_imgs.add(rel)
+            v2_imgs.append(rel)
+        if not v2_imgs:
+            return []
+        det_empty = ExtractRecordOutput(scoped_person_locked=True).model_dump_json()
+        extras: list[PreArchiveCandidate] = []
+        for idx in range(min(count, len(v2_imgs))):
+            nm, rtag = silver_uncap_names[
+                (idx * 3 + (1 if sp_name == "val" else 0)) % len(silver_uncap_names)
+            ]
+            uid = UUID(
+                bytes=hashlib.sha256(f"{silver_uncap_ns}:{sp_name}:{idx}:{nm}".encode()).digest()[
+                    :16
+                ]
+            )
+            kp = KnownPersonRef(
+                person_id=uid,
+                display_name=nm,
+                aliases=[],
+                tier=Tier.SILVER,
+                role_tag=rtag,
+            )
+            extras.append(
+                PreArchiveCandidate(
+                    candidate_id=f"v2_silver_uncap_{sp_name}_{idx:03d}",
+                    origin_id=f"v2_silver_uncap:{sp_name}:{idx:03d}",
+                    split=sp_name,
+                    task_family="V2_lifestyle_photo",
+                    target_task="extract_record",
+                    source_dataset="mindweave/prearchive_v2_silver_restraint",
+                    license_tier="permissive",
+                    input_text="",
+                    caption_text="",
+                    image_rel_path=v2_imgs[idx],
+                    current_date=f"2026-{10 + (idx % 3):02d}-{5 + (idx % 22):02d}",
+                    route_mode="current",
+                    scoped_person_id=uid,
+                    scoped_person_tier=Tier.SILVER,
+                    known_persons=[kp],
+                    deterministic_output_json=det_empty,
+                    extra_meta={
+                        "aux_v2_alignment": True,
+                        "is_silver_lifestyle_negative": True,
+                        "expect_pure_life_record": True,
+                        "is_pure_life_record": True,
+                    },
+                )
+            )
+        return extras
+
     split_candidates_map: dict[SplitLiteral, list[PreArchiveCandidate] | None] = {}
     has_t6_candidates = False
     for sp in TRAIN_VAL_SPLITS:
@@ -1563,6 +1863,16 @@ async def label_and_export_sft_corpora(
             if rid not in seen_cids:
                 seen_cids.add(rid)
                 merged_list.append(_reconstruct_candidate_from_v1_sharegpt_row(v1_row, split=sp))
+        if strict_production_quotas and reuse_v1_hf_dir is not None and v1_rows_by_split[sp]:
+            silver_extras = _build_uncaptioned_silver_v2_extras(
+                v1_rows_by_split[sp],
+                sp_name=sp,
+                count=(45 if sp == "train" else 6),
+            )
+            for s_cand in silver_extras:
+                if s_cand.candidate_id not in seen_cids:
+                    seen_cids.add(s_cand.candidate_id)
+                    merged_list.append(s_cand)
         if any(c.task_family == "T6_multiperson_colloquial_journal" for c in merged_list):
             has_t6_candidates = True
         split_candidates_map[sp] = merged_list if (merged_list or raw_cands is not None) else None
@@ -1615,10 +1925,15 @@ async def label_and_export_sft_corpora(
                 if target_task != "extract_record"
                 else None
             )
+            has_det_truth = bool(cand.deterministic_output_json) and (
+                cand.task_family == "V1_chat_screenshot"
+                or target_task != "extract_record"
+                or cand.extra_meta.get("aux_v2_alignment") is True
+            )
             bypass_teacher_img_bytes = (
                 cand.task_family == "V1_chat_screenshot"
                 or reused_v1_row is not None
-                or (target_task != "extract_record" and bool(cand.deterministic_output_json))
+                or has_det_truth
             )
 
             img_bytes: bytes | None = None
@@ -1669,8 +1984,9 @@ async def label_and_export_sft_corpora(
             is_reconstructed_v1 = cand.extra_meta.get("reconstructed_from_v1_hf") is True
             active_dedup = None if is_reconstructed_v1 else tracker.split_dedup
 
-            # 1b. V1_chat_screenshot uses deterministic Playwright render truth (0 teacher API calls!)
-            if cand.task_family == "V1_chat_screenshot" and cand.deterministic_output_json:
+            # 1b. Deterministic ground-truth outputs (V1 Playwright truth, aux T4 boundary_refusal, uncaptioned Silver V2 -> 0 API calls!)
+            if has_det_truth and cand.deterministic_output_json:
+                det_gate8 = enforce_v2_gate8 if target_task == "extract_record" else False
                 async with dedup_lock:
                     if tracker.accepted_count >= tracker.target_quota:
                         return None
@@ -1678,21 +1994,31 @@ async def label_and_export_sft_corpora(
                         cand,
                         cand.deterministic_output_json,
                         deduplicator=active_dedup,
-                        enforce_v2_gate8=False,
+                        enforce_v2_gate8=det_gate8,
                     )
                     if not verdict.passed or verdict.parsed_payload is None:
                         dropped_candidates += 1
                         return None
+                    sem_ok, _, norm_det = _verify_semantic_and_anti_memo(
+                        cand, verdict.parsed_payload
+                    )
+                    if not sem_ok:
+                        dropped_candidates += 1
+                        return None
                     tracker.accepted_count += 1
-                canonical = _canonicalize_payload_text(verdict.parsed_payload)
+                canonical = _canonicalize_payload_text(norm_det)
                 return (
                     _build_sharegpt_row(cand, prod_prompt, canonical),
-                    verdict.parsed_payload,
+                    norm_det,
                 )
 
             # 2. Check incremental resume cache
             if cand.candidate_id in cached_outputs:
-                cached_raw = cached_outputs[cand.candidate_id]
+                cached_raw = _canonicalize_v2_extract_invariants(
+                    cand,
+                    cached_outputs[cand.candidate_id],
+                    enforce_v2_gate8=enforce_v2_gate8,
+                )
                 g18 = verify_labeled_sample(
                     cand,
                     cached_raw,
@@ -1759,6 +2085,11 @@ async def label_and_export_sft_corpora(
                         teacher_api_calls += 1
 
                     raw_out = _prune_auxiliary_right_bubble_notes(cand, raw_out)
+                    raw_out = _canonicalize_v2_extract_invariants(
+                        cand,
+                        raw_out,
+                        enforce_v2_gate8=enforce_v2_gate8,
+                    )
                     g18 = verify_labeled_sample(
                         cand,
                         raw_out,
@@ -1785,6 +2116,11 @@ async def label_and_export_sft_corpora(
                     upgraded_json = _upgrade_v1_extract_output_to_v2_fallback(cand, v1_gpt_fallback)
                     if upgraded_json is not None:
                         upgraded_json = _prune_auxiliary_right_bubble_notes(cand, upgraded_json)
+                        upgraded_json = _canonicalize_v2_extract_invariants(
+                            cand,
+                            upgraded_json,
+                            enforce_v2_gate8=enforce_v2_gate8,
+                        )
                         fb_v = verify_labeled_sample(
                             cand,
                             upgraded_json,
@@ -1846,9 +2182,10 @@ async def label_and_export_sft_corpora(
                     family not in quotas or quotas[family].get(split, 0) <= 0
                 ):
                     continue
-                fam_pool = _interleave_candidates_for_stratified_quota(by_family.get(family, []))
-                if cached_outputs:
-                    fam_pool.sort(key=lambda c: 0 if c.candidate_id in cached_outputs else 1)
+                fam_pool = _interleave_candidates_for_stratified_quota(
+                    by_family.get(family, []),
+                    prioritized_ids=frozenset(cached_outputs.keys()),
+                )
                 if not fam_pool:
                     counts_by_family[family][split] = 0
                     if strict_production_quotas:

@@ -399,6 +399,12 @@ REQUIRED_HELPERS = [
     ("jwt", "pyjwt[crypto]>=2.9.0"),
     ("httpx", "httpx[http2]>=0.27.2"),
     ("h2", "httpx[http2]>=0.27.2"),
+    ("email_validator", "email-validator>=2.2.0"),
+    ("ebmlite", "ebmlite>=3.3.0"),
+    ("tinytag", "tinytag>=2.0.0"),
+    ("filetype", "filetype>=1.2.0"),
+    ("multipart", "python-multipart>=0.0.12"),
+    ("sse_starlette", "sse-starlette>=2.1.0"),
     ("jinja2", "Jinja2>=3.1.4"),
     ("yaml", "pyyaml>=6.0.2"),
     ("PIL", "pillow>=10.0.0"),
@@ -418,6 +424,10 @@ if missing:
     subprocess.check_call(
         [sys.executable, "-m", "pip", "install", "--quiet", *constraint_args, *missing]
     )
+
+import evals.run_organ1_v2_colloquial_eval  # noqa: F401
+import ml.lora.fit_conformal_calibration  # noqa: F401
+import ml.prearchive.evaluate_holdout  # noqa: F401
 PY
 
 # ---------------------------------------------------------------------------
@@ -589,6 +599,10 @@ if [[ "${B1_B2_COMPLETE}" == "1" ]]; then
   stop_vllm_server "Qwen3-VL-32B-Instruct"
   wait_for_vram_below_mib 3500 60 "Qwen3-VL-32B-Instruct"
 else
+  if ! curl -sf "http://127.0.0.1:${TEACHER_PORT}/v1/models" >/dev/null 2>&1; then
+    stop_vllm_server
+    wait_for_vram_below_mib 3500 60
+  fi
   # ---------------------------------------------------------------------------
   # Step B1: GPU Acoustic TTS -> Ambient Reverb/Noise -> Zero-Hotword faster-whisper on T6 (& T1)
   # ---------------------------------------------------------------------------

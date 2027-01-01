@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: S103, S108, S606, S607
 """Bootstrap and serve the MindWeave Colab GPU (G4 96GB / A100 80GB) bridge + Cloudflare tunnel.
 
 Compatible 1:1 with `ml.prearchive.a100_bridge_client.A100BridgeClient`:
