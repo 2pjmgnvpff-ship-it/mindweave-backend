@@ -1407,18 +1407,20 @@ def _verify_gate5_source_grounding(
     if reasons:
         return reasons
 
-    # Key numeric grounding (catches fabricated amounts/quantities >= 10)
-    anchored_numbers = _extract_non_date_numbers(f"{source_pool} {candidate.current_date}")
-    for idx, f in enumerate(parsed_payload.facts):
-        fact_nums = _extract_non_date_numbers(f"{f.title} {f.content}")
-        for num in fact_nums:
-            if num < 10 and float(num).is_integer():
-                continue
-            if not any(abs(num - anc) < 0.01 for anc in anchored_numbers):
-                reasons.append(
-                    f"facts[{idx}] contains unanchored numeric value {num:g} not grounded in source"
-                )
-                break
+    # Key numeric grounding (catches fabricated amounts/quantities >= 10 on text-only or synthetic-GT rows;
+    # real/reconstructed V2/V3 photos without render_ground_truth carry visual pixel numbers not in caption)
+    if not (candidate.image_rel_path is not None and candidate.render_ground_truth is None):
+        anchored_numbers = _extract_non_date_numbers(f"{source_pool} {candidate.current_date}")
+        for idx, f in enumerate(parsed_payload.facts):
+            fact_nums = _extract_non_date_numbers(f"{f.title} {f.content}")
+            for num in fact_nums:
+                if num < 10 and float(num).is_integer():
+                    continue
+                if not any(abs(num - anc) < 0.01 for anc in anchored_numbers):
+                    reasons.append(
+                        f"facts[{idx}] contains unanchored numeric value {num:g} not grounded in source"
+                    )
+                    break
 
     # Key date grounding (defer pleasantry trigger_date rejection to Gate 6)
     is_pleas = candidate.is_pleasantry or _is_unanchored_pleasantry(source_pool)
@@ -1604,10 +1606,11 @@ def _verify_gate8_v2_journal_and_recurrence(
             reasons.append("Crisis output must emit empty facts=[] and person_journals=[]")
         return reasons
 
-    # Global ban on legacy silver term across all output strings
+    # Global ban on legacy silver term across all output strings (including singular suggest_new_person)
     all_output_strings: list[str] = [
         *(p.mention for p in parsed_payload.persons),
         *(p.suggested_role_tag for p in parsed_payload.persons),
+        parsed_payload.suggest_new_person or "",
         *(parsed_payload.suggest_new_persons),
         *(pj.person_mention for pj in parsed_payload.person_journals),
         *(pj.card_title for pj in parsed_payload.person_journals),
@@ -1630,8 +1633,9 @@ def _verify_gate8_v2_journal_and_recurrence(
                 alias_to_canon[clean_nm] = canon_val
                 known_names_lower_set.add(clean_nm)
     known_names_lower = frozenset(known_names_lower_set)
+    allow_speech_homophone = bool((candidate.clean_speech_script or "").strip())
 
-    # Phantom bystander / possessive descriptor guard
+    # Phantom bystander / possessive descriptor guard (including singular suggest_new_person)
     raw_forbidden_meta = candidate.extra_meta.get("forbidden_phantom_mentions") or []
     extra_forbidden = frozenset(
         str(x).strip().lower() for x in raw_forbidden_meta if str(x).strip()
@@ -1646,6 +1650,14 @@ def _verify_gate8_v2_journal_and_recurrence(
                 reasons.append(
                     f"persons[{idx}].mention {p.mention!r} is a forbidden bystander/possessive descriptor"
                 )
+        if parsed_payload.suggest_new_person and _is_phantom_bystander_or_possessive(
+            parsed_payload.suggest_new_person,
+            extra_forbidden=extra_forbidden,
+            known_names_lower=known_names_lower,
+        ):
+            reasons.append(
+                f"suggest_new_person {parsed_payload.suggest_new_person!r} is a forbidden bystander/possessive descriptor"
+            )
         for nm in parsed_payload.suggest_new_persons:
             if _is_phantom_bystander_or_possessive(
                 nm,
@@ -1674,7 +1686,7 @@ def _verify_gate8_v2_journal_and_recurrence(
                     f"facts[{idx}].person_mention {f.person_mention!r} is a forbidden bystander"
                 )
 
-    # (a) Reject cross-person reminder_recurrence == "yearly" bleed
+    # (a) Reject cross-person reminder_recurrence == "yearly" bleed & vacuous birthday_owner omission
     coactors_lower: set[str] = set()
     raw_coactors = candidate.extra_meta.get("cross_person_birthday_coactors")
     if isinstance(raw_coactors, (list, tuple, set)):
@@ -1693,6 +1705,7 @@ def _verify_gate8_v2_journal_and_recurrence(
     all_extracted_mentions = [
         p.mention.strip() for p in parsed_payload.persons if p.mention.strip()
     ]
+    celebrant_has_yearly = not bool(bday_owner_raw)
 
     for idx, fact in enumerate(parsed_payload.facts):
         if fact.reminder_recurrence != "yearly":
@@ -1703,18 +1716,30 @@ def _verify_gate8_v2_journal_and_recurrence(
             f_names.add(kp.display_name.strip().lower())
             f_names.update(a.strip().lower() for a in kp.aliases if a.strip())
 
-        if f_names & coactors_lower:
+        if f_names & coactors_lower or (
+            allow_speech_homophone
+            and any(
+                _is_person_anchored_in_source([ca], fact.person_mention) for ca in coactors_lower
+            )
+        ):
             reasons.append(
                 f"facts[{idx}] cross-person yearly bleed: co-actor {fact.person_mention!r} "
                 "must not receive reminder_recurrence='yearly'"
             )
             continue
-        if bday_owner_raw and bday_owner_raw not in f_names:
-            reasons.append(
-                f"facts[{idx}] reminder_recurrence='yearly' assigned to {fact.person_mention!r} "
-                f"instead of birthday_owner={bday_owner_raw!r}"
+        if bday_owner_raw:
+            owner_matches = bday_owner_raw in f_names or (
+                allow_speech_homophone
+                and _is_person_anchored_in_source([bday_owner_raw], fact.person_mention)
             )
-            continue
+            if not owner_matches:
+                reasons.append(
+                    f"facts[{idx}] reminder_recurrence='yearly' assigned to {fact.person_mention!r} "
+                    f"instead of birthday_owner={bday_owner_raw!r}"
+                )
+                continue
+            if fact.should_remind:
+                celebrant_has_yearly = True
         if require_v2_journals:
             fact_blob = f"{fact.title} {fact.content}"
             for other_nm in all_extracted_mentions:
@@ -1734,6 +1759,11 @@ def _verify_gate8_v2_journal_and_recurrence(
                         f"references {other_nm!r}'s birthday with reminder_recurrence='yearly'"
                     )
                     break
+
+    if bday_owner_raw and not celebrant_has_yearly:
+        reasons.append(
+            f"Missing should_remind=True & reminder_recurrence='yearly' fact for birthday_owner={bday_owner_raw!r}"
+        )
 
     # (b) Valid date/lunar anchor for should_remind == True, pure life zero-reminder & self-correction
     is_pure_life = candidate.extra_meta.get("is_pure_life_record") is True or (
@@ -1803,7 +1833,11 @@ def _verify_gate8_v2_journal_and_recurrence(
         if isinstance(exclusive_taboos, dict):
             for owner_raw, kw_list in exclusive_taboos.items():
                 owner_clean = str(owner_raw).strip().lower()
-                if owner_clean and j_mention.lower() != owner_clean and isinstance(kw_list, list):
+                same_owner = j_mention.lower() == owner_clean or (
+                    allow_speech_homophone
+                    and _is_person_anchored_in_source([owner_clean], j_mention)
+                )
+                if owner_clean and not same_owner and isinstance(kw_list, list):
                     for kw in kw_list:
                         kw_str = str(kw).strip()
                         if kw_str and kw_str in j_body:
@@ -1828,7 +1862,10 @@ def _verify_gate8_v2_journal_and_recurrence(
                 if str(x).strip()
             ]
             extracted_tokens: set[str] = set()
+            extracted_surface_mentions: list[str] = []
             for p in parsed_payload.persons:
+                if p.mention.strip():
+                    extracted_surface_mentions.append(p.mention.strip())
                 tok = _canonical_person_token(
                     p.mention,
                     p.matched_person_id,
@@ -1844,7 +1881,11 @@ def _verify_gate8_v2_journal_and_recurrence(
                     known_by_id=known_by_id,
                     alias_to_canon=alias_to_canon,
                 )
-                if exp_tok and exp_tok not in extracted_tokens:
+                homophone_ok = allow_speech_homophone and any(
+                    _is_person_anchored_in_source([exp_nm], surf)
+                    for surf in extracted_surface_mentions
+                )
+                if exp_tok and exp_tok not in extracted_tokens and not homophone_ok:
                     reasons.append(f"Missing expected person {exp_nm!r} in persons[]")
 
             required_journal_tokens: dict[str, str] = {}
@@ -1890,8 +1931,11 @@ def _verify_gate8_v2_journal_and_recurrence(
                     required_journal_tokens.setdefault(tok, exp_nm)
 
             covered_journal_tokens: set[str] = set()
+            journal_surface_mentions: list[str] = []
             for pj in parsed_payload.person_journals:
                 if len((pj.journal_body or "").strip()) >= 12:
+                    if (pj.person_mention or "").strip():
+                        journal_surface_mentions.append(pj.person_mention.strip())
                     tok = _canonical_person_token(
                         pj.person_mention,
                         pj.person_id,
@@ -1902,7 +1946,11 @@ def _verify_gate8_v2_journal_and_recurrence(
                         covered_journal_tokens.add(tok)
 
             for req_tok, display_label in required_journal_tokens.items():
-                if req_tok not in covered_journal_tokens:
+                homophone_j_ok = allow_speech_homophone and any(
+                    _is_person_anchored_in_source([display_label], jsurf)
+                    for jsurf in journal_surface_mentions
+                )
+                if req_tok not in covered_journal_tokens and not homophone_j_ok:
                     reasons.append(
                         f"Missing valid person_journals (>=12 chars) entry for person {display_label!r}"
                     )
@@ -1948,6 +1996,11 @@ def _verify_gate8_v2_journal_and_recurrence(
                         )
             else:
                 actual_tier = person_tier_by_name.get(exp_name_low)
+                if actual_tier is None and allow_speech_homophone:
+                    for p in parsed_payload.persons:
+                        if _is_person_anchored_in_source([exp_name_low], p.mention):
+                            actual_tier = p.suggested_tier.value
+                            break
                 if actual_tier is None:
                     reasons.append(
                         f"Expected person {exp_name_low!r} missing from persons[] for tier check"

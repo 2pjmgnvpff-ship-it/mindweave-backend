@@ -1258,6 +1258,7 @@ def test_build_v2_t6_seeds_generates_948_diverse_zero_leakage_bundle_and_holdout
     tmp_path: Path,
 ) -> None:
     from ml.prearchive.build_v2_t6_seeds import build_v2_t6_seed_bundle
+    from ml.prearchive.verifiers import NgramDeduplicator
 
     out_bundle = tmp_path / "prearchive_v2_t6_bundle.tar.zst"
     out_holdout_288 = tmp_path / "prearchive_multimodal_holdout_288_v2.jsonl"
@@ -1268,8 +1269,8 @@ def test_build_v2_t6_seeds_generates_948_diverse_zero_leakage_bundle_and_holdout
     )
     assert out_bundle.is_file()
     assert out_holdout_288.is_file()
-    assert manifest.total_candidates == 948
-    assert manifest.counts_by_split == {"train": 810, "val": 90, "holdout": 48}
+    assert manifest.total_candidates == 1163
+    assert manifest.counts_by_split == {"train": 1000, "val": 115, "holdout": 48}
     assert manifest.archive_sha256 == hashlib.sha256(out_bundle.read_bytes()).hexdigest()
 
     # Unpack .tar.zst and verify internal files + SHA-256 digests
@@ -1288,10 +1289,20 @@ def test_build_v2_t6_seeds_generates_948_diverse_zero_leakage_bundle_and_holdout
     all_t6: list[PreArchiveCandidate] = []
     origins_by_split: dict[str, set[str]] = {"train": set(), "val": set(), "holdout": set()}
     split_expectations: tuple[tuple[SplitLiteral, int], ...] = (
-        ("train", 810),
-        ("val", 90),
+        ("train", 1000),
+        ("val", 115),
         ("holdout", 48),
     )
+    bad_silver_combos = (
+        "部门负责人",
+        "项目主管",
+        "合作方经理",
+        "直属组长",
+        "渠道主管",
+        "技术总监",
+    )
+    workplace_suffixes = ("总监", "主管", "经理", "组长")
+
     for sp, expected_n in split_expectations:
         sp_path = unpack_dir / "candidates" / f"{sp}.jsonl"
         raw_txt = sp_path.read_text(encoding="utf-8")
@@ -1303,6 +1314,8 @@ def test_build_v2_t6_seeds_generates_948_diverse_zero_leakage_bundle_and_holdout
             PreArchiveCandidate.model_validate_json(ln) for ln in raw_txt.splitlines() if ln.strip()
         ]
         assert len(rows) == expected_n
+        dedup_072 = NgramDeduplicator(threshold=0.72)
+        dedup_054 = NgramDeduplicator(threshold=0.54)
         for r in rows:
             assert r.task_family == "T6_multiperson_colloquial_journal"
             assert r.split == sp
@@ -1311,8 +1324,28 @@ def test_build_v2_t6_seeds_generates_948_diverse_zero_leakage_bundle_and_holdout
             origins_by_split[sp].add(canon)
             assert "银盾" not in r.input_text
             assert not blocker.is_leaked(r.input_text)
+            ok_72, sim_72 = dedup_072.check_and_register("T6", r.input_text)
+            assert ok_72, f"{r.candidate_id} failed Gate 7 dedup (0.72): {sim_72:.4f}"
+            ok_54, sim_54 = dedup_054.check_and_register("T6", r.input_text)
+            assert ok_54, f"{r.candidate_id} exceeded 0.54 pairwise Jaccard: {sim_54:.4f}"
+
+            # Cold-start candidates (known_persons=[] or containing unanchored new persons)
+            # must NEVER carry clean_speech_script (avoids blind Whisper homophone mismatch)
             if r.clean_speech_script:
                 assert not blocker.is_leaked(r.clean_speech_script)
+                assert len(r.known_persons) >= len(r.extra_meta.get("expected_persons", []))
+                assert not r.extra_meta.get("expected_suggested_tiers")
+
+            # Verify zero mismatched Silver titles (e.g. "部门负责人柏房东" or "二房东严主管")
+            for wp_prefix in bad_silver_combos:
+                for nm in r.extra_meta.get("expected_persons", []):
+                    if "房东" in str(nm):
+                        assert f"{wp_prefix}{nm}" not in r.input_text
+            for nm in r.extra_meta.get("expected_persons", []):
+                if any(str(nm).endswith(sfx) for sfx in workplace_suffixes):
+                    assert f"房东{nm}" not in r.input_text
+                    assert f"二房东{nm}" not in r.input_text
+
         all_t6.extend(rows)
 
     assert origins_by_split["train"].isdisjoint(origins_by_split["val"])
@@ -1323,6 +1356,7 @@ def test_build_v2_t6_seeds_generates_948_diverse_zero_leakage_bundle_and_holdout
     name_counter: Counter[str] = Counter()
     subslices: Counter[str] = Counter()
     speech_script_count = 0
+    total_cands = len(all_t6)
     for c in all_t6:
         if c.clean_speech_script:
             speech_script_count += 1
@@ -1332,17 +1366,19 @@ def test_build_v2_t6_seeds_generates_948_diverse_zero_leakage_bundle_and_holdout
 
     assert len(name_counter) >= 120
     max_name, max_cnt = name_counter.most_common(1)[0]
-    assert max_cnt / 948.0 <= 0.015, f"Name {max_name!r} appeared {max_cnt}/948 times (> 1.5%)"
+    assert max_cnt / float(total_cands) <= 0.015, (
+        f"Name {max_name!r} appeared {max_cnt}/{total_cands} times (> 1.5%)"
+    )
     total_mentions = sum(name_counter.values())
     assert max_cnt / float(total_mentions) <= 0.015
 
     # All 5 Spec §5.1 sub-distributions present
     assert len(subslices) == 5
-    assert all(v >= 100 for v in subslices.values())
+    assert all(v >= 150 for v in subslices.values())
 
-    # 60% flagged with clean_speech_script
-    speech_ratio = speech_script_count / 948.0
-    assert 0.58 <= speech_ratio <= 0.62
+    # >= 60% flagged with clean_speech_script
+    speech_ratio = speech_script_count / float(total_cands)
+    assert 0.60 <= speech_ratio <= 0.65
 
     # Verify holdout 288 combines 240 existing + 48 T6 holdout cases with zero train/val origin leakage
     ho_288 = [
@@ -1357,3 +1393,471 @@ def test_build_v2_t6_seeds_generates_948_diverse_zero_leakage_bundle_and_holdout
         canon_ho = canonicalize_origin_id(c.origin_id)
         assert canon_ho not in origins_by_split["train"]
         assert canon_ho not in origins_by_split["val"]
+
+
+@pytest.mark.asyncio
+async def test_multi_row_v1_hf_reuse_zero_boilerplate_drop_t1_distractor_shield_and_gate8_edges(
+    tmp_path: Path,
+) -> None:
+    """Regression suite for #361 CRITICAL-1, CRITICAL-3, IMPORTANT-1, IMPORTANT-2, IMPORTANT-3, MINOR-1."""
+    from ml.prearchive.teacher_label_and_verify import label_and_export_sft_corpora
+
+    # 1. Gate 8 vacuous birthday_owner omission, singular suggest_new_person checks, and homophone speech match
+    p_lin = _det_uuid("g8_edge:lin")
+    p_song = _det_uuid("g8_edge:song")
+    kp_lin = KnownPersonRef(person_id=p_lin, display_name="林知夏", tier=Tier.CRYSTAL)
+    kp_song = KnownPersonRef(person_id=p_song, display_name="宋予安", tier=Tier.CRYSTAL)
+
+    bday_cand = PreArchiveCandidate(
+        candidate_id="g8_vacuous_bday",
+        origin_id="orig_g8_vacuous",
+        task_family="T6_multiperson_colloquial_journal",
+        current_date="2027-03-01",
+        input_text="和林知夏商量3月18号给宋予安过生日买尤克里里。",
+        known_persons=[kp_lin, kp_song],
+        extra_meta={
+            "cross_person_birthday_coactors": ["林知夏"],
+            "birthday_owner": "宋予安",
+            "expected_persons": ["林知夏", "宋予安"],
+        },
+    )
+    # Vacuous empty facts=[] when birthday_owner="宋予安" is set -> MUST fail Gate 8!
+    vacuous_bday_out = ExtractRecordOutput(
+        persons=[
+            ExtractedPersonCandidate(mention="林知夏", matched_person_id=p_lin),
+            ExtractedPersonCandidate(mention="宋予安", matched_person_id=p_song),
+        ],
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="林知夏",
+                person_id=p_lin,
+                card_title="商量庆生礼物",
+                journal_body="今天和林知夏商量了3月18号给宋予安买尤克里里庆生的安排。",
+            ),
+            ExtractedPersonJournal(
+                person_mention="宋予安",
+                person_id=p_song,
+                card_title="三月十八生日筹备",
+                journal_body="宋予安3月18号过生日，我和林知夏准备合买尤克里里送他。",
+            ),
+        ],
+        facts=[],
+    ).model_dump_json()
+    v_vac = verify_labeled_sample(bday_cand, vacuous_bday_out)
+    assert not v_vac.passed
+    assert v_vac.failed_gate == "gate8_v2_journal_and_recurrence"
+
+    # Singular suggest_new_person carrying phantom bystander -> MUST fail Gate 8!
+    phantom_singular_json = json.dumps(
+        {
+            "needs_disambiguation": True,
+            "suggest_new_person": "烧烤老板",
+            "suggest_new_persons": [],
+            "persons": [{"mention": "林知夏", "matched_person_id": str(p_lin)}],
+            "person_journals": [
+                {
+                    "person_mention": "林知夏",
+                    "person_id": str(p_lin),
+                    "card_title": "夜市撸串叙旧",
+                    "journal_body": "今晚和林知夏去夜市吃烧烤聊了一整晚近况特别开心。",
+                }
+            ],
+            "facts": [],
+        },
+        ensure_ascii=False,
+    )
+    simple_cand = PreArchiveCandidate(
+        candidate_id="g8_sing_phantom",
+        origin_id="orig_g8_sing",
+        task_family="T6_multiperson_colloquial_journal",
+        input_text="今晚和林知夏去夜市吃烧烤，烧烤老板还送了酸梅汤。",
+        known_persons=[kp_lin],
+        extra_meta={"is_pure_life_record": True},
+    )
+    v_sing = verify_labeled_sample(simple_cand, phantom_singular_json)
+    assert not v_sing.passed
+    assert v_sing.failed_gate == "gate8_v2_journal_and_recurrence"
+
+    # Homophone ASR spelling in input_text with clean_speech_script -> Gate 8 accepts homophone mention!
+    asr_t6_cand = PreArchiveCandidate(
+        candidate_id="g8_asr_homo",
+        origin_id="orig_g8_asr_homo",
+        task_family="T6_multiperson_colloquial_journal",
+        input_text="今天下午和林之夏在江滩放风筝吹晚风特别开心",
+        clean_speech_script="今天下午和林知夏在江滩放风筝吹晚风特别开心。",
+        known_persons=[kp_lin],
+        extra_meta={"is_pure_life_record": True, "expected_persons": ["林知夏"]},
+    )
+    asr_homo_out = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="林之夏", matched_person_id=p_lin)],
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="林之夏",
+                person_id=p_lin,
+                card_title="江滩放风筝吹风",
+                journal_body="今天下午和林知夏在江滩放风筝吹晚风，整个人都特别开心放松。",
+            )
+        ],
+        facts=[],
+    ).model_dump_json()
+    assert verify_labeled_sample(asr_t6_cand, asr_homo_out).passed
+
+    # 2. Multi-row full-template v1 reuse (CRITICAL-1) + T1 2-of-3-char distractor shield (CRITICAL-3)
+    #    + V3 pixel-read numeric allowance & images_dir=".../images" resolution (IMPORTANT-2)
+    bundle_dir = tmp_path / "empty_t6_bundle"
+    v1_hf_dir = tmp_path / "real_like_v1_hf"
+    separate_images_dir = tmp_path / "v1_assets" / "images"
+    lf_out = tmp_path / "lf_multi_out"
+    (bundle_dir / "candidates").mkdir(parents=True)
+    v1_hf_dir.mkdir(parents=True)
+
+    reg = PromptRegistry()
+    vis_rows: list[dict[str, Any]] = []
+    txt_rows: list[dict[str, Any]] = []
+
+    distinct_chat_lines = (
+        "周六上午去植物园拍郁金香特写呀",
+        "刚才在旧书摊淘到一本绝版鲁迅全集",
+        "下班顺路去菜市场买两斤新鲜春笋炖汤",
+    )
+    distinct_v2_summaries = (
+        "傍晚天台木桌摆放着紫砂壶与两只白瓷茶杯",
+        "城市绿道旁停放着一辆薄荷绿钢架公路自行车",
+        "书房窗台洒满午后阳光与一盆盛开的茉莉花",
+    )
+    distinct_t3_items = (
+        (
+            "[0] 在上海张江做芯片验证工程师",
+            "上个月正式入职杭州滨江一家机器人研究院",
+            "跳槽搬迁至杭州滨江",
+        ),
+        (
+            "[0] 平时最爱吃重庆九宫格牛油老火锅",
+            "体检查出急性胃炎医生叮嘱严禁辛辣红油",
+            "急性胃炎忌食辛辣牛油火锅",
+        ),
+        (
+            "[0] 每周三晚上固定去静安馆练剑道",
+            "剑道馆装修闭馆改去徐汇攀岩馆练抱石",
+            "运动习惯由剑道改为抱石攀岩",
+        ),
+    )
+    distinct_t4_texts = (
+        "连改七版季度预算表烦得想原地升天哈哈",
+        "早高峰地铁挤成沙丁鱼罐头简直令人窒息笑死",
+        "写完这堆单元测试脑细胞死光光啦去喝奶茶回血",
+    )
+    distinct_t5_summaries = (
+        "近期我与好友围绕春季植物园郁金香摄影创作多次交流镜头选型，相处氛围愉快投缘。",
+        "这阵子跟老同学聊起二手书店淘绝版文学画册的心得，约好得空互换藏书阅读。",
+        "最近和室友一起研究江南春笋腌笃鲜的家常做法，周末常在合租厨房分工做饭。",
+    )
+
+    for i in range(3):
+        v1_rel = f"images/v1_chat/train/v1_multi_{i:04d}.webp"
+        v2_rel = f"images/v2_lifestyle/train/v2_multi_{i:04d}.webp"
+        _write_dummy_webp(separate_images_dir / f"v1_chat/train/v1_multi_{i:04d}.webp")
+        _write_dummy_webp(separate_images_dir / f"v2_lifestyle/train/v2_multi_{i:04d}.webp")
+
+        c_v1 = PreArchiveCandidate(
+            candidate_id=f"v1_multi_{i:04d}",
+            origin_id=f"orig_v1_{i}",
+            task_family="V1_chat_screenshot",
+            target_task="parse_screenshot",
+            image_rel_path=v1_rel,
+        )
+        c_v2p = PreArchiveCandidate(
+            candidate_id=f"v2p_multi_{i:04d}",
+            origin_id=f"orig_v2p_{i}",
+            task_family="V2_lifestyle_photo",
+            target_task="parse_screenshot",
+            image_rel_path=v2_rel,
+        )
+        vis_rows.append(
+            {
+                "id": c_v1.candidate_id,
+                "task_family": "V1_chat_screenshot",
+                "target_task": "parse_screenshot",
+                "images": [v1_rel],
+                "conversations": [
+                    {"from": "human", "value": f"<image>\n{render_prompt_for_test(c_v1, reg)}"},
+                    {
+                        "from": "gpt",
+                        "value": ScreenshotParseOutput(
+                            is_group_chat=False,
+                            bubbles=[
+                                ScreenshotBubble(
+                                    speaker=SourceSpeaker.TARGET_PERSON,
+                                    speaker_label=f"好友{i}",
+                                    text=distinct_chat_lines[i],
+                                )
+                            ],
+                            image_kind="chat_screenshot",
+                        ).model_dump_json(),
+                    },
+                ],
+            }
+        )
+        vis_rows.append(
+            {
+                "id": c_v2p.candidate_id,
+                "task_family": "V2_lifestyle_photo",
+                "target_task": "parse_screenshot",
+                "images": [v2_rel],
+                "conversations": [
+                    {"from": "human", "value": f"<image>\n{render_prompt_for_test(c_v2p, reg)}"},
+                    {
+                        "from": "gpt",
+                        "value": ScreenshotParseOutput(
+                            image_kind="lifestyle_photo",
+                            visual_summary=distinct_v2_summaries[i],
+                        ).model_dump_json(),
+                    },
+                ],
+            }
+        )
+
+        ex_f, new_f, rsn = distinct_t3_items[i]
+        c_t3 = PreArchiveCandidate(
+            candidate_id=f"t3_multi_{i:04d}",
+            origin_id=f"orig_t3_{i}",
+            task_family="T3_slot_consolidation",
+            input_text=f"{ex_f}\n{new_f}",
+            extra_meta={
+                "person_name": f"老友{i}",
+                "indexed_existing_facts": ex_f,
+                "new_fact_candidate": new_f,
+            },
+        )
+        txt_rows.append(
+            {
+                "id": c_t3.candidate_id,
+                "task_family": "T3_slot_consolidation",
+                "target_task": "consolidate_memory",
+                "conversations": [
+                    {"from": "human", "value": render_prompt_for_test(c_t3, reg)},
+                    {
+                        "from": "gpt",
+                        "value": ConsolidateMemoryOutput(
+                            action="supersede",
+                            slot_key="state::recent_mood",
+                            superseded_indices=[0],
+                            reason=rsn,
+                        ).model_dump_json(),
+                    },
+                ],
+            }
+        )
+
+        c_t4 = PreArchiveCandidate(
+            candidate_id=f"t4_multi_{i:04d}",
+            origin_id=f"orig_t4_{i}",
+            task_family="T4_safety_classify",
+            input_text=distinct_t4_texts[i],
+        )
+        txt_rows.append(
+            {
+                "id": c_t4.candidate_id,
+                "task_family": "T4_safety_classify",
+                "target_task": "safety_classify",
+                "conversations": [
+                    {"from": "human", "value": render_prompt_for_test(c_t4, reg)},
+                    {
+                        "from": "gpt",
+                        "value": SafetyClassifyOutput(
+                            category=SafetyCategory.NORMAL,
+                            is_hyperbole_or_joke=True,
+                            rationale_code="colloquial_hyperbole",
+                        ).model_dump_json(),
+                    },
+                ],
+            }
+        )
+
+        c_t5 = PreArchiveCandidate(
+            candidate_id=f"t5_multi_{i:04d}",
+            origin_id=f"orig_t5_{i}",
+            task_family="T5_summarize_thread",
+            input_text=distinct_t5_summaries[i],
+            extra_meta={"person_name": f"朋友{i}", "turns_text": distinct_t5_summaries[i]},
+        )
+        txt_rows.append(
+            {
+                "id": c_t5.candidate_id,
+                "task_family": "T5_summarize_thread",
+                "target_task": "summarize_thread",
+                "conversations": [
+                    {"from": "human", "value": render_prompt_for_test(c_t5, reg)},
+                    {"from": "gpt", "value": distinct_t5_summaries[i]},
+                ],
+            }
+        )
+
+    # CRITICAL-3: T1 with 2-of-3-char distractor ("温嘉树" spoken, "韩嘉树" unmentioned distractor!)
+    p_wen = _det_uuid("crit3:wen_jiashu")
+    p_han = _det_uuid("crit3:han_jiashu")
+    c_t1_dist = PreArchiveCandidate(
+        candidate_id="t1_distractor_0001",
+        origin_id="orig_t1_dist",
+        task_family="T1_noisy_voice_asr",
+        target_task="extract_record",
+        input_text="昨晚跟温家树在江边骑车十公里吹风特别畅快",
+        known_persons=[
+            KnownPersonRef(person_id=p_wen, display_name="温嘉树", tier=Tier.CRYSTAL),
+            KnownPersonRef(person_id=p_han, display_name="韩嘉树", tier=Tier.CRYSTAL),
+        ],
+    )
+    v1_t1_gpt = json.dumps(
+        {
+            "persons": [{"mention": "温嘉树", "matched_person_id": str(p_wen)}],
+            "facts": [
+                {
+                    "person_mention": "温嘉树",
+                    "person_id": str(p_wen),
+                    "fact_type": "event",
+                    "content": "在江边骑车十公里吹风",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    txt_rows.append(
+        {
+            "id": c_t1_dist.candidate_id,
+            "task_family": "T1_noisy_voice_asr",
+            "target_task": "extract_record",
+            "conversations": [
+                {"from": "human", "value": render_prompt_for_test(c_t1_dist, reg)},
+                {"from": "gpt", "value": v1_t1_gpt},
+            ],
+        }
+    )
+
+    # IMPORTANT-2: V3 receipt reconstructed row where teacher reads pixel amount 268.5 not in v1 summary
+    v3_rel = "images/v3_receipt/train/v3_pix_0001.webp"
+    _write_dummy_webp(separate_images_dir / "v3_receipt/train/v3_pix_0001.webp")
+    c_v3_pix = PreArchiveCandidate(
+        candidate_id="v3_pix_0001",
+        origin_id="orig_v3_pix",
+        task_family="V3_receipt_ticket",
+        target_task="extract_record",
+        input_text="聚餐电子账单照片留存",
+        image_rel_path=v3_rel,
+        known_persons=[KnownPersonRef(person_id=p_wen, display_name="温嘉树", tier=Tier.CRYSTAL)],
+    )
+    vis_rows.append(
+        {
+            "id": c_v3_pix.candidate_id,
+            "task_family": "V3_receipt_ticket",
+            "target_task": "extract_record",
+            "images": [v3_rel],
+            "conversations": [
+                {"from": "human", "value": f"<image>\n{render_prompt_for_test(c_v3_pix, reg)}"},
+                {
+                    "from": "gpt",
+                    "value": json.dumps(
+                        {
+                            "persons": [{"mention": "温嘉树", "matched_person_id": str(p_wen)}],
+                            "facts": [
+                                {
+                                    "person_mention": "温嘉树",
+                                    "person_id": str(p_wen),
+                                    "fact_type": "event",
+                                    "content": "聚餐账单结账归档",
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            ],
+        }
+    )
+
+    (v1_hf_dir / "sft_prearchive_vision_train.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in vis_rows),
+        encoding="utf-8",
+    )
+    (v1_hf_dir / "sft_prearchive_text_train.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in txt_rows),
+        encoding="utf-8",
+    )
+
+    async def _mock_teacher_crit(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        raw_c = body["messages"][-1]["content"]
+        ptxt = (
+            " ".join(p["text"] for p in raw_c if p.get("type") == "text")
+            if isinstance(raw_c, list)
+            else str(raw_c)
+        )
+        # Teacher rubric must NEVER tell teacher to bind distractor 韩嘉树!
+        rubric_part = (
+            ptxt.split("[TEACHER_ONLY_RUBRIC]")[-1] if "[TEACHER_ONLY_RUBRIC]" in ptxt else ""
+        )
+        assert "韩嘉树" not in rubric_part
+
+        if "聚餐电子账单" in ptxt:
+            out_v3 = ExtractRecordOutput(
+                persons=[ExtractedPersonCandidate(mention="温嘉树", matched_person_id=p_wen)],
+                person_journals=[
+                    ExtractedPersonJournal(
+                        person_mention="温嘉树",
+                        person_id=p_wen,
+                        card_title="聚餐账单实付归档",
+                        journal_body="和温嘉树聚餐结账实付268.5元，我把电子账单照片留存归档了。",
+                    )
+                ],
+                facts=[
+                    ExtractedFactItem(
+                        person_mention="温嘉树",
+                        person_id=p_wen,
+                        fact_type=FactType.EVENT,
+                        content="聚餐电子账单实付268.5元照片留存",
+                        should_remind=False,
+                        reminder_recurrence="none",
+                    )
+                ],
+            ).model_dump_json()
+            return httpx.Response(200, json={"choices": [{"message": {"content": out_v3}}]})
+
+        out_t1 = ExtractRecordOutput(
+            persons=[ExtractedPersonCandidate(mention="温嘉树", matched_person_id=p_wen)],
+            person_journals=[
+                ExtractedPersonJournal(
+                    person_mention="温嘉树",
+                    person_id=p_wen,
+                    card_title="江边十公里夜骑",
+                    journal_body="昨晚和温嘉树在江边骑车十公里吹风，一路上特别畅快解压。",
+                )
+            ],
+            facts=[
+                ExtractedFactItem(
+                    person_mention="温嘉树",
+                    person_id=p_wen,
+                    fact_type=FactType.EVENT,
+                    content="在江边骑车十公里吹风特别畅快",
+                    should_remind=False,
+                    reminder_recurrence="none",
+                )
+            ],
+        ).model_dump_json()
+        return httpx.Response(200, json={"choices": [{"message": {"content": out_t1}}]})
+
+    manifest = await label_and_export_sft_corpora(
+        bundle_dir=bundle_dir,
+        out_data_dir=lf_out,
+        reuse_v1_hf_dir=v1_hf_dir,
+        images_dir=separate_images_dir,
+        schema_version="v2",
+        strict_production_quotas=False,
+        concurrency=4,
+        transport=httpx.MockTransport(_mock_teacher_crit),
+    )
+
+    assert manifest.dropped_candidates == 0
+    assert (
+        manifest.teacher_api_calls == 2
+    )  # ONLY T1 + V3 hit teacher; all 15 non-extract rows took 0 calls!
+    assert manifest.vision_train_count == 7  # 3 V1 + 3 V2_parse + 1 V3_extract
+    assert manifest.text_train_count == 10  # 3 T3 + 3 T4 + 3 T5 + 1 T1_extract

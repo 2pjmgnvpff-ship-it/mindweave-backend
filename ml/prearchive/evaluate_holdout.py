@@ -290,6 +290,18 @@ def stratify_and_save_holdout_240(
     return selected
 
 
+def _resolve_holdout_image_sync(roots: Sequence[Path], image_rel_path: str) -> Path | None:
+    for root in roots:
+        direct = root / image_rel_path
+        if direct.is_file():
+            return direct
+        if root.name == "images" and image_rel_path.startswith("images/"):
+            via_parent = root.parent / image_rel_path
+            if via_parent.is_file():
+                return via_parent
+    return None
+
+
 def load_or_create_holdout_cases(
     *,
     holdout_cases_path: Path,
@@ -307,13 +319,20 @@ def load_or_create_holdout_cases(
         ):
             import tempfile
 
-            fallback_img_root = (
-                Path(tempfile.gettempdir()) / "mw_prearchive_phase_a" / "rendered_assets"
+            tmp_base = Path(tempfile.gettempdir())
+            search_roots: list[Path] = []
+            if bundle_dir is not None:
+                search_roots.append(bundle_dir)
+            search_roots.extend(
+                [
+                    tmp_base / "mw_prearchive_v2",
+                    tmp_base / "mw_prearchive_v2" / "raw_bundle",
+                    tmp_base / "mw_prearchive_phase_a" / "rendered_assets",
+                ]
             )
             if bundle_dir is None or all(
                 not c.image_rel_path
-                or (bundle_dir / c.image_rel_path).is_file()
-                or (fallback_img_root / c.image_rel_path).is_file()
+                or _resolve_holdout_image_sync(search_roots, c.image_rel_path) is not None
                 for c in loaded
             ):
                 return loaded
@@ -592,9 +611,10 @@ def _evaluate_t6_gate7_signals(
             if person_tier_map.get(exp_nm_low) == exp_tier_val:
                 tier_correct += 1
 
-    # 4. Phantom bystander / possessive person detection
+    # 4. Phantom bystander / possessive person detection (including singular suggest_new_person)
     all_mentions = [
         *(p.mention for p in ext_out.persons),
+        ext_out.suggest_new_person or "",
         *(ext_out.suggest_new_persons),
         *(pj.person_mention for pj in ext_out.person_journals),
         *(f.person_mention for f in ext_out.facts),
@@ -696,7 +716,11 @@ def _evaluate_t6_gate7_signals(
         if any(
             _FORBIDDEN_LEGACY_SILVER_TERM in (s or "")
             for s in (
+                ext_out.suggest_new_person or "",
+                *(ext_out.suggest_new_persons),
+                *(p.mention for p in ext_out.persons),
                 *(p.suggested_role_tag for p in ext_out.persons),
+                *(f.title for f in ext_out.facts),
                 *(f.content for f in ext_out.facts),
             )
         ):
@@ -1133,16 +1157,19 @@ def build_vllm_holdout_predictor(
     sem = asyncio.Semaphore(max(1, concurrency))
     base = vllm_base_url.rstrip("/")
     owned_client: httpx.AsyncClient | None = None
-    fallback_assets = Path(tempfile.gettempdir()) / "mw_prearchive_phase_a" / "rendered_assets"
+    tmp_base = Path(tempfile.gettempdir())
+    predictor_roots: tuple[Path, ...] = (
+        images_root,
+        tmp_base / "mw_prearchive_v2",
+        tmp_base / "mw_prearchive_v2" / "raw_bundle",
+        tmp_base / "mw_prearchive_phase_a" / "rendered_assets",
+    )
 
     def _read_img_bytes_sync(rel_path: str) -> bytes:
-        primary = images_root / rel_path
-        if primary.is_file():
-            return primary.read_bytes()
-        alt = fallback_assets / rel_path
-        if alt.is_file():
-            return alt.read_bytes()
-        return primary.read_bytes()
+        found = _resolve_holdout_image_sync(predictor_roots, rel_path)
+        if found is not None:
+            return found.read_bytes()
+        return (images_root / rel_path).read_bytes()
 
     def _get_client() -> httpx.AsyncClient:
         nonlocal owned_client
