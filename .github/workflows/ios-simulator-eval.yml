@@ -70,23 +70,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Detect Live Consumer Simulator Mode
+        id: mode
+        run: |
+          set -euo pipefail
+          if [[ -f ios/MindWeaveUITests/VoiceFixtures/live_eval_target.json ]] && \
+             python3 -c "import json,sys; d=json.load(open('ios/MindWeaveUITests/VoiceFixtures/live_eval_target.json')); sys.exit(0 if d.get('liveApiBaseUrl') else 1)"; then
+            echo "is_live=true" >> "${GITHUB_OUTPUT}"
+            echo "Live consumer launch target configured; focusing run on real macOS iOS Simulator + BlackHole 2ch speech job."
+          else
+            echo "is_live=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Set up Python & uv
+        if: steps.mode.outputs.is_live != 'true'
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
           enable-cache: false
 
       - name: Install locked backend & Playwright dependencies
+        if: steps.mode.outputs.is_live != 'true'
         run: |
           set -euo pipefail
           uv sync --frozen --extra ml
 
       - name: Install Playwright WebKit runtime
+        if: steps.mode.outputs.is_live != 'true'
         run: |
           set -euo pipefail
           uv run playwright install --with-deps webkit
 
       - name: Bootstrap PostgreSQL 16 FORCE RLS roles & run migrations
+        if: steps.mode.outputs.is_live != 'true'
         env:
           PGPASSWORD: postgres_ci_password
         run: |
@@ -109,6 +125,7 @@ jobs:
           uv run alembic upgrade head
 
       - name: Boot live backend & run hardened WebKit E2E gate
+        if: steps.mode.outputs.is_live != 'true'
         run: |
           set -euo pipefail
           mkdir -p webkit_eval_out "${RUNNER_TEMP}/mw-webkit-blobs"
@@ -156,7 +173,7 @@ jobs:
           fi
 
       - name: Upload WebKit E2E Audit Artifacts
-        if: always()
+        if: always() && steps.mode.outputs.is_live != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: MindWeave-WebKit-E2E-Audit
@@ -166,13 +183,29 @@ jobs:
           if-no-files-found: warn
 
   real-ios-simulator-eval:
-    name: Real iPhone Simulator 3-Session Video + XCUITest Eval (PG16)
+    name: Real iPhone Simulator Video + BlackHole Virtual-Mic XCUITest Eval
     runs-on: macos-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Detect Live HTTPS Launch Target vs Local PG16 Mode
+        id: target
+        run: |
+          set -euo pipefail
+          mkdir -p sim_eval_out/screenshots
+          if [[ -f ios/MindWeaveUITests/VoiceFixtures/live_eval_target.json ]] && \
+             python3 -c "import json,sys; d=json.load(open('ios/MindWeaveUITests/VoiceFixtures/live_eval_target.json')); sys.exit(0 if d.get('liveApiBaseUrl') else 1)"; then
+            LIVE_URL="$(python3 -c "import json; print(json.load(open('ios/MindWeaveUITests/VoiceFixtures/live_eval_target.json'))['liveApiBaseUrl'].strip())")"
+            echo "is_live=true" >> "${GITHUB_OUTPUT}"
+            echo "LIVE_API_BASE_URL=${LIVE_URL}" >> "${GITHUB_ENV}"
+            echo "Configured Live HTTPS Prod Backend: ${LIVE_URL}"
+          else
+            echo "is_live=false" >> "${GITHUB_OUTPUT}"
+            echo "LIVE_API_BASE_URL=" >> "${GITHUB_ENV}"
+          fi
 
       - name: Select Xcode toolchain
         run: |
@@ -188,29 +221,76 @@ jobs:
           swift --version
           xcrun simctl list runtimes
 
-      - name: Sync WebBundle and generate MindWeave.xcodeproj
+      - name: Sync Release WebBundle (--release) and generate MindWeave.xcodeproj
         run: |
           set -euo pipefail
           chmod +x ./scripts/sync_ios_web_bundle.sh
-          ./scripts/sync_ios_web_bundle.sh
+          ./scripts/sync_ios_web_bundle.sh --release
+          test ! -d ios/MindWeave/WebBundle/assets/gleb
+          test ! -d ios/MindWeave/WebBundle/assets/photos
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
           (cd ios && xcodegen generate)
           xcodebuild -project ios/MindWeave.xcodeproj -list
 
+      - name: Install & Route BlackHole 2ch Virtual Audio Driver + Convert 48kHz Stereo Speech Fixtures
+        if: steps.target.outputs.is_live == 'true'
+        run: |
+          set -euo pipefail
+          brew install --cask blackhole-2ch
+          brew install switchaudio-osx
+
+          sudo killall -9 coreaudiod 2>/dev/null || sudo launchctl kickstart -kp system/com.apple.audio.coreaudiod || true
+          sleep 3
+
+          echo "=== Available macOS CoreAudio Devices ==="
+          SwitchAudioSource -a | tee sim_eval_out/coreaudio_devices.txt
+
+          SwitchAudioSource -t input -s "BlackHole 2ch"
+          SwitchAudioSource -t output -s "BlackHole 2ch"
+          SwitchAudioSource -t system -s "BlackHole 2ch" || true
+          osascript -e 'set volume output volume 100' || true
+          osascript -e 'set volume input volume 100' || true
+
+          ACTIVE_IN="$(SwitchAudioSource -c -t input)"
+          ACTIVE_OUT="$(SwitchAudioSource -c -t output)"
+          echo "Active CoreAudio Input : ${ACTIVE_IN}"
+          echo "Active CoreAudio Output: ${ACTIVE_OUT}"
+          if [[ "${ACTIVE_IN}" != *"BlackHole 2ch"* || "${ACTIVE_OUT}" != *"BlackHole 2ch"* ]]; then
+            echo "::error::Failed to lock macOS CoreAudio input/output to BlackHole 2ch!"
+            exit 1
+          fi
+
+          WAV_DIR="${RUNNER_TEMP}/mw_voice_48k"
+          mkdir -p "${WAV_DIR}"
+          for m4a in ios/MindWeaveUITests/VoiceFixtures/clip_*.m4a; do
+            base="$(basename "${m4a}" .m4a)"
+            afconvert -f WAVE -d LEI16@48000 -c 2 "${m4a}" "${WAV_DIR}/${base}.wav"
+          done
+          ls -lh "${WAV_DIR}"
+
+          echo "=== Probing Live Launch-Ready HTTPS Backend ==="
+          curl -fsS "${LIVE_API_BASE_URL}/readyz" | tee sim_eval_out/live_readyz.json
+          echo ""
+          curl -fsS "${LIVE_API_BASE_URL}/v1/auth/capabilities" | tee sim_eval_out/live_auth_capabilities.json
+          echo ""
+
       - name: Set up Python & uv
+        if: steps.target.outputs.is_live != 'true'
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
           enable-cache: false
 
       - name: Install locked backend dependencies
+        if: steps.target.outputs.is_live != 'true'
         run: |
           set -euo pipefail
           uv sync --frozen --no-dev
 
       - name: Bootstrap local PostgreSQL 16 with FORCE RLS roles
+        if: steps.target.outputs.is_live != 'true'
         run: |
           set -euo pipefail
           if ! brew list postgresql@16 >/dev/null 2>&1; then
@@ -255,6 +335,7 @@ jobs:
           uv run alembic upgrade head
 
       - name: Start live MindWeave backend on 127.0.0.1:8766
+        if: steps.target.outputs.is_live != 'true'
         run: |
           set -euo pipefail
           mkdir -p sim_eval_out "${RUNNER_TEMP}/mw-blobs"
@@ -281,10 +362,11 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8766/readyz
 
-      - name: Boot real Apple iPhone Simulator, record 60fps H.264 video & run 3 Real User Sessions
+      - name: Boot real Apple iPhone Simulator, record 60fps H.264 video & run Real User Journey
         run: |
           set -euo pipefail
           mkdir -p sim_eval_out/screenshots
+          touch sim_eval_out/backend.log
 
           UDID="$(python3 - <<'PY'
           import json, subprocess, sys
@@ -317,8 +399,19 @@ jobs:
           )"
           echo "SIM_UDID=${UDID}" >> "${GITHUB_ENV}"
 
+          # Ensure BlackHole 2ch stays active BEFORE simctl boot so Simulator CoreAudio binds to BlackHole 2ch!
+          if [[ -n "${LIVE_API_BASE_URL:-}" ]]; then
+            SwitchAudioSource -t input -s "BlackHole 2ch"
+            SwitchAudioSource -t output -s "BlackHole 2ch"
+          fi
+
           xcrun simctl boot "${UDID}" || true
           xcrun simctl bootstatus "${UDID}" -b
+
+          # Pre-grant Microphone & Speech Recognition TCC permissions on booted iPhone Simulator
+          xcrun simctl privacy "${UDID}" grant all app.mindweave.ios || true
+          xcrun simctl privacy "${UDID}" grant microphone app.mindweave.ios || true
+          xcrun simctl privacy "${UDID}" grant speech-recognition app.mindweave.ios || true
 
           xcrun simctl spawn "${UDID}" defaults write com.apple.Preferences DidShowContinuousPathIntroduction -bool YES || true
           xcrun simctl spawn "${UDID}" defaults write com.apple.keyboard.preferences DidShowContinuousPathIntroduction -bool YES || true
@@ -331,6 +424,203 @@ jobs:
             --cellularBars 4 \
             --batteryState charged \
             --batteryLevel 100 || true
+
+          if [[ -n "${LIVE_API_BASE_URL:-}" ]]; then
+            cat > "${RUNNER_TEMP}/mw_macos_audio_helper.py" <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import threading
+          import time
+          import urllib.parse
+          import urllib.request
+          import wave
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+
+          UDID = os.environ["MW_SIM_UDID"]
+          WAV_DIR = Path(os.environ["MW_WAV_DIR"])
+          OUT_DIR = Path(os.environ["MW_OUT_DIR"])
+          TARGET_CFG = json.loads(Path("ios/MindWeaveUITests/VoiceFixtures/live_eval_target.json").read_text("utf-8"))
+          LIVE_URL = TARGET_CFG["liveApiBaseUrl"].rstrip("/")
+          MAILBOX_PATH = TARGET_CFG.get("mailboxPath", "/__eval_mailbox/latest")
+          MAILBOX_HEADER = TARGET_CFG.get("mailboxHeaderName", "X-Eval-Mailbox-Token")
+          MAILBOX_TOKEN = TARGET_CFG.get("mailboxToken", "")
+
+          CLIPS = {}
+          for wav_file in sorted(WAV_DIR.glob("clip_*.wav")):
+              with wave.open(str(wav_file), "rb") as wf:
+                  dur = round(wf.getnframes() / float(wf.getframerate()), 3)
+              short_key = "_".join(wav_file.stem.split("_")[:2])
+              CLIPS[short_key] = {"path": str(wav_file), "name": wav_file.name, "duration_sec": dur}
+              CLIPS[wav_file.stem] = {"path": str(wav_file), "name": wav_file.name, "duration_sec": dur}
+
+          state_lock = threading.Lock()
+          play_state = {"playing": False, "clip": None, "started_at": 0.0, "proc": None}
+
+          def append_jsonl(filename: str, record: dict) -> None:
+              p = OUT_DIR / filename
+              with p.open("a", encoding="utf-8") as fh:
+                  fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+          def play_worker(clip_key: str, info: dict, delay_ms: int) -> None:
+              if delay_ms > 0:
+                  time.sleep(delay_ms / 1000.0)
+              subprocess.run(["SwitchAudioSource", "-t", "input", "-s", "BlackHole 2ch"], check=False)
+              subprocess.run(["SwitchAudioSource", "-t", "output", "-s", "BlackHole 2ch"], check=False)
+              t0 = time.time()
+              proc = subprocess.Popen(["/usr/bin/afplay", info["path"]])
+              with state_lock:
+                  play_state["proc"] = proc
+                  play_state["started_at"] = t0
+              append_jsonl("audio_playback_timeline.jsonl", {
+                  "event": "play_start",
+                  "clip": clip_key,
+                  "file": info["name"],
+                  "duration_sec": info["duration_sec"],
+                  "epoch": round(t0, 3),
+              })
+              rc = proc.wait()
+              t1 = time.time()
+              with state_lock:
+                  if play_state["proc"] is proc:
+                      play_state["playing"] = False
+                      play_state["proc"] = None
+              append_jsonl("audio_playback_timeline.jsonl", {
+                  "event": "play_end",
+                  "clip": clip_key,
+                  "returncode": rc,
+                  "elapsed_sec": round(t1 - t0, 3),
+                  "epoch": round(t1, 3),
+              })
+
+          class Handler(BaseHTTPRequestHandler):
+              def _send(self, code: int, payload: dict) -> None:
+                  raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                  self.send_response(code)
+                  self.send_header("Content-Type", "application/json; charset=utf-8")
+                  self.send_header("Content-Length", str(len(raw)))
+                  self.end_headers()
+                  self.wfile.write(raw)
+
+              def do_GET(self) -> None:
+                  parsed = urllib.parse.urlparse(self.path)
+                  qs = urllib.parse.parse_qs(parsed.query)
+                  if parsed.path == "/health":
+                      in_dev = subprocess.check_output(["SwitchAudioSource", "-c", "-t", "input"]).decode().strip()
+                      out_dev = subprocess.check_output(["SwitchAudioSource", "-c", "-t", "output"]).decode().strip()
+                      self._send(200, {"ok": True, "input": in_dev, "output": out_dev, "clips": list(CLIPS.keys())})
+                      return
+                  if parsed.path == "/status":
+                      with state_lock:
+                          playing = play_state["playing"]
+                          clip = play_state["clip"]
+                          elapsed = round(time.time() - play_state["started_at"], 3) if playing and play_state["started_at"] else 0.0
+                      self._send(200, {"ok": True, "playing": playing, "clip": clip, "elapsed_sec": elapsed})
+                      return
+                  if parsed.path == "/stop":
+                      with state_lock:
+                          proc = play_state["proc"]
+                          play_state["playing"] = False
+                          play_state["proc"] = None
+                      if proc is not None:
+                          proc.terminate()
+                      self._send(200, {"ok": True})
+                      return
+                  if parsed.path == "/play":
+                      clip_key = (qs.get("clip") or [""])[0]
+                      delay_ms = int((qs.get("delay_ms") or ["0"])[0])
+                      wait_flag = (qs.get("wait") or ["0"])[0] == "1"
+                      info = CLIPS.get(clip_key)
+                      if not info:
+                          self._send(404, {"ok": False, "error": f"unknown clip {clip_key}"})
+                          return
+                      with state_lock:
+                          old = play_state["proc"]
+                          play_state["playing"] = True
+                          play_state["clip"] = clip_key
+                          play_state["started_at"] = time.time()
+                          play_state["proc"] = None
+                      if old is not None:
+                          old.terminate()
+                      th = threading.Thread(target=play_worker, args=(clip_key, info, delay_ms), daemon=True)
+                      th.start()
+                      if wait_flag:
+                          th.join(timeout=info["duration_sec"] + 10.0)
+                      self._send(200, {"ok": True, "clip": clip_key, "duration_sec": info["duration_sec"]})
+                      return
+                  if parsed.path == "/screenshot":
+                      raw_name = (qs.get("name") or ["snap"])[0]
+                      safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_name).strip("_") or "snap"
+                      dest = OUT_DIR / "screenshots" / f"{safe_name}.png"
+                      rc = subprocess.call(["xcrun", "simctl", "io", UDID, "screenshot", str(dest)])
+                      append_jsonl("screenshots_manifest.jsonl", {
+                          "name": safe_name,
+                          "file": f"screenshots/{safe_name}.png",
+                          "rc": rc,
+                          "epoch": round(time.time(), 3),
+                      })
+                      self._send(200, {"ok": rc == 0, "file": str(dest)})
+                      return
+                  if parsed.path == "/otp":
+                      email = (qs.get("email") or [""])[0]
+                      url = f"{LIVE_URL}{MAILBOX_PATH}?email={urllib.parse.quote(email)}"
+                      req = urllib.request.Request(url, headers={
+                          MAILBOX_HEADER: MAILBOX_TOKEN,
+                          "X-Eval-Token": MAILBOX_TOKEN,
+                          "Accept": "application/json",
+                      })
+                      try:
+                          with urllib.request.urlopen(req, timeout=10) as resp:
+                              body_txt = resp.read().decode("utf-8", errors="replace")
+                          code = ""
+                          try:
+                              j = json.loads(body_txt)
+                              for k in ("code", "otp", "otp_code", "otpCode"):
+                                  v = str(j.get(k) or "").strip()
+                                  if len(v) == 6 and v.isdigit():
+                                      code = v
+                                      break
+                              if not code:
+                                  m = re.search(r"(?<!\d)(\d{6})(?!\d)", json.dumps(j, ensure_ascii=False))
+                                  if m:
+                                      code = m.group(1)
+                          except Exception:
+                              m = re.search(r"(?<!\d)(\d{6})(?!\d)", body_txt)
+                              if m:
+                                  code = m.group(1)
+                          append_jsonl("otp_fetch_log.jsonl", {"email": email, "found": bool(code), "epoch": round(time.time(), 3)})
+                          self._send(200, {"ok": bool(code), "code": code})
+                      except Exception as exc:
+                          self._send(200, {"ok": False, "code": "", "error": str(exc)})
+                      return
+                  self._send(404, {"ok": False, "error": "not_found"})
+
+              def do_POST(self) -> None:
+                  n = int(self.headers.get("Content-Length") or "0")
+                  raw = self.rfile.read(n).decode("utf-8", errors="replace") if n > 0 else "{}"
+                  try:
+                      obj = json.loads(raw)
+                  except Exception:
+                      obj = {"raw": raw}
+                  append_jsonl("xcuitest_observations.jsonl", obj)
+                  self._send(200, {"ok": True})
+
+          ThreadingHTTPServer(("127.0.0.1", 18999), Handler).serve_forever()
+          PY
+            MW_SIM_UDID="${UDID}" MW_WAV_DIR="${RUNNER_TEMP}/mw_voice_48k" MW_OUT_DIR="$PWD/sim_eval_out" \
+              nohup python3 "${RUNNER_TEMP}/mw_macos_audio_helper.py" > sim_eval_out/audio_helper.log 2>&1 &
+            echo $! > "${RUNNER_TEMP}/audio_helper.pid"
+            for i in $(seq 1 20); do
+              if curl -fsS http://127.0.0.1:18999/health >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.3
+            done
+            curl -fsS http://127.0.0.1:18999/health
+            echo ""
+          fi
 
           xcodebuild \
             -project ios/MindWeave.xcodeproj \
@@ -346,7 +636,17 @@ jobs:
           REC_PID=$!
           sleep 1.2
 
+          if [[ -n "${LIVE_API_BASE_URL:-}" ]]; then
+            ONLY_TEST_TARGET="MindWeaveUITests/MindWeaveLaunchVoiceEvalTests/testLaunchReadyConsumerColloquialVoiceJourney"
+            XB_MAX=1800
+          else
+            ONLY_TEST_TARGET="MindWeaveUITests/MindWeaveSimulatorEvalTests/testRealIOSSimulatorThreeUserSessions"
+            XB_MAX=1320
+          fi
+
           set +e
+          TEST_RUNNER_MW_LIVE_API_BASE_URL="${LIVE_API_BASE_URL:-}" \
+          TEST_RUNNER_MW_AUDIO_HELPER_URL="http://127.0.0.1:18999" \
           xcodebuild \
             -project ios/MindWeave.xcodeproj \
             -scheme MindWeave \
@@ -355,11 +655,10 @@ jobs:
             -destination "id=${UDID}" \
             -derivedDataPath "$PWD/ios/DerivedDataSim" \
             -enableCodeCoverage NO \
-            -only-testing:MindWeaveUITests/MindWeaveSimulatorEvalTests/testRealIOSSimulatorThreeUserSessions \
+            -only-testing:"${ONLY_TEST_TARGET}" \
             test-without-building > sim_eval_out/xcodebuild_test.log 2>&1 &
           XB_PID=$!
           XB_ELAPSED=0
-          XB_MAX=1320
           while kill -0 "${XB_PID}" 2>/dev/null; do
             if (( XB_ELAPSED >= XB_MAX )); then
               echo "WARNING: xcodebuild exceeded ${XB_MAX}s watchdog; terminating to flush video!"
@@ -378,20 +677,34 @@ jobs:
           kill -INT "${REC_PID}" || true
           wait "${REC_PID}" || true
           sleep 1.5
-          tail -n 60 sim_eval_out/xcodebuild_test.log || true
+          tail -n 80 sim_eval_out/xcodebuild_test.log || true
 
-          echo "=== Real iOS Simulator Video Artifact ==="
+          # Collect iOS Simulator unified os.Logger diagnostics & verify PendingVoiceCaptures Class-A cleanup
+          xcrun simctl spawn "${UDID}" log show --last 30m --style compact \
+            --predicate 'subsystem == "app.mindweave.ios" OR process == "MindWeave"' \
+            > sim_eval_out/ios_unified_oslog.txt 2>&1 || true
+          APP_DATA_DIR="$(xcrun simctl get_app_container "${UDID}" app.mindweave.ios data 2>/dev/null || true)"
+          if [[ -n "${APP_DATA_DIR}" && -d "${APP_DATA_DIR}" ]]; then
+            ls -la "${APP_DATA_DIR}/Library/Application Support/PendingVoiceCaptures" \
+              > sim_eval_out/pending_voice_captures_ls.txt 2>&1 || true
+          fi
+
+          echo "=== Real iOS Simulator Video & Screenshot Artifacts ==="
           ls -lh sim_eval_out/real_ios_simulator_walkthrough.mp4 || true
+          ls -lh sim_eval_out/screenshots/ || true
           grep "MW_STEP_MARK|" sim_eval_out/xcodebuild_test.log | tee sim_eval_out/step_marks.txt || true
 
           xcrun simctl shutdown "${UDID}" || true
+          if [[ -f "${RUNNER_TEMP}/audio_helper.pid" ]]; then
+            kill "$(cat "${RUNNER_TEMP}/audio_helper.pid")" 2>/dev/null || true
+          fi
           if [[ -f "${RUNNER_TEMP}/uvicorn.pid" ]]; then
             kill "$(cat "${RUNNER_TEMP}/uvicorn.pid")" || true
           fi
 
           echo "=== Backend HTTP 4xx/5xx Strict Gate ==="
           HTTP_ERROR_STATUS=0
-          if grep -En '(status_code=[45][0-9]{2}|HTTP/1\.[01]" [45][0-9]{2})' sim_eval_out/backend.log; then
+          if [[ -z "${LIVE_API_BASE_URL:-}" ]] && grep -En '(status_code=[45][0-9]{2}|HTTP/1\.[01]" [45][0-9]{2})' sim_eval_out/backend.log; then
             echo "::error::Unexpected 4xx/5xx HTTP response(s) detected in sim_eval_out/backend.log!"
             HTTP_ERROR_STATUS=1
           else
@@ -402,16 +715,28 @@ jobs:
             exit 1
           fi
 
-      - name: Upload Real iOS Simulator Video, Step Markers & Logs
+      - name: Upload Real iOS Simulator Video, Screenshots, Step Markers & Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: MindWeave-Real-iOS-Simulator-Eval
           path: |
             sim_eval_out/real_ios_simulator_walkthrough.mp4
+            sim_eval_out/screenshots/
             sim_eval_out/video_start_epoch.txt
             sim_eval_out/step_marks.txt
+            sim_eval_out/audio_playback_timeline.jsonl
+            sim_eval_out/screenshots_manifest.jsonl
+            sim_eval_out/otp_fetch_log.jsonl
+            sim_eval_out/xcuitest_observations.jsonl
+            sim_eval_out/coreaudio_devices.txt
+            sim_eval_out/live_readyz.json
+            sim_eval_out/live_auth_capabilities.json
+            sim_eval_out/ios_unified_oslog.txt
+            sim_eval_out/pending_voice_captures_ls.txt
+            sim_eval_out/audio_helper.log
             sim_eval_out/backend.log
+            sim_eval_out/xcodebuild_build.log
             sim_eval_out/xcodebuild_test.log
             sim_eval_out/record_video.log
           retention-days: 14

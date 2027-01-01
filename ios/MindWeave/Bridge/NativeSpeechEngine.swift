@@ -424,7 +424,7 @@ final class NativeSpeechEngine {
             let mode = NativeSpeechMode(rawValue: modeRaw) ?? .capture
             let locale = (dict["locale"] as? String) ?? "zh-CN"
             let hints = (dict["contextualStrings"] as? [String]) ?? []
-            let defaultRecord = (mode != .dictation)
+            let defaultRecord = true
             let recordAudio = (dict["recordAudio"] as? Bool) ?? (dict["saveAudio"] as? Bool) ?? defaultRecord
             let maxDurationSec = (dict["maxDurationSec"] as? NSNumber)?.doubleValue ?? 120.0
             let preferOnDevice = (dict["preferOnDevice"] as? Bool) ?? true
@@ -443,8 +443,10 @@ final class NativeSpeechEngine {
         case "stop":
             let sessionId = dict["sessionId"] as? String
             if let sessionId, !sessionId.isEmpty {
-                recordCancelledBeforeStart(sessionId)
-            } else {
+                if !pipeline.isSessionActive(sessionId) {
+                    recordCancelledBeforeStart(sessionId)
+                }
+            } else if !pipeline.isActive {
                 cancelAllEpoch &+= 1
             }
             Task { @MainActor [weak self] in
@@ -724,8 +726,14 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
     private var fileConverter: AVAudioConverter?
     private var fileProcessingFormat: AVAudioFormat?
 
+    private nonisolated static let logger = Logger(subsystem: "app.mindweave.ios", category: "SpeechEngine")
+
     var isActive: Bool {
         stateLock.withLock { $0.activeSessionId != nil }
+    }
+
+    func isSessionActive(_ sessionId: String) -> Bool {
+        stateLock.withLock { $0.activeSessionId == sessionId }
     }
 
     init(emitRawJSON: @escaping @Sendable (String) -> Void) {
@@ -995,32 +1003,7 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
         }
         guard shouldStop else { return }
 
-        // Stop timers, audio tap, and detach realtime targets atomically on controlQueue.
-        #if compiler(>=6.2)
-        let activeIOS26Box: SendableAnyObjectBox? = await withCheckedContinuation { cont in
-            controlQueue.async { [weak self] in
-                guard let self else {
-                    cont.resume(returning: nil)
-                    return
-                }
-                self.rolloverTimer?.cancel()
-                self.rolloverTimer = nil
-                self.maxDurationTimer?.cancel()
-                self.maxDurationTimer = nil
-
-                self.mailboxLock.withLock { box in
-                    box.acceptingSessionId = nil
-                }
-                self.audioEngine.inputNode.removeTap(onBus: 0)
-                self.audioEngine.stop()
-
-                let oldTargets = self.clearTapTargets()
-                oldTargets.recognitionRequest?.endAudio()
-                let box = oldTargets.ios26DriverBox.map(SendableAnyObjectBox.init)
-                cont.resume(returning: box)
-            }
-        }
-        #else
+        // 1. Stop timers and CoreAudio tap first so no new frames enter the ring buffer.
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             controlQueue.async { [weak self] in
                 defer { cont.resume() }
@@ -1035,22 +1018,41 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
                 }
                 self.audioEngine.inputNode.removeTap(onBus: 0)
                 self.audioEngine.stop()
+            }
+        }
 
+        // 2. Drain remaining queued PCM frames to ASR & `.m4a` writer BEFORE clearing tap targets!
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            audioProcessingQueue.async { [weak self] in
+                self?.drainRealtimeBuffers()
+                cont.resume()
+            }
+        }
+
+        // 3. Detach tap targets & signal endAudio() on controlQueue.
+        #if compiler(>=6.2)
+        let activeIOS26Box: SendableAnyObjectBox? = await withCheckedContinuation { cont in
+            controlQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let oldTargets = self.clearTapTargets()
+                oldTargets.recognitionRequest?.endAudio()
+                let box = oldTargets.ios26DriverBox.map(SendableAnyObjectBox.init)
+                cont.resume(returning: box)
+            }
+        }
+        #else
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            controlQueue.async { [weak self] in
+                defer { cont.resume() }
+                guard let self else { return }
                 let oldTargets = self.clearTapTargets()
                 oldTargets.recognitionRequest?.endAudio()
             }
         }
         #endif
-
-        // Drain off-realtime processing queue before closing the `.m4a` writer!
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            audioProcessingQueue.async { [weak self] in
-                self?.mailboxLock.withLock { box in
-                    box.ring.removeAll()
-                }
-                cont.resume()
-            }
-        }
 
         // Wait briefly (<= 650ms) for trailing Chinese syllables to finalize.
         let finalIOS26Result: (String, Int)?
@@ -1630,26 +1632,54 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
 
     private func configureAudioSessionIfNeeded(activate: Bool) -> Bool {
         let session = AVAudioSession.sharedInstance()
-        do {
-            let options: AVAudioSession.CategoryOptions
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) {
-                options = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
-            } else {
-                options = [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
-            }
-            #else
-            options = [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
-            #endif
-            try session.setCategory(.playAndRecord, mode: .spokenAudio, options: options)
-            try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-            if activate {
-                try session.setActive(true, options: [])
-            }
-            return true
-        } catch {
-            return false
+        let btOptions: AVAudioSession.CategoryOptions
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            btOptions = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
+        } else {
+            btOptions = [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
         }
+        #else
+        btOptions = [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+        #endif
+
+        var categoryConfigured = false
+        do {
+            try session.setCategory(.playAndRecord, mode: .spokenAudio, options: btOptions)
+            categoryConfigured = true
+        } catch {
+            Self.logger.warning(
+                "AVAudioSession(.spokenAudio+BT) rejected (\(error.localizedDescription, privacy: .public)); retrying fallback"
+            )
+        }
+        if !categoryConfigured {
+            do {
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+                categoryConfigured = true
+            } catch {
+                do {
+                    try session.setCategory(.playAndRecord, mode: .default, options: [])
+                    categoryConfigured = true
+                } catch {
+                    Self.logger.error(
+                        "AVAudioSession(.playAndRecord) failed across all fallbacks: \(error.localizedDescription, privacy: .public)"
+                    )
+                    return false
+                }
+            }
+        }
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        if activate {
+            do {
+                try session.setActive(true, options: [])
+            } catch {
+                Self.logger.error(
+                    "AVAudioSession.setActive(true) failed: \(error.localizedDescription, privacy: .public)"
+                )
+                return false
+            }
+        }
+        return true
     }
 
     // MARK: - Interruption, Route Change & Media Services Reset Resilience (MW-047)
@@ -1674,8 +1704,9 @@ private final class SpeechAudioPipeline: @unchecked Sendable {
             queue: nil
         ) { [weak self] note in
             let reasonRaw = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
-            if reasonRaw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue
-                || reasonRaw == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue {
+            // Stop active capture ONLY when the active input device disappears (`oldDeviceUnavailable`),
+            // never on `newDeviceAvailable` (which CoreAudio / BlackHole 2ch / AirPods emit on stream activation).
+            if reasonRaw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
                 self?.handleRouteOrReset(reallocateEngine: false)
             }
         }

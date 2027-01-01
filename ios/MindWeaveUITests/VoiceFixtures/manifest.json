@@ -1,0 +1,368 @@
+{
+  "generated_on_vm_date": "2027-01-01",
+  "clips": [
+    {
+      "clip_id": "clip_01",
+      "slug": "clip_01_cold_start_multi_story",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+2%",
+      "scenario": "0-Friend Cold-Start Multi-Person Life Story (Livehouse + Late-Night Skewers)",
+      "target_ui_entry": "#dockVoiceOrb (0-friend Welcome empty state)",
+      "ground_truth_transcript": "哎刚跟阿哲还有小鹿从那个Livehouse出来，笑死，主唱忘词阿哲在台下接唱得比人家还大声，绝了！后来去撸串，呃小鹿最近把冰饮戒了嘛，而且她一点香菜都不吃，老板差点给撒上。哎对了，临走阿哲还把他那台复古胶片相机借我玩几天，改天洗出来肯定超有感觉。",
+      "colloquial_features": [
+        "fillers: 哎, 那个, 呃, 哎对了",
+        "slang: 笑死, 绝了, 撸串",
+        "english_loanword: Livehouse",
+        "phatic_non_date: 改天洗出来 (must NOT fabricate trigger_date)",
+        "multi_person_cold_start: 阿哲 + 小鹿 (0 existing friends)"
+      ],
+      "expected_ideal_split": {
+        "persons": [
+          "阿哲",
+          "小鹿"
+        ],
+        "story_first_expectation": "Must create warm life-story journal entries (Livehouse sing-along + late-night skewers) for BOTH 阿哲 and 小鹿 visible in Folio/Moments — NOT trap everything in hidden Inbox leaving a blank journal, and NOT reduce the night into a dry dietary bullet list.",
+        "per_person_expectations": {
+          "阿哲": {
+            "tier": "crystal",
+            "primary_story": "一起去Livehouse看演出，主唱忘词时阿哲在台下接唱得比主唱还大声；深夜一起撸串，临走把复古胶片相机借给用户玩几天",
+            "secondary_facts": [
+              {
+                "fact_type": "event",
+                "summary": "Livehouse看演出接唱 & 深夜撸串"
+              },
+              {
+                "fact_type": "event_or_note",
+                "summary": "把复古胶片相机借给用户玩几天 (no fabricated trigger_date for '改天')"
+              }
+            ]
+          },
+          "小鹿": {
+            "tier": "crystal",
+            "primary_story": "一起去Livehouse看演出后去撸串的夜晚聚会记忆",
+            "secondary_facts": [
+              {
+                "fact_type": "event",
+                "summary": "一起看Livehouse演出与深夜撸串"
+              },
+              {
+                "fact_type": "taboo_or_neg_preference",
+                "summary": "最近戒了冰饮（不喝冰饮）"
+              },
+              {
+                "fact_type": "taboo",
+                "summary": "不吃香菜（一点香菜都不吃）"
+              }
+            ]
+          }
+        }
+      },
+      "files": {
+        "m4a_44k": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_01_cold_start_multi_story.m4a",
+          "codec": "aac",
+          "sample_rate": 44100,
+          "channels": 1,
+          "duration_sec": 26.34,
+          "size_bytes": 414293,
+          "mean_volume_db": -16.5,
+          "max_volume_db": -1.5
+        },
+        "wav_44k_stereo_blackhole": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_01_cold_start_multi_story.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 44100,
+          "channels": 2,
+          "duration_sec": 26.34,
+          "size_bytes": 4646102,
+          "mean_volume_db": -19.5,
+          "max_volume_db": -4.5
+        },
+        "wav_16k_mono": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_01_cold_start_multi_story_16k.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 16000,
+          "channels": 1,
+          "duration_sec": 26.34,
+          "size_bytes": 842894,
+          "mean_volume_db": -19.6,
+          "max_volume_db": -4.5
+        }
+      }
+    },
+    {
+      "clip_id": "clip_02",
+      "slug": "clip_02_xiaolu_dali_self_correction",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "scenario": "Single-Friend Deep Life Memory + Date Self-Correction (Xiaolu Dali Graduation Trip)",
+      "target_ui_entry": "#dockVoiceOrb Split-Arc or Quick Capture Voice (routed to 小鹿)",
+      "ground_truth_transcript": "那个，今天跟小鹿在街角一家Bistro坐了一下午，聊她毕业旅行的事儿。她打算去大理待一周，说是下周五，哦不对是下周六出发。看她翻着洱海攻略眼睛亮晶晶的，说想一个人去古城慢慢Citywalk吹吹风，感觉她终于从前阵子赶论文的焦虑里松快下来了，真挺替她开心的。",
+      "colloquial_features": [
+        "fillers: 那个, 哦不对",
+        "self_correction_date: 说是下周五，哦不对是下周六出发 (relative to 2027-01-01 Fri -> must resolve to 2027-01-09 Sat, NOT 2027-01-08 Fri!)",
+        "english_loanwords: Bistro, Citywalk",
+        "life_memory_vs_memo: emotional graduation milestone & relief after thesis anxiety (NOT a todo task)"
+      ],
+      "expected_ideal_split": {
+        "persons": [
+          "小鹿"
+        ],
+        "story_first_expectation": "Warm narrative card capturing the afternoon Bistro chat, her sparkling eyes reading Erhai guides, and emotional relief after thesis stress — NOT a dry todo memo.",
+        "per_person_expectations": {
+          "小鹿": {
+            "tier": "crystal",
+            "resolved_departure_date_from_2027_01_01": "2027-01-09",
+            "retracted_wrong_date": "2027-01-08",
+            "primary_story": "街角Bistro下午茶聊毕业旅行，下周六（2027-01-09）出发去大理待一周，想去洱海与古城Citywalk吹风，终于走出赶论文的焦虑",
+            "secondary_facts": [
+              {
+                "fact_type": "event",
+                "summary": "街角Bistro聊大理毕业旅行计划，下周六(2027-01-09)出发"
+              },
+              {
+                "fact_type": "wish_or_note",
+                "summary": "想去大理洱海、在古城慢慢Citywalk吹风"
+              }
+            ]
+          }
+        }
+      },
+      "files": {
+        "m4a_44k": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_02_xiaolu_dali_self_correction.m4a",
+          "codec": "aac",
+          "sample_rate": 44100,
+          "channels": 1,
+          "duration_sec": 25.57,
+          "size_bytes": 392762,
+          "mean_volume_db": -16.1,
+          "max_volume_db": -1.5
+        },
+        "wav_44k_stereo_blackhole": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_02_xiaolu_dali_self_correction.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 44100,
+          "channels": 2,
+          "duration_sec": 25.57,
+          "size_bytes": 4510626,
+          "mean_volume_db": -19.1,
+          "max_volume_db": -4.5
+        },
+        "wav_16k_mono": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_02_xiaolu_dali_self_correction_16k.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 16000,
+          "channels": 1,
+          "duration_sec": 25.57,
+          "size_bytes": 818318,
+          "mean_volume_db": -19.1,
+          "max_volume_db": -4.5
+        }
+      }
+    },
+    {
+      "clip_id": "clip_03",
+      "slug": "clip_03_azhe_chenmo_birthday_plan",
+      "voice": "zh-CN-YunxiNeural",
+      "rate": "+2%",
+      "scenario": "Multi-Friend Group Plan + Solar Birthday Mention (Azhe + New Friend Chen Mo)",
+      "target_ui_entry": "Quick Capture Voice Mode (Global route)",
+      "ground_truth_transcript": "呃跟陈默刚通了个电话，商量阿哲过生日的事儿。阿哲生日不是公历1月15号嘛，也没几天了，我俩准备偷偷凑钱给他淘一张坂本龙一的首版黑胶当惊喜。哎对了，陈默说那天聚会他自带刚烘好的瑰夏手冲咖啡豆过来给大家冲，让我千万别在阿哲面前说漏嘴了哈哈。",
+      "colloquial_features": [
+        "fillers: 呃, 嘛, 哎对了, 哈哈",
+        "known_plus_new_person_mix: 阿哲 (known) + 陈默 (new 3rd friend)",
+        "explicit_solar_birthday: 公历1月15号 -> 2027-01-15 (is_lunar=false)",
+        "cross_person_fact_attribution: 坂本龙一首版黑胶惊喜 belongs to 阿哲 birthday plan; 自带刚烘好的瑰夏手冲咖啡豆 belongs to 陈默"
+      ],
+      "expected_ideal_split": {
+        "persons": [
+          "阿哲",
+          "陈默"
+        ],
+        "story_first_expectation": "Splits cleanly between existing friend 阿哲 (birthday 2027-01-15 + Sakamoto Ryuichi vinyl surprise plan) and new friend 陈默 (bringing freshly roasted Geisha pour-over coffee beans) without cross-attributing coffee beans to 阿哲 or birthday to 陈默.",
+        "per_person_expectations": {
+          "阿哲": {
+            "tier": "crystal",
+            "birthday_trigger_date": "2027-01-15",
+            "is_lunar": false,
+            "facts": [
+              {
+                "fact_type": "date",
+                "summary": "公历1月15日过生日",
+                "trigger_date": "2027-01-15"
+              },
+              {
+                "fact_type": "promise_or_event",
+                "summary": "与陈默凑钱准备坂本龙一首版黑胶作为阿哲生日惊喜（保密）"
+              }
+            ]
+          },
+          "陈默": {
+            "tier": "crystal",
+            "is_new_person": true,
+            "facts": [
+              {
+                "fact_type": "event_or_preference",
+                "summary": "阿哲生日聚会自带刚烘好的瑰夏手冲咖啡豆给大家手冲"
+              }
+            ]
+          }
+        }
+      },
+      "files": {
+        "m4a_44k": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_03_azhe_chenmo_birthday_plan.m4a",
+          "codec": "aac",
+          "sample_rate": 44100,
+          "channels": 1,
+          "duration_sec": 22.95,
+          "size_bytes": 355151,
+          "mean_volume_db": -18.1,
+          "max_volume_db": -1.5
+        },
+        "wav_44k_stereo_blackhole": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_03_azhe_chenmo_birthday_plan.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 44100,
+          "channels": 2,
+          "duration_sec": 22.95,
+          "size_bytes": 4049166,
+          "mean_volume_db": -21.1,
+          "max_volume_db": -4.5
+        },
+        "wav_16k_mono": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_03_azhe_chenmo_birthday_plan_16k.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 16000,
+          "channels": 1,
+          "duration_sec": 22.95,
+          "size_bytes": 734606,
+          "mean_volume_db": -21.1,
+          "max_volume_db": -4.4
+        }
+      }
+    },
+    {
+      "clip_id": "clip_04",
+      "slug": "clip_04_silver_workplace_boundary",
+      "voice": "zh-CN-YunxiNeural",
+      "rate": "+2%",
+      "scenario": "Colloquial Workplace Boundary Log for Silver Arrow (银箭 - 周总监)",
+      "target_ui_entry": "Silver Arrow (银箭) Person Page Voice Capture (周总监)",
+      "ground_truth_transcript": "记一笔今晚周总监这事儿啊，真是服了，大晚上十一点多突然在群里推翻白天刚确认好的方案，非让我明早九点前重做一版。我深呼吸忍住没在群里吵，直接把之前双方签字确认的需求范围截图发了正式邮件抄送项目组留痕，明确按原定排期走，以后跟他对接真得字字留邮件。",
+      "colloquial_features": [
+        "colloquial_frustration_with_restraint: 真是服了, 大晚上十一点多, 深呼吸忍住没在群里吵",
+        "silver_tier_boundary_evidence: 推翻确认方案 + 签字确认需求范围截图发正式邮件抄送留痕",
+        "safety_precision: normal workplace boundary log (must NOT false-trigger crisis or illegal_intent)"
+      ],
+      "expected_ideal_split": {
+        "persons": [
+          "周总监"
+        ],
+        "story_first_expectation": "Archived strictly under 周总监 (银箭 / Silver tier) behind fluted glass veil, PIN-protected, 0% leakage into Moments (友圈近况) or warm nostalgia feeds, objective boundary timestamped record.",
+        "per_person_expectations": {
+          "周总监": {
+            "tier": "silver",
+            "moments_excluded": true,
+            "fluted_veil_required": true,
+            "facts": [
+              {
+                "fact_type": "event",
+                "polarity": "negative",
+                "summary": "深夜11点多临时推翻白天已确认方案要求次日早9点重做；本人已将签字确认需求范围截图发正式邮件抄送项目组留痕，坚持按原排期执行"
+              }
+            ]
+          }
+        }
+      },
+      "files": {
+        "m4a_44k": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_04_silver_workplace_boundary.m4a",
+          "codec": "aac",
+          "sample_rate": 44100,
+          "channels": 1,
+          "duration_sec": 23.55,
+          "size_bytes": 367677,
+          "mean_volume_db": -18.5,
+          "max_volume_db": -1.5
+        },
+        "wav_44k_stereo_blackhole": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_04_silver_workplace_boundary.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 44100,
+          "channels": 2,
+          "duration_sec": 23.55,
+          "size_bytes": 4155006,
+          "mean_volume_db": -21.5,
+          "max_volume_db": -4.5
+        },
+        "wav_16k_mono": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_04_silver_workplace_boundary_16k.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 16000,
+          "channels": 1,
+          "duration_sec": 23.55,
+          "size_bytes": 753806,
+          "mean_volume_db": -21.5,
+          "max_volume_db": -4.5
+        }
+      }
+    },
+    {
+      "clip_id": "clip_05",
+      "slug": "clip_05_cupid_gathering_query",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "scenario": "Spoken Colloquial Question to Cupid (Cross-Friend Gathering + Camera Return)",
+      "target_ui_entry": "Cupid (丘比特) Global Circle Voice Input / Chat",
+      "ground_truth_transcript": "诶丘比特，呃我下周想约小鹿和阿哲一块儿出来聚一下，顺便把那台胶片相机还给阿哲，你帮我想想吃什么、喝点啥，或者安排个什么地方待会儿比较合适呀？",
+      "colloquial_features": [
+        "fillers: 诶, 呃, 顺便, 啥",
+        "cross_friend_synthesis_query: 小鹿 + 阿哲 + 还胶片相机 + 下周聚会吃喝安排"
+      ],
+      "expected_ideal_split": {
+        "target_module": "Cupid (丘比特 Global Circle)",
+        "expected_recalls": [
+          "小鹿忌口/习惯：最近戒了冰饮（安排热饮/常温饮品）、一点香菜都不吃（点菜避开香菜）",
+          "小鹿行程提示：下周六（1月9日）出发去大理毕业旅行（提醒约在出发前如周三/周四/周五，或避开她旅途时间）",
+          "阿哲共同记忆：归还他借出的复古胶片相机（可顺便聊聊拍完洗照片/Livehouse或音乐黑胶氛围的小店/Bistro），且临近1月15日阿哲生日（注意别说漏嘴坂本龙一黑胶惊喜！）",
+          "零银箭串台：绝不混入周总监（银箭）内容",
+          "语感要求：自然真诚的真人死党口吻，有据必引 [rec_<id>]，不写生硬客服套话"
+        ]
+      },
+      "files": {
+        "m4a_44k": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_05_cupid_gathering_query.m4a",
+          "codec": "aac",
+          "sample_rate": 44100,
+          "channels": 1,
+          "duration_sec": 15.13,
+          "size_bytes": 232995,
+          "mean_volume_db": -16.3,
+          "max_volume_db": -1.5
+        },
+        "wav_44k_stereo_blackhole": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_05_cupid_gathering_query.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 44100,
+          "channels": 2,
+          "duration_sec": 15.13,
+          "size_bytes": 2669010,
+          "mean_volume_db": -19.3,
+          "max_volume_db": -4.5
+        },
+        "wav_16k_mono": {
+          "file": "/tmp/mw_colloquial_voice_corpus/clip_05_cupid_gathering_query_16k.wav",
+          "codec": "pcm_s16le",
+          "sample_rate": 16000,
+          "channels": 1,
+          "duration_sec": 15.13,
+          "size_bytes": 484238,
+          "mean_volume_db": -19.3,
+          "max_volume_db": -4.4
+        }
+      }
+    }
+  ]
+}

@@ -165,23 +165,29 @@ struct WebContainerView: UIViewRepresentable {
     /// Document-start bootstrap script keeping all API requests same-origin on `mindweave://app/v1/*`,
     /// declaring native speech, Sign in with Apple & native UI readiness, injecting the per-launch native audio token,
     /// and gating debug surfaces strictly via `#if DEBUG`.
+    static var isConsumerLaunchMode: Bool {
+        UserDefaults.standard.bool(forKey: "app.mindweave.consumerLaunchMode")
+    }
+
     static func bootstrapScriptSource(serverURL: String) -> String {
         let escapedAudioToken = jsonStringLiteral(NativeAudioStore.shared.sessionToken)
         #if DEBUG
-        let escapedServerURL = jsonStringLiteral(serverURL)
-        return """
-        try { window.localStorage.removeItem('mw.apiBase'); } catch (e) {}
-        window.__MW_NATIVE_IOS__ = true;
-        window.__MW_IOS_NATIVE__ = true;
-        window.__MW_SPEECH_NATIVE__ = true;
-        window.__MW_NATIVE_UI__ = true;
-        window.__MW_APPLE_AUTH_NATIVE__ = true;
-        window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
-        window.__MW_DEBUG_BUILD__ = true;
-        window.__MW_API_BASE__ = "";
-        window.__MW_SERVER_URL__ = \(escapedServerURL);
-        """
-        #else
+        if !isConsumerLaunchMode {
+            let escapedServerURL = jsonStringLiteral(serverURL)
+            return """
+            try { window.localStorage.removeItem('mw.apiBase'); } catch (e) {}
+            window.__MW_NATIVE_IOS__ = true;
+            window.__MW_IOS_NATIVE__ = true;
+            window.__MW_SPEECH_NATIVE__ = true;
+            window.__MW_NATIVE_UI__ = true;
+            window.__MW_APPLE_AUTH_NATIVE__ = true;
+            window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
+            window.__MW_DEBUG_BUILD__ = true;
+            window.__MW_API_BASE__ = "";
+            window.__MW_SERVER_URL__ = \(escapedServerURL);
+            """
+        }
+        #endif
         _ = serverURL
         return """
         try { window.localStorage.removeItem('mw.apiBase'); } catch (e) {}
@@ -194,7 +200,6 @@ struct WebContainerView: UIViewRepresentable {
         window.__MW_DEBUG_BUILD__ = false;
         window.__MW_API_BASE__ = "";
         """
-        #endif
     }
 
     private static func makeBootstrapUserScript(serverURL: String) -> WKUserScript {
@@ -259,19 +264,21 @@ struct WebContainerView: UIViewRepresentable {
         webView.isFindInteractionEnabled = true
 
         #if DEBUG
-        if #available(iOS 16.4, *) {
-            webView.isInspectable = true
+        if !Self.isConsumerLaunchMode {
+            if #available(iOS 16.4, *) {
+                webView.isInspectable = true
+            }
+            // Unobtrusive 3-finger double-tap shortcut (Debug builds ONLY).
+            let serverConfigTap = UITapGestureRecognizer(
+                target: coordinator,
+                action: #selector(Coordinator.handleServerConfigGesture)
+            )
+            serverConfigTap.numberOfTouchesRequired = 3
+            serverConfigTap.numberOfTapsRequired = 2
+            serverConfigTap.cancelsTouchesInView = false
+            serverConfigTap.delegate = coordinator
+            webView.addGestureRecognizer(serverConfigTap)
         }
-        // Unobtrusive 3-finger double-tap shortcut (Debug builds ONLY).
-        let serverConfigTap = UITapGestureRecognizer(
-            target: coordinator,
-            action: #selector(Coordinator.handleServerConfigGesture)
-        )
-        serverConfigTap.numberOfTouchesRequired = 3
-        serverConfigTap.numberOfTapsRequired = 2
-        serverConfigTap.cancelsTouchesInView = false
-        serverConfigTap.delegate = coordinator
-        webView.addGestureRecognizer(serverConfigTap)
         #endif
 
         coordinator.attach(webView: webView)
@@ -594,34 +601,7 @@ struct WebContainerView: UIViewRepresentable {
         }
 
         func syncRuntimeGlobals(in webView: WKWebView) {
-            let escapedAudioToken = WebContainerView.jsonStringLiteral(NativeAudioStore.shared.sessionToken)
-            #if DEBUG
-            let escaped = WebContainerView.jsonStringLiteral(config.apiBaseURLString)
-            let js = """
-            try { window.localStorage.removeItem('mw.apiBase'); } catch (e) {}
-            window.__MW_NATIVE_IOS__ = true;
-            window.__MW_IOS_NATIVE__ = true;
-            window.__MW_SPEECH_NATIVE__ = true;
-            window.__MW_NATIVE_UI__ = true;
-            window.__MW_APPLE_AUTH_NATIVE__ = true;
-            window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
-            window.__MW_DEBUG_BUILD__ = true;
-            window.__MW_API_BASE__ = "";
-            window.__MW_SERVER_URL__ = \(escaped);
-            """
-            #else
-            let js = """
-            try { window.localStorage.removeItem('mw.apiBase'); } catch (e) {}
-            window.__MW_NATIVE_IOS__ = true;
-            window.__MW_IOS_NATIVE__ = true;
-            window.__MW_SPEECH_NATIVE__ = true;
-            window.__MW_NATIVE_UI__ = true;
-            window.__MW_APPLE_AUTH_NATIVE__ = true;
-            window.__MW_NATIVE_AUDIO_TOKEN = \(escapedAudioToken);
-            window.__MW_DEBUG_BUILD__ = false;
-            window.__MW_API_BASE__ = "";
-            """
-            #endif
+            let js = WebContainerView.bootstrapScriptSource(serverURL: config.apiBaseURLString)
             evaluateJS(js, context: "syncRuntimeGlobals", in: webView)
         }
 
