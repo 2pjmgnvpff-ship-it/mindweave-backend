@@ -28,7 +28,9 @@ if [[ ! -x "${MW_PYTHON}" ]]; then
   MW_PYTHON="$(command -v python3)"
 fi
 VLLM_BIN="${MW_VLLM_BIN:-/usr/local/bin/vllm}"
-if [[ ! -x "${VLLM_BIN}" ]]; then
+if [[ ! -x "${VLLM_BIN}" ]] && [[ -x "/opt/vllm-venv/bin/vllm" ]]; then
+  VLLM_BIN="/opt/vllm-venv/bin/vllm"
+elif [[ ! -x "${VLLM_BIN}" ]]; then
   VLLM_BIN="$(command -v vllm || echo vllm)"
 fi
 LF_CLI_BIN="${MW_LF_CLI_BIN:-/usr/local/bin/llamafactory-cli}"
