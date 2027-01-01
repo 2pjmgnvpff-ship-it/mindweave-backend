@@ -577,3 +577,204 @@ async def test_gateway_resolves_gemini_extract_model_and_hybrid_lora_extract_in_
         assert len(gemini_calls) == 4
         assert gw.get_circuit_breaker("lora")._consecutive_failures == 0
         assert gw.get_circuit_breaker("lora_extract")._consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_gateway_primary_lora_extract_routes_non_organ1_to_organ2_lora_when_configured() -> (
+    None
+):
+    organ1_calls: list[dict[str, Any]] = []
+    organ2_calls: list[dict[str, Any]] = []
+    rec_id = new_id()
+    person_id = new_id()
+
+    async def _organ1_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        organ1_calls.append(body)
+        content = json.dumps(
+            {
+                "safety_flag": "normal",
+                "crisis_flag": False,
+                "is_venting_or_irony": False,
+                "needs_disambiguation": False,
+                "scoped_person_locked": True,
+                "suggest_new_person": None,
+                "suggest_new_persons": [],
+                "persons": [],
+                "person_journals": [
+                    {
+                        "person_mention": "阿哲",
+                        "person_id": str(person_id),
+                        "card_title": "生日约定",
+                        "journal_body": "阿哲每年一月十五号过生日。",
+                    }
+                ],
+                "facts": [
+                    {
+                        "person_mention": "阿哲",
+                        "person_id": str(person_id),
+                        "fact_type": "date",
+                        "polarity": "neutral",
+                        "time_status": "current",
+                        "source_speaker": "narrator",
+                        "title": "阿哲生日",
+                        "content": "每年1月15日过生日",
+                        "trigger_date": "2027-01-15",
+                        "should_remind": True,
+                        "reminder_recurrence": "yearly",
+                        "confidence": 0.98,
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 200, "completion_tokens": 64},
+            },
+        )
+
+    async def _organ2_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        organ2_calls.append(body)
+        schema_name = str(body.get("response_format", {}).get("json_schema", {}).get("name", ""))
+        if "DreamPeerCard" in schema_name:
+            content = json.dumps(
+                {
+                    "surface_persona": "重情义的老友",
+                    "behavioral_contrasts": [],
+                    "unspoken_needs": [],
+                    "landmines": [],
+                    "source_cursor_seq": 2,
+                },
+                ensure_ascii=False,
+            )
+        else:
+            content = json.dumps(
+                {
+                    "safety_flag": "normal",
+                    "reply_text": f"阿哲1月15号过生日 [rec_{rec_id}]，可以提前订那张首版黑胶。",
+                    "whisper_note": None,
+                    "cited_record_ids": [str(rec_id)],
+                    "has_unrecorded_gap": False,
+                    "alternative_perspectives": [],
+                    "actionable_suggestions": ["提前一周问问阿哲当天有没有空"],
+                    "disclaimer": None,
+                },
+                ensure_ascii=False,
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 72},
+            },
+        )
+
+    dual_settings = Settings(
+        _env_file=None,
+        environment="prod_cn",
+        ai_primary_provider="lora_extract",
+        ai_fallback_provider="none",
+        lora_extract_base_url="http://127.0.0.1:8008/v1",
+        lora_base_url="http://127.0.0.1:8009/v1",
+        lora_api_key="sk-dual-vllm",
+        kek_hex="ef" * 32,
+        jwt_secret="z" * 40,
+        allow_local_blob_storage_in_prod=True,
+    )
+    gw = ModelGateway(
+        dual_settings,
+        adapters={
+            "lora_extract": OpenAICompatibleAdapter(
+                provider_name="lora_extract",
+                api_key="sk-dual-vllm",
+                base_url="http://127.0.0.1:8008/v1",
+                default_model=dual_settings.lora_extract_model,
+                transport=httpx.MockTransport(_organ1_handler),
+            ),
+            "lora": OpenAICompatibleAdapter(
+                provider_name="lora",
+                api_key="sk-dual-vllm",
+                base_url="http://127.0.0.1:8009/v1",
+                default_model=dual_settings.lora_cupid_model,
+                transport=httpx.MockTransport(_organ2_handler),
+            ),
+        },
+    )
+    scope = UserScope(new_id())
+
+    assert gw._provider_chain_for_task("extract_record") == ["lora_extract"]
+    assert gw._provider_chain_for_task("ask_relationship") == ["lora"]
+    assert gw._provider_chain_for_task("ask_global_circle") == ["lora"]
+    assert gw._provider_chain_for_task("dream_peer_card") == ["lora"]
+
+    _, _, ext_prof = await gw.extract_record(
+        scope=scope,
+        payload=ExtractRecordInput(
+            text="阿哲每年1月15日过生日",
+            current_date="2027-01-01",
+            scoped_person_id=person_id,
+            known_persons=[],
+        ),
+    )
+    assert ext_prof == "lora_extract:mw-extract-safety-lora-v2"
+    assert len(organ1_calls) == 1
+    assert len(organ2_calls) == 0
+
+    rel_out, _, rel_prof = await gw.generate_companion_reply(
+        scope=scope,
+        payload=CompanionChatInput(
+            person_id=person_id,
+            person_name="阿哲",
+            tier=Tier.CRYSTAL,
+            confirmed_facts=[
+                ContextFactItem(
+                    record_id=rec_id,
+                    fact_id=new_id(),
+                    fact_type=FactType.DATE,
+                    content="每年1月15日过生日",
+                )
+            ],
+            user_message="阿哲什么时候过生日？",
+        ),
+    )
+    assert rel_prof == "lora:mw-cupid-dpo-lora"
+    assert "1月15" in rel_out.reply_text
+
+    global_out, _, global_prof = await gw.generate_companion_reply(
+        scope=scope,
+        payload=CompanionChatInput(
+            person_id=person_id,
+            person_name="全局友圈",
+            tier=Tier.CRYSTAL,
+            is_global_scope=True,
+            confirmed_facts=[
+                ContextFactItem(
+                    record_id=rec_id,
+                    fact_id=new_id(),
+                    fact_type=FactType.DATE,
+                    content="【阿哲】每年1月15日过生日",
+                )
+            ],
+            user_message="一月份有谁过生日？",
+        ),
+        is_global_scope=True,
+    )
+    assert global_prof == "lora:mw-cupid-dpo-lora"
+    assert "1月15" in global_out.reply_text
+
+    _, _, dream_prof = await gw.dream_peer_card(
+        scope=scope,
+        payload=DreamPeerCardInput(
+            person_name="阿哲",
+            tier=Tier.CRYSTAL,
+            source_cursor_seq=2,
+            first_hand_records=f"[rec_{rec_id}] 每年1月15日过生日",
+        ),
+    )
+    assert dream_prof == "lora:mw-cupid-dpo-lora"
+    assert len(organ1_calls) == 1
+    assert len(organ2_calls) == 3

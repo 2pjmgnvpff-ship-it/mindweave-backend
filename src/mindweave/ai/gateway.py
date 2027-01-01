@@ -1062,10 +1062,13 @@ class ModelGateway(ModelGatewayPort):
         non_organ1_chain: list[str] = []
         for p in chain:
             if p == "lora_extract":
+                if self._is_organ2_lora_configured() and "lora" not in non_organ1_chain:
+                    non_organ1_chain.append("lora")
                 continue
             if p == "lora" and not self._is_organ2_lora_configured():
                 continue
-            non_organ1_chain.append(p)
+            if p not in non_organ1_chain:
+                non_organ1_chain.append(p)
         return non_organ1_chain
 
     def _resolve_model(self, task: str, provider: str) -> str:
