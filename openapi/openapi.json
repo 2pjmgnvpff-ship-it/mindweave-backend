@@ -3565,6 +3565,21 @@
           "status": {
             "$ref": "#/components/schemas/InboxItemStatus"
           },
+          "suggestedRoleTag": {
+            "default": "",
+            "title": "Suggestedroletag",
+            "type": "string"
+          },
+          "suggestedTier": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tier"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "summary": {
             "default": "",
             "title": "Summary",
@@ -3628,6 +3643,18 @@
               }
             ],
             "title": "Displayname"
+          },
+          "roleTag": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Roletag"
           },
           "targetPersonId": {
             "anyOf": [

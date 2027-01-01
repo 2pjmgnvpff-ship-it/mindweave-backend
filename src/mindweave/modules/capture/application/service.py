@@ -20,6 +20,8 @@ from sqlalchemy import select
 from mindweave.ai.ports import ModelGatewayPort, SafetyServicePort
 from mindweave.ai.schemas.contracts import (
     ExtractedFactItem,
+    ExtractedPersonCandidate,
+    ExtractedPersonJournal,
     ExtractRecordInput,
     ImageKindLiteral,
     KnownPersonRef,
@@ -136,9 +138,6 @@ from mindweave.shared.pii import mask_hard_pii
 from mindweave.shared.scopes import UserScope
 from mindweave.workers.ports import TASK_PROCESS_CAPTURE, JobQueuePort
 
-_CO_ACTOR_MENTION_RE = re.compile(
-    r"(?:和|跟|与|找|约)([\u4e00-\u9fa5]{2,4}?)(?:刚刚|刚)?(?:通了?个?电话|打了?个?电话|聊了|商量|合计|筹备|一起|一块)"
-)
 _SENTENCE_SPLIT_RE = re.compile(r"[^。！？!?\n]+[。！？!?]?")
 _DOUBLE_PUNCT_AFTER_SENTENCE_RE = re.compile(r"([。！？!?])\s*[；;，,、]+")
 _DOUBLE_PUNCT_BEFORE_SENTENCE_RE = re.compile(r"[；;，,、]+\s*([。！？!?])")
@@ -1380,40 +1379,73 @@ class CapturePipelineService:
                     distinct_targets.add(f"new:{normalize_mention(res.mention)}")
             utterance_multi_person = len(distinct_targets) >= 2
 
-            # Provision any newly discovered crystal provisional persons (deduped by normalized name)
+            # Index model-provided candidate metadata (`suggested_tier`, `suggested_role_tag`)
+            candidate_meta_by_norm: dict[str, ExtractedPersonCandidate] = {}
+            for pcand in extract_out.persons:
+                cand_clean = normalize_to_simplified_zh(pcand.mention.strip())
+                cand_norm = normalize_mention(cand_clean)
+                if cand_norm and cand_norm not in candidate_meta_by_norm:
+                    candidate_meta_by_norm[cand_norm] = pcand
+
+            # Provision any newly discovered provisional persons (deduped by normalized name)
             new_persons_by_norm: dict[str, KnownPersonProfile] = {}
             newly_created_person_ids: set[UUID] = set()
+
+            async def _provision_new_provisional_person(
+                clean_display_name: str,
+                normalized_key: str,
+            ) -> KnownPersonProfile:
+                cand_meta = candidate_meta_by_norm.get(normalized_key)
+                cand_tier = cand_meta.suggested_tier if cand_meta is not None else Tier.CRYSTAL
+                cand_role = (
+                    strip_forbidden_dev_jargon(cand_meta.suggested_role_tag.strip())[:80]
+                    if (cand_meta is not None and cand_meta.suggested_role_tag.strip())
+                    else ""
+                )
+                p_row = await create_person_with_primary_alias(
+                    session,
+                    scope=scope,
+                    dek=dek,
+                    cipher=self.container.cipher,
+                    display_name=clean_display_name,
+                    tier=cand_tier,
+                    state=PersonState.PROVISIONAL,
+                    now=now,
+                )
+                if cand_role:
+                    p_row.role_tag_enc = self.container.cipher.encrypt_str(
+                        dek,
+                        cand_role,
+                        user_id=scope.user_id,
+                        table="persons",
+                        column="role_tag_enc",
+                        row_id=p_row.id,
+                    )
+                    await session.flush()
+                person_rows_by_id[p_row.id] = p_row
+                profile = KnownPersonProfile(
+                    person_id=p_row.id,
+                    display_name=clean_display_name,
+                    aliases=(clean_display_name,),
+                    tier=cand_tier,
+                    state=PersonState.PROVISIONAL,
+                    role_tag=cand_role,
+                    monogram=p_row.monogram,
+                )
+                profiles_by_id[p_row.id] = profile
+                new_persons_by_norm[normalized_key] = profile
+                newly_created_person_ids.add(p_row.id)
+                return profile
+
             for _, res in resolved_pairs:
                 if res.is_new_person and not is_descriptive_non_name_phrase(res.mention):
                     clean_mention = normalize_to_simplified_zh(res.mention.strip())
                     norm_name = normalize_mention(clean_mention)
                     if norm_name and norm_name not in new_persons_by_norm:
-                        p_row = await create_person_with_primary_alias(
-                            session,
-                            scope=scope,
-                            dek=dek,
-                            cipher=self.container.cipher,
-                            display_name=clean_mention,
-                            tier=Tier.CRYSTAL,
-                            state=PersonState.PROVISIONAL,
-                            now=now,
-                        )
-                        person_rows_by_id[p_row.id] = p_row
-                        profile = KnownPersonProfile(
-                            person_id=p_row.id,
-                            display_name=clean_mention,
-                            aliases=(clean_mention,),
-                            tier=Tier.CRYSTAL,
-                            state=PersonState.PROVISIONAL,
-                            role_tag="",
-                            monogram=p_row.monogram,
-                        )
-                        profiles_by_id[p_row.id] = profile
-                        new_persons_by_norm[norm_name] = profile
-                        newly_created_person_ids.add(p_row.id)
+                        await _provision_new_provisional_person(clean_mention, norm_name)
 
-            # Part II #14 (`陈默` Rule): Preserve multi-person suggested new people & explicit
-            # conversational co-actors even when the LLM attached extracted facts only to another person!
+            # Organ-1 v2: Preserve multi-person suggested new people directly from structured
+            # `ExtractRecordOutput` (`suggest_new_persons` & `persons`) — ZERO co-actor regex scraping!
             if route_mode is RouteMode.GLOBAL:
                 extra_new_candidates: list[str] = []
                 raw_suggest_plural = getattr(extract_out, "suggest_new_persons", None)
@@ -1424,10 +1456,14 @@ class CapturePipelineService:
                 if extract_out.suggest_new_person:
                     extra_new_candidates.append(str(extract_out.suggest_new_person).strip())
                 for pcand in getattr(extract_out, "persons", ()):
-                    if getattr(pcand, "is_new_person", False) and getattr(pcand, "mention", None):
+                    if (
+                        getattr(pcand, "is_new_person", False)
+                        or (
+                            getattr(pcand, "matched_person_id", None) is None
+                            and not getattr(pcand, "candidate_person_ids", ())
+                        )
+                    ) and getattr(pcand, "mention", None):
                         extra_new_candidates.append(str(pcand.mention).strip())
-                for co_match in _CO_ACTOR_MENTION_RE.finditer(effective_text):
-                    extra_new_candidates.append(co_match.group(1).strip())
 
                 for raw_cand in extra_new_candidates:
                     s_name = normalize_to_simplified_zh(raw_cand.strip())
@@ -1445,29 +1481,7 @@ class CapturePipelineService:
                     if find_homophone_or_fuzzy_profiles(s_name, known_profiles):
                         continue
 
-                    p_row = await create_person_with_primary_alias(
-                        session,
-                        scope=scope,
-                        dek=dek,
-                        cipher=self.container.cipher,
-                        display_name=s_name,
-                        tier=Tier.CRYSTAL,
-                        state=PersonState.PROVISIONAL,
-                        now=now,
-                    )
-                    person_rows_by_id[p_row.id] = p_row
-                    profile = KnownPersonProfile(
-                        person_id=p_row.id,
-                        display_name=s_name,
-                        aliases=(s_name,),
-                        tier=Tier.CRYSTAL,
-                        state=PersonState.PROVISIONAL,
-                        role_tag="",
-                        monogram=p_row.monogram,
-                    )
-                    profiles_by_id[p_row.id] = profile
-                    new_persons_by_norm[norm_cand] = profile
-                    newly_created_person_ids.add(p_row.id)
+                    await _provision_new_provisional_person(s_name, norm_cand)
 
             # Group facts into:
             # (A) Resolved person groups: OrderedDict[UUID, list[tuple[ExtractedFactItem, MentionResolution]]]
@@ -1679,8 +1693,8 @@ class CapturePipelineService:
                 else:
                     rec_review_state = RecordReviewState.NORMAL
 
-                # Part II #19: Preserve warm spoken/written story in RecordRow.body_enc
-                # (NEVER replace warm personal prose with robotic `"；".join(raw_contents)`!)
+                # Organ-1 v2 (`person_journals` First): Resolve warm first-person journal card directly
+                # from `extract_out.person_journals`, falling back to `clean_spoken_narrative` only when absent!
                 raw_contents = [
                     strip_forbidden_dev_jargon(f_item.content)
                     for f_item, _, _, _ in evaluated_facts
@@ -1694,7 +1708,53 @@ class CapturePipelineService:
                     if is_chat_modality
                     else []
                 )
-                if is_chat_modality:
+                target_norm_forms = {
+                    normalize_mention(normalize_to_simplified_zh(s))
+                    for s in p_prof.all_surface_forms()
+                    if s
+                }
+                for f_item, _, _, _ in evaluated_facts:
+                    if f_item.person_mention:
+                        norm_fm = normalize_mention(
+                            normalize_to_simplified_zh(f_item.person_mention.strip())
+                        )
+                        if norm_fm:
+                            target_norm_forms.add(norm_fm)
+
+                matched_journal: ExtractedPersonJournal | None = None
+                for j_item in extract_out.person_journals:
+                    if j_item.person_id is not None and j_item.person_id == pid:
+                        matched_journal = j_item
+                        break
+                    j_norm = normalize_mention(
+                        normalize_to_simplified_zh(j_item.person_mention.strip())
+                    )
+                    if j_norm and j_norm in target_norm_forms:
+                        matched_journal = j_item
+                        break
+                if (
+                    matched_journal is None
+                    and total_person_buckets == 1
+                    and len(extract_out.person_journals) == 1
+                    and route_mode is RouteMode.CURRENT
+                    and scoped_person_id == pid
+                ):
+                    matched_journal = extract_out.person_journals[0]
+
+                journal_body_clean = (
+                    _sanitize_narrative_prose(matched_journal.journal_body)
+                    if matched_journal is not None
+                    else ""
+                )
+                journal_title_clean = (
+                    strip_forbidden_dev_jargon(matched_journal.card_title.strip())
+                    if matched_journal is not None
+                    else ""
+                )
+
+                if journal_body_clean and not (is_chat_modality and person_msgs):
+                    slip_body = journal_body_clean
+                elif is_chat_modality:
                     if person_msgs:
                         slip_body = (
                             _sanitize_narrative_prose(
@@ -1704,6 +1764,7 @@ class CapturePipelineService:
                                     if str(m.get("text") or "").strip()
                                 )
                             )
+                            or journal_body_clean
                             or clean_spoken_narrative
                         )
                     elif (
@@ -1752,7 +1813,7 @@ class CapturePipelineService:
                     ),
                     "",
                 )
-                slip_tag = build_natural_slip_tag(first_title, slip_body)
+                slip_tag = build_natural_slip_tag(journal_title_clean or first_title, slip_body)
 
                 rec_id = new_id()
                 person_record_kind = record_kind
@@ -1933,6 +1994,7 @@ class CapturePipelineService:
                     )
 
                 pending_by_inbox_kind: dict[InboxItemKind, list[FactRow]] = defaultdict(list)
+                fact_reminder_prefs_by_id: dict[UUID, dict[str, Any]] = {}
                 tz_obj = ZoneInfo(tz_name)
                 local_now = now.astimezone(tz_obj)
 
@@ -1941,9 +2003,18 @@ class CapturePipelineService:
                     if not clean_fact_content:
                         continue
                     fact_id = new_id()
+                    has_explicit_remind = "should_remind" in f_item.model_fields_set
+                    if has_explicit_remind:
+                        fact_reminder_prefs_by_id[fact_id] = {
+                            "shouldRemind": bool(f_item.should_remind),
+                            "recurrence": f_item.reminder_recurrence,
+                        }
                     parsed_tdate = _safe_parse_iso_date(f_item.trigger_date)
                     colloquial_dt: datetime | None = None
-                    if f_item.fact_type in (FactType.DATE, FactType.PROMISE):
+                    if (not has_explicit_remind or f_item.should_remind) and f_item.fact_type in (
+                        FactType.DATE,
+                        FactType.PROMISE,
+                    ):
                         colloquial_dt = resolve_chinese_colloquial_time(
                             clean_fact_content,
                             reference_now=local_now,
@@ -2013,41 +2084,13 @@ class CapturePipelineService:
                         ikind = decision.inbox_kind or InboxItemKind.FACT_CONFIRM
                         pending_by_inbox_kind[ikind].append(fact_row)
 
-                    # Omi due_certainty pleasantry gate: only concrete temporal anchors spawn ReminderRow!
-                    is_future_event_or_wish = bool(
-                        f_item.fact_type in (FactType.EVENT, FactType.WISH)
-                        and parsed_tdate is not None
-                        and parsed_tdate > local_now.date()
+                    has_lunar_anchor = bool(
+                        f_item.is_lunar
+                        and f_item.lunar_month is not None
+                        and f_item.lunar_day is not None
                     )
-                    if (
-                        f_item.fact_type in (FactType.DATE, FactType.PROMISE)
-                        or is_future_event_or_wish
-                    ):
-                        has_lunar_anchor = bool(
-                            f_item.is_lunar
-                            and f_item.lunar_month is not None
-                            and f_item.lunar_day is not None
-                        )
-                        parsed_due_at: datetime | None = (
-                            colloquial_dt
-                            if colloquial_dt is not None
-                            else (
-                                datetime(
-                                    parsed_tdate.year,
-                                    parsed_tdate.month,
-                                    parsed_tdate.day,
-                                    9,
-                                    0,
-                                    tzinfo=tz_obj,
-                                )
-                                if parsed_tdate is not None
-                                else (local_now if has_lunar_anchor else None)
-                            )
-                        )
-                        if is_future_event_or_wish or is_actionable_commitment(
-                            clean_fact_content,
-                            parsed_due_at=parsed_due_at,
-                        ):
+                    if has_explicit_remind:
+                        if f_item.should_remind and (parsed_tdate is not None or has_lunar_anchor):
                             await upsert_reminder_for_fact(
                                 session,
                                 scope=scope,
@@ -2062,7 +2105,54 @@ class CapturePipelineService:
                                 ),
                                 now=now,
                                 tz_name=tz_name,
+                                explicit_recurrence=f_item.reminder_recurrence,
                             )
+                    else:
+                        # Legacy fallback when ExtractedFactItem was constructed without should_remind
+                        is_future_event_or_wish = bool(
+                            f_item.fact_type in (FactType.EVENT, FactType.WISH)
+                            and parsed_tdate is not None
+                            and parsed_tdate > local_now.date()
+                        )
+                        if (
+                            f_item.fact_type in (FactType.DATE, FactType.PROMISE)
+                            or is_future_event_or_wish
+                        ):
+                            parsed_due_at: datetime | None = (
+                                colloquial_dt
+                                if colloquial_dt is not None
+                                else (
+                                    datetime(
+                                        parsed_tdate.year,
+                                        parsed_tdate.month,
+                                        parsed_tdate.day,
+                                        9,
+                                        0,
+                                        tzinfo=tz_obj,
+                                    )
+                                    if parsed_tdate is not None
+                                    else (local_now if has_lunar_anchor else None)
+                                )
+                            )
+                            if is_future_event_or_wish or is_actionable_commitment(
+                                clean_fact_content,
+                                parsed_due_at=parsed_due_at,
+                            ):
+                                await upsert_reminder_for_fact(
+                                    session,
+                                    scope=scope,
+                                    dek=dek,
+                                    cipher=self.container.cipher,
+                                    fact=fact_row,
+                                    fact_content=clean_fact_content,
+                                    desired_status=(
+                                        ReminderStatus.ACTIVE
+                                        if decision.is_confirmed
+                                        else ReminderStatus.PROPOSED
+                                    ),
+                                    now=now,
+                                    tz_name=tz_name,
+                                )
 
                 # Create InboxItemRow(s) for pending facts (or new provisional person with 0 facts / venting note)
                 if (
@@ -2084,10 +2174,20 @@ class CapturePipelineService:
                         if ikind is InboxItemKind.VENTING_HOLD
                         else None
                     )
-                    payload_obj = {
+                    payload_obj: dict[str, Any] = {
                         "summary": slip_body[:160],
                         "mention": p_prof.display_name,
                     }
+                    if ikind is InboxItemKind.NEW_PERSON_CONFIRM or pid in newly_created_person_ids:
+                        payload_obj["suggestedTier"] = p_prof.tier.value
+                        payload_obj["suggestedRoleTag"] = p_prof.role_tag
+                    inbox_rem_prefs = {
+                        str(f.id): fact_reminder_prefs_by_id[f.id]
+                        for f in p_facts
+                        if f.id in fact_reminder_prefs_by_id
+                    }
+                    if inbox_rem_prefs:
+                        payload_obj["factReminderPrefs"] = inbox_rem_prefs
                     inbox_row = InboxItemRow(
                         id=inbox_id,
                         user_id=scope.user_id,
@@ -2119,15 +2219,42 @@ class CapturePipelineService:
                 if amb_mention and amb_mention in effective_text:
                     matched_highlight_names.add(amb_mention)
 
+                amb_norm = (
+                    normalize_mention(normalize_to_simplified_zh(amb_mention.strip()))
+                    if amb_mention
+                    else ""
+                )
+                matched_amb_journal = next(
+                    (
+                        j
+                        for j in extract_out.person_journals
+                        if amb_norm
+                        and normalize_mention(normalize_to_simplified_zh(j.person_mention.strip()))
+                        == amb_norm
+                    ),
+                    None,
+                )
+                amb_journal_body = (
+                    _sanitize_narrative_prose(matched_amb_journal.journal_body)
+                    if matched_amb_journal is not None
+                    else ""
+                )
+                amb_journal_title = (
+                    strip_forbidden_dev_jargon(matched_amb_journal.card_title.strip())
+                    if matched_amb_journal is not None
+                    else ""
+                )
+
                 amb_previews = [
                     strip_forbidden_dev_jargon(f_item.content)
                     for f_item in amb_facts
                     if strip_forbidden_dev_jargon(f_item.content)
                 ]
                 amb_body = (
-                    "；".join(amb_previews)
-                    if amb_previews
-                    else strip_forbidden_dev_jargon(effective_text) or "待确认手札"
+                    amb_journal_body
+                    or ("；".join(amb_previews) if amb_previews else "")
+                    or strip_forbidden_dev_jargon(effective_text)
+                    or "待确认手札"
                 )
                 first_amb_title = next(
                     (
@@ -2137,7 +2264,7 @@ class CapturePipelineService:
                     ),
                     "",
                 )
-                amb_tag = build_natural_slip_tag(first_amb_title, amb_body)
+                amb_tag = build_natural_slip_tag(amb_journal_title or first_amb_title, amb_body)
 
                 if cand_ids:
                     holder_person_id = cand_ids[0]
@@ -2208,11 +2335,17 @@ class CapturePipelineService:
                 await session.flush()
 
                 created_amb_fact_ids: list[UUID] = []
+                amb_rem_prefs: dict[str, dict[str, Any]] = {}
                 for f_item in amb_facts:
                     clean_c = strip_forbidden_dev_jargon(f_item.content)
                     if not clean_c:
                         continue
                     fid = new_id()
+                    if "should_remind" in f_item.model_fields_set:
+                        amb_rem_prefs[str(fid)] = {
+                            "shouldRemind": bool(f_item.should_remind),
+                            "recurrence": f_item.reminder_recurrence,
+                        }
                     f_row = FactRow(
                         id=fid,
                         user_id=scope.user_id,
@@ -2255,6 +2388,8 @@ class CapturePipelineService:
                     "summary": amb_body[:160],
                     "mention": amb_mention or None,
                 }
+                if amb_rem_prefs:
+                    amb_payload_obj["factReminderPrefs"] = amb_rem_prefs
                 amb_inbox_kind = (
                     InboxItemKind.PERSON_DISAMBIGUATION
                     if (cand_ids or known_profiles)

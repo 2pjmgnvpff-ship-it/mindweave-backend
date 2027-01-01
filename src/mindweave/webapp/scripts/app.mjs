@@ -7884,8 +7884,12 @@ function renderDirectorySheet() {
   const hasDemo = Boolean(state.authCapabilities?.devQuickLoginEnabled)
     && state.people.some((p) => p.isDemoSeed === true);
 
-  const renderTierPickerHtml = (itemId) => {
-    const chosen = state.inboxTierDraftById.get(itemId) || 'crystal';
+  const renderTierPickerHtml = (itemId, defaultTier = 'crystal') => {
+    const validTiers = new Set(['crystal', 'gold', 'silver']);
+    const fallbackTier = validTiers.has(String(defaultTier || '').toLowerCase())
+      ? String(defaultTier).toLowerCase()
+      : 'crystal';
+    const chosen = state.inboxTierDraftById.get(itemId) || fallbackTier;
     const opts = [
       { key: 'crystal', label: '水晶箭' },
       { key: 'gold', label: '金箭' },
@@ -8004,6 +8008,9 @@ function renderDirectorySheet() {
       `;
     }
 
+    const itemSuggestedTier = it.suggestedTier || 'crystal';
+    const itemSuggestedRole = it.suggestedRoleTag || '';
+
     if (isDisambig) {
       const rawMention = it.mention || labelTarget || '新朋友';
       const displayDraft = state.inboxRenameDraftById.get(it.id) || rawMention;
@@ -8020,9 +8027,9 @@ function renderDirectorySheet() {
             </div>
           ` : ''}
           ${renderInlineRenameAndMergeHtml(it, rawMention)}
-          ${renderTierPickerHtml(it.id)}
+          ${renderTierPickerHtml(it.id, itemSuggestedTier)}
           <div class="s-pill-row">
-            <button class="s-pill" data-inbox-create="${escapeHtml(it.id)}" data-inbox-name="${escapeHtml(rawMention)}" type="button">新建人物并归档</button>
+            <button class="s-pill" data-inbox-create="${escapeHtml(it.id)}" data-inbox-name="${escapeHtml(rawMention)}" data-inbox-suggested-tier="${escapeHtml(itemSuggestedTier)}" data-inbox-suggested-role="${escapeHtml(itemSuggestedRole)}" type="button">新建人物并归档</button>
             <button class="s-pill" data-inbox-discard="${escapeHtml(it.id)}" type="button">暂不归档</button>
           </div>
         </div>
@@ -8036,9 +8043,9 @@ function renderDirectorySheet() {
         <div class="s-label"><span>待确认新朋友</span><span>${escapeHtml(effectiveNewName)}</span></div>
         ${renderInboxContentBlock('')}
         ${renderInlineRenameAndMergeHtml(it, rawNewName)}
-        ${renderTierPickerHtml(it.id)}
+        ${renderTierPickerHtml(it.id, itemSuggestedTier)}
         <div class="s-pill-row">
-          <button class="s-pill is-active" data-inbox-create="${escapeHtml(it.id)}" data-inbox-name="${escapeHtml(rawNewName)}" type="button">新建人物并归档</button>
+          <button class="s-pill is-active" data-inbox-create="${escapeHtml(it.id)}" data-inbox-name="${escapeHtml(rawNewName)}" data-inbox-suggested-tier="${escapeHtml(itemSuggestedTier)}" data-inbox-suggested-role="${escapeHtml(itemSuggestedRole)}" type="button">新建人物并归档</button>
           <button class="s-pill" data-inbox-discard="${escapeHtml(it.id)}" type="button">暂不归档</button>
         </div>
       </div>
@@ -8555,15 +8562,20 @@ function renderDirectorySheet() {
   }));
   body.querySelectorAll('[data-inbox-create]').forEach((b) => b.addEventListener('click', async () => {
     const iid = b.dataset.inboxCreate;
-    const chosenTier = state.inboxTierDraftById.get(iid) || 'crystal';
+    const chosenTier = state.inboxTierDraftById.get(iid) || b.dataset.inboxSuggestedTier || 'crystal';
+    const suggestedRole = (b.dataset.inboxSuggestedRole || '').trim();
     const safeId = CSS.escape ? CSS.escape(iid) : iid;
     const renameInp = body.querySelector(`[data-inbox-rename-input="${safeId}"]`);
     const editedName = (renameInp ? renameInp.value : (state.inboxRenameDraftById.get(iid) || '')).trim();
     const finalDisplayName = editedName || b.dataset.inboxName || '新朋友';
+    const createBody = { action: 'create_person', displayName: finalDisplayName, tier: chosenTier };
+    if (suggestedRole) {
+      createBody.roleTag = suggestedRole;
+    }
     try {
       await apiJson(`/inbox/${iid}:resolve`, {
         method: 'POST',
-        body: { action: 'create_person', displayName: finalDisplayName, tier: chosenTier },
+        body: createBody,
       });
       state.inboxTierDraftById.delete(iid);
       state.inboxRenameDraftById.delete(iid);
@@ -8571,6 +8583,9 @@ function renderDirectorySheet() {
       state.inboxMergeOpenIds.delete(iid);
       await refreshBootstrap({ keepPersonId: false });
       renderDirectorySheet();
+      if (chosenTier === 'silver' && !state.silverPinConfigured) {
+        void openSilverPinSetupModal({ unlockAfterSetup: false });
+      }
       showToast(`已以「${TIER_META[chosenTier]?.label || '水晶箭'}」为「${finalDisplayName}」建页并归档`);
     } catch (err) { showToast(err.message || '建页失败'); }
   }));
@@ -9551,46 +9566,18 @@ function setCaptureSubmittingUi(submitting) {
   }
 }
 
-function inferColdStartFriendNames(rawText) {
-  const s = String(rawText || '').trim();
-  if (!s) return [];
-  const stopWords = new Set(['今天', '明天', '周末', '下周', '刚才', '昨晚', '今晚', '我们', '自己', '那个', '大家', '朋友', '同事', '同学', '室友']);
-  const found = [];
-  const addCand = (rawCand) => {
-    const c = String(rawCand || '').trim();
-    if (!c || c.length > 6 || stopWords.has(c) || found.includes(c) || isPhantomNonPersonDescriptor(c)) return;
-    found.push(c);
-  };
+async function autoPromoteColdStartFirstPerson(finalRaw, captureResp, deps = {}) {
+  // Organ-1 v2 Zero-Regex Cold Start: promote backend-identified named candidates using model-provided
+  // `suggestedTier` / `suggestedRoleTag`, discard phantom descriptors, never fabricate `'新朋友'` or
+  // regex-guessed facts, and trigger `#mwPinModal` PIN setup (without auto-unlocking) on Silver (`银箭`)!
+  const callApi = deps.apiJson || apiJson;
+  const doRefresh = deps.refreshBootstrap || refreshBootstrap;
+  const getPeople = deps.getPeople || (() => state.people);
+  const isPinConfigured = deps.isSilverPinConfigured || (() => Boolean(state.silverPinConfigured));
+  const triggerPinSetup = deps.openSilverPinSetupModal || openSilverPinSetupModal;
 
-  // Multi-friend colloquial intro: "刚跟阿哲还有小鹿从...", "和老周、大壮一起..."
-  const pairMatch = s.match(/(?:和|跟|陪|约了|约好和)([\u4e00-\u9fa5A-Za-z]{2,4})(?:还有|和|跟|以及|、)([\u4e00-\u9fa5A-Za-z]{2,4})(?=从|去|在|一起|吃|喝|聊|看|出来|商量|，|,)/);
-  if (pairMatch) {
-    addCand(pairMatch[1]);
-    addCand(pairMatch[2]);
-  }
-  const patterns = [
-    /(?:刚认识的|新认识的|朋友|同事|同学|室友)([\u4e00-\u9fa5A-Za-z0-9]{1,6}?)(?=不吃|喜欢|最爱|讨厌|对|过敏|忌口|约好|约了|说|聊|今天|明天|下周|周末|生日|，|,|。)/g,
-    /(?:和|跟|陪|约了|约好和)([\u4e00-\u9fa5A-Za-z0-9]{2,4}?)(?=从|一起|吃|喝|聊|去|看|通了|不吃|喜欢|对|约好|，|,)/g,
-    /(?:^|[，,。！？!?\s])([\u4e00-\u9fa5]{2,3})(?=最近|不吃|喜欢|最爱|讨厌|把.{1,10}借我|生日|对.{1,8}过敏|约好)/g,
-  ];
-  for (const re of patterns) {
-    for (const m of s.matchAll(re)) {
-      if (m && m[1]) addCand(m[1]);
-    }
-  }
-  return found;
-}
-
-function inferFirstFriendNameFromColdStartText(rawText) {
-  const names = inferColdStartFriendNames(rawText);
-  return names[0] || '新朋友';
-}
-
-async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
-  // Part II #3 & UX-P1-01: On a 0-person account, Stream-First capture (including PROVISIONAL splits + pure-.m4a backend ASR)
-  // MUST auto-promote real named friends while rejecting phantom non-person descriptors (e.g. "复古胶片相机的主人")!
   const resolvedRaw = String(finalRaw || captureResp?.transcript || '').trim();
-  const inboxPage = await apiJson('/inbox?status=open&limit=20', { skipClearOffline: true }).catch(() => ({ items: [] }));
+  const inboxPage = await callApi('/inbox?status=open&limit=20', { skipClearOffline: true }).catch(() => ({ items: [] }));
   const openItems = Array.isArray(inboxPage?.items) ? inboxPage.items : [];
   const allNewPersonItems = openItems.filter(
     (it) => it && (it.kind === 'new_person_confirm' || it.kind === 'provisional_person') && it.mention,
@@ -9600,29 +9587,37 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
 
   for (const ph of phantomPersonItems) {
     try {
-      await apiJson(`/inbox/${ph.id}:resolve`, { method: 'POST', body: { action: 'discard' } });
+      await callApi(`/inbox/${ph.id}:resolve`, { method: 'POST', body: { action: 'discard' } });
     } catch (err) {
       logDebugError('autoPromoteColdStartFirstPerson.discardPhantom', err);
     }
   }
 
-  const createdPersonIds = [];
   if (newPersonItems.length) {
+    const validTiers = new Set(['crystal', 'gold', 'silver']);
     const summaryByMention = new Map();
+    let promotedSilver = false;
     for (const it of newPersonItems) {
       const cleanName = String(it.mention).trim();
       if (cleanName && it.summary) summaryByMention.set(cleanName, String(it.summary).trim());
-      const summaryText = String(it.summary || '');
-      const mentionText = `${cleanName} ${summaryText}`;
-      const isExplicitSilverAdversary = /(?:总监|主管|经理|科长|处长|老板|领导|房东|催收)$/.test(cleanName)
-        && /(?:违约|推翻|甩锅|抢功|欠款|催款|押金|留痕|抄送|维权)/.test(summaryText);
-      const inferredTier = isExplicitSilverAdversary
-        ? 'silver'
-        : (/(女朋友|男朋友|老婆|老公|伴侣|对象|喜欢的人|纪念日)/.test(mentionText) ? 'gold' : 'crystal');
+      const rawSuggestedTier = String(it.suggestedTier || 'crystal').trim().toLowerCase();
+      const inferredTier = validTiers.has(rawSuggestedTier) ? rawSuggestedTier : 'crystal';
+      const inferredRoleTag = String(it.suggestedRoleTag || '').trim();
+      if (inferredTier === 'silver') {
+        promotedSilver = true;
+      }
+      const resolveBody = {
+        action: 'create_person',
+        displayName: cleanName,
+        tier: inferredTier,
+      };
+      if (inferredRoleTag) {
+        resolveBody.roleTag = inferredRoleTag;
+      }
       try {
-        await apiJson(`/inbox/${it.id}:resolve`, {
+        await callApi(`/inbox/${it.id}:resolve`, {
           method: 'POST',
-          body: { action: 'create_person', displayName: cleanName, tier: inferredTier },
+          body: resolveBody,
         });
         // Part II #30: NEVER call markSilverVaultUnlocked() on cold-start Silver creation!
       } catch (err) {
@@ -9630,7 +9625,7 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
       }
     }
     // Also auto-confirm any initial `fact_confirm` inbox items generated during 0-friend cold-start creation
-    const followInbox = await apiJson('/inbox?status=open&limit=20', { skipClearOffline: true }).catch(() => ({ items: [] }));
+    const followInbox = await callApi('/inbox?status=open&limit=20', { skipClearOffline: true }).catch(() => ({ items: [] }));
     const confirmFactItems = (Array.isArray(followInbox?.items) ? followInbox.items : []).filter(
       (it) => it && it.kind === 'fact_confirm',
     );
@@ -9638,17 +9633,21 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
       try {
         const body = { action: 'confirm' };
         if (fit.personId) body.targetPersonId = fit.personId;
-        await apiJson(`/inbox/${fit.id}:resolve`, { method: 'POST', body });
+        await callApi(`/inbox/${fit.id}:resolve`, { method: 'POST', body });
       } catch (err) {
         logDebugError('autoPromoteColdStartFirstPerson.confirmFact', err);
       }
     }
-    await refreshBootstrap({ keepPersonId: false });
-    if (state.people.length) {
-      const snapshotIds = state.people.map((sp) => sp.id);
+    await doRefresh({ keepPersonId: false });
+    if (promotedSilver && !isPinConfigured()) {
+      void triggerPinSetup({ unlockAfterSetup: false });
+    }
+    const peopleAfter = getPeople();
+    if (Array.isArray(peopleAfter) && peopleAfter.length) {
+      const snapshotIds = peopleAfter.map((sp) => sp.id);
       return {
         promoted: true,
-        splits: state.people.map((sp) => ({
+        splits: peopleAfter.map((sp) => ({
           personId: sp.id,
           personName: sp.name,
           tier: sp.tier,
@@ -9663,88 +9662,35 @@ async function autoPromoteColdStartFirstPerson(finalRaw, captureResp) {
         })),
         cleanupUndo: async () => {
           if (captureResp?.captureId) {
-            await apiJson(`/captures/${captureResp.captureId}:undo`, { method: 'POST', body: {} }).catch(() => {});
+            await callApi(`/captures/${captureResp.captureId}:undo`, { method: 'POST', body: {} }).catch(() => {});
           }
           await Promise.allSettled(
-            snapshotIds.map((pid) => apiJson(`/persons/${pid}`, { method: 'DELETE' })),
+            snapshotIds.map((pid) => callApi(`/persons/${pid}`, { method: 'DELETE' })),
           );
         },
       };
     }
   }
 
+  // Invariant I2 AI-outage fallback (`saved_as_note`): refresh bootstrap/inbox honestly without fabricating persons!
+  if (captureResp?.status === 'saved_as_note') {
+    await doRefresh({ keepPersonId: false });
+    return {
+      promoted: false,
+      splits: Array.isArray(captureResp?.splits) ? captureResp.splits : [],
+      cleanupUndo: null,
+    };
+  }
+
   // If backend already created active confirmed splits directly (without pending new_person_confirm inbox items), avoid duplicate POST /persons!
   if (Array.isArray(captureResp?.splits) && captureResp.splits.length > 0) {
-    await refreshBootstrap({ keepPersonId: false });
-    if (state.people.length > 0) {
+    await doRefresh({ keepPersonId: false });
+    const peopleAfter = getPeople();
+    if (Array.isArray(peopleAfter) && peopleAfter.length > 0) {
       return { promoted: false, splits: captureResp.splits, cleanupUndo: null };
     }
   }
 
-  if (!resolvedRaw) {
-    return { promoted: false, splits: [], cleanupUndo: null };
-  }
-
-  // Fallback direct creation when LLM extractor had 0 existing names to match against
-  const friendNames = inferColdStartFriendNames(resolvedRaw);
-  const targetNames = friendNames.length ? friendNames.slice(0, 3) : ['新朋友'];
-  const splits = [];
-  for (const friendName of targetNames) {
-    const createdPerson = await apiJson('/persons', {
-      method: 'POST',
-      body: {
-        nameCn: friendName,
-        roleTag: '朋友',
-        shortMemo: resolvedRaw.slice(0, 120),
-        tier: 'crystal',
-      },
-    });
-    if (createdPerson?.id) {
-      createdPersonIds.push(createdPerson.id);
-      const mat = await apiJson(`/persons/${createdPerson.id}/materials`, {
-        method: 'POST',
-        body: {
-          kind: 'note',
-          title: '随手记',
-          body: resolvedRaw,
-          happenedOn: formatLocalIsoDate(new Date()),
-        },
-      });
-      if (TABOO_KEYWORD_RE.test(resolvedRaw) || /(喜欢|爱吃|爱喝|偏好)/.test(resolvedRaw)) {
-        const catKey = detectFactCategoryKey(resolvedRaw, 'crystal');
-        const spec = getFactCategorySpec(catKey);
-        await apiJson(`/persons/${createdPerson.id}/facts`, {
-          method: 'POST',
-          body: {
-            type: spec.type,
-            polarity: spec.polarity,
-            content: resolvedRaw.slice(0, 140),
-          },
-        }).catch((err) => logDebugError('autoPromoteColdStart.fact', err));
-      }
-      splits.push({
-        personId: createdPerson.id,
-        personName: friendName,
-        tier: 'crystal',
-        recordId: mat?.id || null,
-        body: resolvedRaw,
-      });
-    }
-  }
-  if (splits.length) {
-    return {
-      promoted: true,
-      splits,
-      cleanupUndo: async () => {
-        if (captureResp?.captureId) {
-          await apiJson(`/captures/${captureResp.captureId}:undo`, { method: 'POST', body: {} }).catch(() => {});
-        }
-        await Promise.allSettled(
-          createdPersonIds.map((pid) => apiJson(`/persons/${pid}`, { method: 'DELETE' })),
-        );
-      },
-    };
-  }
   return { promoted: false, splits: [], cleanupUndo: null };
 }
 
@@ -9989,99 +9935,95 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
     }
 
     // Reminder mode (`记挂待办`)
+    let effectiveSubmitText = finalRaw;
     if (state.capMode === 'care' && !options.fromVoiceArc) {
-      setCaptureSubmittingUi(true);
-      try {
-        if (isNativeIos() && hasNativeChannel('mwNativeUI')) {
-          requestNativeNotificationPermission().catch((err) => logDebugError('captureCare.notifyPerm', err));
-        }
-        const dateInpVal = (document.getElementById('capReminderDate')?.value || '').trim();
-        const parsedFromText = parseChineseReminderDate(finalRaw);
-        const tomorrowIso = formatLocalIsoDate(getDefaultFutureSolarDate(1));
-        const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(dateInpVal)
-          ? dateInpVal
-          : (parsedFromText ? parsedFromText.iso : tomorrowIso);
+      const dateInpVal = (document.getElementById('capReminderDate')?.value || '').trim();
+      const parsedFromText = parseChineseReminderDate(finalRaw);
+      const tomorrowIso = formatLocalIsoDate(getDefaultFutureSolarDate(1));
+      const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(dateInpVal)
+        ? dateInpVal
+        : (parsedFromText ? parsedFromText.iso : tomorrowIso);
 
-        const sortedByLen = [...state.people].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
-        const matched = sortedByLen.filter((x) => x.name && finalRaw.includes(x.name));
-        let targetPersons = [];
-        if (autoMulti && matched.length) {
-          targetPersons = matched;
-        } else if (p) {
-          targetPersons = [p];
-        } else if (matched.length) {
-          targetPersons = matched;
-        }
+      const sortedByLen = [...state.people].sort((a, b) => (b.name?.length || 0) - (a.name?.length || 0));
+      const matched = sortedByLen.filter((x) => x.name && finalRaw.includes(x.name));
+      let targetPersons = [];
+      if (autoMulti && matched.length) {
+        targetPersons = matched;
+      } else if (p) {
+        targetPersons = [p];
+      } else if (matched.length) {
+        targetPersons = matched;
+      } else if (currentPerson()) {
+        targetPersons = [currentPerson()];
+      }
 
-        if (!targetPersons.length) {
-          const fname = inferFirstFriendNameFromColdStartText(finalRaw);
-          const createdP = await apiJson('/persons', {
-            method: 'POST',
-            body: { nameCn: fname, roleTag: '朋友', shortMemo: finalRaw.slice(0, 120), tier: 'crystal' },
-          });
-          if (createdP?.id) {
-            targetPersons = [{ id: createdP.id, name: fname, tier: 'crystal' }];
+      if (targetPersons.length) {
+        setCaptureSubmittingUi(true);
+        try {
+          if (isNativeIos() && hasNativeChannel('mwNativeUI')) {
+            requestNativeNotificationPermission().catch((err) => logDebugError('captureCare.notifyPerm', err));
           }
-        }
-
-        const createdRemIds = [];
-        const createdMatIds = [];
-        const splits = [];
-        for (const tp of targetPersons) {
-          const rem = await apiJson('/reminders', {
-            method: 'POST',
-            body: {
+          const createdRemIds = [];
+          const createdMatIds = [];
+          const splits = [];
+          for (const tp of targetPersons) {
+            const rem = await apiJson('/reminders', {
+              method: 'POST',
+              body: {
+                personId: tp.id,
+                title: finalRaw.slice(0, 120),
+                rule: 'once',
+                isLunar: false,
+                onceDate: targetDate,
+                leadDays: [1, 0],
+              },
+            });
+            if (rem?.id) createdRemIds.push(rem.id);
+            const mat = await apiJson(`/persons/${tp.id}/materials`, {
+              method: 'POST',
+              body: {
+                kind: 'note',
+                title: `记挂待办 · ${targetDate.slice(5)}`,
+                body: finalRaw,
+                happenedOn: formatLocalIsoDate(new Date()),
+              },
+            });
+            if (mat?.id) createdMatIds.push(mat.id);
+            splits.push({
               personId: tp.id,
-              title: finalRaw.slice(0, 120),
-              rule: 'once',
-              isLunar: false,
-              onceDate: targetDate,
-              leadDays: [1, 0],
-            },
-          });
-          if (rem?.id) createdRemIds.push(rem.id);
-          const mat = await apiJson(`/persons/${tp.id}/materials`, {
-            method: 'POST',
-            body: {
-              kind: 'note',
-              title: `记挂待办 · ${targetDate.slice(5)}`,
-              body: finalRaw,
-              happenedOn: formatLocalIsoDate(new Date()),
-            },
-          });
-          if (mat?.id) createdMatIds.push(mat.id);
-          splits.push({
-            personId: tp.id,
-            personName: tp.name,
-            tier: tp.tier,
-            recordId: mat?.id || null,
-            body: `${targetDate} · ${finalRaw}`,
-          });
-        }
+              personName: tp.name,
+              tier: tp.tier,
+              recordId: mat?.id || null,
+              body: `${targetDate} · ${finalRaw}`,
+            });
+          }
 
-        await refreshBootstrap({ keepPersonId: !hadZeroPeopleBefore }).catch((err) => logDebugError('commitSmartCapture.careRefresh', err));
-        const taEl = document.getElementById('capTextarea');
-        if (taEl) taEl.value = '';
-        state.capReminderDateManual = false;
-        state.captureTranscriptUserEdited = false;
-        closeAllSheets();
-        showDispatchReceipt({
-          captureId: createdRemIds[0] || createdMatIds[0] || makeUuid(),
-          splits,
-          undoDeadline: new Date(Date.now() + 6000).toISOString(),
-          customUndo: async () => {
-            await Promise.allSettled([
-              ...createdRemIds.map((rid) => apiJson(`/reminders/${rid}`, { method: 'DELETE' })),
-              ...createdMatIds.map((mid) => apiJson(`/materials/${mid}`, { method: 'DELETE' })),
-            ]);
-          },
-        }, { draftText: finalRaw });
-        return true;
-      } catch (err) {
-        showToast(err.message || '创建记挂失败');
-        return false;
-      } finally {
-        setCaptureSubmittingUi(false);
+          await refreshBootstrap({ keepPersonId: !hadZeroPeopleBefore }).catch((err) => logDebugError('commitSmartCapture.careRefresh', err));
+          const taEl = document.getElementById('capTextarea');
+          if (taEl) taEl.value = '';
+          state.capReminderDateManual = false;
+          state.captureTranscriptUserEdited = false;
+          closeAllSheets();
+          showDispatchReceipt({
+            captureId: createdRemIds[0] || createdMatIds[0] || makeUuid(),
+            splits,
+            undoDeadline: new Date(Date.now() + 6000).toISOString(),
+            customUndo: async () => {
+              await Promise.allSettled([
+                ...createdRemIds.map((rid) => apiJson(`/reminders/${rid}`, { method: 'DELETE' })),
+                ...createdMatIds.map((mid) => apiJson(`/materials/${mid}`, { method: 'DELETE' })),
+              ]);
+            },
+          }, { draftText: finalRaw });
+          return true;
+        } catch (err) {
+          showToast(err.message || '创建记挂失败');
+          return false;
+        } finally {
+          setCaptureSubmittingUi(false);
+        }
+      } else if (finalRaw && !parsedFromText) {
+        effectiveSubmitText = `${targetDate} ${finalRaw}`;
       }
     }
 
@@ -10149,7 +10091,7 @@ async function commitSmartCapture(text, explicitAutoMulti = null, options = {}) 
       }
     } else {
       const source = !options.fromVoiceArc && state.capMode === 'wechat' ? 'chat' : 'text';
-      const jsonBody = { source, routeMode, text: finalRaw, userEditedTranscript };
+      const jsonBody = { source, routeMode, text: effectiveSubmitText, userEditedTranscript };
       if (lockedActivePersonId) jsonBody.activePersonId = lockedActivePersonId;
       res = await apiJson('/captures?sync=true', {
         method: 'POST',
@@ -15688,6 +15630,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 }
 
 export {
+  autoPromoteColdStartFirstPerson,
   cleanJournalBodyText,
   cleanLivingPageArcText,
   clampVoicePlaybackClock,

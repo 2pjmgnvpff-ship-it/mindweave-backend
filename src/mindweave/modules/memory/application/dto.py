@@ -186,6 +186,8 @@ class InboxItemDto(CamelModel):
     candidate_persons: list[InboxCandidatePersonDto] = Field(default_factory=list)
     summary: str = ""
     mention: str | None = None
+    suggested_tier: Tier | None = None
+    suggested_role_tag: str = ""
     resolution_action: InboxResolutionAction | None = None
     expires_at: datetime | None = None
     resolved_at: datetime | None = None
@@ -197,6 +199,7 @@ class InboxResolveRequest(CamelModel):
     target_person_id: UUID | None = None
     display_name: str | None = Field(default=None, max_length=80)
     tier: Tier | None = None
+    role_tag: str | None = Field(default=None, max_length=80)
     trigger_date: date | None = None
 
 

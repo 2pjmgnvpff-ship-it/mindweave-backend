@@ -841,4 +841,140 @@ test('52-Defect Remediation Track 6B: boot frame-0 Auth Gate, speech.ready hands
   assert.match(js, /银箭 · 边界档案夹/);
 });
 
+test('Organ-1 v2 WebApp zero-regex cold-start contract: zero regex person/tier fabrication, suggestedTier/suggestedRoleTag wire-through, saved_as_note safety, and Silver #mwPinModal gate', async () => {
+  const js = fs.readFileSync(path.join(WEBAPP_DIR, 'scripts/app.mjs'), 'utf-8');
+  const appMod = await import('../../src/mindweave/webapp/scripts/app.mjs?v=26');
+
+  // 1. Static zero-regex guarantees: all client-side cold-start person/tier/fact guessing deleted
+  assert.equal(js.includes('inferColdStartFriendNames'), false, 'inferColdStartFriendNames must be deleted');
+  assert.equal(js.includes('inferFirstFriendNameFromColdStartText'), false, 'inferFirstFriendNameFromColdStartText must be deleted');
+  assert.equal(js.includes('isExplicitSilverAdversary'), false, 'isExplicitSilverAdversary regex must be deleted');
+  assert.equal(
+    js.includes('/(女朋友|男朋友|老婆|老公|伴侣|对象|喜欢的人|纪念日)/'),
+    false,
+    'Romantic cold-start tier guessing regex must be deleted',
+  );
+  assert.equal(
+    js.includes("const targetNames = friendNames.length ? friendNames.slice(0, 3) : ['新朋友']"),
+    false,
+    "'新朋友' cold-start fallback fabrication must be deleted",
+  );
+  assert.match(js, /it\.suggestedTier\s*\|\|\s*'crystal'/);
+  assert.match(js, /it\.suggestedRoleTag/);
+
+  // 2. Bystander / nameless capture with empty openItems & splits NEVER fabricates '新朋友' or POST /persons
+  assert.equal(typeof appMod.autoPromoteColdStartFirstPerson, 'function');
+  const bystanderCalls = [];
+  const bystanderRes = await appMod.autoPromoteColdStartFirstPerson(
+    '刚才在楼下烧烤摊让烧烤老板少放孜然和辣椒',
+    { captureId: 'cap-bystander-1', status: 'completed', splits: [], inboxItemIds: [], pendingCount: 0 },
+    {
+      apiJson: async (url, opts = {}) => {
+        bystanderCalls.push({ url, method: opts.method || 'GET', body: opts.body });
+        if (url.startsWith('/inbox?status=open')) return { items: [] };
+        throw new Error(`Unexpected API call on bystander capture: ${opts.method || 'GET'} ${url}`);
+      },
+      refreshBootstrap: async () => {},
+      getPeople: () => [],
+      isSilverPinConfigured: () => false,
+      openSilverPinSetupModal: async () => false,
+    },
+  );
+  assert.equal(bystanderRes.promoted, false);
+  assert.deepEqual(bystanderRes.splits, []);
+  assert.equal(
+    bystanderCalls.some((c) => c.url === '/persons' && c.method === 'POST'),
+    false,
+    'Must NEVER call POST /persons on bystander/nameless capture',
+  );
+
+  // 3. Invariant I2 `saved_as_note` fallback refreshes bootstrap honestly without fabricating persons
+  const fallbackCalls = [];
+  let fallbackRefreshed = false;
+  const savedNoteRes = await appMod.autoPromoteColdStartFirstPerson(
+    '今天随手记一段心情，暂时没有具体好友名字',
+    { captureId: 'cap-note-1', status: 'saved_as_note', splits: [], inboxItemIds: [], pendingCount: 0 },
+    {
+      apiJson: async (url, opts = {}) => {
+        fallbackCalls.push({ url, method: opts.method || 'GET' });
+        if (url.startsWith('/inbox?status=open')) return { items: [] };
+        throw new Error(`Unexpected API call on saved_as_note: ${opts.method || 'GET'} ${url}`);
+      },
+      refreshBootstrap: async () => { fallbackRefreshed = true; },
+      getPeople: () => [],
+      isSilverPinConfigured: () => false,
+      openSilverPinSetupModal: async () => false,
+    },
+  );
+  assert.equal(savedNoteRes.promoted, false);
+  assert.equal(fallbackRefreshed, true, 'saved_as_note must refresh bootstrap honestly');
+  assert.equal(fallbackCalls.some((c) => c.url === '/persons'), false);
+
+  // 4. Cold-start Silver (`银箭`) candidate passes suggestedTier + suggestedRoleTag and triggers #mwPinModal setup without auto-unlocking
+  const silverCalls = [];
+  let pinModalOptions = null;
+  const silverPeopleAfterRefresh = [
+    {
+      id: 'p-zhou-silver',
+      name: '周总监',
+      tier: 'silver',
+      records: [{ id: 'rec-zhou-1', summary: '周五临近下班口头推翻排期，已发邮件留痕。' }],
+    },
+  ];
+  let inboxFetchCount = 0;
+  const silverRes = await appMod.autoPromoteColdStartFirstPerson(
+    '周五临近下班周总监口头要求推翻既定排期，我已发正式邮件留痕。',
+    { captureId: 'cap-silver-1', status: 'needs_review', splits: [], inboxItemIds: ['inb-zhou-1'], pendingCount: 1 },
+    {
+      apiJson: async (url, opts = {}) => {
+        silverCalls.push({ url, method: opts.method || 'GET', body: opts.body });
+        if (url.startsWith('/inbox?status=open')) {
+          inboxFetchCount += 1;
+          if (inboxFetchCount === 1) {
+            return {
+              items: [
+                {
+                  id: 'inb-zhou-1',
+                  kind: 'new_person_confirm',
+                  mention: '周总监',
+                  suggestedTier: 'silver',
+                  suggestedRoleTag: '部门总监',
+                  summary: '周五临近下班口头推翻排期，已发邮件留痕。',
+                },
+              ],
+            };
+          }
+          return { items: [] };
+        }
+        if (url === '/inbox/inb-zhou-1:resolve') {
+          return { targetPersonId: 'p-zhou-silver' };
+        }
+        throw new Error(`Unexpected API call: ${opts.method || 'GET'} ${url}`);
+      },
+      refreshBootstrap: async () => {},
+      getPeople: () => silverPeopleAfterRefresh,
+      isSilverPinConfigured: () => false,
+      openSilverPinSetupModal: (opts) => {
+        pinModalOptions = opts;
+        return Promise.resolve(true);
+      },
+    },
+  );
+  assert.equal(silverRes.promoted, true);
+  const resolveCall = silverCalls.find((c) => c.url === '/inbox/inb-zhou-1:resolve');
+  assert.ok(resolveCall, 'Expected POST /inbox/inb-zhou-1:resolve');
+  assert.deepEqual(resolveCall.body, {
+    action: 'create_person',
+    displayName: '周总监',
+    tier: 'silver',
+    roleTag: '部门总监',
+  });
+  assert.deepEqual(
+    pinModalOptions,
+    { unlockAfterSetup: false },
+    'Cold-start Silver creation must trigger #mwPinModal setup with unlockAfterSetup: false',
+  );
+});
+
+
 

@@ -11,6 +11,7 @@ from lunar_python import Lunar, LunarMonth, LunarYear, Solar
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mindweave.ai.schemas.contracts import ReminderRecurrenceLiteral
 from mindweave.core.crypto import EnvelopeCipher
 from mindweave.core.dto import strip_forbidden_dev_jargon
 from mindweave.core.ids import new_id
@@ -205,8 +206,11 @@ async def upsert_reminder_for_fact(
     desired_status: ReminderStatus,
     now: datetime,
     tz_name: str = "Asia/Shanghai",
+    explicit_recurrence: ReminderRecurrenceLiteral | None = None,
 ) -> ReminderRow | None:
     """Create or update a `ReminderRow` derived from a dated `date`/`promise` or future-dated `event`/`wish` fact."""
+    if explicit_recurrence == "none":
+        return None
     if fact.person_id is None:
         return None
     if fact.type not in _REMINDER_ELIGIBLE_FACT_TYPES:
@@ -237,7 +241,12 @@ async def upsert_reminder_for_fact(
     )
     effective_trigger_date = fact.trigger_date
 
-    rule = infer_reminder_rule(fact.type, fact_content, is_lunar=fact.is_lunar)
+    if explicit_recurrence == "yearly":
+        rule = ReminderRule.YEARLY
+    elif explicit_recurrence == "once":
+        rule = ReminderRule.ONCE
+    else:
+        rule = infer_reminder_rule(fact.type, fact_content, is_lunar=fact.is_lunar)
     target_month: int | None = None
     target_day: int | None = None
     once_date: date | None = None

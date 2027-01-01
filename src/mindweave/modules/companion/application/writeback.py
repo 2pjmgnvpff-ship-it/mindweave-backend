@@ -758,15 +758,36 @@ async def writeback_facts_from_chat_message(
             rec_row_existing = records_by_person.get(target_pid)
             if rec_row_existing is None:
                 rec_id = new_id()
-                raw_title = item.title.strip() or item.content.strip()[:24] or "手帐便签"
+                target_name_norm = (person_names_by_id.get(target_pid) or "").strip()
+                matched_wb_journal = next(
+                    (
+                        j
+                        for j in extract_out.person_journals
+                        if (j.person_id is not None and j.person_id == target_pid)
+                        or (target_name_norm and j.person_mention.strip() == target_name_norm)
+                    ),
+                    None,
+                )
+                raw_title = (
+                    (matched_wb_journal.card_title.strip() if matched_wb_journal else "")
+                    or item.title.strip()
+                    or item.content.strip()[:24]
+                    or "手帐便签"
+                )
                 clean_title = sanitize_text(raw_title, allow_empty=True).cleaned_text or "手帐便签"
+                raw_body_src = (
+                    matched_wb_journal.journal_body.strip()
+                    if (matched_wb_journal and matched_wb_journal.journal_body.strip())
+                    else raw_user_text
+                )
                 clean_body = (
-                    sanitize_text(raw_user_text, allow_empty=True).cleaned_text or raw_user_text
+                    sanitize_text(raw_body_src, allow_empty=True).cleaned_text or raw_user_text
                 )
                 clean_snippet = (
-                    sanitize_text(item.content.strip()[:80], allow_empty=True).cleaned_text
-                    or clean_title
-                )
+                    sanitize_text(clean_body[:80], allow_empty=True).cleaned_text
+                    if matched_wb_journal
+                    else sanitize_text(item.content.strip()[:80], allow_empty=True).cleaned_text
+                ) or clean_title
                 is_gold_venting = extract_out.is_venting_or_irony and target_tier is Tier.GOLD
                 rec_state = (
                     RecordReviewState.HELD.value
@@ -893,6 +914,14 @@ async def writeback_facts_from_chat_message(
             session.add(frow)
             await session.flush()
 
+            has_explicit_remind = "should_remind" in item.model_fields_set
+            should_upsert_rem = (
+                bool(item.should_remind)
+                if has_explicit_remind
+                else effective_fact_type in (FactType.DATE, FactType.PROMISE)
+            )
+            explicit_rec = item.reminder_recurrence if has_explicit_remind else None
+
             if fact_status is FactStatus.CONFIRMED:
                 confirmed_fact_ids.append(fid)
                 confirmed_persons.add(target_pid)
@@ -905,7 +934,7 @@ async def writeback_facts_from_chat_message(
                     new_fact_content=clean_fact_content,
                     now=now,
                 )
-                if effective_fact_type in (FactType.DATE, FactType.PROMISE):
+                if should_upsert_rem:
                     await upsert_reminder_for_fact(
                         session,
                         scope=scope.user_scope,
@@ -916,13 +945,11 @@ async def writeback_facts_from_chat_message(
                         desired_status=ReminderStatus.ACTIVE,
                         now=now,
                         tz_name=tz_name,
+                        explicit_recurrence=explicit_rec,
                     )
             else:
                 pending_fact_ids.append(fid)
-                if (
-                    effective_fact_type in (FactType.DATE, FactType.PROMISE)
-                    and frow.person_id is not None
-                ):
+                if should_upsert_rem and frow.person_id is not None:
                     await upsert_reminder_for_fact(
                         session,
                         scope=scope.user_scope,
@@ -933,6 +960,7 @@ async def writeback_facts_from_chat_message(
                         desired_status=ReminderStatus.PROPOSED,
                         now=now,
                         tz_name=tz_name,
+                        explicit_recurrence=explicit_rec,
                     )
 
                 if pending_reason is PendingReason.VENTING:
@@ -954,6 +982,25 @@ async def writeback_facts_from_chat_message(
                     summary_text = clean_fact_content or clean_fact_title or "待确认手帐要点"
                 target_person_name = person_names_by_id.get(target_pid, "")
 
+                wb_payload_obj: dict[str, Any] = {
+                    "summary": summary_text,
+                    "title": clean_fact_title,
+                    "content": clean_fact_content,
+                    "factType": effective_fact_type.value,
+                    "personName": target_person_name,
+                    "mention": item.person_mention.strip() or target_person_name,
+                    "pendingReason": (
+                        pending_reason.value if pending_reason is not None else "review"
+                    ),
+                }
+                if has_explicit_remind:
+                    wb_payload_obj["factReminderPrefs"] = {
+                        str(fid): {
+                            "shouldRemind": bool(item.should_remind),
+                            "recurrence": item.reminder_recurrence,
+                        }
+                    }
+
                 iid = new_id()
                 irow = InboxItemRow(
                     id=iid,
@@ -967,17 +1014,7 @@ async def writeback_facts_from_chat_message(
                     candidate_person_ids=cands,
                     payload_enc=container.cipher.encrypt_json(
                         dek,
-                        {
-                            "summary": summary_text,
-                            "title": clean_fact_title,
-                            "content": clean_fact_content,
-                            "factType": effective_fact_type.value,
-                            "personName": target_person_name,
-                            "mention": item.person_mention.strip() or target_person_name,
-                            "pendingReason": (
-                                pending_reason.value if pending_reason is not None else "review"
-                            ),
-                        },
+                        wb_payload_obj,
                         user_id=scope.user_id,
                         table="inbox_items",
                         column="payload_enc",

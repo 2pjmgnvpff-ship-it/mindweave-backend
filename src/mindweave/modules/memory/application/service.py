@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from mindweave.ai.schemas.contracts import ReminderRecurrenceLiteral
 from mindweave.core.crypto import EnvelopeCipher, normalize_alias_for_index
 from mindweave.core.dependencies import AppContainer
 from mindweave.core.dto import CursorPage, strip_forbidden_dev_jargon
@@ -1565,6 +1566,7 @@ class MemoryService:
                 fact_dto_cache[fact_row.id] = cached
             return cached
 
+        valid_tier_values = {t.value for t in Tier}
         hydrated: list[InboxItemDto] = []
         for row in rows:
             payload = decrypt_inbox_payload(self.container.cipher, dek, row)
@@ -1599,6 +1601,24 @@ class MemoryService:
                         )
                     )
 
+            raw_stier = payload.get("suggestedTier") or payload.get("suggested_tier")
+            suggested_tier: Tier | None = None
+            if isinstance(raw_stier, str) and raw_stier in valid_tier_values:
+                suggested_tier = Tier(raw_stier)
+            elif (
+                row.kind == InboxItemKind.NEW_PERSON_CONFIRM.value
+                or row.kind == "provisional_person"
+            ) and candidate_dtos:
+                suggested_tier = candidate_dtos[0].tier
+
+            raw_srole = payload.get("suggestedRoleTag") or payload.get("suggested_role_tag")
+            if isinstance(raw_srole, str) and raw_srole.strip():
+                suggested_role_tag = strip_forbidden_dev_jargon(raw_srole.strip())
+            elif candidate_dtos and candidate_dtos[0].role_tag:
+                suggested_role_tag = strip_forbidden_dev_jargon(candidate_dtos[0].role_tag)
+            else:
+                suggested_role_tag = ""
+
             hydrated.append(
                 InboxItemDto(
                     id=row.id,
@@ -1613,6 +1633,8 @@ class MemoryService:
                     candidate_persons=candidate_dtos,
                     summary=summary,
                     mention=mention,
+                    suggested_tier=suggested_tier,
+                    suggested_role_tag=suggested_role_tag,
                     resolution_action=InboxResolutionAction(row.resolution_action)
                     if row.resolution_action
                     else None,
@@ -1707,6 +1729,35 @@ class MemoryService:
             payload = decrypt_inbox_payload(self.container.cipher, dek, item)
             fallback_mention = (
                 str(payload.get("mention")) if payload.get("mention") is not None else None
+            )
+            valid_tier_values = {t.value for t in Tier}
+            raw_payload_tier = payload.get("suggestedTier") or payload.get("suggested_tier")
+            payload_tier = (
+                Tier(raw_payload_tier)
+                if isinstance(raw_payload_tier, str) and raw_payload_tier in valid_tier_values
+                else None
+            )
+            raw_payload_role = payload.get("suggestedRoleTag") or payload.get("suggested_role_tag")
+            payload_role_tag = (
+                strip_forbidden_dev_jargon(raw_payload_role.strip())[:80]
+                if isinstance(raw_payload_role, str) and raw_payload_role.strip()
+                else ""
+            )
+            req_role_tag = (
+                strip_forbidden_dev_jargon(req.role_tag.strip())[:80]
+                if isinstance(req.role_tag, str) and req.role_tag.strip()
+                else ""
+            )
+            effective_role_tag = req_role_tag or payload_role_tag
+            raw_rem_prefs = payload.get("factReminderPrefs")
+            fact_reminder_prefs: dict[str, dict[str, Any]] = (
+                {
+                    str(k): v
+                    for k, v in raw_rem_prefs.items()
+                    if isinstance(k, str) and isinstance(v, dict)
+                }
+                if isinstance(raw_rem_prefs, dict)
+                else {}
             )
 
             # Check if item.person_id is the internal __unassigned__ placeholder
@@ -1891,6 +1942,19 @@ class MemoryService:
                 was_target_provisional = target_person.state == PersonState.PROVISIONAL.value
                 if was_target_provisional:
                     target_person.state = PersonState.ACTIVE.value
+                    confirm_tier = req.tier or payload_tier
+                    if confirm_tier is not None and target_person.tier != confirm_tier.value:
+                        target_person.tier = confirm_tier.value
+                        target_person.rank = await next_rank_for_tier(session, scope, confirm_tier)
+                    if effective_role_tag and (req_role_tag or target_person.role_tag_enc is None):
+                        target_person.role_tag_enc = self.container.cipher.encrypt_str(
+                            dek,
+                            effective_role_tag,
+                            user_id=scope.user_id,
+                            table="persons",
+                            column="role_tag_enc",
+                            row_id=target_person.id,
+                        )
                     if req.display_name and req.display_name.strip():
                         await self._apply_provisional_person_rename(
                             session,
@@ -1946,6 +2010,7 @@ class MemoryService:
                     override_trigger_date=req.trigger_date,
                     tz_name=tz_name,
                     now=now,
+                    fact_reminder_prefs=fact_reminder_prefs,
                 )
                 if (
                     current_person_row is not None
@@ -2009,6 +2074,7 @@ class MemoryService:
                     override_trigger_date=req.trigger_date,
                     tz_name=tz_name,
                     now=now,
+                    fact_reminder_prefs=fact_reminder_prefs,
                 )
                 if (
                     current_person_row is not None
@@ -2023,7 +2089,6 @@ class MemoryService:
                 )
 
             elif req.action is InboxResolutionAction.CREATE_PERSON:
-                desired_tier = req.tier or Tier.CRYSTAL
                 provisional_person: PersonRow | None = None
                 if (
                     current_person_row is not None
@@ -2046,12 +2111,35 @@ class MemoryService:
                         )
                     provisional_person = validated_target_person
 
+                desired_tier = (
+                    req.tier
+                    or payload_tier
+                    or (
+                        Tier(provisional_person.tier)
+                        if provisional_person is not None
+                        else Tier.CRYSTAL
+                    )
+                )
+
                 if provisional_person is not None:
                     # Promote existing PROVISIONAL person to ACTIVE (never mutates ACTIVE persons)
                     provisional_person.state = PersonState.ACTIVE.value
-                    if req.tier is not None and provisional_person.tier != req.tier.value:
-                        provisional_person.tier = req.tier.value
-                        provisional_person.rank = await next_rank_for_tier(session, scope, req.tier)
+                    if provisional_person.tier != desired_tier.value:
+                        provisional_person.tier = desired_tier.value
+                        provisional_person.rank = await next_rank_for_tier(
+                            session, scope, desired_tier
+                        )
+                    if effective_role_tag and (
+                        req_role_tag or provisional_person.role_tag_enc is None
+                    ):
+                        provisional_person.role_tag_enc = self.container.cipher.encrypt_str(
+                            dek,
+                            effective_role_tag,
+                            user_id=scope.user_id,
+                            table="persons",
+                            column="role_tag_enc",
+                            row_id=provisional_person.id,
+                        )
                     if req.display_name and req.display_name.strip():
                         await self._apply_provisional_person_rename(
                             session,
@@ -2083,6 +2171,16 @@ class MemoryService:
                         state=PersonState.ACTIVE,
                         now=now,
                     )
+                    if effective_role_tag:
+                        promoted_person.role_tag_enc = self.container.cipher.encrypt_str(
+                            dek,
+                            effective_role_tag,
+                            user_id=scope.user_id,
+                            table="persons",
+                            column="role_tag_enc",
+                            row_id=promoted_person.id,
+                        )
+                        await session.flush()
 
                 final_person_id = promoted_person.id
                 prev_rec_person_id = linked_record.person_id if linked_record is not None else None
@@ -2110,6 +2208,7 @@ class MemoryService:
                     override_trigger_date=req.trigger_date,
                     tz_name=tz_name,
                     now=now,
+                    fact_reminder_prefs=fact_reminder_prefs,
                 )
                 await _cleanup_unassigned_placeholder_if_empty(
                     session, scope=scope, person_id=prev_rec_person_id, now=now
@@ -2163,6 +2262,7 @@ class MemoryService:
                     override_trigger_date=req.trigger_date,
                     tz_name=tz_name,
                     now=now,
+                    fact_reminder_prefs=fact_reminder_prefs,
                 )
 
             item.status = InboxItemStatus.RESOLVED.value
@@ -2371,6 +2471,7 @@ class MemoryService:
         override_trigger_date: Any,
         tz_name: str,
         now: Any,
+        fact_reminder_prefs: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> list[UUID]:
         all_superseded: list[UUID] = []
         for fact in facts:
@@ -2409,17 +2510,59 @@ class MemoryService:
                 FactType.EVENT.value,
                 FactType.WISH.value,
             ):
-                await upsert_reminder_for_fact(
-                    session,
-                    scope=scope,
-                    dek=dek,
-                    cipher=self.container.cipher,
-                    fact=fact,
-                    fact_content=content,
-                    desired_status=ReminderStatus.ACTIVE,
-                    now=now,
-                    tz_name=tz_name,
-                )
+                rem_pref = (fact_reminder_prefs or {}).get(str(fact.id))
+                if rem_pref is not None and override_trigger_date is None:
+                    pref_should = bool(rem_pref.get("shouldRemind", False))
+                    raw_rec = rem_pref.get("recurrence")
+                    if not pref_should or raw_rec == "none":
+                        await cancel_reminders_for_facts(
+                            session, user_id=scope.user_id, fact_ids=[fact.id], now=now
+                        )
+                        continue
+                    explicit_rec: ReminderRecurrenceLiteral = (
+                        "yearly" if raw_rec == "yearly" else "once"
+                    )
+                    await upsert_reminder_for_fact(
+                        session,
+                        scope=scope,
+                        dek=dek,
+                        cipher=self.container.cipher,
+                        fact=fact,
+                        fact_content=content,
+                        desired_status=ReminderStatus.ACTIVE,
+                        now=now,
+                        tz_name=tz_name,
+                        explicit_recurrence=explicit_rec,
+                    )
+                elif rem_pref is not None and override_trigger_date is not None:
+                    raw_rec = rem_pref.get("recurrence")
+                    override_rec: ReminderRecurrenceLiteral = (
+                        "yearly" if raw_rec == "yearly" else "once"
+                    )
+                    await upsert_reminder_for_fact(
+                        session,
+                        scope=scope,
+                        dek=dek,
+                        cipher=self.container.cipher,
+                        fact=fact,
+                        fact_content=content,
+                        desired_status=ReminderStatus.ACTIVE,
+                        now=now,
+                        tz_name=tz_name,
+                        explicit_recurrence=override_rec,
+                    )
+                else:
+                    await upsert_reminder_for_fact(
+                        session,
+                        scope=scope,
+                        dek=dek,
+                        cipher=self.container.cipher,
+                        fact=fact,
+                        fact_content=content,
+                        desired_status=ReminderStatus.ACTIVE,
+                        now=now,
+                        tz_name=tz_name,
+                    )
         return all_superseded
 
     # =========================================================================
