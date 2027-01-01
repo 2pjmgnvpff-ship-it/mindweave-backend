@@ -18,11 +18,58 @@ This module bridges both cleanly:
 from __future__ import annotations
 
 import functools
+import importlib
 import logging
 import sys
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
+
+
+def _detect_cuda_device_capability() -> tuple[int, int] | None:
+    """Probe CUDA compute capability ``(major, minor)`` on device 0, or ``None`` if unavailable."""
+    try:
+        torch_mod = importlib.import_module("torch")
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and bool(cuda_mod.is_available()):
+            major, minor = cuda_mod.get_device_capability(0)
+            return (int(major), int(minor))
+    except Exception:
+        return None
+    return None
+
+
+def _is_flash_attn_importable() -> bool:
+    """Return ``True`` only if ``flash_attn`` imports cleanly without ABI/symbol errors."""
+    try:
+        mod = importlib.import_module("flash_attn")
+        return mod is not None
+    except Exception:
+        return False
+
+
+def resolve_optimal_attn_implementation(
+    device_cap: tuple[int, int] | None = None,
+    flash_attn_available: bool | None = None,
+) -> Literal["fa2", "sdpa"]:
+    """Select ``'fa2'`` on Ampere/Hopper when ``flash_attn`` is usable, else CuDNN ``'sdpa'``.
+
+    Colab G4 (RTX PRO 6000 Blackwell, ``sm_120`` ``(12, 0)``) and hosts without compatible
+    ``flash_attn`` route to PyTorch 2.7+ hardware-accelerated ``'sdpa'``, while A100/L4/H100
+    (``sm_80``..``sm_90``) with importable ``flash_attn`` route to ``'fa2'``.
+    """
+    cap = _detect_cuda_device_capability() if device_cap is None else device_cap
+    if cap is None:
+        return "sdpa"
+    fa_ok = (
+        _is_flash_attn_importable() if flash_attn_available is None else bool(flash_attn_available)
+    )
+    if not fa_ok:
+        return "sdpa"
+    major, _minor = cap
+    if major in (8, 9):
+        return "fa2"
+    return "sdpa"
 
 
 def patch_qwen3vl_for_liger(*, require_logits: bool = False) -> bool:
@@ -182,6 +229,15 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
         raise SystemExit("Usage: python -m ml.lora.train_qwen3vl_sft <sft_config.yaml>")
+
+    attn_impl = resolve_optimal_attn_implementation()
+    if args[0].endswith((".yaml", ".yml", ".json")):
+        if not any(arg.startswith("flash_attn=") for arg in args[1:]):
+            args.append(f"flash_attn={attn_impl}")
+    elif "--flash_attn" not in args and not any(arg.startswith("--flash_attn=") for arg in args):
+        args.extend(["--flash_attn", attn_impl])
+
+    logger.info("[MindWeave SFT] Resolved hardware-optimal flash_attn=%s.", attn_impl)
     install_llamafactory_qwen3vl_liger_hook()
     from llamafactory.cli import main as lf_cli_main
 

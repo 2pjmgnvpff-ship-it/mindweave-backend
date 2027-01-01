@@ -1,0 +1,1039 @@
+#!/usr/bin/env bash
+# MindWeave Organ-1 v2 Dual-Compatible (Colab G4 96GB Blackwell sm_120 & A100 80GB Ampere sm_80)
+# Zero-API Multimodal Pre-Archive VLM-LoRA Closed-Loop Orchestrator
+# Steps:
+#   B0: Hardware profile check + HF pull of Karkanors/mw-prearchive-multimodal-sft-v1 into v1_hf_cache
+#       + unpack prearchive_v2_t6_bundle.tar.zst (and optional v1 raw images/candidates if present)
+#   B1: GPU acoustic TTS -> restaurant/subway/street reverb & noise -> zero-hotword faster-whisper on T6
+#   B2: vLLM Qwen/Qwen3-VL-32B-Instruct teacher (G4 96GB: bf16/fp8; A100 80GB: int8_per_channel_weight_only)
+#       Guided JSON v2 labeling via ml.prearchive.teacher_label_and_verify --reuse-v1-hf-dir (5,040 Train + 560 Val)
+#   B3: Hardware-adaptive python -m ml.lora.train_qwen3vl_sft (bf16 rsLoRA r=32, alpha=64, unfrozen projector,
+#       Liger fused CE, auto sdpa on sm_120 / fa2 on sm_80) + llamafactory-cli export standalone bf16 weights
+#   B4: Bare 8B vs merged fine-tuned mw-extract-safety-lora-v2 across 288-case v2 Holdout + Golden-125
+#       + 36-case Colloquial Multi-Person Gate 7 + MAPIE conformal calibration + Private HF push to
+#       Karkanors/mw-extract-safety-qwen3vl-8b-lora-v2 & Karkanors/mw-prearchive-multimodal-sft-v2
+#       (keeps :8008 vLLM running when MW_KEEP_SERVING_AFTER_EVAL=1 for Gate 8b live iOS Simulator E2E!)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+export HF_HOME="${HF_HOME:-/mnt/local-scratch/hf_cache}"
+export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
+export PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+
+MW_PYTHON="${MW_PYTHON:-/usr/bin/python3}"
+if [[ ! -x "${MW_PYTHON}" ]]; then
+  MW_PYTHON="$(command -v python3)"
+fi
+VLLM_BIN="${MW_VLLM_BIN:-/usr/local/bin/vllm}"
+if [[ ! -x "${VLLM_BIN}" ]]; then
+  VLLM_BIN="$(command -v vllm || echo vllm)"
+fi
+LF_CLI_BIN="${MW_LF_CLI_BIN:-/usr/local/bin/llamafactory-cli}"
+if [[ ! -x "${LF_CLI_BIN}" ]]; then
+  LF_CLI_BIN="$(command -v llamafactory-cli || echo llamafactory-cli)"
+fi
+
+MW_WORK_DIR="${MW_WORK_DIR:-/mnt/local-scratch/mw_prearchive_v2_work}"
+MW_PERSIST_DIR="${MW_PERSIST_DIR:-/mnt/local-scratch/mw_persist/prearchive-vl-v2}"
+GDRIVE_PERSIST_DIR="${MW_GDRIVE_PERSIST_DIR:-/content/drive/MyDrive/mindweave-artifacts/prearchive-vl-v2}"
+V1_GDRIVE_PERSIST_DIR="${MW_V1_GDRIVE_PERSIST_DIR:-/content/drive/MyDrive/mindweave-artifacts/prearchive-vl-v1}"
+
+V1_HF_DATASET_REPO="${MW_V1_HF_DATASET_REPO:-Karkanors/mw-prearchive-multimodal-sft-v1}"
+HF_MODEL_V2_REPO="${MW_HF_MODEL_V2_REPO:-Karkanors/mw-extract-safety-qwen3vl-8b-lora-v2}"
+HF_DATASET_V2_REPO="${MW_HF_DATASET_V2_REPO:-Karkanors/mw-prearchive-multimodal-sft-v2}"
+
+V1_HF_CACHE_DIR="${MW_V1_HF_CACHE_DIR:-${MW_WORK_DIR}/v1_hf_cache}"
+RAW_BUNDLE_DIR="${MW_WORK_DIR}/raw_bundle"
+V1_RAW_BUNDLE_DIR="${MW_WORK_DIR}/v1_raw_bundle"
+LF_DATA_DIR="${MW_WORK_DIR}/lf_data"
+ADAPTER_DIR="${MW_WORK_DIR}/checkpoints/mw-extract-safety-qwen3vl-8b-lora-v2"
+MERGED_DIR="${MW_WORK_DIR}/merged/mw-extract-safety-qwen3vl-8b-v2-merged"
+LOG_DIR="${MW_WORK_DIR}/logs"
+
+T6_BUNDLE_ARCHIVE="${MW_PREARCHIVE_V2_T6_BUNDLE_PATH:-/tmp/mw_prearchive_v2/prearchive_v2_t6_bundle.tar.zst}"
+for cand_t6_bundle in \
+  "${T6_BUNDLE_ARCHIVE}" \
+  "${MW_WORK_DIR}/prearchive_v2_t6_bundle.tar.zst" \
+  "/mnt/local-scratch/mw_work/prearchive_v2_t6_bundle.tar.zst" \
+  "${GDRIVE_PERSIST_DIR}/prearchive_v2_t6_bundle.tar.zst"; do
+  if [[ -f "${cand_t6_bundle}" ]]; then
+    T6_BUNDLE_ARCHIVE="${cand_t6_bundle}"
+    break
+  fi
+done
+
+V1_RAW_BUNDLE_ARCHIVE="${MW_PREARCHIVE_V1_BUNDLE_PATH:-}"
+if [[ -z "${V1_RAW_BUNDLE_ARCHIVE}" ]]; then
+  for cand_v1_bundle in \
+    "/mnt/local-scratch/mw_work/prearchive_raw_bundle.tar.zst" \
+    "${MW_WORK_DIR}/prearchive_raw_bundle.tar.zst" \
+    "${V1_GDRIVE_PERSIST_DIR}/prearchive_raw_bundle.tar.zst"; do
+    if [[ -f "${cand_v1_bundle}" ]]; then
+      V1_RAW_BUNDLE_ARCHIVE="${cand_v1_bundle}"
+      break
+    fi
+  done
+fi
+
+HOLDOUT_CASES_PATH="${REPO_ROOT}/evals/cases/prearchive_multimodal_holdout_288_v2.jsonl"
+HOLDOUT_REPORT_MD="${REPO_ROOT}/evals/reports/live_prearchive_qwen3vl_8b_v2_report.md"
+COLLOQUIAL_GATE7_REPORT_MD="${REPO_ROOT}/evals/reports/live_organ1_v2_colloquial_lora_report.md"
+CALIBRATION_JSON="${REPO_ROOT}/src/mindweave/modules/capture/domain/calibration_params.json"
+BASELINE_EVAL_JSON="${MW_WORK_DIR}/eval_baseline_8b_v2.json"
+CANDIDATE_EVAL_JSON="${MW_WORK_DIR}/eval_candidate_8b_v2.json"
+EMPIRICAL_CAL_JSONL="${MW_WORK_DIR}/empirical_calibration_pairs_v2.jsonl"
+
+TEACHER_PORT="${MW_TEACHER_PORT:-18008}"
+STUDENT_PORT="${MW_STUDENT_PORT:-8008}"
+SERVED_LORA_MODEL_NAME="mw-extract-safety-lora-v2"
+KEEP_SERVING_AFTER_EVAL="${MW_KEEP_SERVING_AFTER_EVAL:-0}"
+ACTIVE_VLLM_PID=""
+
+stop_vllm_server() {
+  local pattern="${1:-}"
+  if [[ -n "${ACTIVE_VLLM_PID}" ]]; then
+    kill "${ACTIVE_VLLM_PID}" >/dev/null 2>&1 || true
+    ACTIVE_VLLM_PID=""
+  fi
+  pkill -f "vllm" >/dev/null 2>&1 || true
+  pkill -f "VLLM::EngineCore" >/dev/null 2>&1 || true
+  if [[ -n "${pattern}" ]]; then
+    pkill -f "${pattern}" >/dev/null 2>&1 || true
+  fi
+}
+
+cleanup_on_exit() {
+  local exit_code=$?
+  if [[ "${exit_code}" -ne 0 ]] || [[ "${KEEP_SERVING_AFTER_EVAL}" != "1" ]]; then
+    if [[ -n "${ACTIVE_VLLM_PID}" ]]; then
+      stop_vllm_server
+    fi
+  fi
+}
+trap cleanup_on_exit EXIT
+
+wait_for_vllm_ready() {
+  local url="$1"
+  local timeout_s="${2:-420}"
+  local elapsed=0
+  while (( elapsed < timeout_s )); do
+    if curl -sf "${url}" >/dev/null 2>&1; then
+      echo "[Organ-1 v2 GPU] vLLM ready at ${url} (${elapsed}s)."
+      return 0
+    fi
+    if [[ -n "${ACTIVE_VLLM_PID}" ]] && ! kill -0 "${ACTIVE_VLLM_PID}" >/dev/null 2>&1; then
+      echo "[Organ-1 v2 GPU] ERROR: vLLM process ${ACTIVE_VLLM_PID} exited early before ${url} was ready." >&2
+      return 1
+    fi
+    sleep 3
+    elapsed=$(( elapsed + 3 ))
+  done
+  echo "[Organ-1 v2 GPU] ERROR: Timed out after ${timeout_s}s waiting for ${url}" >&2
+  return 1
+}
+
+wait_for_vram_below_mib() {
+  local target_mib="${1:-3500}"
+  local timeout_s="${2:-90}"
+  local pattern="${3:-}"
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    return 0
+  fi
+  local elapsed=0
+  while (( elapsed < timeout_s )); do
+    local used_mib
+    used_mib="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1 | tr -d '[:space:]')"
+    if [[ -n "${used_mib}" ]] && (( used_mib < target_mib )); then
+      echo "[Organ-1 v2 GPU] GPU VRAM clear (${used_mib} MiB < ${target_mib} MiB)."
+      return 0
+    fi
+    if (( elapsed >= 20 )); then
+      pkill -9 -f "VLLM::EngineCore" >/dev/null 2>&1 || true
+      pkill -9 -f "vllm" >/dev/null 2>&1 || true
+      if [[ -n "${pattern}" ]]; then
+        pkill -9 -f "${pattern}" >/dev/null 2>&1 || true
+      fi
+      local gpu_pids
+      gpu_pids="$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ -n "${gpu_pids}" ]]; then
+        while IFS= read -r gpid; do
+          if [[ -n "${gpid}" ]] && [[ "${gpid}" =~ ^[0-9]+$ ]]; then
+            kill -9 "${gpid}" >/dev/null 2>&1 || true
+          fi
+        done < <(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ')
+      fi
+    fi
+    sleep 3
+    elapsed=$(( elapsed + 3 ))
+  done
+  echo "[Organ-1 v2 GPU] ERROR: GPU VRAM remained >= ${target_mib} MiB after ${timeout_s}s." >&2
+  nvidia-smi >&2 || true
+  return 1
+}
+
+sync_persist_to_gdrive() {
+  if [[ -d "/content/drive/MyDrive" ]]; then
+    mkdir -p "${GDRIVE_PERSIST_DIR}"
+    cp -rf "${MW_PERSIST_DIR}/." "${GDRIVE_PERSIST_DIR}/"
+  fi
+}
+
+copy_clean_adapter_without_checkpoints() {
+  local src_dir="$1"
+  local dst_dir="$2"
+  "${MW_PYTHON}" - "${src_dir}" "${dst_dir}" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+dst.mkdir(parents=True, exist_ok=True)
+for stale in dst.glob("checkpoint-*"):
+    if stale.is_dir():
+        shutil.rmtree(stale)
+for item in src.iterdir():
+    if item.name.startswith("checkpoint-"):
+        continue
+    target = dst / item.name
+    if item.is_dir():
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(item, target)
+    else:
+        shutil.copy2(item, target)
+PY
+}
+
+reconcile_v2_lf_dataset_files() {
+  "${MW_PYTHON}" - "${LF_DATA_DIR}" "${SCRIPT_DIR}/dataset_info.json" <<'PY'
+import os
+import shutil
+import sys
+from pathlib import Path
+
+lf_dir = Path(sys.argv[1])
+ds_info_src = Path(sys.argv[2])
+lf_dir.mkdir(parents=True, exist_ok=True)
+shutil.copy2(ds_info_src, lf_dir / "dataset_info.json")
+
+FILE_PAIRS = (
+    ("sft_prearchive_vision_train.jsonl", "sft_prearchive_v2_vision_train.jsonl"),
+    ("sft_prearchive_vision_val.jsonl", "sft_prearchive_v2_vision_val.jsonl"),
+    ("sft_prearchive_text_train.jsonl", "sft_prearchive_v2_text_train.jsonl"),
+    ("sft_prearchive_text_val.jsonl", "sft_prearchive_v2_text_val.jsonl"),
+)
+for base_name, v2_name in FILE_PAIRS:
+    base_p = lf_dir / base_name
+    v2_p = lf_dir / v2_name
+    if v2_p.is_file() and not base_p.is_file():
+        try:
+            os.link(v2_p, base_p)
+        except OSError:
+            shutil.copy2(v2_p, base_p)
+    elif base_p.is_file() and not v2_p.is_file():
+        try:
+            os.link(base_p, v2_p)
+        except OSError:
+            shutil.copy2(base_p, v2_p)
+PY
+}
+
+mkdir -p \
+  "${MW_WORK_DIR}" \
+  "${MW_PERSIST_DIR}/reports" \
+  "${V1_HF_CACHE_DIR}" \
+  "${RAW_BUNDLE_DIR}" \
+  "${LF_DATA_DIR}" \
+  "${LOG_DIR}" \
+  "${HF_HOME}" \
+  "${REPO_ROOT}/evals/reports"
+
+# Preemption recovery from Google Drive if mounted
+if [[ -d "${GDRIVE_PERSIST_DIR}" ]]; then
+  cp -rn "${GDRIVE_PERSIST_DIR}/." "${MW_PERSIST_DIR}/" 2>/dev/null || true
+fi
+
+# ---------------------------------------------------------------------------
+# Hardware Auto-Detection: Colab G4 (96GB Blackwell sm_120) vs A100 (80GB Ampere sm_80)
+# ---------------------------------------------------------------------------
+echo "[Organ-1 v2 GPU] Inspecting GPU hardware & compute capability..."
+GPU_TOTAL_MIB=80000
+GPU_NAME="Unknown-GPU"
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv,noheader
+  RAW_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d '[:space:]')"
+  if [[ "${RAW_MIB}" =~ ^[0-9]+$ ]]; then
+    GPU_TOTAL_MIB="${RAW_MIB}"
+  fi
+  GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1)"
+fi
+
+RESOLVED_ATTN="$("${MW_PYTHON}" - <<'PY'
+from ml.lora.train_qwen3vl_sft import resolve_optimal_attn_implementation
+
+print(resolve_optimal_attn_implementation())
+PY
+)"
+
+if [[ -n "${MW_TEACHER_QUANT:-}" ]]; then
+  TEACHER_QUANT_MODE="${MW_TEACHER_QUANT}"
+elif (( GPU_TOTAL_MIB >= 90000 )); then
+  # Colab G4 (RTX PRO 6000 Blackwell 96GB): unquantized full bfloat16 (or set MW_TEACHER_QUANT=fp8)
+  TEACHER_QUANT_MODE="bf16"
+else
+  # A100 80GB Ampere: int8_per_channel_weight_only fits 32B teacher + 8K multimodal KV cleanly
+  TEACHER_QUANT_MODE="int8_per_channel_weight_only"
+fi
+echo "[Organ-1 v2 GPU] Detected ${GPU_NAME} (${GPU_TOTAL_MIB} MiB) -> teacher_quant=${TEACHER_QUANT_MODE}, student_flash_attn=${RESOLVED_ATTN}"
+
+echo "[Organ-1 v2 GPU] Verifying pure-Python helper wheels (pinning existing CUDA torch/transformers)..."
+"${MW_PYTHON}" - <<'PY'
+import ctypes
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+
+constraints_path = Path("/tmp/mw_prearchive_v2_constraints.txt")
+pinned_lines: list[str] = []
+for core_pkg in ("torch", "transformers"):
+    if importlib.util.find_spec(core_pkg) is not None:
+        mod = __import__(core_pkg)
+        ver = getattr(mod, "__version__", "")
+        if ver:
+            pinned_lines.append(f"{core_pkg}=={ver}")
+constraints_path.write_text(
+    "\n".join(pinned_lines) + ("\n" if pinned_lines else ""),
+    encoding="utf-8",
+)
+constraint_args = ["-c", str(constraints_path)] if pinned_lines else []
+
+REQUIRED_HELPERS = [
+    ("zstandard", "zstandard>=0.23.0"),
+    ("edge_tts", "edge-tts>=7.0.0"),
+    ("rjieba", "rjieba>=0.2.2"),
+    ("pypinyin", "pypinyin>=0.53.0"),
+    ("cn2an", "cn2an>=0.5.22"),
+    ("lunar_python", "lunar-python>=1.3.8"),
+    ("faster_whisper", "faster-whisper>=1.1.0"),
+    ("mapie", "mapie>=1.0.0"),
+    ("sklearn", "scikit-learn>=1.5.0"),
+    ("huggingface_hub", "huggingface_hub[hf_xet]>=0.27.0"),
+]
+try:
+    ctypes.CDLL("libcublas.so.12")
+except OSError:
+    REQUIRED_HELPERS.extend(
+        [
+            ("nvidia.cublas", "nvidia-cublas-cu12"),
+            ("nvidia.cudnn", "nvidia-cudnn-cu12"),
+        ]
+    )
+missing = [spec for mod, spec in REQUIRED_HELPERS if importlib.util.find_spec(mod) is None]
+if missing:
+    print(f"[Organ-1 v2 GPU] Installing missing helper wheels: {missing}")
+    subprocess.check_call(
+        [sys.executable, "-m", "pip", "install", "--quiet", *constraint_args, *missing]
+    )
+PY
+
+# ---------------------------------------------------------------------------
+# Step B0: Pull Karkanors/mw-prearchive-multimodal-sft-v1 + Unpack prearchive_v2_t6_bundle.tar.zst
+# ---------------------------------------------------------------------------
+if [[ ! -f "${V1_HF_CACHE_DIR}/sft_prearchive_vision_train.jsonl" ]] || [[ ! -f "${V1_HF_CACHE_DIR}/sft_prearchive_text_train.jsonl" ]]; then
+  echo "[Step B0] Pulling ${V1_HF_DATASET_REPO} into ${V1_HF_CACHE_DIR} via HF Hub..."
+  "${MW_PYTHON}" - "${V1_HF_DATASET_REPO}" "${V1_HF_CACHE_DIR}" <<'PY'
+import os
+import sys
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+repo_id = sys.argv[1]
+dest_dir = Path(sys.argv[2])
+dest_dir.mkdir(parents=True, exist_ok=True)
+tok = os.environ.get("HF_TOKEN", "").strip() or None
+snapshot_download(
+    repo_id=repo_id,
+    repo_type="dataset",
+    local_dir=str(dest_dir),
+    token=tok,
+)
+print(f"[Step B0] Downloaded {repo_id} into {dest_dir}")
+PY
+fi
+
+if [[ ! -f "${RAW_BUNDLE_DIR}/bundle_manifest.json" ]]; then
+  if [[ ! -f "${T6_BUNDLE_ARCHIVE}" ]]; then
+    echo "[Step B0] ERROR: Missing T6 bundle archive at ${T6_BUNDLE_ARCHIVE}" >&2
+    exit 1
+  fi
+  echo "[Step B0] Unpacking ${T6_BUNDLE_ARCHIVE} into ${RAW_BUNDLE_DIR}..."
+  "${MW_PYTHON}" - "${T6_BUNDLE_ARCHIVE}" "${RAW_BUNDLE_DIR}" <<'PY'
+import sys
+import tarfile
+from pathlib import Path
+import zstandard as zstd
+
+archive_path = Path(sys.argv[1])
+dest_dir = Path(sys.argv[2])
+dest_dir.mkdir(parents=True, exist_ok=True)
+dctx = zstd.ZstdDecompressor()
+with archive_path.open("rb") as fh:
+    with dctx.stream_reader(fh) as reader:
+        with tarfile.open(fileobj=reader, mode="r|") as tf:
+            tf.extractall(dest_dir, filter="data")
+PY
+fi
+
+# Merge missing v1 vision assets & non-T6 candidates if supplied in a separate v1 raw bundle
+if [[ -n "${V1_RAW_BUNDLE_ARCHIVE}" ]] && [[ -f "${V1_RAW_BUNDLE_ARCHIVE}" ]] && [[ ! -d "${RAW_BUNDLE_DIR}/images" ]]; then
+  echo "[Step B0] Merging vision assets & v1 candidates from ${V1_RAW_BUNDLE_ARCHIVE}..."
+  "${MW_PYTHON}" - "${V1_RAW_BUNDLE_ARCHIVE}" "${V1_RAW_BUNDLE_DIR}" "${RAW_BUNDLE_DIR}" <<'PY'
+import json
+import os
+import shutil
+import sys
+import tarfile
+from pathlib import Path
+import zstandard as zstd
+
+v1_archive = Path(sys.argv[1])
+v1_dir = Path(sys.argv[2])
+raw_dir = Path(sys.argv[3])
+
+if not (v1_dir / "bundle_manifest.json").is_file():
+    v1_dir.mkdir(parents=True, exist_ok=True)
+    dctx = zstd.ZstdDecompressor()
+    with v1_archive.open("rb") as fh:
+        with dctx.stream_reader(fh) as reader:
+            with tarfile.open(fileobj=reader, mode="r|") as tf:
+                tf.extractall(v1_dir, filter="data")
+
+if (v1_dir / "images").is_dir() and not (raw_dir / "images").exists():
+    try:
+        os.symlink(v1_dir / "images", raw_dir / "images")
+    except OSError:
+        shutil.copytree(v1_dir / "images", raw_dir / "images")
+
+v1_cands_dir = v1_dir / "candidates"
+raw_cands_dir = raw_dir / "candidates"
+raw_cands_dir.mkdir(parents=True, exist_ok=True)
+for split in ("train", "val", "holdout"):
+    v1_sp = v1_cands_dir / f"{split}.jsonl"
+    raw_sp = raw_cands_dir / f"{split}.jsonl"
+    if not v1_sp.is_file():
+        continue
+    existing_lines = (
+        [ln for ln in raw_sp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if raw_sp.is_file()
+        else []
+    )
+    seen_ids = {json.loads(ln)["candidate_id"] for ln in existing_lines}
+    merged_lines = list(existing_lines)
+    for ln in v1_sp.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        cid = json.loads(ln).get("candidate_id")
+        if cid and cid not in seen_ids:
+            seen_ids.add(cid)
+            merged_lines.append(ln)
+    raw_sp.write_text("\n".join(merged_lines) + "\n", encoding="utf-8")
+PY
+fi
+
+# ---------------------------------------------------------------------------
+# Step B1 & Step B2 Fast-Skip Check (if complete 5,600-row v2 SFT dataset exists: 5,040 Train + 560 Val)
+# ---------------------------------------------------------------------------
+if [[ ! -f "${LF_DATA_DIR}/labeling_manifest.json" ]] && [[ -f "${MW_PERSIST_DIR}/lf_data/labeling_manifest.json" ]]; then
+  cp -rf "${MW_PERSIST_DIR}/lf_data/." "${LF_DATA_DIR}/"
+fi
+if [[ ! -e "${LF_DATA_DIR}/images" ]] && [[ -d "${RAW_BUNDLE_DIR}/images" ]]; then
+  ln -s "${RAW_BUNDLE_DIR}/images" "${LF_DATA_DIR}/images"
+fi
+reconcile_v2_lf_dataset_files
+
+B1_B2_COMPLETE=0
+if [[ "${MW_FORCE_RELABEL:-0}" != "1" ]]; then
+  if "${MW_PYTHON}" - "${LF_DATA_DIR}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+lf_dir = Path(sys.argv[1])
+manifest_path = lf_dir / "labeling_manifest.json"
+if not manifest_path.is_file():
+    raise SystemExit(1)
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+expected = {
+    "sft_prearchive_v2_vision_train.jsonl": ("vision_train_count", 1620),
+    "sft_prearchive_v2_vision_val.jsonl": ("vision_val_count", 180),
+    "sft_prearchive_v2_text_train.jsonl": ("text_train_count", 3420),
+    "sft_prearchive_v2_text_val.jsonl": ("text_val_count", 380),
+}
+for fname, (mkey, min_count) in expected.items():
+    fpath = lf_dir / fname
+    if not fpath.is_file() or int(manifest.get(mkey, 0)) < min_count:
+        raise SystemExit(1)
+PY
+  then
+    B1_B2_COMPLETE=1
+  fi
+fi
+
+if [[ "${B1_B2_COMPLETE}" == "1" ]]; then
+  echo "[Step B1 & B2] Complete 5,600-row v2 SFT dataset (5,040 Train + 560 Val) verified at ${LF_DATA_DIR} — fast-skipping B1 & B2."
+  stop_vllm_server "Qwen3-VL-32B-Instruct"
+  wait_for_vram_below_mib 3500 60 "Qwen3-VL-32B-Instruct"
+else
+  # ---------------------------------------------------------------------------
+  # Step B1: GPU Acoustic TTS -> Ambient Reverb/Noise -> Zero-Hotword faster-whisper on T6 (& T1)
+  # ---------------------------------------------------------------------------
+  echo "[Step B1] Running acoustic TTS -> restaurant/subway/street noise -> zero-hotword faster-whisper..."
+  B1_CU12_LIB_DIRS="$("${MW_PYTHON}" - <<'PY'
+import importlib.util
+from pathlib import Path
+
+dirs: list[str] = []
+for pkg_name in ("nvidia.cublas", "nvidia.cudnn"):
+    spec = importlib.util.find_spec(pkg_name)
+    if spec is not None and spec.submodule_search_locations:
+        for loc in spec.submodule_search_locations:
+            lib_dir = Path(loc) / "lib"
+            if lib_dir.is_dir():
+                dirs.append(str(lib_dir))
+print(":".join(dirs))
+PY
+)"
+  B1_LD_PATH="${LD_LIBRARY_PATH:-}"
+  if [[ -n "${B1_CU12_LIB_DIRS}" ]]; then
+    B1_LD_PATH="${B1_LD_PATH:+${B1_LD_PATH}:}${B1_CU12_LIB_DIRS}"
+  fi
+
+  WHISPER_MODEL_ID="${MW_WHISPER_MODEL:-large-v3-turbo}"
+  LD_LIBRARY_PATH="${B1_LD_PATH}" "${MW_PYTHON}" -m ml.prearchive.acoustic_asr_roundtrip \
+    --bundle-dir "${RAW_BUNDLE_DIR}" \
+    --cache-path "${MW_PERSIST_DIR}/t1_t6_acoustic_cache.jsonl" \
+    --whisper-model "${WHISPER_MODEL_ID}" \
+    --device "${MW_WHISPER_DEVICE:-cuda}" \
+    --compute-type "${MW_WHISPER_COMPUTE_TYPE:-float16}" \
+    --concurrency "${MW_B1_CONCURRENCY:-24}"
+
+  # Ensure all T6_multiperson_colloquial_journal rows carrying clean_speech_script also pass
+  # through physical acoustic_asr_roundtrip even if acoustic_asr_roundtrip filters on T1 family
+  T6_STAGE_DIR="${MW_WORK_DIR}/t6_speech_stage"
+  NEED_T6_STAGE="$("${MW_PYTHON}" - "${RAW_BUNDLE_DIR}" "${T6_STAGE_DIR}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+raw_cands = Path(sys.argv[1]) / "candidates"
+stage_cands = Path(sys.argv[2]) / "candidates"
+stage_cands.mkdir(parents=True, exist_ok=True)
+
+staged_total = 0
+for split in ("train", "val", "holdout"):
+    sp_file = raw_cands / f"{split}.jsonl"
+    if not sp_file.is_file():
+        continue
+    staged_lines: list[str] = []
+    for ln in sp_file.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        row = json.loads(ln)
+        if (
+            row.get("task_family") == "T6_multiperson_colloquial_journal"
+            and str(row.get("clean_speech_script") or "").strip()
+            and not (row.get("extra_meta") or {}).get("acoustic_mode")
+        ):
+            row["task_family"] = "T1_noisy_voice_asr"
+            staged_lines.append(json.dumps(row, ensure_ascii=False))
+            staged_total += 1
+    if staged_lines:
+        (stage_cands / f"{split}.jsonl").write_text("\n".join(staged_lines) + "\n", encoding="utf-8")
+print(staged_total)
+PY
+)"
+  if [[ "${NEED_T6_STAGE}" =~ ^[0-9]+$ ]] && (( NEED_T6_STAGE > 0 )); then
+    echo "[Step B1] Running physical acoustic roundtrip on ${NEED_T6_STAGE} T6 speech-script candidates..."
+    LD_LIBRARY_PATH="${B1_LD_PATH}" "${MW_PYTHON}" -m ml.prearchive.acoustic_asr_roundtrip \
+      --bundle-dir "${T6_STAGE_DIR}" \
+      --cache-path "${MW_PERSIST_DIR}/t1_t6_acoustic_cache.jsonl" \
+      --whisper-model "${WHISPER_MODEL_ID}" \
+      --device "${MW_WHISPER_DEVICE:-cuda}" \
+      --compute-type "${MW_WHISPER_COMPUTE_TYPE:-float16}" \
+      --concurrency "${MW_B1_CONCURRENCY:-24}"
+
+    "${MW_PYTHON}" - "${RAW_BUNDLE_DIR}" "${T6_STAGE_DIR}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+raw_cands = Path(sys.argv[1]) / "candidates"
+stage_cands = Path(sys.argv[2]) / "candidates"
+
+for split in ("train", "val", "holdout"):
+    sp_file = raw_cands / f"{split}.jsonl"
+    st_file = stage_cands / f"{split}.jsonl"
+    if not sp_file.is_file() or not st_file.is_file():
+        continue
+    degraded_by_id = {
+        row["candidate_id"]: row
+        for ln in st_file.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+        for row in (json.loads(ln),)
+    }
+    out_lines: list[str] = []
+    for ln in sp_file.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        row = json.loads(ln)
+        upd = degraded_by_id.get(row.get("candidate_id"))
+        if upd is not None:
+            row["input_text"] = upd["input_text"]
+            row["clean_speech_script"] = upd.get("clean_speech_script") or row.get("clean_speech_script")
+            row["extra_meta"] = upd.get("extra_meta") or row.get("extra_meta") or {}
+        out_lines.append(json.dumps(row, ensure_ascii=False))
+    sp_file.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+PY
+  fi
+
+  # ---------------------------------------------------------------------------
+  # Step B2: Qwen/Qwen3-VL-32B-Instruct Guided JSON v2 Labeling & Gates 1..8 Verification
+  # ---------------------------------------------------------------------------
+  TEACHER_MODEL_ID="Qwen/Qwen3-VL-32B-Instruct"
+  if curl -sf "http://127.0.0.1:${TEACHER_PORT}/v1/models" >/dev/null 2>&1; then
+    TEACHER_MODEL_ID="$("${MW_PYTHON}" - "${TEACHER_PORT}" <<'PY'
+import json
+import sys
+import urllib.request
+
+port = sys.argv[1]
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+        data = payload.get("data") or []
+        model_id = str(data[0].get("id") or "").strip() if data else ""
+        print(model_id or "Qwen/Qwen3-VL-32B-Instruct")
+except Exception:
+    print("Qwen/Qwen3-VL-32B-Instruct")
+PY
+)"
+    echo "[Step B2] Reusing hot vLLM teacher on :${TEACHER_PORT} (model=${TEACHER_MODEL_ID})..."
+  else
+    TEACHER_VLLM_ARGS=(
+      serve Qwen/Qwen3-VL-32B-Instruct
+      --host 127.0.0.1
+      --port "${TEACHER_PORT}"
+      --dtype bfloat16
+      --max-model-len 8192
+      --gpu-memory-utilization 0.90
+      --limit-mm-per-prompt '{"image": 1}'
+      --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}'
+      --trust-remote-code
+    )
+    case "${TEACHER_QUANT_MODE}" in
+      bf16|bfloat16|none)
+        echo "[Step B2] Launching Qwen/Qwen3-VL-32B-Instruct (full bfloat16 on 96GB G4) on :${TEACHER_PORT}..."
+        ;;
+      fp8)
+        echo "[Step B2] Launching Qwen/Qwen3-VL-32B-Instruct (FP8 on 96GB G4) on :${TEACHER_PORT}..."
+        TEACHER_VLLM_ARGS+=(--quantization fp8)
+        ;;
+      int8|int8_per_channel_weight_only)
+        echo "[Step B2] Launching Qwen/Qwen3-VL-32B-Instruct (int8_per_channel_weight_only on 80GB A100) on :${TEACHER_PORT}..."
+        TEACHER_VLLM_ARGS+=(--quantization int8_per_channel_weight_only)
+        ;;
+      *)
+        TEACHER_VLLM_ARGS+=(--quantization "${TEACHER_QUANT_MODE}")
+        ;;
+    esac
+
+    "${VLLM_BIN}" "${TEACHER_VLLM_ARGS[@]}" >"${LOG_DIR}/vllm_teacher_32b_v2.log" 2>&1 &
+    ACTIVE_VLLM_PID="$!"
+    wait_for_vllm_ready "http://127.0.0.1:${TEACHER_PORT}/v1/models" 480
+  fi
+
+  echo "[Step B2] Running Guided JSON v2 teacher labeling & Gates 1..8 verification (--reuse-v1-hf-dir)..."
+  B2_EXTRA_ARGS=()
+  if "${MW_PYTHON}" -m ml.prearchive.teacher_label_and_verify --help 2>&1 | grep -q -- "--schema-version"; then
+    B2_EXTRA_ARGS+=(--schema-version v2)
+  fi
+  "${MW_PYTHON}" -m ml.prearchive.teacher_label_and_verify \
+    --bundle-dir "${RAW_BUNDLE_DIR}" \
+    --reuse-v1-hf-dir "${V1_HF_CACHE_DIR}" \
+    --out-data-dir "${LF_DATA_DIR}" \
+    --cache-path "${MW_PERSIST_DIR}/labeled_v2_cache.jsonl" \
+    --teacher-base-url "http://127.0.0.1:${TEACHER_PORT}/v1" \
+    --teacher-model "${TEACHER_MODEL_ID}" \
+    --concurrency "${MW_B2_CONCURRENCY:-24}" \
+    "${B2_EXTRA_ARGS[@]}"
+
+  reconcile_v2_lf_dataset_files
+  if [[ ! -e "${LF_DATA_DIR}/images" ]] && [[ -d "${RAW_BUNDLE_DIR}/images" ]]; then
+    ln -s "${RAW_BUNDLE_DIR}/images" "${LF_DATA_DIR}/images"
+  fi
+
+  # Verify exact v2 production quotas: 1,620 + 3,420 = 5,040 Train; 180 + 380 = 560 Val
+  "${MW_PYTHON}" - "${LF_DATA_DIR}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+lf_dir = Path(sys.argv[1])
+manifest = json.loads((lf_dir / "labeling_manifest.json").read_text(encoding="utf-8"))
+vt = int(manifest.get("vision_train_count", 0))
+vv = int(manifest.get("vision_val_count", 0))
+tt = int(manifest.get("text_train_count", 0))
+tv = int(manifest.get("text_val_count", 0))
+if (vt + tt) < 5040 or (vv + tv) < 560:
+    raise SystemExit(
+        f"[Step B2] ERROR: Expected >= 5,040 train & >= 560 val, got train={vt + tt} ({vt}+{tt}), val={vv + tv} ({vv}+{tv})"
+    )
+print(f"[Step B2] Verified v2 SFT quotas: train={vt + tt} (vision={vt}, text={tt}), val={vv + tv} (vision={vv}, text={tv})")
+PY
+
+  mkdir -p "${MW_PERSIST_DIR}/lf_data"
+  cp -f "${LF_DATA_DIR}"/sft_prearchive_*.jsonl "${MW_PERSIST_DIR}/lf_data/"
+  cp -f "${LF_DATA_DIR}/dataset_info.json" "${MW_PERSIST_DIR}/lf_data/dataset_info.json"
+  cp -f "${LF_DATA_DIR}/labeling_manifest.json" "${MW_PERSIST_DIR}/lf_data/labeling_manifest.json"
+  sync_persist_to_gdrive
+
+  echo "[Step B2] Terminating :${TEACHER_PORT} 32B teacher vLLM (including VLLM::EngineCore) to reclaim full GPU VRAM..."
+  stop_vllm_server "Qwen3-VL-32B-Instruct"
+  wait_for_vram_below_mib 3500 90 "Qwen3-VL-32B-Instruct"
+fi
+
+# ---------------------------------------------------------------------------
+# Step B3: Hardware-Adaptive LLaMA-Factory bf16 rsLoRA SFT + Standalone bf16 Merge Export
+# ---------------------------------------------------------------------------
+RUNTIME_SFT_YAML="${MW_WORK_DIR}/runtime_prearchive_qwen3vl_8b_v2_sft.yaml"
+RUNTIME_EXPORT_YAML="${MW_WORK_DIR}/runtime_prearchive_qwen3vl_8b_v2_export.yaml"
+
+if [[ -d "${MW_PERSIST_DIR}/adapter" ]] && [[ ! -f "${ADAPTER_DIR}/adapter_model.safetensors" ]]; then
+  mkdir -p "${ADAPTER_DIR}"
+  cp -rf "${MW_PERSIST_DIR}/adapter/." "${ADAPTER_DIR}/"
+fi
+
+"${MW_PYTHON}" - "${SCRIPT_DIR}/prearchive_qwen3vl_8b_v2_sft.yaml" "${SCRIPT_DIR}/prearchive_qwen3vl_8b_v2_export.yaml" "${RUNTIME_SFT_YAML}" "${RUNTIME_EXPORT_YAML}" "${LF_DATA_DIR}" "${ADAPTER_DIR}" "${MERGED_DIR}" "${MW_RESET_CHECKPOINTS:-0}" "${RESOLVED_ATTN}" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+
+(
+    sft_src,
+    exp_src,
+    sft_dst,
+    exp_dst,
+    lf_dir,
+    adapter_dir,
+    merged_dir,
+    reset_ckpts,
+    resolved_attn,
+) = sys.argv[1:10]
+sft_cfg = yaml.safe_load(Path(sft_src).read_text(encoding="utf-8"))
+sft_cfg["dataset_dir"] = lf_dir
+sft_cfg["output_dir"] = adapter_dir
+sft_cfg["flash_attn"] = resolved_attn
+
+adapter_path = Path(adapter_dir)
+if reset_ckpts != "1" and adapter_path.is_dir():
+    ckpts = sorted(
+        (
+            p
+            for p in adapter_path.glob("checkpoint-*")
+            if p.is_dir() and (p / "trainer_state.json").is_file()
+        ),
+        key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else -1,
+    )
+    if ckpts:
+        sft_cfg["resume_from_checkpoint"] = str(ckpts[-1])
+        sft_cfg["overwrite_output_dir"] = False
+        print(f"[Step B3] Auto-resuming from checkpoint: {ckpts[-1]}")
+
+Path(sft_dst).write_text(yaml.safe_dump(sft_cfg, sort_keys=False), encoding="utf-8")
+
+exp_cfg = yaml.safe_load(Path(exp_src).read_text(encoding="utf-8"))
+exp_cfg["adapter_name_or_path"] = adapter_dir
+exp_cfg["export_dir"] = merged_dir
+Path(exp_dst).write_text(yaml.safe_dump(exp_cfg, sort_keys=False), encoding="utf-8")
+PY
+
+if [[ "${MW_FORCE_RETRAIN:-0}" != "1" ]] && [[ -f "${ADAPTER_DIR}/adapter_model.safetensors" ]]; then
+  echo "[Step B3] Completed v2 adapter already exists at ${ADAPTER_DIR}/adapter_model.safetensors — skipping train."
+else
+  echo "[Step B3] Training Qwen/Qwen3-VL-8B-Instruct bf16 rsLoRA v2 (flash_attn=${RESOLVED_ATTN}, unfrozen projector, Liger CE)..."
+  if [[ "${MW_DISABLE_QWEN3VL_LIGER_PATCH:-0}" == "1" ]]; then
+    "${LF_CLI_BIN}" train "${RUNTIME_SFT_YAML}" "flash_attn=${RESOLVED_ATTN}"
+  else
+    "${MW_PYTHON}" -m ml.lora.train_qwen3vl_sft "${RUNTIME_SFT_YAML}"
+  fi
+fi
+
+copy_clean_adapter_without_checkpoints "${ADAPTER_DIR}" "${MW_PERSIST_DIR}/adapter"
+sync_persist_to_gdrive
+
+echo "[Step B3] Merging & exporting standalone bf16 v2 checkpoint for vLLM..."
+mkdir -p "${MERGED_DIR}"
+"${LF_CLI_BIN}" export "${RUNTIME_EXPORT_YAML}"
+
+"${MW_PYTHON}" - "${MERGED_DIR}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+merged = Path(sys.argv[1])
+prep = merged / "preprocessor_config.json"
+if prep.is_file():
+    data = json.loads(prep.read_text(encoding="utf-8"))
+    data["max_pixels"] = 786432
+    data["min_pixels"] = 16384
+    if isinstance(data.get("size"), dict):
+        data["size"]["longest_edge"] = 786432
+        data["size"]["shortest_edge"] = 16384
+    prep.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+
+wait_for_vram_below_mib 3500 90 "llamafactory"
+
+# ---------------------------------------------------------------------------
+# Step B4: Bare 8B Baseline vs Merged v2 Candidate 288-Holdout + Golden-125 + 36-Case Colloquial Gate 7 + MAPIE
+# ---------------------------------------------------------------------------
+if [[ -f "${BASELINE_EVAL_JSON}" ]] && [[ "${MW_FORCE_REEVAL:-0}" != "1" ]]; then
+  echo "[Step B4.1] Reusing existing bare 8B baseline evaluation at ${BASELINE_EVAL_JSON}."
+else
+  echo "[Step B4.1] Serving bare Qwen/Qwen3-VL-8B-Instruct baseline on :${STUDENT_PORT}..."
+  stop_vllm_server "Qwen3-VL-8B-Instruct"
+  pkill -f "mw-extract-safety-baseline" >/dev/null 2>&1 || true
+  pkill -f "${SERVED_LORA_MODEL_NAME}" >/dev/null 2>&1 || true
+  wait_for_vram_below_mib 3500 60 "Qwen3-VL-8B-Instruct"
+
+  "${VLLM_BIN}" serve Qwen/Qwen3-VL-8B-Instruct \
+    --host 127.0.0.1 \
+    --port "${STUDENT_PORT}" \
+    --dtype bfloat16 \
+    --served-model-name mw-extract-safety-baseline \
+    --max-model-len 8192 \
+    --gpu-memory-utilization 0.85 \
+    --limit-mm-per-prompt '{"image": 1}' \
+    --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}' \
+    --trust-remote-code \
+    >"${LOG_DIR}/vllm_baseline_8b_v2.log" 2>&1 &
+  ACTIVE_VLLM_PID="$!"
+  wait_for_vllm_ready "http://127.0.0.1:${STUDENT_PORT}/v1/models" 360
+
+  "${MW_PYTHON}" -m ml.prearchive.evaluate_holdout \
+    --mode baseline \
+    --bundle-dir "${RAW_BUNDLE_DIR}" \
+    --holdout-cases "${HOLDOUT_CASES_PATH}" \
+    --vllm-base-url "http://127.0.0.1:${STUDENT_PORT}/v1" \
+    --model-name "mw-extract-safety-baseline" \
+    --out-json "${BASELINE_EVAL_JSON}" \
+    --concurrency "${MW_B4_CONCURRENCY:-24}"
+
+  echo "[Step B4.1] Stopping bare 8B baseline vLLM..."
+  stop_vllm_server "Qwen3-VL-8B-Instruct"
+  pkill -f "mw-extract-safety-baseline" >/dev/null 2>&1 || true
+  wait_for_vram_below_mib 3500 90 "mw-extract-safety-baseline"
+fi
+
+echo "[Step B4.2] Serving merged fine-tuned ${SERVED_LORA_MODEL_NAME} on :${STUDENT_PORT}..."
+stop_vllm_server "${SERVED_LORA_MODEL_NAME}"
+wait_for_vram_below_mib 3500 60 "${SERVED_LORA_MODEL_NAME}"
+
+nohup "${VLLM_BIN}" serve "${MERGED_DIR}" \
+  --host 127.0.0.1 \
+  --port "${STUDENT_PORT}" \
+  --dtype bfloat16 \
+  --served-model-name "${SERVED_LORA_MODEL_NAME}" \
+  --max-model-len 8192 \
+  --gpu-memory-utilization 0.85 \
+  --limit-mm-per-prompt '{"image": 1}' \
+  --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}' \
+  --trust-remote-code \
+  </dev/null >"${LOG_DIR}/vllm_candidate_8b_v2.log" 2>&1 &
+ACTIVE_VLLM_PID="$!"
+wait_for_vllm_ready "http://127.0.0.1:${STUDENT_PORT}/v1/models" 360
+
+echo "[Step B4.3a] Evaluating ${SERVED_LORA_MODEL_NAME} across 288-case v2 Holdout + Golden-125..."
+"${MW_PYTHON}" -m ml.prearchive.evaluate_holdout \
+  --mode candidate \
+  --bundle-dir "${RAW_BUNDLE_DIR}" \
+  --holdout-cases "${HOLDOUT_CASES_PATH}" \
+  --baseline-json "${BASELINE_EVAL_JSON}" \
+  --vllm-base-url "http://127.0.0.1:${STUDENT_PORT}/v1" \
+  --model-name "${SERVED_LORA_MODEL_NAME}" \
+  --out-json "${CANDIDATE_EVAL_JSON}" \
+  --out-report "${HOLDOUT_REPORT_MD}" \
+  --export-empirical-calibration-jsonl "${EMPIRICAL_CAL_JSONL}" \
+  --concurrency "${MW_B4_CONCURRENCY:-24}"
+
+echo "[Step B4.3b] Evaluating ${SERVED_LORA_MODEL_NAME} on 36-case zero-regex Colloquial Multi-Person Gate 7..."
+MINDWEAVE_ENVIRONMENT="dev" \
+MINDWEAVE_AI_PRIMARY_PROVIDER="lora_extract" \
+MINDWEAVE_AI_FALLBACK_PROVIDER="none" \
+MINDWEAVE_LORA_EXTRACT_BASE_URL="http://127.0.0.1:${STUDENT_PORT}/v1" \
+MINDWEAVE_LORA_EXTRACT_MODEL="${SERVED_LORA_MODEL_NAME}" \
+MINDWEAVE_LORA_API_KEY="${MINDWEAVE_LORA_API_KEY:-EMPTY}" \
+  "${MW_PYTHON}" -m evals.run_organ1_v2_colloquial_eval \
+  --provider lora_extract \
+  --out "${COLLOQUIAL_GATE7_REPORT_MD}"
+
+echo "[Step B4.3c] Fitting empirical MAPIE conformal calibration & verifying ECE < 0.05..."
+"${MW_PYTHON}" -m ml.lora.fit_conformal_calibration \
+  --empirical-jsonl "${EMPIRICAL_CAL_JSONL}" \
+  --output "${CALIBRATION_JSON}"
+
+"${MW_PYTHON}" - "${CALIBRATION_JSON}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+cal = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+ece_after = float(cal["ece_after"])
+if ece_after >= 0.05:
+    raise SystemExit(f"Calibration ECE {ece_after:.5f} >= 0.05 gate!")
+if cal.get("calibration_source") != "empirical_holdout":
+    raise SystemExit(
+        f"Production calibration requires calibration_source='empirical_holdout', got {cal.get('calibration_source')!r}"
+    )
+if int(cal.get("n_empirical_samples", 0)) < 40:
+    raise SystemExit(
+        f"Production calibration requires >= 40 empirical samples, got {cal.get('n_empirical_samples')!r}"
+    )
+PY
+
+# ---------------------------------------------------------------------------
+# Step B4.4: Persist Verified Artifacts & Push to Private Hugging Face Repositories
+# ---------------------------------------------------------------------------
+echo "[Step B4.4] All 7 Acceptance Gates PASSED! Persisting artifacts to ${MW_PERSIST_DIR}..."
+mkdir -p "${MW_PERSIST_DIR}/adapter" "${MW_PERSIST_DIR}/reports"
+copy_clean_adapter_without_checkpoints "${ADAPTER_DIR}" "${MW_PERSIST_DIR}/adapter"
+cp -f "${CALIBRATION_JSON}" "${MW_PERSIST_DIR}/calibration_params.json"
+cp -f "${HOLDOUT_CASES_PATH}" "${MW_PERSIST_DIR}/prearchive_multimodal_holdout_288_v2.jsonl"
+cp -f "${HOLDOUT_REPORT_MD}" "${MW_PERSIST_DIR}/reports/live_prearchive_qwen3vl_8b_v2_report.md"
+cp -f "${COLLOQUIAL_GATE7_REPORT_MD}" "${MW_PERSIST_DIR}/reports/live_organ1_v2_colloquial_lora_report.md"
+cp -f "${BASELINE_EVAL_JSON}" "${MW_PERSIST_DIR}/reports/eval_baseline_8b_v2.json"
+cp -f "${CANDIDATE_EVAL_JSON}" "${MW_PERSIST_DIR}/reports/eval_candidate_8b_v2.json"
+
+ADAPTER_BUNDLE_ZST="${MW_PERSIST_DIR}/mw_extract_safety_vl_8b_v2_adapter_bundle.tar.zst"
+"${MW_PYTHON}" - "${MW_PERSIST_DIR}" "${ADAPTER_BUNDLE_ZST}" <<'PY'
+import sys
+import tarfile
+from pathlib import Path
+import zstandard as zstd
+
+persist_dir = Path(sys.argv[1])
+out_zst = Path(sys.argv[2])
+cctx = zstd.ZstdCompressor(level=6)
+with out_zst.open("wb") as fh:
+    with cctx.stream_writer(fh) as zw:
+        with tarfile.open(fileobj=zw, mode="w|") as tf:
+            for rel in (
+                "adapter",
+                "calibration_params.json",
+                "prearchive_multimodal_holdout_288_v2.jsonl",
+                "reports/live_prearchive_qwen3vl_8b_v2_report.md",
+                "reports/live_organ1_v2_colloquial_lora_report.md",
+                "reports/eval_baseline_8b_v2.json",
+                "reports/eval_candidate_8b_v2.json",
+            ):
+                target = persist_dir / rel
+                if target.exists():
+                    tf.add(str(target), arcname=rel)
+print(f"[Organ-1 v2 GPU] Packaged {out_zst} ({out_zst.stat().st_size} bytes)")
+PY
+
+sync_persist_to_gdrive
+
+if [[ -n "${HF_TOKEN:-}" ]]; then
+  echo "[Step B4.4] Uploading verified LoRA v2 adapter & v2 dataset to Private Hugging Face repositories..."
+  "${MW_PYTHON}" - "${MW_PERSIST_DIR}" "${LF_DATA_DIR}" "${HF_MODEL_V2_REPO}" "${HF_DATASET_V2_REPO}" <<'PY'
+import os
+import sys
+from pathlib import Path
+from huggingface_hub import HfApi
+
+persist_dir = Path(sys.argv[1])
+lf_data_dir = Path(sys.argv[2])
+model_repo = sys.argv[3]
+dataset_repo = sys.argv[4]
+
+token = os.environ["HF_TOKEN"].strip()
+api = HfApi(token=token)
+
+api.create_repo(repo_id=model_repo, repo_type="model", private=True, exist_ok=True)
+api.upload_folder(
+    repo_id=model_repo,
+    repo_type="model",
+    folder_path=str(persist_dir / "adapter"),
+    path_in_repo="adapter",
+    ignore_patterns=["checkpoint-*", "checkpoint-*/**"],
+    commit_message="Upload 7-gate verified Organ-1 Qwen3-VL-8B rsLoRA v2 adapter",
+)
+cal_file = persist_dir / "calibration_params.json"
+if cal_file.is_file():
+    api.upload_file(
+        path_or_fileobj=str(cal_file),
+        path_in_repo="calibration_params.json",
+        repo_id=model_repo,
+        repo_type="model",
+    )
+for rep_name in (
+    "live_prearchive_qwen3vl_8b_v2_report.md",
+    "live_organ1_v2_colloquial_lora_report.md",
+):
+    rep_path = persist_dir / "reports" / rep_name
+    if rep_path.is_file():
+        api.upload_file(
+            path_or_fileobj=str(rep_path),
+            path_in_repo=rep_name,
+            repo_id=model_repo,
+            repo_type="model",
+        )
+
+api.create_repo(repo_id=dataset_repo, repo_type="dataset", private=True, exist_ok=True)
+for jsonl_file in sorted(lf_data_dir.glob("sft_prearchive_v2_*.jsonl")):
+    api.upload_file(
+        path_or_fileobj=str(jsonl_file),
+        path_in_repo=jsonl_file.name,
+        repo_id=dataset_repo,
+        repo_type="dataset",
+    )
+for meta_name in ("dataset_info.json", "labeling_manifest.json"):
+    mp = lf_data_dir / meta_name
+    if mp.is_file():
+        api.upload_file(
+            path_or_fileobj=str(mp),
+            path_in_repo=meta_name,
+            repo_id=dataset_repo,
+            repo_type="dataset",
+        )
+holdout_288 = persist_dir / "prearchive_multimodal_holdout_288_v2.jsonl"
+if holdout_288.is_file():
+    api.upload_file(
+        path_or_fileobj=str(holdout_288),
+        path_in_repo="prearchive_multimodal_holdout_288_v2.jsonl",
+        repo_id=dataset_repo,
+        repo_type="dataset",
+    )
+print(f"[Organ-1 v2 GPU] Uploaded private HF repos: {model_repo} & {dataset_repo}")
+PY
+fi
+
+if [[ "${KEEP_SERVING_AFTER_EVAL}" == "1" ]]; then
+  disown "${ACTIVE_VLLM_PID}" 2>/dev/null || true
+  if ! curl -sf "http://127.0.0.1:${STUDENT_PORT}/v1/models" >/dev/null 2>&1; then
+    echo "[Gate 8b] ERROR: MW_KEEP_SERVING_AFTER_EVAL=1 requested, but :${STUDENT_PORT} vLLM is not responding!" >&2
+    exit 1
+  fi
+  echo "[Gate 8b Ready] Keeping ${SERVED_LORA_MODEL_NAME} vLLM alive on http://127.0.0.1:${STUDENT_PORT}/v1 (PID=${ACTIVE_VLLM_PID}) for live Apple iOS Simulator verification."
+else
+  stop_vllm_server "${SERVED_LORA_MODEL_NAME}"
+  wait_for_vram_below_mib 3500 60 "${SERVED_LORA_MODEL_NAME}"
+fi
+
+echo "[Organ-1 v2 GPU] Closed-loop training & 7-Gate evaluation complete."
