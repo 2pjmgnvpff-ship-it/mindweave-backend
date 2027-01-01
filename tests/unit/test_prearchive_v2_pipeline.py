@@ -2107,6 +2107,34 @@ def test_build_v2_auxiliary_pragmatic_and_boundary_seeds_zero_leakage_and_holdou
     fams_train = Counter(c.task_family for c in aux["train"])
     assert fams_train["T2_chat_pragmatics"] >= 200
     assert fams_train["T4_safety_classify"] >= 30
+    assert fams_train["T1_noisy_voice_asr"] >= 50
+
+    from ml.prearchive.teacher_label_and_verify import _reconstruct_candidate_from_v1_sharegpt_row
+
+    dup_v1_row = {
+        "id": "t1_train_0750",
+        "task_family": "T1_noisy_voice_asr",
+        "target_task": "extract_record",
+        "conversations": [
+            {
+                "from": "human",
+                "value": (
+                    "<context><current_date>2026-11-15</current_date><route_mode>global</route_mode>"
+                    "<input_source>voice</input_source><scoped_person_id>None</scoped_person_id>"
+                    "<scoped_person_tier>None</scoped_person_tier><known_persons>"
+                    '[{"person_id":"0354dcb3-6013-5039-b1cd-c751c2a01955","display_name":"林知微","aliases":["小林"],"tier":"crystal","role_tag":""},'
+                    '{"person_id":"72bc6612-aefd-5726-9d08-2cb844ce6c4d","display_name":"林牧野","aliases":["小林"],"tier":"crystal","role_tag":""}]'
+                    "</known_persons></context><user_input>周六午后跟小林在老街面馆吃面</user_input>"
+                ),
+            },
+            {
+                "from": "gpt",
+                "value": '{"needs_disambiguation":true,"suggest_new_person":null,"persons":[],"facts":[{"person_mention":"小林","person_id":null,"fact_type":"event","content":"在老街面馆吃面"}]}',
+            },
+        ],
+    }
+    rec_dup = _reconstruct_candidate_from_v1_sharegpt_row(dup_v1_row, split="train")
+    assert rec_dup.requires_disambiguation_hint is True
 
     t2_subs = Counter(
         str(c.extra_meta.get("t2_subslice"))

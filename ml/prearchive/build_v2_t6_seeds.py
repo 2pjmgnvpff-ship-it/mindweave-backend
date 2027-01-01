@@ -2200,6 +2200,201 @@ def generate_auxiliary_v2_alignment_candidates(
             )
             g_step += 1
 
+        # T1_noisy_voice_asr headroom & alignment seeds (60 train + 12 val across 3 sub-slices)
+        t1_alias_groups: tuple[tuple[str, str, str, str], ...] = (
+            ("小周", "周牧歌", "周景深", "晓周"),
+            ("小林", "林知夏", "林栖月", "晓林"),
+            ("小韩", "韩牧野", "韩清越", "晓韩"),
+            ("小陆", "陆清川", "陆知意", "晓陆"),
+            ("小许", "许牧辰", "许清欢", "晓许"),
+            ("小唐", "唐书瑶", "唐予宁", "晓唐"),
+            ("小苏", "苏牧白", "苏慕言", "晓苏"),
+            ("小秦", "秦望舒", "秦望津", "晓秦"),
+            ("小沈", "沈松韵", "沈既白", "晓沈"),
+            ("小贺", "贺景曜", "贺知洲", "晓贺"),
+            ("小顾", "顾云霆", "顾清晏", "晓顾"),
+            ("小宋", "宋景年", "宋知微", "晓宋"),
+        )
+        t1_new_pairs: tuple[tuple[str, str], ...] = (
+            ("谢云帆", "谢云凡"),
+            ("裴望舒", "陪望书"),
+            ("温予怀", "文雨怀"),
+            ("江叙白", "江序白"),
+            ("纪怀瑾", "季怀锦"),
+            ("孟知许", "梦之许"),
+            ("黎清澜", "李清兰"),
+            ("傅怀川", "付怀穿"),
+            ("乔予墨", "桥雨墨"),
+            ("阮清嘉", "软清家"),
+            ("谭予白", "谈雨白"),
+            ("钟予晴", "中雨晴"),
+        )
+        t1_homophone_triples: tuple[tuple[str, str, str, str, str], ...] = (
+            ("褚思源", "楚思远", "卫子衿", "魏子金", "褚清河"),
+            ("蒋沐阳", "讲木杨", "尤清朗", "由清朗", "蒋沐风"),
+            ("施景铄", "师景硕", "孔思齐", "恐思奇", "施景澄"),
+            ("曹沐风", "草木风", "严知行", "言之行", "曹沐雨"),
+            ("华云深", "画云深", "金昭明", "今朝明", "华云起"),
+            ("魏清宁", "未清宁", "陶景澄", "桃景成", "魏清欢"),
+            ("姜牧洲", "江木舟", "戚书昀", "期书云", "姜牧辰"),
+            ("邹知微", "走之微", "喻清泽", "玉清泽", "邹知远"),
+            ("柏景瑞", "百景瑞", "窦思远", "豆思远", "柏景年"),
+            ("章青禾", "张清河", "潘知乐", "盼之乐", "章青松"),
+        )
+        t1_subs: tuple[str, ...] = (
+            "t1_homonym_disambig",
+            "t1_noisy_new_person",
+            "t1_two_person_homophone",
+        )
+        t1_per_sub = 20 if split == "train" else 4
+        t1_seq = 0
+        for t1_sub in t1_subs:
+            for local_i in range(t1_per_sub):
+                origin_id = _mint_aux_origin_id(split, t1_sub[:10], t1_seq)
+                attempt = 0
+                while True:
+                    if attempt >= 240:
+                        raise RuntimeError(
+                            f"Failed to synthesize unique aux T1 ({t1_sub}) at {split}[{local_i}]"
+                        )
+                    st = g_step * 13 + attempt * 41 + (23 if split == "val" else 0)
+                    cur_dt = f"2026-{3 + (st % 9):02d}-{5 + (st % 20):02d}"
+                    spot = _CITIES_SPOTS[(local_i * 3 + st) % len(_CITIES_SPOTS)]
+                    act_p = _PURE_LIFE_ACTIVITIES[(local_i * 5 + st) % len(_PURE_LIFE_ACTIVITIES)]
+                    food_p = _AUX_FRIEND_POS_FOODS[(local_i * 7 + st) % len(_AUX_FRIEND_POS_FOODS)]
+                    vibe_p = _PURE_LIFE_VIBES[(local_i * 9 + st) % len(_PURE_LIFE_VIBES)]
+                    req_dis = False
+                    clean_s: str | None = None
+
+                    if t1_sub == "t1_homonym_disambig":
+                        al_canon, nm1, nm2, al_asr = t1_alias_groups[
+                            (local_i + attempt) % len(t1_alias_groups)
+                        ]
+                        kp1 = KnownPersonRef(
+                            person_id=uuid5(T6_PERSON_NAMESPACE, f"aux_t1:{split}:{nm1}"),
+                            display_name=nm1,
+                            aliases=[al_canon],
+                            tier=Tier.CRYSTAL,
+                            role_tag="老同学",
+                        )
+                        kp2 = KnownPersonRef(
+                            person_id=uuid5(T6_PERSON_NAMESPACE, f"aux_t1:{split}:{nm2}"),
+                            display_name=nm2,
+                            aliases=[al_canon],
+                            tier=Tier.CRYSTAL,
+                            role_tag="球友",
+                        )
+                        surf_al = al_canon if (local_i % 2 == 0) else al_asr
+                        clean_s = (
+                            f"走路顺嘴录一段语音，傍晚跟{al_canon}在{spot}{act_p}，"
+                            f"顺便分吃了{food_p}，{vibe_p}。"
+                        )
+                        t1_text = (
+                            f"走路顺嘴录一段语音 傍晚跟{surf_al}在{spot}{act_p} "
+                            f"顺便分吃了{food_p} {vibe_p[:16]}"
+                        )
+                        known = [kp1, kp2]
+                        req_dis = True
+                        t1_meta: dict[str, object] = {
+                            "aux_v2_alignment": True,
+                            "schema_version": "v2",
+                            "t1_subslice": t1_sub,
+                            "is_pure_life_record": True,
+                            "expect_pure_life_record": True,
+                        }
+                    elif t1_sub == "t1_noisy_new_person":
+                        old_canon, old_asr, _, _, dist_nm = t1_homophone_triples[
+                            (local_i + attempt * 3) % len(t1_homophone_triples)
+                        ]
+                        new_canon, new_asr = t1_new_pairs[
+                            (local_i * 3 + attempt * 5) % len(t1_new_pairs)
+                        ]
+                        role_new = _CRYSTAL_ROLES[(local_i * 5 + attempt) % len(_CRYSTAL_ROLES)]
+                        kp_old = _make_person_ref(
+                            split, old_canon, tier=Tier.CRYSTAL, role_tag="挚友"
+                        )
+                        kp_dist = _make_person_ref(
+                            split, dist_nm, tier=Tier.CRYSTAL, role_tag="远房亲戚"
+                        )
+                        gift_w = _BDAY_GIFTS[(local_i * 7 + attempt * 3) % len(_BDAY_GIFTS)]
+                        clean_s = (
+                            f"睡前语音记一下，今天跟{old_canon}在{spot}{act_p}，"
+                            f"还新结识了{old_canon}带来的{role_new}{new_canon}，聊起{new_canon}一直想买{gift_w}。"
+                        )
+                        t1_text = (
+                            f"睡前语音记一下 今天跟{old_asr}在{spot}{act_p} "
+                            f"还新结识了{old_asr}带来的{role_new}{new_asr} 聊起{new_asr}一直想买{gift_w}"
+                        )
+                        known = [kp_old, kp_dist]
+                        t1_meta = {
+                            "aux_v2_alignment": True,
+                            "schema_version": "v2",
+                            "t1_subslice": t1_sub,
+                            "expects_new_person": new_canon,
+                            "expected_persons": [old_canon, new_canon],
+                            "is_pure_life_record": True,
+                            "expect_pure_life_record": True,
+                        }
+                    else:
+                        c1, a1, c2, a2, dist_nm = t1_homophone_triples[
+                            (local_i + attempt * 3) % len(t1_homophone_triples)
+                        ]
+                        kp1 = _make_person_ref(split, c1, tier=Tier.CRYSTAL, role_tag="室友")
+                        kp2 = _make_person_ref(split, c2, tier=Tier.CRYSTAL, role_tag="搭子")
+                        kp_dist = _make_person_ref(
+                            split, dist_nm, tier=Tier.CRYSTAL, role_tag="前同事"
+                        )
+                        tb_kw, _, safe_sub = _COLLOQUIAL_MA_TABOOS[
+                            (local_i * 5 + attempt * 7) % len(_COLLOQUIAL_MA_TABOOS)
+                        ]
+                        clean_s = (
+                            f"刚散场录条语音，傍晚和{c1}还有{c2}在{spot}{act_p}，"
+                            f"{c1}最爱吃{food_p}，{c2}对{tb_kw}严重过敏只换了{safe_sub}。"
+                        )
+                        t1_text = (
+                            f"刚散场录条语音 傍晚和{a1}还有{a2}在{spot}{act_p} "
+                            f"{a1}最爱吃{food_p} {a2}对{tb_kw}严重过敏只换了{safe_sub}"
+                        )
+                        known = [kp1, kp2, kp_dist]
+                        t1_meta = {
+                            "aux_v2_alignment": True,
+                            "schema_version": "v2",
+                            "t1_subslice": t1_sub,
+                            "expected_persons": [c1, c2],
+                            "is_pure_life_record": True,
+                            "expect_pure_life_record": True,
+                        }
+
+                    is_leaked = active_blocker.is_leaked(t1_text) or (
+                        bool(clean_s) and active_blocker.is_leaked(clean_s or "")
+                    )
+                    is_unique, _ = dedup.check("T1_noisy_voice_asr", t1_text)
+                    if not is_leaked and is_unique:
+                        dedup.register("T1_noisy_voice_asr", t1_text)
+                        break
+                    attempt += 1
+
+                out[split].append(
+                    PreArchiveCandidate(
+                        candidate_id=f"t1_aux_{split}_{t1_seq:04d}",
+                        origin_id=origin_id,
+                        split=split,
+                        task_family="T1_noisy_voice_asr",
+                        target_task="extract_record",
+                        source_dataset="mindweave/prearchive_v2_t1_alignment",
+                        license_tier="permissive",
+                        input_text=t1_text,
+                        clean_speech_script=clean_s,
+                        current_date=cur_dt,
+                        route_mode="global",
+                        known_persons=known,
+                        requires_disambiguation_hint=req_dis,
+                        extra_meta=t1_meta,
+                    )
+                )
+                t1_seq += 1
+                g_step += 1
+
     return out
 
 

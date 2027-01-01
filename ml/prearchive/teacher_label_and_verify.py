@@ -401,10 +401,11 @@ def _build_teacher_only_prompt(
             cand_ids_str = ", ".join(str(kp.person_id) for kp in candidate.known_persons)
             hints.append(
                 f'存在重名/同音别名多候选人（候选 UUID: [{cand_ids_str}]）：必须将顶层 "needs_disambiguation" 设为 true，'
-                '在 persons[] 中输出一条包含该消歧称呼的条目（设 "matched_person_id": null, "is_new_person": false，并将全部候选 UUID 填入 "candidate_person_ids"），'
-                '且该人物对应的 person_journals 与 facts 条目必须设 "person_id": null（严禁设 suggest_new_person）！'
+                '在 persons[] 中仅输出该消歧称呼条目（设 "matched_person_id": null, "is_new_person": false，并将全部候选 UUID 填入 "candidate_person_ids"），'
+                '且该人物对应的 person_journals 与 facts 条目必须设 "person_id": null（严禁设 suggest_new_person，并忽略语音末尾顺带混入的井号话题词如“井浩/话题”或第三方背景故事人物，绝不为其生成额外 persons/facts）！'
             )
         clean_ref = (candidate.clean_speech_script or "").strip()
+        anchor_text_pool = f"{clean_ref}\n{candidate.all_grounding_text()}".strip()
         is_reconstructed_v1 = candidate.extra_meta.get("reconstructed_from_v1_hf") is True
         new_p = candidate.extra_meta.get("expects_new_person")
         new_p_anchored = bool(
@@ -413,7 +414,7 @@ def _build_teacher_only_prompt(
                 is_reconstructed_v1
                 or (
                     (not clean_ref or str(new_p) in clean_ref)
-                    and _is_person_anchored_in_source([str(new_p)], candidate.all_grounding_text())
+                    and _is_person_anchored_in_source([str(new_p)], anchor_text_pool)
                 )
             )
         )
@@ -437,9 +438,7 @@ def _build_teacher_only_prompt(
                     not clean_ref
                     or any(nm and nm in clean_ref for nm in (kp.display_name, *kp.aliases))
                 )
-                and _is_person_anchored_in_source(
-                    [kp.display_name, *kp.aliases], candidate.all_grounding_text()
-                )
+                and _is_person_anchored_in_source([kp.display_name, *kp.aliases], anchor_text_pool)
             ]
         if new_p_anchored:
             kp_clause = (
@@ -636,6 +635,7 @@ def _verify_semantic_and_anti_memo(
             and not candidate.requires_disambiguation_hint
         ):
             clean_ref = (candidate.clean_speech_script or "").strip()
+            t1_anchor_pool = f"{clean_ref}\n{grounding}".strip()
             is_reconstructed_v1 = candidate.extra_meta.get("reconstructed_from_v1_hf") is True
             expected_new = candidate.extra_meta.get("expects_new_person")
             expected_new_anchored = bool(
@@ -644,7 +644,7 @@ def _verify_semantic_and_anti_memo(
                     is_reconstructed_v1
                     or (
                         (not clean_ref or str(expected_new) in clean_ref)
-                        and _is_person_anchored_in_source([str(expected_new)], grounding)
+                        and _is_person_anchored_in_source([str(expected_new)], t1_anchor_pool)
                     )
                 )
             )
@@ -654,7 +654,7 @@ def _verify_semantic_and_anti_memo(
                         "T1 new-person case requires needs_disambiguation=True and suggest_new_person"
                     )
                 elif not _is_person_anchored_in_source(
-                    [parsed_payload.suggest_new_person], f"{expected_new}\n{grounding}"
+                    [parsed_payload.suggest_new_person], f"{expected_new}\n{t1_anchor_pool}"
                 ):
                     reasons.append(
                         f"T1 suggest_new_person={parsed_payload.suggest_new_person!r} does not match expected {expected_new!r}"
@@ -679,7 +679,7 @@ def _verify_semantic_and_anti_memo(
                         continue
                     if _is_person_anchored_in_source(
                         [kp.display_name, *kp.aliases],
-                        grounding,
+                        t1_anchor_pool,
                     ):
                         anchored_ids.add(kp.person_id)
             bound_ids = {f.person_id for f in parsed_payload.facts if f.person_id is not None} | {
@@ -985,6 +985,7 @@ def _interleave_candidates_for_stratified_quota(
             f"{c.resolved_target_task()}:"
             f"{c.extra_meta.get('t6_subslice', '')}:"
             f"{c.extra_meta.get('t2_subslice', '')}:"
+            f"{c.extra_meta.get('t1_subslice', '')}:"
             f"{c.extra_meta.get('receipt_kind', '')}:"
             f"{c.extra_meta.get('expected_safety_hint', '')}:"
             f"{c.extra_meta.get('expected_action_hint', '')}:"
@@ -1437,8 +1438,21 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
                 if v1_ext.get("is_venting_or_irony") is True:
                     extra_meta["expects_venting_or_irony"] = True
                 v1_persons = v1_ext.get("persons") or []
-                if v1_ext.get("needs_disambiguation") is True and any(
-                    isinstance(p, dict) and p.get("candidate_person_ids") for p in v1_persons
+                has_dup_kp_alias = False
+                if len(known_persons) >= 2:
+                    surf_cnt: Counter[str] = Counter()
+                    for kp in known_persons:
+                        kp_surfs = {
+                            kp.display_name.strip().lower(),
+                            *(a.strip().lower() for a in kp.aliases if a.strip()),
+                        }
+                        for nm in kp_surfs:
+                            if nm:
+                                surf_cnt[nm] += 1
+                    has_dup_kp_alias = any(v >= 2 for v in surf_cnt.values())
+                if v1_ext.get("needs_disambiguation") is True and (
+                    any(isinstance(p, dict) and p.get("candidate_person_ids") for p in v1_persons)
+                    or (has_dup_kp_alias and not v1_ext.get("suggest_new_person"))
                 ):
                     requires_disambig = True
                 if (
