@@ -10,6 +10,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from mindweave.ai.adapters.fake import FakeAdapter
 from mindweave.ai.adapters.gemini import GeminiAdapter
 from mindweave.ai.adapters.openai_compatible import OpenAICompatibleAdapter
 from mindweave.ai.gateway import ModelGateway, load_routing_config
@@ -26,6 +27,7 @@ from mindweave.ai.schemas.contracts import (
     ExtractRecordOutput,
     ReminderRecurrenceLiteral,
     TranscribeInput,
+    format_extract_calendar_context,
 )
 from mindweave.core.config import Settings
 from mindweave.core.ids import new_id
@@ -778,3 +780,50 @@ async def test_gateway_primary_lora_extract_routes_non_organ1_to_organ2_lora_whe
     assert dream_prof == "lora:mw-cupid-dpo-lora"
     assert len(organ1_calls) == 1
     assert len(organ2_calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_format_extract_calendar_context_and_gateway_prompt_injection() -> None:
+    expected_2027_03_01 = (
+        "2027-03-01 ("
+        "今天=周一；"
+        "昨天=2027-02-28，明天=2027-03-02，后天=2027-03-03；"
+        "本周:周一=2027-03-01,周二=2027-03-02,周三=2027-03-03,周四=2027-03-04,"
+        "周五=2027-03-05,周六=2027-03-06,周日=2027-03-07；"
+        "下周:下周一=2027-03-08,下周二=2027-03-09,下周三=2027-03-10,下周四=2027-03-11,"
+        "下周五=2027-03-12,下周六=2027-03-13,下周日=2027-03-14"
+        ")"
+    )
+    assert format_extract_calendar_context("2027-03-01") == expected_2027_03_01
+
+    # Idempotent when already enriched, and pass-through on non-ISO strings
+    assert format_extract_calendar_context(expected_2027_03_01) == expected_2027_03_01
+    assert format_extract_calendar_context("not-a-date") == "not-a-date"
+    assert format_extract_calendar_context("2027-02-30") == "2027-02-30"
+
+    # Mid-week Friday across year boundary (2027-01-01 is Friday -> Monday is 2026-12-28, next Saturday is 2027-01-09)
+    jan1_ctx = format_extract_calendar_context("2027-01-01")
+    assert "今天=周五；" in jan1_ctx
+    assert "周一=2026-12-28" in jan1_ctx
+    assert "下周六=2027-01-09" in jan1_ctx
+
+    # ModelGateway.extract_record injects enriched calendar context into <current_date>
+    # while keeping clean ISO current_date in structured_context["payload"]["current_date"]
+    fake = FakeAdapter()
+    gw = ModelGateway(
+        Settings(_env_file=None, environment="test", ai_primary_provider="fake"),
+        adapters={"fake": fake},
+    )
+    await gw.extract_record(
+        scope=UserScope(new_id()),
+        payload=ExtractRecordInput(
+            text="跟阿哲约了下周三，哦不对说错了应该是下周四去看展。",
+            current_date="2027-03-01",
+            input_source="voice",
+            known_persons=[],
+        ),
+    )
+    assert len(fake.recorded_requests) == 1
+    outbound = fake.recorded_requests[0]
+    assert f"<current_date>{expected_2027_03_01}</current_date>" in outbound.prompt
+    assert outbound.structured_context["payload"]["current_date"] == "2027-03-01"

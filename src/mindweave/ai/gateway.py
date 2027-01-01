@@ -61,6 +61,7 @@ from mindweave.ai.schemas.contracts import (
     SocialRadarAssessment,
     TranscribeInput,
     TranscribeOutput,
+    format_extract_calendar_context,
 )
 from mindweave.ai.validators.citations import (
     StreamingCitationProcessor,
@@ -1493,7 +1494,7 @@ class ModelGateway(ModelGatewayPort):
         ]
         rendered = self._prompts.render(
             "extract_record",
-            current_date=masked_payload.current_date,
+            current_date=format_extract_calendar_context(masked_payload.current_date),
             route_mode=masked_payload.route_mode,
             input_source=masked_payload.input_source,
             scoped_person_id=(

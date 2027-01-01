@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Literal
 from uuid import UUID
 
@@ -27,6 +28,48 @@ from mindweave.shared.enums import (
     Tier,
     TimeStatus,
 )
+
+_WEEKDAY_CN: tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def format_extract_calendar_context(current_date: str) -> str:
+    """Enrich a bare `YYYY-MM-DD` date string with deterministic Monday-anchored week calendar metadata."""
+    raw = str(current_date or "")
+    stripped = raw.strip()
+    if (
+        len(stripped) != 10
+        or stripped[4] != "-"
+        or stripped[7] != "-"
+        or not (stripped[:4].isdigit() and stripped[5:7].isdigit() and stripped[8:10].isdigit())
+    ):
+        return raw
+    try:
+        anchor = date.fromisoformat(stripped)
+    except ValueError:
+        return raw
+
+    today_label = _WEEKDAY_CN[anchor.weekday()]
+    yesterday = (anchor - timedelta(days=1)).isoformat()
+    tomorrow = (anchor + timedelta(days=1)).isoformat()
+    day_after = (anchor + timedelta(days=2)).isoformat()
+    monday = anchor - timedelta(days=anchor.weekday())
+    this_week = ",".join(
+        f"{_WEEKDAY_CN[idx]}={(monday + timedelta(days=idx)).isoformat()}" for idx in range(7)
+    )
+    next_monday = monday + timedelta(days=7)
+    next_week = ",".join(
+        f"下{_WEEKDAY_CN[idx]}={(next_monday + timedelta(days=idx)).isoformat()}"
+        for idx in range(7)
+    )
+    return (
+        f"{stripped} ("
+        f"今天={today_label}；"
+        f"昨天={yesterday}，明天={tomorrow}，后天={day_after}；"
+        f"本周:{this_week}；"
+        f"下周:{next_week}"
+        f")"
+    )
+
 
 ConsolidationActionLiteral = Literal[
     "add",
