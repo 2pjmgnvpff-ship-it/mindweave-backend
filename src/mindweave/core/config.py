@@ -151,13 +151,16 @@ class Settings(BaseSettings):
     web_push_vapid_subject: str = "mailto:ops@mindweave.app"
 
     # AI Model Gateway (2026 4-Organ Matrix + 3-Bucket Waterfall + Self-Hosted LoRA)
-    ai_primary_provider: Literal["fake", "gemini", "dashscope", "ark", "deepseek", "lora"] = "fake"
+    ai_primary_provider: Literal[
+        "fake", "gemini", "dashscope", "ark", "deepseek", "lora", "lora_extract"
+    ] = "fake"
     ai_fallback_provider: Literal[
-        "none", "fake", "gemini", "dashscope", "ark", "deepseek", "lora"
+        "none", "fake", "gemini", "dashscope", "ark", "deepseek", "lora", "lora_extract"
     ] = "none"
     gemini_api_key: str = ""
     gemini_model_fast: str = "gemini-3.5-flash-lite"
     gemini_model_chat: str = "gemini-3-flash-preview"
+    gemini_extract_model: str = "gemini-3-flash-preview"
     gemini_fallback_models: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
     )
@@ -185,7 +188,7 @@ class Settings(BaseSettings):
     lora_extract_base_url: str = ""
     lora_api_key: str = ""
     lora_cupid_model: str = "mw-cupid-dpo-lora"
-    lora_extract_model: str = "mw-extract-safety-lora"
+    lora_extract_model: str = "mw-extract-safety-lora-v2"
 
     ai_timeout_seconds: float = 18.0
     safety_timeout_seconds: float = 5.0
@@ -295,11 +298,27 @@ class Settings(BaseSettings):
                 )
             if self.ai_primary_provider == "fake" or self.ai_fallback_provider == "fake":
                 raise ValueError(f"{self.environment} must not use fake AI provider")
+            has_hybrid_lora_extract = bool(
+                self.lora_extract_base_url.strip()
+                and self.ai_fallback_provider not in ("none", "lora", "lora_extract")
+            )
             if (
                 self.ai_primary_provider == "lora" or self.ai_fallback_provider == "lora"
             ) and not self.lora_base_url.strip():
+                if not (
+                    self.ai_primary_provider == "lora"
+                    and self.ai_fallback_provider != "lora"
+                    and has_hybrid_lora_extract
+                ):
+                    raise ValueError(
+                        f"Compliance Gate M6: lora provider requires a non-empty lora_base_url in {self.environment}"
+                    )
+            if (
+                self.ai_primary_provider == "lora_extract"
+                or self.ai_fallback_provider == "lora_extract"
+            ) and not self.lora_extract_base_url.strip():
                 raise ValueError(
-                    f"Compliance Gate M6: lora provider requires a non-empty lora_base_url in {self.environment}"
+                    f"Compliance Gate M6: lora_extract provider requires a non-empty lora_extract_base_url in {self.environment}"
                 )
             if self.kek_hex == DEFAULT_DEV_KEK_HEX:
                 raise ValueError(f"{self.environment} must not use DEFAULT_DEV_KEK_HEX")

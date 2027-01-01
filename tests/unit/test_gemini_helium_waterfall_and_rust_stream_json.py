@@ -55,7 +55,7 @@ def test_settings_2026_four_organ_defaults_and_prod_cn_lora_guardrails() -> None
     assert s.gemini_max_thinking_level == "low"
     assert s.dashscope_asr_model == "qwen3-asr-flash"
     assert s.lora_cupid_model == "mw-cupid-dpo-lora"
-    assert s.lora_extract_model == "mw-extract-safety-lora"
+    assert s.lora_extract_model == "mw-extract-safety-lora-v2"
 
     parsed_csv = Settings(
         _env_file=None,

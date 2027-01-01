@@ -131,14 +131,15 @@ async def test_routing_yaml_four_organ_matrix_and_asr_custom_vocabulary() -> Non
     assert routing.tasks["transcribe"].models["dashscope"] == "qwen3-asr-flash"
     assert routing.tasks["transcribe"].models["lora"] == "qwen3-asr-flash"
     assert routing.tasks["parse_screenshot"].models["gemini"] == "gemini-3-flash-preview"
-    assert routing.tasks["parse_screenshot"].models["lora"] == "mw-extract-safety-lora"
-    assert routing.tasks["extract_record"].models["gemini"] == "gemini-3.5-flash-lite"
-    assert routing.tasks["extract_record"].models["lora"] == "mw-extract-safety-lora"
+    assert routing.tasks["parse_screenshot"].models["lora"] == "mw-extract-safety-lora-v2"
+    assert routing.tasks["extract_record"].models["gemini"] == "gemini-3-flash-preview"
+    assert routing.tasks["extract_record"].models["lora"] == "mw-extract-safety-lora-v2"
     assert routing.tasks["ask_relationship"].models["gemini"] == "gemini-3-flash-preview"
     assert routing.tasks["ask_relationship"].models["lora"] == "mw-cupid-dpo-lora"
     assert routing.tasks["ask_global_circle"].models["gemini"] == "gemini-3-flash-preview"
     assert routing.tasks["ask_global_circle"].models["lora"] == "mw-cupid-dpo-lora"
-    assert routing.tasks["consolidate_memory"].models["lora"] == "mw-extract-safety-lora"
+    assert routing.tasks["consolidate_memory"].models["gemini"] == "gemini-3-flash-preview"
+    assert routing.tasks["consolidate_memory"].models["lora"] == "mw-extract-safety-lora-v2"
     assert routing.tasks["dream_peer_card"].models["lora"] == "mw-cupid-dpo-lora"
 
     gw = ModelGateway(Settings(_env_file=None, environment="test"))
@@ -146,15 +147,17 @@ async def test_routing_yaml_four_organ_matrix_and_asr_custom_vocabulary() -> Non
     assert gw._resolve_model("transcribe", "dashscope") == "qwen3-asr-flash"
     assert gw._resolve_model("parse_screenshot", "gemini") == "gemini-3-flash-preview"
     assert gw._resolve_model("parse_screenshot", "dashscope") == "qwen-vl-max"
-    assert gw._resolve_model("parse_screenshot", "lora") == "mw-extract-safety-lora"
+    assert gw._resolve_model("parse_screenshot", "lora") == "mw-extract-safety-lora-v2"
     assert gw._resolve_model("ask_relationship", "gemini") == "gemini-3-flash-preview"
     assert gw._resolve_model("ask_global_circle", "gemini") == "gemini-3-flash-preview"
     assert gw._resolve_model("ask_relationship", "lora") == "mw-cupid-dpo-lora"
     assert gw._resolve_model("ask_global_circle", "lora") == "mw-cupid-dpo-lora"
     assert gw._resolve_model("dream_peer_card", "lora") == "mw-cupid-dpo-lora"
-    assert gw._resolve_model("extract_record", "lora") == "mw-extract-safety-lora"
-    assert gw._resolve_model("safety_classify", "lora") == "mw-extract-safety-lora"
-    assert gw._resolve_model("consolidate_memory", "lora") == "mw-extract-safety-lora"
+    assert gw._resolve_model("extract_record", "gemini") == "gemini-3-flash-preview"
+    assert gw._resolve_model("consolidate_memory", "gemini") == "gemini-3-flash-preview"
+    assert gw._resolve_model("extract_record", "lora") == "mw-extract-safety-lora-v2"
+    assert gw._resolve_model("safety_classify", "lora") == "mw-extract-safety-lora-v2"
+    assert gw._resolve_model("consolidate_memory", "lora") == "mw-extract-safety-lora-v2"
 
     # Verify DashScope `qwen3-asr-flash` through ModelGateway passes masked hotwords & populates segments
     captured_asr_body: dict[str, Any] = {}
@@ -325,7 +328,7 @@ async def test_gateway_lora_sends_vllm_xgrammar_json_schema_and_strips_qwen3_thi
                 },
                 ensure_ascii=False,
             )
-        elif model == "mw-extract-safety-lora":
+        elif model == "mw-extract-safety-lora-v2":
             out_json = json.dumps(
                 {
                     "safety_flag": "normal",
@@ -382,7 +385,7 @@ async def test_gateway_lora_sends_vllm_xgrammar_json_schema_and_strips_qwen3_thi
     gw = ModelGateway(settings, adapters={"lora": lora_adapter})
     scope = UserScope(new_id())
 
-    # 1. Organ-1 extract_record -> mw-extract-safety-lora + xgrammar json_schema
+    # 1. Organ-1 extract_record -> mw-extract-safety-lora-v2 + xgrammar json_schema
     p_id = new_id()
     ext_out, _, ext_prof = await gw.extract_record(
         scope=scope,
@@ -393,9 +396,9 @@ async def test_gateway_lora_sends_vllm_xgrammar_json_schema_and_strips_qwen3_thi
             known_persons=[KnownPersonRef(person_id=p_id, display_name="老周", tier=Tier.GOLD)],
         ),
     )
-    assert ext_prof == "lora:mw-extract-safety-lora"
+    assert ext_prof == "lora:mw-extract-safety-lora-v2"
     assert len(ext_out.facts) == 1
-    assert captured_requests[-1]["model"] == "mw-extract-safety-lora"
+    assert captured_requests[-1]["model"] == "mw-extract-safety-lora-v2"
     assert captured_requests[-1]["response_format"]["type"] == "json_schema"
     assert captured_requests[-1]["response_format"]["json_schema"]["strict"] is True
     assert captured_requests[-1]["chat_template_kwargs"] == {"enable_thinking": False}
@@ -448,7 +451,7 @@ async def test_gateway_lora_sends_vllm_xgrammar_json_schema_and_strips_qwen3_thi
         ),
     )
     assert cons_ver == "consolidate_memory@1.0.0"
-    assert cons_prof == "lora:mw-extract-safety-lora"
+    assert cons_prof == "lora:mw-extract-safety-lora-v2"
     assert cons_out.action == "supersede"
     assert cons_out.superseded_indices == [0]
 

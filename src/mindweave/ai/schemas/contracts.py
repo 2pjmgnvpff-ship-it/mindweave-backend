@@ -94,6 +94,9 @@ class ScreenshotParseOutput(BaseModel):
     detected_location: str | None = None
 
 
+ReminderRecurrenceLiteral = Literal["none", "once", "yearly"]
+
+
 class ExtractedPersonCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -102,6 +105,17 @@ class ExtractedPersonCandidate(BaseModel):
     candidate_person_ids: list[UUID] = Field(default_factory=list)
     confidence: float = Field(default=0.9, ge=0.0, le=1.0)
     is_new_person: bool = False
+    suggested_tier: Tier = Tier.CRYSTAL
+    suggested_role_tag: str = ""
+
+
+class ExtractedPersonJournal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    person_mention: str
+    person_id: UUID | None = None
+    card_title: str = ""
+    journal_body: str
 
 
 class ExtractedFactItem(BaseModel):
@@ -119,7 +133,41 @@ class ExtractedFactItem(BaseModel):
     is_lunar: bool = False
     lunar_month: int | None = None
     lunar_day: int | None = None
+    should_remind: bool = False
+    reminder_recurrence: ReminderRecurrenceLiteral = "none"
     confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _sync_reminder_intent(self) -> ExtractedFactItem:
+        if (
+            "should_remind" not in self.model_fields_set
+            and "reminder_recurrence" not in self.model_fields_set
+        ):
+            has_anchor = bool(
+                (self.trigger_date and self.trigger_date.strip())
+                or (
+                    self.is_lunar
+                    and self.lunar_month is not None
+                    and 1 <= self.lunar_month <= 12
+                    and self.lunar_day is not None
+                    and 1 <= self.lunar_day <= 30
+                )
+            )
+            if has_anchor and self.fact_type in (FactType.DATE, FactType.PROMISE):
+                self.should_remind = True
+                self.reminder_recurrence = "yearly" if self.fact_type is FactType.DATE else "once"
+                return self
+        elif (
+            "should_remind" not in self.model_fields_set
+            and "reminder_recurrence" in self.model_fields_set
+        ):
+            self.should_remind = self.reminder_recurrence != "none"
+
+        if not self.should_remind:
+            self.reminder_recurrence = "none"
+        elif self.reminder_recurrence == "none":
+            self.reminder_recurrence = "once"
+        return self
 
 
 class ExtractRecordInput(BaseModel):
@@ -145,6 +193,7 @@ class ExtractRecordOutput(BaseModel):
     suggest_new_person: str | None = None
     suggest_new_persons: list[str] = Field(default_factory=list)
     persons: list[ExtractedPersonCandidate] = Field(default_factory=list)
+    person_journals: list[ExtractedPersonJournal] = Field(default_factory=list)
     facts: list[ExtractedFactItem] = Field(default_factory=list)
 
     @model_validator(mode="after")

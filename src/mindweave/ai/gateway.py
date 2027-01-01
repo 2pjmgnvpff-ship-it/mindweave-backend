@@ -416,7 +416,7 @@ def _rehydrate_extract_output(
     output: ExtractRecordOutput,
     vault: Mapping[str, str],
 ) -> ExtractRecordOutput:
-    if not vault or not output.facts:
+    if not vault or (not output.facts and not output.person_journals):
         return output
     rehydrated_facts = [
         fact.model_copy(
@@ -427,7 +427,21 @@ def _rehydrate_extract_output(
         )
         for fact in output.facts
     ]
-    return output.model_copy(update={"facts": rehydrated_facts})
+    rehydrated_journals = [
+        journal.model_copy(
+            update={
+                "card_title": rehydrate_pii_tokens(journal.card_title, vault),
+                "journal_body": rehydrate_pii_tokens(journal.journal_body, vault),
+            }
+        )
+        for journal in output.person_journals
+    ]
+    return output.model_copy(
+        update={
+            "facts": rehydrated_facts,
+            "person_journals": rehydrated_journals,
+        }
+    )
 
 
 def _is_global_companion_payload(
@@ -883,7 +897,11 @@ class ModelGateway(ModelGatewayPort):
                 default_model=settings.lora_cupid_model,
             ),
         }
-        if settings.lora_extract_base_url.strip():
+        if (
+            settings.lora_extract_base_url.strip()
+            or settings.ai_primary_provider == "lora_extract"
+            or settings.ai_fallback_provider == "lora_extract"
+        ):
             default_adapters["lora_extract"] = OpenAICompatibleAdapter(
                 provider_name="lora_extract",
                 api_key=settings.lora_api_key,
@@ -968,10 +986,21 @@ class ModelGateway(ModelGatewayPort):
                 extensions={"provider": provider_name, "environment": "prod_cn"},
             )
 
+    def _is_organ2_lora_configured(self) -> bool:
+        return bool(self._has_custom_lora_adapter or self._settings.lora_base_url.strip())
+
+    def _is_organ1_lora_extract_configured(self) -> bool:
+        return bool(
+            self._has_custom_lora_extract_adapter or self._settings.lora_extract_base_url.strip()
+        )
+
     def _adapter_key_for_task(self, task: str, provider_name: str) -> str:
+        if provider_name == "lora_extract":
+            return "lora_extract"
         if (
             provider_name == "lora"
             and task in _ORGAN1_LORA_EXTRACT_TASKS
+            and self._is_organ1_lora_extract_configured()
             and "lora_extract" in self._adapters
         ):
             return "lora_extract"
@@ -1015,13 +1044,41 @@ class ModelGateway(ModelGatewayPort):
                 self._assert_provider_allowed("dashscope")
                 asr_chain = ["dashscope"]
             return asr_chain
-        return chain
+
+        if task in _ORGAN1_LORA_EXTRACT_TASKS:
+            organ1_chain: list[str] = []
+            for p in chain:
+                if p == "lora_extract":
+                    if self._is_organ1_lora_extract_configured():
+                        organ1_chain.append(p)
+                    elif self._is_organ2_lora_configured() and "lora" not in organ1_chain:
+                        organ1_chain.append("lora")
+                    else:
+                        organ1_chain.append(p)
+                elif p not in organ1_chain:
+                    organ1_chain.append(p)
+            return organ1_chain
+
+        non_organ1_chain: list[str] = []
+        for p in chain:
+            if p == "lora_extract":
+                continue
+            if p == "lora" and not self._is_organ2_lora_configured():
+                continue
+            non_organ1_chain.append(p)
+        return non_organ1_chain
 
     def _resolve_model(self, task: str, provider: str) -> str:
         s = self._settings
         spec = self._routing.tasks.get(task)
         if provider == "gemini":
             if task in ("ask_relationship", "ask_global_circle"):
+                return s.gemini_model_chat
+            if task in ("extract_record", "consolidate_memory"):
+                if s.gemini_extract_model.strip():
+                    return s.gemini_extract_model.strip()
+                if spec and "gemini" in spec.models:
+                    return spec.models["gemini"]
                 return s.gemini_model_chat
             if task == "transcribe":
                 return s.gemini_transcribe_model
@@ -1038,18 +1095,19 @@ class ModelGateway(ModelGatewayPort):
             if task == "parse_screenshot":
                 return s.dashscope_vision_model
             return s.dashscope_extract_model
-        if provider == "lora":
-            if task in ("ask_relationship", "ask_global_circle", "dream_peer_card"):
-                return s.lora_cupid_model
-            if task in _ORGAN1_LORA_EXTRACT_TASKS:
+        if provider in ("lora", "lora_extract"):
+            if provider == "lora_extract" or task in _ORGAN1_LORA_EXTRACT_TASKS:
                 if (
                     task == "parse_screenshot"
                     and spec
                     and "lora" in spec.models
-                    and spec.models["lora"] != "mw-extract-safety-lora"
+                    and spec.models["lora"]
+                    not in ("mw-extract-safety-lora", "mw-extract-safety-lora-v2")
                 ):
                     return spec.models["lora"]
                 return s.lora_extract_model
+            if task in ("ask_relationship", "ask_global_circle", "dream_peer_card"):
+                return s.lora_cupid_model
             if task == "transcribe":
                 return (
                     spec.models["lora"] if spec and "lora" in spec.models else s.dashscope_asr_model
@@ -1550,7 +1608,12 @@ class ModelGateway(ModelGatewayPort):
         is_global_scope: bool = False,
         provider_override: str | None = None,
     ) -> tuple[CompanionChatOutput, str, str]:
-        if provider_override is not None or "lora" in self._provider_chain():
+        comp_task = (
+            "ask_global_circle"
+            if _is_global_companion_payload(payload, is_global_scope=is_global_scope)
+            else "ask_relationship"
+        )
+        if provider_override is not None or "lora" in self._provider_chain_for_task(comp_task):
             turn_res = await self.run_companion_agent_turn(
                 scope=scope,
                 payload=payload,
@@ -1612,7 +1675,7 @@ class ModelGateway(ModelGatewayPort):
             allowed_ids = self._allowed_record_ids(masked_payload)
 
             last_err: Exception | None = None
-            for provider_name in self._provider_chain():
+            for provider_name in self._provider_chain_for_task(task_name):
                 self._assert_provider_allowed(provider_name)
                 adapter_key = self._adapter_key_for_task(task_name, provider_name)
                 adapter = self._adapters.get(adapter_key)
@@ -1897,7 +1960,7 @@ class ModelGateway(ModelGatewayPort):
             self._assert_provider_allowed(provider_override)
             provider_chain = [provider_override]
         else:
-            provider_chain = self._provider_chain()
+            provider_chain = self._provider_chain_for_task(task_name)
 
         for provider_name in provider_chain:
             adapter_key = self._adapter_key_for_task(task_name, provider_name)
@@ -2316,7 +2379,7 @@ class ModelGateway(ModelGatewayPort):
                 self._assert_provider_allowed(provider_override)
                 provider_chain = [provider_override]
             else:
-                provider_chain = self._provider_chain()
+                provider_chain = self._provider_chain_for_task(task_name)
 
             # Preserve completed tool rounds across pre-user_delta provider failover
             allowed_ids = set(base_allowed_ids)
@@ -2787,7 +2850,7 @@ class ModelGateway(ModelGatewayPort):
         spec = self._routing.tasks["summarize_thread"]
         timeout_sec = self._resolve_timeout("summarize_thread")
 
-        for provider_name in self._provider_chain():
+        for provider_name in self._provider_chain_for_task("summarize_thread"):
             self._assert_provider_allowed(provider_name)
             adapter_key = self._adapter_key_for_task("summarize_thread", provider_name)
             adapter = self._adapters.get(adapter_key)

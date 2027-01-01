@@ -36,19 +36,19 @@ tasks:
       dashscope: qwen-vl-max
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat
-      lora: mw-extract-safety-lora
+      lora: mw-extract-safety-lora-v2
 
   extract_record:
     prompt_id: extract_record
     temperature: 0.1
     timeout_seconds: 18.0
     models:
-      fake: fake-extract-v1.1
-      gemini: gemini-3.5-flash-lite
+      fake: fake-extract-v2.0
+      gemini: gemini-3-flash-preview
       dashscope: qwen-plus
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat
-      lora: mw-extract-safety-lora
+      lora: mw-extract-safety-lora-v2
 
   ask_relationship:
     prompt_id: ask_relationship
@@ -84,7 +84,7 @@ tasks:
       dashscope: qwen-plus
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat
-      lora: mw-extract-safety-lora
+      lora: mw-extract-safety-lora-v2
 
   summarize_thread:
     prompt_id: summarize_thread
@@ -96,7 +96,7 @@ tasks:
       dashscope: qwen-plus
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat
-      lora: mw-extract-safety-lora
+      lora: mw-extract-safety-lora-v2
 
   consolidate_memory:
     prompt_id: consolidate_memory
@@ -104,11 +104,11 @@ tasks:
     timeout_seconds: 12.0
     models:
       fake: fake-consolidate-v1.0
-      gemini: gemini-3.5-flash-lite
+      gemini: gemini-3-flash-preview
       dashscope: qwen-plus
       ark: doubao-1-5-pro-32k
       deepseek: deepseek-chat
-      lora: mw-extract-safety-lora
+      lora: mw-extract-safety-lora-v2
 
   dream_peer_card:
     prompt_id: dream_peer_card

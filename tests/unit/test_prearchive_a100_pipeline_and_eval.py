@@ -190,10 +190,10 @@ def test_qwen3vl_sft_and_export_manifests_enforce_spec_invariants() -> None:
     )
     assert proc.returncode == 0, f"bash -n failed on run_prearchive_a100.sh: {proc.stderr}"
 
-    # 5. prompts/extract_record.md preserves version 1.1.0 and places Life-Recording First before Section 一
+    # 5. prompts/extract_record.md upgraded to version 2.0.0 and places Life-Recording First before Section 一
     reg = PromptRegistry()
     tpl = reg.get("extract_record")
-    assert tpl.version == "1.1.0"
+    assert tpl.version == "2.0.0"
     prompt_raw = extract_prompt_path.read_text(encoding="utf-8")
     assert "备忘强迫症" in prompt_raw
     assert "记录与朋友共度的真实生活与共同记忆" in prompt_raw

@@ -83,17 +83,17 @@ def test_screenshot_parse_output_backward_compat_and_multimodal_kinds() -> None:
 def test_routing_yaml_and_settings_lora_extract_defaults() -> None:
     s = Settings(_env_file=None, environment="test")
     assert s.lora_extract_base_url == ""
-    assert s.lora_extract_model == "mw-extract-safety-lora"
+    assert s.lora_extract_model == "mw-extract-safety-lora-v2"
 
     routing = load_routing_config()
-    assert routing.tasks["parse_screenshot"].models["lora"] == "mw-extract-safety-lora"
+    assert routing.tasks["parse_screenshot"].models["lora"] == "mw-extract-safety-lora-v2"
 
     gw = ModelGateway(s)
-    assert gw._resolve_model("parse_screenshot", "lora") == "mw-extract-safety-lora"
-    assert gw._resolve_model("extract_record", "lora") == "mw-extract-safety-lora"
-    assert gw._resolve_model("consolidate_memory", "lora") == "mw-extract-safety-lora"
-    assert gw._resolve_model("safety_classify", "lora") == "mw-extract-safety-lora"
-    assert gw._resolve_model("summarize_thread", "lora") == "mw-extract-safety-lora"
+    assert gw._resolve_model("parse_screenshot", "lora") == "mw-extract-safety-lora-v2"
+    assert gw._resolve_model("extract_record", "lora") == "mw-extract-safety-lora-v2"
+    assert gw._resolve_model("consolidate_memory", "lora") == "mw-extract-safety-lora-v2"
+    assert gw._resolve_model("safety_classify", "lora") == "mw-extract-safety-lora-v2"
+    assert gw._resolve_model("summarize_thread", "lora") == "mw-extract-safety-lora-v2"
     assert gw._resolve_model("ask_relationship", "lora") == "mw-cupid-dpo-lora"
 
 
@@ -226,7 +226,7 @@ async def test_gateway_routes_organ1_to_lora_extract_base_url_and_forwards_image
     expected_b64 = base64.b64encode(photo_bytes).decode("ascii")
     expected_data_uri = f"data:image/webp;base64,{expected_b64}"
 
-    # 1. parse_screenshot -> :8008 + mw-extract-safety-lora + image_url data URI
+    # 1. parse_screenshot -> :8008 + mw-extract-safety-lora-v2 + image_url data URI
     parsed_shot = await gw.parse_screenshot(
         scope=scope,
         image_bytes=photo_bytes,
@@ -237,12 +237,12 @@ async def test_gateway_routes_organ1_to_lora_extract_base_url_and_forwards_image
     assert parsed_shot.detected_location == "成都蜀九香火锅"
     url_1, body_1 = recorded_http[-1]
     assert url_1 == "http://127.0.0.1:8008/v1/chat/completions"
-    assert body_1["model"] == "mw-extract-safety-lora"
+    assert body_1["model"] == "mw-extract-safety-lora-v2"
     assert body_1["response_format"]["type"] == "json_schema"
     msg_1_content = body_1["messages"][-1]["content"]
     assert msg_1_content[0] == {"type": "image_url", "image_url": {"url": expected_data_uri}}
 
-    # 2. extract_record WITH media_bytes -> :8008 + mw-extract-safety-lora + image_url data URI
+    # 2. extract_record WITH media_bytes -> :8008 + mw-extract-safety-lora-v2 + image_url data URI
     ext_out, _, ext_profile = await gw.extract_record(
         scope=scope,
         payload=ExtractRecordInput(
@@ -259,12 +259,12 @@ async def test_gateway_routes_organ1_to_lora_extract_base_url_and_forwards_image
         media_bytes=photo_bytes,
         media_mime_type="image/webp",
     )
-    assert ext_profile == "lora:mw-extract-safety-lora"
+    assert ext_profile == "lora:mw-extract-safety-lora-v2"
     assert len(ext_out.facts) == 1
     assert ext_out.facts[0].fact_type is FactType.TABOO
     url_2, body_2 = recorded_http[-1]
     assert url_2 == "http://127.0.0.1:8008/v1/chat/completions"
-    assert body_2["model"] == "mw-extract-safety-lora"
+    assert body_2["model"] == "mw-extract-safety-lora-v2"
     msg_2_content = body_2["messages"][-1]["content"]
     assert isinstance(msg_2_content, list)
     assert msg_2_content[0] == {"type": "image_url", "image_url": {"url": expected_data_uri}}
@@ -299,17 +299,17 @@ async def test_gateway_routes_organ1_to_lora_extract_base_url_and_forwards_image
         ),
     )
     assert cons_out.action == "supersede"
-    assert cons_profile == "lora:mw-extract-safety-lora"
+    assert cons_profile == "lora:mw-extract-safety-lora-v2"
     url_3, body_3 = recorded_http[-1]
     assert url_3 == "http://127.0.0.1:8008/v1/chat/completions"
-    assert body_3["model"] == "mw-extract-safety-lora"
+    assert body_3["model"] == "mw-extract-safety-lora-v2"
 
     # 5. safety_classify -> :8008
     safety_out = await gw.classify_safety(scope=scope, text="今天顺便记一下老周聚餐")
     assert safety_out.category.value == "normal"
     url_4, body_4 = recorded_http[-1]
     assert url_4 == "http://127.0.0.1:8008/v1/chat/completions"
-    assert body_4["model"] == "mw-extract-safety-lora"
+    assert body_4["model"] == "mw-extract-safety-lora-v2"
 
     # 6. summarize_thread -> :8008 (plain text, NO response_format JSON wrapper)
     summary_text = await gw.summarize_thread(
@@ -321,7 +321,7 @@ async def test_gateway_routes_organ1_to_lora_extract_base_url_and_forwards_image
     assert "不能吃辣" in summary_text
     url_5, body_5 = recorded_http[-1]
     assert url_5 == "http://127.0.0.1:8008/v1/chat/completions"
-    assert body_5["model"] == "mw-extract-safety-lora"
+    assert body_5["model"] == "mw-extract-safety-lora-v2"
     assert "response_format" not in body_5
 
     # 7. Organ-2 ask_relationship -> :8009 (lora_base_url) + mw-cupid-dpo-lora
@@ -488,7 +488,7 @@ def test_prearchive_prompts_render_multimodal_instructions() -> None:
         known_persons_json=[],
         user_input="老周嘴硬吃不了辣全捞清汤",
     )
-    assert ext_rendered.version == "1.1.0"
+    assert ext_rendered.version == "2.0.0"
     assert (
         "lifestyle_photo" in ext_rendered.rendered_text or "实拍照片" in ext_rendered.rendered_text
     )
