@@ -431,10 +431,10 @@ def bootstrap_daemon_and_tunnel(port: int) -> int:
         )
         os.chmod(cf_bin, 0o755)
 
-    subprocess.run(f'pkill -f "{server_script} --serve" 2>/dev/null || true', shell=True)
+    subprocess.run(["pkill", "-f", f"{server_script} --serve"], check=False)
     subprocess.run(
-        f'pkill -f "cloudflared tunnel --url http://127.0.0.1:{port}" 2>/dev/null || true',
-        shell=True,
+        ["pkill", "-f", f"cloudflared tunnel --url http://127.0.0.1:{port}"],
+        check=False,
     )
     time.sleep(0.5)
 
