@@ -26,7 +26,7 @@ import shutil
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -51,8 +51,10 @@ from mindweave.ai.prompts.registry import PromptRegistry
 from mindweave.ai.schemas.contracts import (
     ConsolidateMemoryOutput,
     ExtractRecordOutput,
+    KnownPersonRef,
     SafetyClassifyOutput,
     ScreenshotParseOutput,
+    format_extract_calendar_context,
 )
 from mindweave.modules.capture.domain.screenshot_rules import extract_chat_card_messages
 from mindweave.shared.enums import FactType, Polarity, SafetyCategory, SourceSpeaker, Tier
@@ -71,9 +73,10 @@ TEXT_FAMILIES: tuple[TaskFamilyLiteral, ...] = (
     "T3_slot_consolidation",
     "T4_safety_classify",
     "T5_summarize_thread",
+    "T6_multiperson_colloquial_journal",
 )
 
-SPEC_TRAIN_VAL_QUOTAS: dict[TaskFamilyLiteral, dict[SplitLiteral, int]] = {
+SPEC_V1_TRAIN_VAL_QUOTAS: dict[TaskFamilyLiteral, dict[SplitLiteral, int]] = {
     "V1_chat_screenshot": {"train": 720, "val": 80, "holdout": 36},
     "V2_lifestyle_photo": {"train": 540, "val": 60, "holdout": 30},
     "V3_receipt_ticket": {"train": 360, "val": 40, "holdout": 24},
@@ -83,6 +86,12 @@ SPEC_TRAIN_VAL_QUOTAS: dict[TaskFamilyLiteral, dict[SplitLiteral, int]] = {
     "T4_safety_classify": {"train": 360, "val": 40, "holdout": 24},
     "T5_summarize_thread": {"train": 180, "val": 20, "holdout": 16},
 }
+
+SPEC_TRAIN_VAL_QUOTAS: dict[TaskFamilyLiteral, dict[SplitLiteral, int]] = {
+    **SPEC_V1_TRAIN_VAL_QUOTAS,
+    "T6_multiperson_colloquial_journal": {"train": 810, "val": 90, "holdout": 48},
+}
+SPEC_V2_TRAIN_VAL_QUOTAS = SPEC_TRAIN_VAL_QUOTAS
 
 RETRY_TEMPERATURES: tuple[float, ...] = (0.0, 0.35, 0.35)
 
@@ -95,6 +104,13 @@ _XML_TAG_EXTRACT_RE = {
     "new_fact_candidate": re.compile(r"<new_fact_candidate>([\s\S]*?)</new_fact_candidate>"),
     "previous_summary": re.compile(r"<previous_summary>([\s\S]*?)</previous_summary>"),
     "recent_turns": re.compile(r"<recent_turns>([\s\S]*?)</recent_turns>"),
+    "current_date": re.compile(r"<current_date>([\s\S]*?)</current_date>"),
+    "route_mode": re.compile(r"<route_mode>([\s\S]*?)</route_mode>"),
+    "input_source": re.compile(r"<input_source>([\s\S]*?)</input_source>"),
+    "scoped_person_id": re.compile(r"<scoped_person_id>([\s\S]*?)</scoped_person_id>"),
+    "scoped_person_tier": re.compile(r"<scoped_person_tier>([\s\S]*?)</scoped_person_tier>"),
+    "known_persons": re.compile(r"<known_persons>([\s\S]*?)</known_persons>"),
+    "user_input": re.compile(r"<user_input>([\s\S]*?)</user_input>"),
 }
 _EXPLICIT_TABOO_ANCHOR_RE = re.compile(
     r"(?:过敏|忌口|不吃|不能吃|不能碰|不能喝|不沾|乳糖不耐|痛风|戒酒|戒烟|戒断|禁食|严禁|免香菜)"
@@ -186,6 +202,12 @@ def render_production_prompt(
             input_source = "image"
         elif candidate.task_family == "T1_noisy_voice_asr":
             input_source = "voice"
+        elif candidate.task_family == "T6_multiperson_colloquial_journal":
+            input_source = (
+                "voice"
+                if (candidate.clean_speech_script and candidate.clean_speech_script.strip())
+                else "text"
+            )
         elif candidate.task_family == "T2_chat_pragmatics":
             input_source = "chat"
         else:
@@ -196,7 +218,7 @@ def render_production_prompt(
         )
         rendered = registry.render(
             "extract_record",
-            current_date=candidate.current_date,
+            current_date=format_extract_calendar_context(candidate.current_date),
             route_mode=candidate.route_mode,
             input_source=input_source,
             scoped_person_id=(
@@ -275,6 +297,7 @@ def _build_teacher_only_prompt(
     production_prompt: str,
     *,
     retry_reasons: Sequence[str] = (),
+    enforce_v2_gate8: bool = False,
 ) -> str:
     """Append teacher-only rubric reminders (stripped before saving ShareGPT student rows)."""
     task = candidate.resolved_target_task()
@@ -307,16 +330,20 @@ def _build_teacher_only_prompt(
             "V2_lifestyle_photo",
             "V3_receipt_ticket",
             "T1_noisy_voice_asr",
+            "T6_multiperson_colloquial_journal",
         ):
             hints.append(
-                "本样本为非聊天对话气泡的第一人称照片配文/票据/语音速记：提取 event/note/preference/taboo/wish/date 时 "
+                "本样本为非聊天对话气泡的第一人称照片配文/票据/口语速记：提取 event/note/preference/taboo/wish/date 时 "
                 "source_speaker 必须填 'narrator'（或 'target_person'），严禁填 'user_self'（'user_self' 仅限搭配 fact_type='promise'）；"
                 "facts[].person_mention 必须填写具体目标人物姓名/昵称，严禁填 '用户'/'我'/'本人'！"
             )
-        if candidate.extra_meta.get("expect_pure_life_record") is True:
+        if (
+            candidate.extra_meta.get("expect_pure_life_record") is True
+            or candidate.extra_meta.get("is_pure_life_record") is True
+        ):
             hints.append(
-                "本样本为纯生活共同记忆片段（expect_pure_life_record=true）：请仅提取真实共同经历与状态为 "
-                "event 或 note（无配文银箭生活照输出 facts: []），严禁无中生有硬掰出 taboo 或带日期的 promise/date 备忘！"
+                "本样本为纯生活共同记忆片段：请仅提取真实共同经历与状态（无配文银箭生活照输出 facts: []），"
+                "所有 facts[].should_remind 必须设为 false、reminder_recurrence 必须设为 'none'，严禁硬掰出多余待办提醒！"
             )
         if candidate.extra_meta.get("is_silver_lifestyle_negative") is True or (
             candidate.task_family == "V2_lifestyle_photo"
@@ -400,6 +427,39 @@ def _build_teacher_only_prompt(
             hints.append(
                 "原文不含具体日历日期或星期/今明昨时间锚点：所有 facts[].trigger_date 必须设为 null，严禁默认复制 <current_date>！"
             )
+        if enforce_v2_gate8 or candidate.task_family == "T6_multiperson_colloquial_journal":
+            hints.append(
+                "Organ-1 v2 手帐成文铁律：必须为每位被识别的有效人物在 person_journals[] 中各输出一张第一人称「我」视角手帐卡片"
+                "（journal_body 至少 16 字，严禁出现第三人称系统词 '用户'/'记录者'，第三档边界层级唯一规范中文名为 '银箭'）！"
+            )
+            exp_persons = candidate.extra_meta.get("expected_persons")
+            if isinstance(exp_persons, list) and exp_persons:
+                hints.append(
+                    f"必须完整保留全部涉及人物 {exp_persons}（各自输出 persons 与 person_journals 条目，严禁漏掉共同商量的参与者）！"
+                )
+            coactors = candidate.extra_meta.get("cross_person_birthday_coactors")
+            b_owner = candidate.extra_meta.get("birthday_owner")
+            if coactors:
+                hints.append(
+                    f"跨人庆生零年度污染铁律：{coactors} 仅为筹备参与者而非生日寿星，其名下任何事实严禁设 reminder_recurrence='yearly'"
+                    f"（只能设 'once' 或 'none'）；仅寿星 {b_owner!r} 本人生日事实可设 reminder_recurrence='yearly'！"
+                )
+            corr_dt = candidate.extra_meta.get("spoken_corrected_date")
+            retracted_dts = candidate.extra_meta.get("retracted_wrong_dates")
+            if corr_dt:
+                hints.append(
+                    f"口语中途时间改口铁律：必须仅采信最终修正日期 trigger_date='{corr_dt}'，严禁输出已作废旧日期 {retracted_dts}！"
+                )
+            exp_tiers = candidate.extra_meta.get("expected_suggested_tiers")
+            if isinstance(exp_tiers, dict) and exp_tiers:
+                hints.append(
+                    f"冷启动关系三档分层（crystal/gold/silver 银箭）：请确保 persons[].suggested_tier 对齐 {exp_tiers}。"
+                )
+            phantoms = candidate.extra_meta.get("forbidden_phantom_mentions")
+            if isinstance(phantoms, list) and phantoms:
+                hints.append(
+                    f"泛指背景路人与物品属格词 {phantoms} 严禁建档入 persons / person_journals / facts / suggest_new_persons！"
+                )
 
     elif task == "consolidate_memory":
         if candidate.requires_dietary_conflict_hold:
@@ -711,6 +771,7 @@ def _interleave_candidates_for_stratified_quota(
     for c in candidates:
         sub_key = (
             f"{c.resolved_target_task()}:"
+            f"{c.extra_meta.get('t6_subslice', '')}:"
             f"{c.extra_meta.get('receipt_kind', '')}:"
             f"{c.extra_meta.get('expected_safety_hint', '')}:"
             f"{c.extra_meta.get('expected_action_hint', '')}:"
@@ -749,7 +810,11 @@ def _build_sharegpt_row(
     if is_vision:
         if not candidate.image_rel_path:
             raise ValueError(f"Vision candidate {candidate.candidate_id} missing image_rel_path")
-        human_val = f"<image>\n{production_prompt}"
+        human_val = (
+            production_prompt
+            if production_prompt.lstrip().startswith("<image>")
+            else f"<image>\n{production_prompt}"
+        )
         if human_val.count("<image>") != 1:
             raise ValueError(f"ShareGPT <image> token count mismatch on {candidate.candidate_id}")
         return {
@@ -797,6 +862,202 @@ def _load_label_cache(cache_path: Path | None) -> dict[str, str]:
     return loaded
 
 
+def _reconstruct_candidate_from_v1_sharegpt_row(
+    v1_row: dict[str, Any],
+    *,
+    split: SplitLiteral,
+) -> PreArchiveCandidate:
+    """Reconstruct a `PreArchiveCandidate` from an archived v1 HF ShareGPT JSONL row."""
+    cid = str(v1_row["id"])
+    fam: TaskFamilyLiteral = v1_row["task_family"]
+    raw_target = v1_row.get("target_task")
+    target_task: TargetTaskLiteral | None = raw_target if isinstance(raw_target, str) else None  # type: ignore[assignment]
+    source_dataset = str(v1_row.get("source_dataset") or "mindweave/prearchive")
+    raw_lic = str(v1_row.get("license_tier") or "permissive")
+    license_tier: Literal["permissive", "research_nc"] = (
+        "research_nc" if raw_lic == "research_nc" else "permissive"
+    )
+    images = v1_row.get("images") or []
+    image_rel_path = str(images[0]) if (isinstance(images, list) and images) else None
+
+    convs = v1_row.get("conversations") or []
+    human_val = str(convs[0].get("value") or "") if len(convs) >= 1 else ""
+    gpt_val = str(convs[1].get("value") or "") if len(convs) >= 2 else ""
+    human_no_img = re.sub(r"^\s*<image>\s*", "", human_val)
+
+    if (target_task or "") != "extract_record" and fam not in (
+        "T1_noisy_voice_asr",
+        "T2_chat_pragmatics",
+        "T6_multiperson_colloquial_journal",
+    ):
+        return PreArchiveCandidate(
+            candidate_id=cid,
+            origin_id=f"v1_hf:{cid}",
+            split=split,
+            task_family=fam,
+            target_task=target_task,
+            source_dataset=source_dataset,
+            license_tier=license_tier,
+            input_text=human_no_img,
+            image_rel_path=image_rel_path,
+            deterministic_output_json=gpt_val,
+            extra_meta={"_reused_v1_human_prompt": human_val},
+        )
+
+    ctx_pos = human_no_img.rfind("<context>")
+    ctx_scope = human_no_img[ctx_pos:] if ctx_pos >= 0 else human_no_img
+
+    raw_cur_date = (_extract_xml_field(ctx_scope, "current_date") or "2026-11-15").strip()
+    cur_date = raw_cur_date[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", raw_cur_date) else raw_cur_date
+    raw_route = _extract_xml_field(ctx_scope, "route_mode")
+    route_mode: Literal["global", "current"] = "current" if raw_route == "current" else "global"
+    in_src = _extract_xml_field(ctx_scope, "input_source")
+    raw_scoped_id = _extract_xml_field(ctx_scope, "scoped_person_id")
+    scoped_uid: UUID | None = None
+    if raw_scoped_id and raw_scoped_id.lower() not in ("none", "null"):
+        try:
+            scoped_uid = UUID(raw_scoped_id)
+        except ValueError:
+            scoped_uid = None
+
+    raw_scoped_tier = _extract_xml_field(ctx_scope, "scoped_person_tier")
+    scoped_tier: Tier | None = None
+    if raw_scoped_tier and raw_scoped_tier.lower() not in ("none", "null"):
+        try:
+            scoped_tier = Tier.from_any(raw_scoped_tier)
+        except ValueError:
+            scoped_tier = None
+
+    known_persons: list[KnownPersonRef] = []
+    raw_kp_str = _extract_xml_field(ctx_scope, "known_persons")
+    if raw_kp_str:
+        kp_list: Any = None
+        try:
+            kp_list = json.loads(raw_kp_str)
+        except ValueError:
+            import ast
+
+            try:
+                kp_list = ast.literal_eval(raw_kp_str)
+            except (ValueError, SyntaxError):
+                kp_list = None
+        if isinstance(kp_list, list):
+            for item in kp_list:
+                if isinstance(item, dict) and item.get("person_id") and item.get("display_name"):
+                    try:
+                        known_persons.append(
+                            KnownPersonRef(
+                                person_id=UUID(str(item["person_id"])),
+                                display_name=str(item["display_name"]),
+                                aliases=[str(a) for a in (item.get("aliases") or [])],
+                                tier=Tier.from_any(str(item.get("tier") or "crystal")),
+                                role_tag=str(item.get("role_tag") or ""),
+                            )
+                        )
+                    except (ValueError, KeyError, TypeError):
+                        continue
+
+    after_ctx_pos = ctx_scope.rfind("</context>")
+    input_scope = ctx_scope[after_ctx_pos:] if after_ctx_pos >= 0 else ctx_scope
+    user_input = _extract_xml_field(input_scope, "user_input")
+    extra_meta: dict[str, Any] = {}
+    if in_src in ("text", "voice", "image", "chat"):
+        extra_meta["input_source_override"] = in_src
+
+    requires_disambig = False
+    ocr_gt_parts: list[str] = []
+    if gpt_val.strip().startswith("{"):
+        try:
+            v1_ext = json.loads(gpt_val)
+            if isinstance(v1_ext, dict):
+                if v1_ext.get("is_venting_or_irony") is True:
+                    extra_meta["expects_venting_or_irony"] = True
+                v1_persons = v1_ext.get("persons") or []
+                if v1_ext.get("needs_disambiguation") is True and any(
+                    isinstance(p, dict) and p.get("candidate_person_ids") for p in v1_persons
+                ):
+                    requires_disambig = True
+                if (
+                    isinstance(v1_ext.get("suggest_new_person"), str)
+                    and v1_ext["suggest_new_person"].strip()
+                ):
+                    extra_meta["expects_new_person"] = v1_ext["suggest_new_person"].strip()
+                v1_facts = [f for f in (v1_ext.get("facts") or []) if isinstance(f, dict)]
+                if any(f.get("is_lunar") is True for f in v1_facts):
+                    extra_meta["expects_lunar"] = True
+                if fam == "V2_lifestyle_photo" and scoped_tier is Tier.SILVER and not v1_facts:
+                    extra_meta["is_silver_lifestyle_negative"] = True
+                    extra_meta["expect_pure_life_record"] = True
+                elif v1_facts and all(
+                    f.get("fact_type") in ("event", "note") and not f.get("trigger_date")
+                    for f in v1_facts
+                ):
+                    extra_meta["expect_pure_life_record"] = True
+                if image_rel_path is not None:
+                    for f in v1_facts:
+                        for fld in ("person_mention", "title", "content", "trigger_date"):
+                            fv = f.get(fld)
+                            if isinstance(fv, str) and fv.strip():
+                                ocr_gt_parts.append(fv.strip())
+        except ValueError:
+            pass
+
+    return PreArchiveCandidate(
+        candidate_id=cid,
+        origin_id=f"v1_hf:{cid}",
+        split=split,
+        task_family=fam,
+        target_task="extract_record",
+        source_dataset=source_dataset,
+        license_tier=license_tier,
+        input_text=user_input,
+        caption_text=user_input if fam == "V2_lifestyle_photo" else "",
+        ocr_ground_truth_text="\n".join(ocr_gt_parts),
+        image_rel_path=image_rel_path,
+        current_date=cur_date,
+        route_mode=route_mode,
+        scoped_person_id=scoped_uid,
+        scoped_person_tier=scoped_tier,
+        known_persons=known_persons,
+        requires_disambiguation_hint=requires_disambig,
+        extra_meta=extra_meta,
+    )
+
+
+def _load_v1_hf_sharegpt_dir_sync(
+    reuse_v1_hf_dir: Path | None,
+) -> tuple[
+    dict[tuple[SplitLiteral, str], dict[str, Any]], dict[SplitLiteral, list[dict[str, Any]]]
+]:
+    if reuse_v1_hf_dir is None:
+        return {}, {"train": [], "val": []}
+    if not reuse_v1_hf_dir.is_dir():
+        raise FileNotFoundError(f"--reuse-v1-hf-dir does not exist: {reuse_v1_hf_dir}")
+
+    non_extract_by_id: dict[tuple[SplitLiteral, str], dict[str, Any]] = {}
+    rows_by_split: dict[SplitLiteral, list[dict[str, Any]]] = {"train": [], "val": []}
+    split_files: tuple[tuple[SplitLiteral, str], ...] = (
+        ("train", "sft_prearchive_vision_train.jsonl"),
+        ("val", "sft_prearchive_vision_val.jsonl"),
+        ("train", "sft_prearchive_text_train.jsonl"),
+        ("val", "sft_prearchive_text_val.jsonl"),
+    )
+    for split, fname in split_files:
+        fpath = reuse_v1_hf_dir / fname
+        if not fpath.is_file():
+            continue
+        for ln in fpath.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            if not isinstance(row, dict) or not row.get("id") or not row.get("task_family"):
+                continue
+            rows_by_split[split].append(row)
+            if row.get("target_task") != "extract_record":
+                non_extract_by_id[(split, str(row["id"]))] = row
+    return non_extract_by_id, rows_by_split
+
+
 async def _call_vllm_teacher(
     client: httpx.AsyncClient,
     *,
@@ -824,7 +1085,7 @@ async def _call_vllm_teacher(
         "model": teacher_model,
         "messages": [{"role": "user", "content": user_content}],
         "temperature": temperature,
-        "max_tokens": 1024,
+        "max_tokens": 2048,
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": False},
     }
@@ -862,8 +1123,10 @@ def _prepare_teacher_dirs_sync(
     candidates_dir: Path,
     out_data_dir: Path,
     cache_path: Path | None,
+    *,
+    allow_missing_candidates_dir: bool = False,
 ) -> dict[str, str]:
-    if not candidates_dir.is_dir():
+    if not candidates_dir.is_dir() and not allow_missing_candidates_dir:
         raise FileNotFoundError(f"Missing unpacked bundle candidates directory: {candidates_dir}")
     out_data_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(DATASET_INFO_SRC, out_data_dir / "dataset_info.json")
@@ -872,28 +1135,50 @@ def _prepare_teacher_dirs_sync(
     return _load_label_cache(cache_path)
 
 
-def _read_split_jsonl_sync(split_file: Path, *, required: bool) -> list[PreArchiveCandidate] | None:
-    if not split_file.is_file():
+def _read_split_jsonl_sync(
+    candidates_dir: Path,
+    split: SplitLiteral,
+    *,
+    required: bool,
+) -> list[PreArchiveCandidate] | None:
+    primary_file = candidates_dir / f"{split}.jsonl"
+    t6_extra_file = candidates_dir / f"t6_{split}.jsonl"
+    if not primary_file.is_file() and not t6_extra_file.is_file():
         if required:
-            raise FileNotFoundError(f"Required split file missing: {split_file}")
+            raise FileNotFoundError(f"Required split file missing: {primary_file}")
         return None
-    return [
-        PreArchiveCandidate.model_validate_json(ln)
-        for ln in split_file.read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    ]
+    loaded: list[PreArchiveCandidate] = []
+    seen_ids: set[str] = set()
+    for fpath in (primary_file, t6_extra_file):
+        if not fpath.is_file():
+            continue
+        for ln in fpath.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            cand = PreArchiveCandidate.model_validate_json(ln)
+            if cand.candidate_id not in seen_ids:
+                seen_ids.add(cand.candidate_id)
+                loaded.append(cand)
+    return loaded
 
 
 def _prepare_candidate_image_sync(
-    bundle_dir: Path,
+    image_search_roots: Sequence[Path],
     out_data_dir: Path,
     image_rel_path: str,
     *,
     load_bytes: bool,
 ) -> bytes | None:
-    src_img = bundle_dir / image_rel_path
-    if not src_img.is_file():
-        raise FileNotFoundError(f"Missing candidate WebP image: {src_img}")
+    src_img: Path | None = None
+    for root in image_search_roots:
+        candidate_path = root / image_rel_path
+        if candidate_path.is_file():
+            src_img = candidate_path
+            break
+    if src_img is None:
+        raise FileNotFoundError(
+            f"Missing candidate WebP image {image_rel_path!r} across {[str(r) for r in image_search_roots]}"
+        )
     _materialize_image_into_lf_data(src_img, out_data_dir / image_rel_path)
     return src_img.read_bytes() if load_bytes else None
 
@@ -913,13 +1198,21 @@ def _write_sft_outputs_sync(
     out_data_dir: Path,
     file_targets: Sequence[tuple[str, Sequence[dict[str, Any]]]],
     manifest: LabelingManifest,
+    *,
+    emit_v2_aliases: bool = False,
 ) -> None:
     for fname, rows in file_targets:
         out_file = out_data_dir / fname
-        out_file.write_text(
-            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
-            encoding="utf-8",
-        )
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        out_file.write_text(payload, encoding="utf-8")
+        if emit_v2_aliases and fname.startswith("sft_prearchive_"):
+            v2_fname = fname.replace("sft_prearchive_", "sft_prearchive_v2_", 1)
+            v2_file = out_data_dir / v2_fname
+            if not v2_file.exists():
+                try:
+                    os.link(out_file, v2_file)
+                except OSError:
+                    v2_file.write_text(payload, encoding="utf-8")
     (out_data_dir / "labeling_manifest.json").write_text(
         manifest.model_dump_json(indent=2) + "\n",
         encoding="utf-8",
@@ -931,6 +1224,9 @@ async def label_and_export_sft_corpora(
     bundle_dir: Path,
     out_data_dir: Path,
     cache_path: Path | None = None,
+    reuse_v1_hf_dir: Path | None = None,
+    images_dir: Path | None = None,
+    schema_version: Literal["auto", "v1", "v2"] = "auto",
     teacher_base_url: str = "http://127.0.0.1:18008/v1",
     teacher_model: str = "Qwen/Qwen3-VL-32B-Instruct",
     teacher_api_key: str = "EMPTY",
@@ -939,17 +1235,68 @@ async def label_and_export_sft_corpora(
     quota_overrides: Mapping[TaskFamilyLiteral, Mapping[SplitLiteral, int]] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> LabelingManifest:
-    """Run Best-of-3 32B teacher labeling + Gates 1..7 and emit `sft_prearchive_*_{train,val}.jsonl`."""
+    """Run Best-of-3 32B teacher labeling + Gates 1..8 and emit `sft_prearchive_*_{train,val}.jsonl`."""
     candidates_dir = bundle_dir / "candidates"
     cached_outputs = await asyncio.to_thread(
         _prepare_teacher_dirs_sync,
         candidates_dir,
         out_data_dir,
         cache_path,
+        allow_missing_candidates_dir=(reuse_v1_hf_dir is not None),
+    )
+    v1_non_extract_by_id, v1_rows_by_split = await asyncio.to_thread(
+        _load_v1_hf_sharegpt_dir_sync,
+        reuse_v1_hf_dir,
     )
 
+    import tempfile
+
+    image_search_roots: list[Path] = [bundle_dir]
+    if images_dir is not None:
+        image_search_roots.append(images_dir)
+    if reuse_v1_hf_dir is not None:
+        image_search_roots.append(reuse_v1_hf_dir)
+    image_search_roots.append(
+        Path(tempfile.gettempdir()) / "mw_prearchive_phase_a" / "rendered_assets"
+    )
+
+    split_candidates_map: dict[SplitLiteral, list[PreArchiveCandidate] | None] = {}
+    has_t6_candidates = False
+    for sp in TRAIN_VAL_SPLITS:
+        raw_cands = await asyncio.to_thread(
+            _read_split_jsonl_sync,
+            candidates_dir,
+            sp,
+            required=(strict_production_quotas and reuse_v1_hf_dir is None),
+        )
+        merged_list = list(raw_cands or [])
+        seen_cids = {c.candidate_id for c in merged_list}
+        for v1_row in v1_rows_by_split[sp]:
+            rid = str(v1_row["id"])
+            if rid not in seen_cids:
+                seen_cids.add(rid)
+                merged_list.append(_reconstruct_candidate_from_v1_sharegpt_row(v1_row, split=sp))
+        if any(c.task_family == "T6_multiperson_colloquial_journal" for c in merged_list):
+            has_t6_candidates = True
+        split_candidates_map[sp] = merged_list if (merged_list or raw_cands is not None) else None
+
+    if schema_version == "auto":
+        effective_schema_version: Literal["v1", "v2"] = (
+            "v2" if (reuse_v1_hf_dir is not None or has_t6_candidates) else "v1"
+        )
+    else:
+        effective_schema_version = schema_version
+
+    enforce_v2_gate8 = effective_schema_version == "v2"
+
     registry = PromptRegistry()
-    quotas = quota_overrides if quota_overrides is not None else SPEC_TRAIN_VAL_QUOTAS
+    if quota_overrides is not None:
+        quotas: Mapping[TaskFamilyLiteral, Mapping[SplitLiteral, int]] = quota_overrides
+    elif effective_schema_version == "v2":
+        quotas = SPEC_TRAIN_VAL_QUOTAS
+    else:
+        quotas = SPEC_V1_TRAIN_VAL_QUOTAS
+
     sem = asyncio.Semaphore(max(1, concurrency))
     cache_lock = asyncio.Lock()
     dedup_lock = asyncio.Lock()
@@ -975,18 +1322,65 @@ async def label_and_export_sft_corpora(
         ) -> tuple[dict[str, Any], Any] | None:
             nonlocal dropped_candidates, teacher_api_calls, cached_hits
 
-            prod_prompt = render_production_prompt(cand, registry)
+            target_task = cand.resolved_target_task()
+            reused_v1_row = (
+                v1_non_extract_by_id.get((cand.split, cand.candidate_id))
+                if target_task != "extract_record"
+                else None
+            )
+            bypass_teacher_img_bytes = (
+                cand.task_family == "V1_chat_screenshot"
+                or reused_v1_row is not None
+                or (target_task != "extract_record" and bool(cand.deterministic_output_json))
+            )
+
             img_bytes: bytes | None = None
             if cand.image_rel_path:
                 img_bytes = await asyncio.to_thread(
                     _prepare_candidate_image_sync,
-                    bundle_dir,
+                    image_search_roots,
                     out_data_dir,
                     cand.image_rel_path,
-                    load_bytes=(cand.task_family != "V1_chat_screenshot"),
+                    load_bytes=(not bypass_teacher_img_bytes),
                 )
 
-            # 1. V1_chat_screenshot uses deterministic Playwright render truth (0 teacher API calls!)
+            # 1a. Direct reuse of verified v1 non-extract ShareGPT rows (V1, V2/V3 parse, T3, T4, T5 -> 0 API calls!)
+            if reused_v1_row is not None:
+                reused_convs = reused_v1_row.get("conversations") or []
+                reused_human = (
+                    str(reused_convs[0].get("value") or "")
+                    if len(reused_convs) >= 1
+                    else render_production_prompt(cand, registry)
+                )
+                reused_gpt = (
+                    str(reused_convs[1].get("value") or "") if len(reused_convs) >= 2 else ""
+                )
+                async with dedup_lock:
+                    if tracker.accepted_count >= tracker.target_quota:
+                        return None
+                    verdict = verify_labeled_sample(
+                        cand,
+                        reused_gpt,
+                        deduplicator=tracker.split_dedup,
+                        enforce_v2_gate8=False,
+                    )
+                    if not verdict.passed or verdict.parsed_payload is None:
+                        dropped_candidates += 1
+                        return None
+                    tracker.accepted_count += 1
+                    cached_hits += 1
+                canonical = _canonicalize_payload_text(verdict.parsed_payload)
+                return (
+                    _build_sharegpt_row(cand, reused_human, canonical),
+                    verdict.parsed_payload,
+                )
+
+            prod_prompt = str(
+                cand.extra_meta.get("_reused_v1_human_prompt")
+                or render_production_prompt(cand, registry)
+            )
+
+            # 1b. V1_chat_screenshot uses deterministic Playwright render truth (0 teacher API calls!)
             if cand.task_family == "V1_chat_screenshot" and cand.deterministic_output_json:
                 async with dedup_lock:
                     if tracker.accepted_count >= tracker.target_quota:
@@ -995,6 +1389,7 @@ async def label_and_export_sft_corpora(
                         cand,
                         cand.deterministic_output_json,
                         deduplicator=tracker.split_dedup,
+                        enforce_v2_gate8=False,
                     )
                     if not verdict.passed or verdict.parsed_payload is None:
                         dropped_candidates += 1
@@ -1009,10 +1404,15 @@ async def label_and_export_sft_corpora(
             # 2. Check incremental resume cache
             if cand.candidate_id in cached_outputs:
                 cached_raw = cached_outputs[cand.candidate_id]
-                g16 = verify_labeled_sample(cand, cached_raw, deduplicator=None)
-                if g16.passed and g16.parsed_payload is not None:
+                g18 = verify_labeled_sample(
+                    cand,
+                    cached_raw,
+                    deduplicator=None,
+                    enforce_v2_gate8=enforce_v2_gate8,
+                )
+                if g18.passed and g18.parsed_payload is not None:
                     sem_ok, _, norm_payload = _verify_semantic_and_anti_memo(
-                        cand, g16.parsed_payload
+                        cand, g18.parsed_payload
                     )
                     if sem_ok:
                         canonical = _canonicalize_payload_text(norm_payload)
@@ -1020,7 +1420,10 @@ async def label_and_export_sft_corpora(
                             if tracker.accepted_count >= tracker.target_quota:
                                 return None
                             g7 = verify_labeled_sample(
-                                cand, canonical, deduplicator=tracker.split_dedup
+                                cand,
+                                canonical,
+                                deduplicator=tracker.split_dedup,
+                                enforce_v2_gate8=enforce_v2_gate8,
                             )
                             if g7.passed:
                                 tracker.accepted_count += 1
@@ -1043,13 +1446,14 @@ async def label_and_export_sft_corpora(
                         cand,
                         prod_prompt,
                         retry_reasons=last_reasons,
+                        enforce_v2_gate8=enforce_v2_gate8,
                     )
                     try:
                         raw_out = await _call_vllm_teacher(
                             http_client,
                             teacher_model=teacher_model,
                             teacher_prompt=teacher_prompt,
-                            target_task=cand.resolved_target_task(),
+                            target_task=target_task,
                             image_bytes=img_bytes,
                             temperature=temp,
                             api_key=teacher_api_key,
@@ -1061,13 +1465,18 @@ async def label_and_export_sft_corpora(
                         teacher_api_calls += 1
 
                     raw_out = _prune_auxiliary_right_bubble_notes(cand, raw_out)
-                    g16 = verify_labeled_sample(cand, raw_out, deduplicator=None)
-                    if not g16.passed or g16.parsed_payload is None:
-                        last_reasons = list(g16.reasons)
+                    g18 = verify_labeled_sample(
+                        cand,
+                        raw_out,
+                        deduplicator=None,
+                        enforce_v2_gate8=enforce_v2_gate8,
+                    )
+                    if not g18.passed or g18.parsed_payload is None:
+                        last_reasons = list(g18.reasons)
                         continue
 
                     sem_ok, sem_reasons, norm_payload = _verify_semantic_and_anti_memo(
-                        cand, g16.parsed_payload
+                        cand, g18.parsed_payload
                     )
                     if not sem_ok:
                         last_reasons = sem_reasons
@@ -1095,7 +1504,12 @@ async def label_and_export_sft_corpora(
                 async with dedup_lock:
                     if tracker.accepted_count >= tracker.target_quota:
                         return None
-                    g7 = verify_labeled_sample(cand, canonical, deduplicator=tracker.split_dedup)
+                    g7 = verify_labeled_sample(
+                        cand,
+                        canonical,
+                        deduplicator=tracker.split_dedup,
+                        enforce_v2_gate8=enforce_v2_gate8,
+                    )
                     if not g7.passed:
                         dropped_candidates += 1
                         return None
@@ -1104,12 +1518,7 @@ async def label_and_export_sft_corpora(
                 return _build_sharegpt_row(cand, prod_prompt, canonical), chosen_payload
 
         for split in TRAIN_VAL_SPLITS:
-            split_file = candidates_dir / f"{split}.jsonl"
-            raw_candidates = await asyncio.to_thread(
-                _read_split_jsonl_sync,
-                split_file,
-                required=strict_production_quotas,
-            )
+            raw_candidates = split_candidates_map[split]
             if raw_candidates is None:
                 continue
 
@@ -1120,6 +1529,10 @@ async def label_and_export_sft_corpora(
             split_dedup = NgramDeduplicator(threshold=0.72)
 
             for family in (*VISION_FAMILIES, *TEXT_FAMILIES):
+                if (strict_production_quotas or quota_overrides is not None) and (
+                    family not in quotas or quotas[family].get(split, 0) <= 0
+                ):
+                    continue
                 fam_pool = _interleave_candidates_for_stratified_quota(by_family.get(family, []))
                 if cached_outputs:
                     fam_pool.sort(key=lambda c: 0 if c.candidate_id in cached_outputs else 1)
@@ -1174,15 +1587,25 @@ async def label_and_export_sft_corpora(
         )
 
     if strict_production_quotas:
-        if len(vision_rows_by_split["train"]) != 1620 or len(vision_rows_by_split["val"]) != 180:
+        exp_vis_train = sum(quotas.get(f, {}).get("train", 0) for f in VISION_FAMILIES)
+        exp_vis_val = sum(quotas.get(f, {}).get("val", 0) for f in VISION_FAMILIES)
+        exp_txt_train = sum(quotas.get(f, {}).get("train", 0) for f in TEXT_FAMILIES)
+        exp_txt_val = sum(quotas.get(f, {}).get("val", 0) for f in TEXT_FAMILIES)
+        if (
+            len(vision_rows_by_split["train"]) != exp_vis_train
+            or len(vision_rows_by_split["val"]) != exp_vis_val
+        ):
             raise ValueError(
                 f"Vision SFT counts {len(vision_rows_by_split['train'])}/{len(vision_rows_by_split['val'])} "
-                "!= expected 1620/180"
+                f"!= expected {exp_vis_train}/{exp_vis_val}"
             )
-        if len(text_rows_by_split["train"]) != 2610 or len(text_rows_by_split["val"]) != 290:
+        if (
+            len(text_rows_by_split["train"]) != exp_txt_train
+            or len(text_rows_by_split["val"]) != exp_txt_val
+        ):
             raise ValueError(
                 f"Text SFT counts {len(text_rows_by_split['train'])}/{len(text_rows_by_split['val'])} "
-                "!= expected 2610/290"
+                f"!= expected {exp_txt_train}/{exp_txt_val}"
             )
 
     fact_audit = audit_fact_type_distribution(all_extract_outputs)
@@ -1206,17 +1629,41 @@ async def label_and_export_sft_corpora(
         counts_by_family=dict(counts_by_family),
         fact_distribution=fact_audit,
     )
-    await asyncio.to_thread(_write_sft_outputs_sync, out_data_dir, file_targets, manifest)
+    await asyncio.to_thread(
+        _write_sft_outputs_sync,
+        out_data_dir,
+        file_targets,
+        manifest,
+        emit_v2_aliases=(effective_schema_version == "v2"),
+    )
     return manifest
 
 
 async def _async_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Step B2: Qwen3-VL-32B-Instruct teacher labeling + 7-gate ShareGPT export."
+        description="Step B2: Qwen3-VL-32B-Instruct teacher labeling + 8-gate ShareGPT export."
     )
     parser.add_argument("--bundle-dir", type=Path, required=True)
     parser.add_argument("--out-data-dir", type=Path, required=True)
     parser.add_argument("--cache-path", type=Path, default=None)
+    parser.add_argument(
+        "--reuse-v1-hf-dir",
+        type=Path,
+        default=None,
+        help="Optional unpacked v1 HF dataset dir (reuses V1/T3/T4/T5 & parse_screenshot rows with 0 teacher calls).",
+    )
+    parser.add_argument(
+        "--images-dir",
+        type=Path,
+        default=None,
+        help="Optional extra directory containing V1..V3 WebP assets.",
+    )
+    parser.add_argument(
+        "--schema-version",
+        choices=("auto", "v1", "v2"),
+        default="auto",
+        help="Schema & gate enforcement level ('auto' enables v2 Gate 8 when T6 or --reuse-v1-hf-dir is used).",
+    )
     parser.add_argument("--teacher-base-url", default="http://127.0.0.1:18008/v1")
     parser.add_argument("--teacher-model", default="Qwen/Qwen3-VL-32B-Instruct")
     parser.add_argument("--teacher-api-key", default="EMPTY")
@@ -1224,7 +1671,7 @@ async def _async_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--allow-partial-quotas",
         action="store_true",
-        help="Disable exact 4,230/470 quota assertion (for smoke/unit runs only).",
+        help="Disable exact production quota assertion (for smoke/unit runs only).",
     )
     args = parser.parse_args(argv)
 
@@ -1232,6 +1679,9 @@ async def _async_main(argv: list[str] | None = None) -> int:
         bundle_dir=args.bundle_dir,
         out_data_dir=args.out_data_dir,
         cache_path=args.cache_path,
+        reuse_v1_hf_dir=args.reuse_v1_hf_dir,
+        images_dir=args.images_dir,
+        schema_version=args.schema_version,
         teacher_base_url=args.teacher_base_url,
         teacher_model=args.teacher_model,
         teacher_api_key=args.teacher_api_key,

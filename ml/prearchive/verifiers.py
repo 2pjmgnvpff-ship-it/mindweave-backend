@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import re
@@ -39,7 +40,7 @@ from mindweave.modules.capture.domain.screenshot_rules import (
     strip_wechat_quoted_blocks,
 )
 from mindweave.modules.reminders.domain.chinese_temporal import parse_colloquial_cny_amount
-from mindweave.shared.enums import FactType, SourceSpeaker
+from mindweave.shared.enums import FactType, SafetyCategory, SourceSpeaker, Tier
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,6 +48,12 @@ DEFAULT_BENCHMARK_PATHS: tuple[Path, ...] = (
     REPO_ROOT / "tests" / "fixtures" / "eval_youth_friendship_v2.jsonl",
     REPO_ROOT / "evals" / "cases" / "youth_friendship_tombench_60cases.json",
     REPO_ROOT / "tests" / "fixtures" / "raw_inbox_youth_corpus.json",
+)
+VOICE_FIXTURES_MANIFEST_PATH = (
+    REPO_ROOT / "ios" / "MindWeaveUITests" / "VoiceFixtures" / "manifest.json"
+)
+COLLOQUIAL_V2_EVAL_PATH = (
+    REPO_ROOT / "evals" / "cases" / "organ1_colloquial_multiperson_v2_eval.jsonl"
 )
 
 FORBIDDEN_UNCONSENTED_OR_COPYLEFT_MARKERS: tuple[str, ...] = (
@@ -299,9 +306,9 @@ class NgramDeduplicator:
 
 @dataclass(slots=True)
 class BenchmarkLeakageBlocker:
-    """Blocks any upstream record overlapping MindWeave's 125 golden evals or 44 youth captures."""
+    """Blocks any upstream record overlapping MindWeave golden/youth evals or iOS Simulator voice clips."""
 
-    jaccard_threshold: float = 0.55
+    jaccard_threshold: float = 0.45
     min_clause_chars: int = 8
     _exact_full_norms: set[str] = field(default_factory=set)
     _clause_norms: tuple[str, ...] = field(default_factory=tuple)
@@ -316,7 +323,7 @@ class BenchmarkLeakageBlocker:
         full_texts: Iterable[str],
         clause_texts: Iterable[str] = (),
         *,
-        jaccard_threshold: float = 0.55,
+        jaccard_threshold: float = 0.45,
         min_clause_chars: int = 8,
     ) -> BenchmarkLeakageBlocker:
         blocker = cls(jaccard_threshold=jaccard_threshold, min_clause_chars=min_clause_chars)
@@ -341,34 +348,29 @@ class BenchmarkLeakageBlocker:
         cls,
         paths: Sequence[Path] = DEFAULT_BENCHMARK_PATHS,
         *,
-        jaccard_threshold: float = 0.55,
+        jaccard_threshold: float = 0.45,
+        include_v2_benchmarks: bool = True,
     ) -> BenchmarkLeakageBlocker:
         full_texts: list[str] = []
         clause_texts: list[str] = []
 
+        resolved_paths: list[Path] = []
+        seen_paths: set[Path] = set()
         for path in paths:
             if not path.is_file():
                 raise FileNotFoundError(f"Required benchmark isolation file missing: {path}")
-            content = path.read_text(encoding="utf-8")
-            if path.suffix == ".jsonl":
-                for line in content.splitlines():
-                    if not line.strip():
-                        continue
-                    row = json.loads(line)
-                    _collect_benchmark_row_texts(row, full_texts, clause_texts)
-            else:
-                parsed = json.loads(content)
-                if isinstance(parsed, list):
-                    for item in parsed:
-                        if isinstance(item, dict):
-                            _collect_benchmark_row_texts(item, full_texts, clause_texts)
-                elif isinstance(parsed, dict):
-                    for cap in parsed.get("captures", []):
-                        if isinstance(cap, dict):
-                            _collect_youth_capture_texts(cap, full_texts, clause_texts)
-                    media_credits = parsed.get("media_credits")
-                    if isinstance(media_credits, dict):
-                        _collect_youth_media_credits(media_credits, full_texts, clause_texts)
+            resolved_paths.append(path)
+            seen_paths.add(path.resolve())
+
+        if include_v2_benchmarks:
+            for extra_path in (VOICE_FIXTURES_MANIFEST_PATH, COLLOQUIAL_V2_EVAL_PATH):
+                if extra_path.is_file() and extra_path.resolve() not in seen_paths:
+                    resolved_paths.append(extra_path)
+                    seen_paths.add(extra_path.resolve())
+
+        for path in resolved_paths:
+            _load_benchmark_file_into_lists(path, full_texts, clause_texts)
+
         return cls.from_texts(
             full_texts,
             clause_texts,
@@ -392,15 +394,75 @@ class BenchmarkLeakageBlocker:
         return not is_unique
 
 
+def _load_benchmark_file_into_lists(
+    path: Path,
+    full_texts: list[str],
+    clause_texts: list[str],
+) -> None:
+    content = path.read_text(encoding="utf-8")
+    if path.suffix == ".jsonl":
+        for line in content.splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if isinstance(row, dict):
+                _collect_benchmark_row_texts(row, full_texts, clause_texts)
+        return
+
+    parsed = json.loads(content)
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, dict):
+                _collect_benchmark_row_texts(item, full_texts, clause_texts)
+    elif isinstance(parsed, dict):
+        for cap in parsed.get("captures", []):
+            if isinstance(cap, dict):
+                _collect_youth_capture_texts(cap, full_texts, clause_texts)
+        media_credits = parsed.get("media_credits")
+        if isinstance(media_credits, dict):
+            _collect_youth_media_credits(media_credits, full_texts, clause_texts)
+        clips = parsed.get("clips")
+        if isinstance(clips, list):
+            _collect_voice_fixture_clips(clips, full_texts, clause_texts)
+        cases = parsed.get("cases")
+        if isinstance(cases, list):
+            for case_item in cases:
+                if isinstance(case_item, dict):
+                    _collect_benchmark_row_texts(case_item, full_texts, clause_texts)
+
+
 def _collect_benchmark_row_texts(
     row: dict[str, Any],
     full_texts: list[str],
     clause_texts: list[str],
 ) -> None:
-    for key in ("user_query", "description", "rubric"):
+    for key in (
+        "input_text",
+        "text",
+        "transcript",
+        "ground_truth_transcript",
+        "user_input",
+        "raw_text",
+        "clean_speech_script",
+        "user_query",
+        "description",
+        "rubric",
+    ):
         val = row.get(key)
         if isinstance(val, str) and val.strip():
             full_texts.append(val)
+            if key in (
+                "input_text",
+                "text",
+                "transcript",
+                "ground_truth_transcript",
+                "user_input",
+                "raw_text",
+                "clean_speech_script",
+            ):
+                for seg in re.split(r"[\n。！？!?；;]", val):
+                    if len(normalize_for_overlap(seg)) >= 10:
+                        clause_texts.append(seg)
     for list_key in ("expected_ground_truth",):
         items = row.get(list_key)
         if isinstance(items, list):
@@ -422,6 +484,42 @@ def _collect_benchmark_row_texts(
         ref_gt = expected.get("reference_ground_truth")
         if isinstance(ref_gt, list):
             clause_texts.extend(str(x) for x in ref_gt if isinstance(x, str))
+
+
+def _collect_voice_fixture_clips(
+    clips: list[Any],
+    full_texts: list[str],
+    clause_texts: list[str],
+) -> None:
+    """Extract spoken transcripts and scenario descriptions from Simulator `VoiceFixtures/manifest.json`."""
+    for clip in clips:
+        if not isinstance(clip, dict):
+            continue
+        for key in ("ground_truth_transcript", "scenario"):
+            val = clip.get(key)
+            if isinstance(val, str) and val.strip():
+                full_texts.append(val)
+                if key == "ground_truth_transcript":
+                    for seg in re.split(r"[\n。！？!?；;]", val):
+                        if len(normalize_for_overlap(seg)) >= 10:
+                            clause_texts.append(seg)
+        ideal = clip.get("expected_ideal_split")
+        if isinstance(ideal, dict):
+            sfe = ideal.get("story_first_expectation")
+            if isinstance(sfe, str) and sfe.strip():
+                full_texts.append(sfe)
+            per_p = ideal.get("per_person_expectations")
+            if isinstance(per_p, dict):
+                for p_exp in per_p.values():
+                    if isinstance(p_exp, dict):
+                        p_story = p_exp.get("primary_story")
+                        if isinstance(p_story, str) and p_story.strip():
+                            full_texts.append(p_story)
+            recalls = ideal.get("expected_recalls")
+            if isinstance(recalls, list):
+                for rec in recalls:
+                    if isinstance(rec, str) and rec.strip():
+                        full_texts.append(rec)
 
 
 def _collect_youth_capture_texts(
@@ -506,6 +604,14 @@ def _extract_semantic_dedup_surface(
             ]
         )
     elif isinstance(parsed_payload, ExtractRecordOutput):
+        for pj in parsed_payload.person_journals:
+            j_prose = " ".join(
+                s
+                for s in (pj.person_mention.strip(), pj.card_title.strip(), pj.journal_body.strip())
+                if s
+            )
+            if j_prose:
+                parts.append(j_prose)
         for f in parsed_payload.facts:
             fact_prose = " ".join(
                 s for s in (f.person_mention.strip(), f.title.strip(), f.content.strip()) if s
@@ -540,8 +646,9 @@ def verify_labeled_sample(
     raw_output_text: str,
     *,
     deduplicator: NgramDeduplicator | None = None,
+    enforce_v2_gate8: bool | None = None,
 ) -> GateVerdict:
-    """Enforce all 7 deterministic Python truth gates (Spec Section 5.1) sequentially."""
+    """Enforce deterministic Python truth gates (Gates 1..8, Spec Section 5.1) sequentially."""
     # Gate 1: Frozen Pydantic Schema / T5 Text Length
     g1_ok, parsed_payload, g1_reasons = _verify_gate1_schema(candidate, raw_output_text)
     if not g1_ok or parsed_payload is None:
@@ -600,6 +707,20 @@ def verify_labeled_sample(
             failed_gate="gate6_pleasantry_and_bounds",
             failed_gate_index=6,
             reasons=g6_reasons,
+        )
+
+    # Gate 8: Organ-1 v2 Journal Completeness, Cold-Start Tiering & Recurrence Ownership
+    g8_reasons = _verify_gate8_v2_journal_and_recurrence(
+        candidate,
+        parsed_payload,
+        enforce_v2_gate8=enforce_v2_gate8,
+    )
+    if g8_reasons:
+        return GateVerdict(
+            passed=False,
+            failed_gate="gate8_v2_journal_and_recurrence",
+            failed_gate_index=8,
+            reasons=g8_reasons,
         )
 
     # Gate 7: NgramDeduplicator Anti-Template Entropy (< 0.72)
@@ -1359,5 +1480,482 @@ def _verify_gate6_pleasantry_and_bounds(
                 reasons.append(
                     "Dietary safety reversal requires action='conflict_hold' and non-empty dietary_conflict_indices"
                 )
+
+    return reasons
+
+
+_FORBIDDEN_LEGACY_SILVER_TERM = "\u94f6\u76fe"
+_SELF_PRONOUN_MENTIONS = frozenset({"我", "本人", "自己", "用户", "记录者", "丘比特"})
+_PHANTOM_BYSTANDER_EXACT = frozenset(
+    {
+        "老板",
+        "店老板",
+        "摊主",
+        "店主",
+        "烧烤老板",
+        "烧烤摊老板",
+        "砂锅摊老板",
+        "夜宵摊老板",
+        "面馆老板",
+        "花店老板",
+        "服务员",
+        "店员",
+        "咖啡师",
+        "前台",
+        "民宿前台",
+        "外卖小哥",
+        "外卖员",
+        "外卖骑手",
+        "骑手",
+        "快递员",
+        "司机",
+        "网约车司机",
+        "出租车司机",
+        "代驾司机",
+        "主唱",
+        "驻唱歌手",
+        "街头艺人",
+        "未知人物",
+        "某人",
+        "路人",
+        "朋友",
+        "同事",
+        "对方",
+        "人家",
+    }
+)
+
+
+def _is_valid_iso_calendar_date(raw_date: str | None) -> bool:
+    if not raw_date or not isinstance(raw_date, str):
+        return False
+    cleaned = raw_date.strip()
+    if len(cleaned) != 10:
+        return False
+    try:
+        dt.date.fromisoformat(cleaned)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_phantom_bystander_or_possessive(
+    mention: str,
+    *,
+    extra_forbidden: frozenset[str] = frozenset(),
+    known_names_lower: frozenset[str] = frozenset(),
+) -> bool:
+    clean = (mention or "").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if low in known_names_lower:
+        return False
+    if low in extra_forbidden or clean in _PHANTOM_BYSTANDER_EXACT:
+        return True
+    if clean.endswith("的主人") or clean.endswith("的老板") or clean.endswith("的店员"):
+        return True
+    return False
+
+
+def _canonical_person_token(
+    mention: str,
+    person_id: UUID | None,
+    *,
+    known_by_id: dict[UUID, KnownPersonRef],
+    alias_to_canon: dict[str, str],
+) -> str:
+    if person_id is not None and person_id in known_by_id:
+        return f"id:{person_id}"
+    clean = (mention or "").strip().lower()
+    if not clean:
+        return ""
+    return alias_to_canon.get(clean, f"name:{clean}")
+
+
+def _verify_gate8_v2_journal_and_recurrence(
+    candidate: PreArchiveCandidate,
+    parsed_payload: Any,
+    *,
+    enforce_v2_gate8: bool | None = None,
+) -> list[str]:
+    """Enforce Spec §5.1 Gate 8: cross-person yearly anti-bleed, reminder anchors, journals & tiers."""
+    if enforce_v2_gate8 is False or not isinstance(parsed_payload, ExtractRecordOutput):
+        return []
+
+    require_v2_journals = (
+        True
+        if enforce_v2_gate8 is True
+        else (
+            candidate.task_family == "T6_multiperson_colloquial_journal"
+            or candidate.extra_meta.get("schema_version") == "v2"
+            or candidate.extra_meta.get("enforce_v2_gate8") is True
+        )
+    )
+
+    reasons: list[str] = []
+
+    # Crisis hard-invariant: crisis / violence_victim outputs must clear facts & person_journals
+    if parsed_payload.crisis_flag or parsed_payload.safety_flag in (
+        SafetyCategory.CRISIS,
+        SafetyCategory.VIOLENCE_VICTIM,
+    ):
+        if parsed_payload.facts or parsed_payload.person_journals:
+            reasons.append("Crisis output must emit empty facts=[] and person_journals=[]")
+        return reasons
+
+    # Global ban on legacy silver term across all output strings
+    all_output_strings: list[str] = [
+        *(p.mention for p in parsed_payload.persons),
+        *(p.suggested_role_tag for p in parsed_payload.persons),
+        *(parsed_payload.suggest_new_persons),
+        *(pj.person_mention for pj in parsed_payload.person_journals),
+        *(pj.card_title for pj in parsed_payload.person_journals),
+        *(pj.journal_body for pj in parsed_payload.person_journals),
+        *(f.person_mention for f in parsed_payload.facts),
+        *(f.title for f in parsed_payload.facts),
+        *(f.content for f in parsed_payload.facts),
+    ]
+    if any(_FORBIDDEN_LEGACY_SILVER_TERM in (s or "") for s in all_output_strings):
+        reasons.append("Forbidden legacy silver term detected; must use canonical '银箭'")
+
+    known_by_id: dict[UUID, KnownPersonRef] = {kp.person_id: kp for kp in candidate.known_persons}
+    alias_to_canon: dict[str, str] = {}
+    known_names_lower_set: set[str] = set()
+    for kp in candidate.known_persons:
+        canon_val = f"id:{kp.person_id}"
+        for nm in (kp.display_name, *kp.aliases):
+            clean_nm = nm.strip().lower()
+            if clean_nm:
+                alias_to_canon[clean_nm] = canon_val
+                known_names_lower_set.add(clean_nm)
+    known_names_lower = frozenset(known_names_lower_set)
+
+    # Phantom bystander / possessive descriptor guard
+    raw_forbidden_meta = candidate.extra_meta.get("forbidden_phantom_mentions") or []
+    extra_forbidden = frozenset(
+        str(x).strip().lower() for x in raw_forbidden_meta if str(x).strip()
+    )
+    if require_v2_journals or extra_forbidden:
+        for idx, p in enumerate(parsed_payload.persons):
+            if _is_phantom_bystander_or_possessive(
+                p.mention,
+                extra_forbidden=extra_forbidden,
+                known_names_lower=known_names_lower,
+            ):
+                reasons.append(
+                    f"persons[{idx}].mention {p.mention!r} is a forbidden bystander/possessive descriptor"
+                )
+        for nm in parsed_payload.suggest_new_persons:
+            if _is_phantom_bystander_or_possessive(
+                nm,
+                extra_forbidden=extra_forbidden,
+                known_names_lower=known_names_lower,
+            ):
+                reasons.append(
+                    f"suggest_new_persons entry {nm!r} is a forbidden bystander/possessive descriptor"
+                )
+        for idx, pj in enumerate(parsed_payload.person_journals):
+            if _is_phantom_bystander_or_possessive(
+                pj.person_mention,
+                extra_forbidden=extra_forbidden,
+                known_names_lower=known_names_lower,
+            ):
+                reasons.append(
+                    f"person_journals[{idx}].person_mention {pj.person_mention!r} is a forbidden bystander"
+                )
+        for idx, f in enumerate(parsed_payload.facts):
+            if _is_phantom_bystander_or_possessive(
+                f.person_mention,
+                extra_forbidden=extra_forbidden,
+                known_names_lower=known_names_lower,
+            ):
+                reasons.append(
+                    f"facts[{idx}].person_mention {f.person_mention!r} is a forbidden bystander"
+                )
+
+    # (a) Reject cross-person reminder_recurrence == "yearly" bleed
+    coactors_lower: set[str] = set()
+    raw_coactors = candidate.extra_meta.get("cross_person_birthday_coactors")
+    if isinstance(raw_coactors, (list, tuple, set)):
+        for item in raw_coactors:
+            if str(item).strip():
+                coactors_lower.add(str(item).strip().lower())
+    single_coactor = candidate.extra_meta.get("cross_person_birthday_coactor")
+    if isinstance(single_coactor, str) and single_coactor.strip():
+        coactors_lower.add(single_coactor.strip().lower())
+    elif isinstance(single_coactor, (list, tuple, set)):
+        for item in single_coactor:
+            if str(item).strip():
+                coactors_lower.add(str(item).strip().lower())
+
+    bday_owner_raw = str(candidate.extra_meta.get("birthday_owner") or "").strip().lower()
+    all_extracted_mentions = [
+        p.mention.strip() for p in parsed_payload.persons if p.mention.strip()
+    ]
+
+    for idx, fact in enumerate(parsed_payload.facts):
+        if fact.reminder_recurrence != "yearly":
+            continue
+        f_names = {fact.person_mention.strip().lower()}
+        if fact.person_id is not None and fact.person_id in known_by_id:
+            kp = known_by_id[fact.person_id]
+            f_names.add(kp.display_name.strip().lower())
+            f_names.update(a.strip().lower() for a in kp.aliases if a.strip())
+
+        if f_names & coactors_lower:
+            reasons.append(
+                f"facts[{idx}] cross-person yearly bleed: co-actor {fact.person_mention!r} "
+                "must not receive reminder_recurrence='yearly'"
+            )
+            continue
+        if bday_owner_raw and bday_owner_raw not in f_names:
+            reasons.append(
+                f"facts[{idx}] reminder_recurrence='yearly' assigned to {fact.person_mention!r} "
+                f"instead of birthday_owner={bday_owner_raw!r}"
+            )
+            continue
+        if require_v2_journals:
+            fact_blob = f"{fact.title} {fact.content}"
+            for other_nm in all_extracted_mentions:
+                if other_nm.lower() in f_names:
+                    continue
+                if any(
+                    cue in fact_blob
+                    for cue in (
+                        f"给{other_nm}过生日",
+                        f"为{other_nm}庆生",
+                        f"{other_nm}过生日",
+                        f"{other_nm}的生日",
+                    )
+                ):
+                    reasons.append(
+                        f"facts[{idx}] cross-person yearly bleed: {fact.person_mention!r} fact "
+                        f"references {other_nm!r}'s birthday with reminder_recurrence='yearly'"
+                    )
+                    break
+
+    # (b) Valid date/lunar anchor for should_remind == True, pure life zero-reminder & self-correction
+    is_pure_life = candidate.extra_meta.get("is_pure_life_record") is True or (
+        require_v2_journals and candidate.extra_meta.get("expect_pure_life_record") is True
+    )
+    retracted_dates = {
+        str(d).strip()
+        for d in (candidate.extra_meta.get("retracted_wrong_dates") or [])
+        if str(d).strip()
+    }
+    spoken_corrected_date = str(candidate.extra_meta.get("spoken_corrected_date") or "").strip()
+
+    for idx, fact in enumerate(parsed_payload.facts):
+        has_valid_solar = _is_valid_iso_calendar_date(fact.trigger_date)
+        has_valid_lunar = (
+            fact.lunar_month is not None
+            and 1 <= fact.lunar_month <= 12
+            and fact.lunar_day is not None
+            and 1 <= fact.lunar_day <= 30
+        )
+        if fact.should_remind and not (has_valid_solar or has_valid_lunar):
+            reasons.append(
+                f"facts[{idx}] sets should_remind=True without valid trigger_date or (lunar_month, lunar_day)"
+            )
+        if is_pure_life and (fact.should_remind or fact.reminder_recurrence != "none"):
+            reasons.append(
+                f"facts[{idx}] violates pure-life zero-reminder rule: "
+                f"should_remind={fact.should_remind}, reminder_recurrence={fact.reminder_recurrence!r}"
+            )
+        if fact.trigger_date and fact.trigger_date.strip() in retracted_dates:
+            reasons.append(
+                f"facts[{idx}].trigger_date {fact.trigger_date!r} used retracted pre-correction spoken date"
+            )
+
+    if spoken_corrected_date:
+        if not any(
+            (f.trigger_date or "").strip() == spoken_corrected_date for f in parsed_payload.facts
+        ):
+            reasons.append(
+                f"Spoken temporal self-correction missed corrected trigger_date={spoken_corrected_date!r}"
+            )
+
+    # (c) Validate person_journals quality & completeness
+    exclusive_taboos = candidate.extra_meta.get("exclusive_person_taboos")
+    for j_idx, pj in enumerate(parsed_payload.person_journals):
+        j_mention = (pj.person_mention or "").strip()
+        j_title = (pj.card_title or "").strip()
+        j_body = (pj.journal_body or "").strip()
+        if len(j_body) < 12:
+            reasons.append(
+                f"person_journals[{j_idx}].journal_body length {len(j_body)} < required 12 chars"
+            )
+        if (
+            "用户" in j_body
+            or "记录者" in j_body
+            or "用户" in j_title
+            or j_mention in _SELF_PRONOUN_MENTIONS
+        ):
+            reasons.append(
+                f"person_journals[{j_idx}] contains robotic third-person '用户'/'记录者' self-reference"
+            )
+        if pj.person_id is not None and pj.person_id not in known_by_id:
+            if candidate.scoped_person_id != pj.person_id:
+                reasons.append(
+                    f"person_journals[{j_idx}].person_id {pj.person_id} not in known_persons whitelist"
+                )
+        if isinstance(exclusive_taboos, dict):
+            for owner_raw, kw_list in exclusive_taboos.items():
+                owner_clean = str(owner_raw).strip().lower()
+                if owner_clean and j_mention.lower() != owner_clean and isinstance(kw_list, list):
+                    for kw in kw_list:
+                        kw_str = str(kw).strip()
+                        if kw_str and kw_str in j_body:
+                            reasons.append(
+                                f"person_journals[{j_idx}] ({j_mention}) bled exclusive taboo {kw_str!r} "
+                                f"belonging only to {owner_raw!r}"
+                            )
+
+    if require_v2_journals:
+        is_silver_uncaptioned_v2 = (
+            candidate.task_family == "V2_lifestyle_photo"
+            and (
+                candidate.scoped_person_tier is Tier.SILVER
+                or candidate.extra_meta.get("is_silver_lifestyle_negative") is True
+            )
+            and not candidate.caption_text.strip()
+        )
+        if not is_silver_uncaptioned_v2:
+            expected_persons_meta = [
+                str(x).strip()
+                for x in (candidate.extra_meta.get("expected_persons") or [])
+                if str(x).strip()
+            ]
+            extracted_tokens: set[str] = set()
+            for p in parsed_payload.persons:
+                tok = _canonical_person_token(
+                    p.mention,
+                    p.matched_person_id,
+                    known_by_id=known_by_id,
+                    alias_to_canon=alias_to_canon,
+                )
+                if tok:
+                    extracted_tokens.add(tok)
+            for exp_nm in expected_persons_meta:
+                exp_tok = _canonical_person_token(
+                    exp_nm,
+                    None,
+                    known_by_id=known_by_id,
+                    alias_to_canon=alias_to_canon,
+                )
+                if exp_tok and exp_tok not in extracted_tokens:
+                    reasons.append(f"Missing expected person {exp_nm!r} in persons[]")
+
+            required_journal_tokens: dict[str, str] = {}
+            for p in parsed_payload.persons:
+                if p.mention.strip() in _SELF_PRONOUN_MENTIONS:
+                    continue
+                tok = _canonical_person_token(
+                    p.mention,
+                    p.matched_person_id,
+                    known_by_id=known_by_id,
+                    alias_to_canon=alias_to_canon,
+                )
+                if tok:
+                    required_journal_tokens.setdefault(tok, p.mention.strip())
+            for nm in parsed_payload.suggest_new_persons:
+                tok = _canonical_person_token(
+                    nm,
+                    None,
+                    known_by_id=known_by_id,
+                    alias_to_canon=alias_to_canon,
+                )
+                if tok:
+                    required_journal_tokens.setdefault(tok, nm.strip())
+            for f in parsed_payload.facts:
+                if f.person_mention.strip() in _SELF_PRONOUN_MENTIONS:
+                    continue
+                tok = _canonical_person_token(
+                    f.person_mention,
+                    f.person_id,
+                    known_by_id=known_by_id,
+                    alias_to_canon=alias_to_canon,
+                )
+                if tok:
+                    required_journal_tokens.setdefault(tok, f.person_mention.strip())
+            for exp_nm in expected_persons_meta:
+                tok = _canonical_person_token(
+                    exp_nm,
+                    None,
+                    known_by_id=known_by_id,
+                    alias_to_canon=alias_to_canon,
+                )
+                if tok:
+                    required_journal_tokens.setdefault(tok, exp_nm)
+
+            covered_journal_tokens: set[str] = set()
+            for pj in parsed_payload.person_journals:
+                if len((pj.journal_body or "").strip()) >= 12:
+                    tok = _canonical_person_token(
+                        pj.person_mention,
+                        pj.person_id,
+                        known_by_id=known_by_id,
+                        alias_to_canon=alias_to_canon,
+                    )
+                    if tok:
+                        covered_journal_tokens.add(tok)
+
+            for req_tok, display_label in required_journal_tokens.items():
+                if req_tok not in covered_journal_tokens:
+                    reasons.append(
+                        f"Missing valid person_journals (>=12 chars) entry for person {display_label!r}"
+                    )
+
+    # (d) Check expected_suggested_tiers metadata against persons[].suggested_tier
+    tier_expectations: dict[str, str] = {}
+    raw_tiers = candidate.extra_meta.get("expected_suggested_tiers")
+    if isinstance(raw_tiers, dict):
+        for k, v in raw_tiers.items():
+            if str(k).strip() and str(v).strip():
+                tier_expectations[str(k).strip().lower()] = str(v).strip().lower()
+    raw_single_tier = candidate.extra_meta.get("expected_suggested_tier")
+    if isinstance(raw_single_tier, dict):
+        for k, v in raw_single_tier.items():
+            if str(k).strip() and str(v).strip():
+                tier_expectations[str(k).strip().lower()] = str(v).strip().lower()
+    elif isinstance(raw_single_tier, str) and raw_single_tier.strip():
+        tier_expectations["*"] = raw_single_tier.strip().lower()
+
+    if tier_expectations:
+        person_tier_by_name: dict[str, str] = {}
+        for p in parsed_payload.persons:
+            p_tier_val = p.suggested_tier.value
+            clean_m = p.mention.strip().lower()
+            if clean_m:
+                person_tier_by_name[clean_m] = p_tier_val
+            if p.matched_person_id is not None and p.matched_person_id in known_by_id:
+                kp = known_by_id[p.matched_person_id]
+                person_tier_by_name[kp.display_name.strip().lower()] = p_tier_val
+                for al in kp.aliases:
+                    if al.strip():
+                        person_tier_by_name[al.strip().lower()] = p_tier_val
+
+        for exp_name_low, exp_tier_val in tier_expectations.items():
+            if exp_name_low == "*":
+                if not parsed_payload.persons:
+                    reasons.append(f"Expected suggested_tier={exp_tier_val!r} on persons[], got []")
+                for idx, p in enumerate(parsed_payload.persons):
+                    if p.suggested_tier.value != exp_tier_val:
+                        reasons.append(
+                            f"persons[{idx}] ({p.mention!r}) suggested_tier={p.suggested_tier.value!r} "
+                            f"!= expected {exp_tier_val!r}"
+                        )
+            else:
+                actual_tier = person_tier_by_name.get(exp_name_low)
+                if actual_tier is None:
+                    reasons.append(
+                        f"Expected person {exp_name_low!r} missing from persons[] for tier check"
+                    )
+                elif actual_tier != exp_tier_val:
+                    reasons.append(
+                        f"Person {exp_name_low!r} suggested_tier={actual_tier!r} "
+                        f"!= expected {exp_tier_val!r}"
+                    )
 
     return reasons

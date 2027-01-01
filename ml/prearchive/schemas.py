@@ -41,6 +41,7 @@ TaskFamilyLiteral = Literal[
     "T3_slot_consolidation",
     "T4_safety_classify",
     "T5_summarize_thread",
+    "T6_multiperson_colloquial_journal",
 ]
 
 TargetTaskLiteral = Literal[
@@ -71,6 +72,7 @@ GateNameLiteral = Literal[
     "gate5_source_grounding",
     "gate6_pleasantry_and_bounds",
     "gate7_ngram_dedup",
+    "gate8_v2_journal_and_recurrence",
 ]
 
 _INDEXED_FACT_LINE_RE = re.compile(r"^\s*\[(\d+)\]\s*\S+", re.MULTILINE)
@@ -84,6 +86,7 @@ _DEFAULT_TASK_BY_FAMILY: dict[TaskFamilyLiteral, TargetTaskLiteral] = {
     "T3_slot_consolidation": "consolidate_memory",
     "T4_safety_classify": "safety_classify",
     "T5_summarize_thread": "summarize_thread",
+    "T6_multiperson_colloquial_journal": "extract_record",
 }
 
 

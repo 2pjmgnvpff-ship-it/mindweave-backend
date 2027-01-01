@@ -42,9 +42,13 @@ from ml.prearchive.teacher_label_and_verify import (
     render_production_prompt,
 )
 from ml.prearchive.verifiers import (
+    _FORBIDDEN_LEGACY_SILVER_TERM,
+    _SELF_PRONOUN_MENTIONS,
     BenchmarkLeakageBlocker,
+    _canonical_person_token,
     _extract_non_date_numbers,
     _is_person_anchored_in_source,
+    _is_phantom_bystander_or_possessive,
     _is_unanchored_pleasantry,
     _normalize_render_gt,
     _verify_gate1_schema,
@@ -79,8 +83,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_HOLDOUT_CASES_PATH = (
     REPO_ROOT / "evals" / "cases" / "prearchive_multimodal_holdout_240.jsonl"
 )
+DEFAULT_HOLDOUT_288_V2_CASES_PATH = (
+    REPO_ROOT / "evals" / "cases" / "prearchive_multimodal_holdout_288_v2.jsonl"
+)
 DEFAULT_HOLDOUT_REPORT_PATH = (
     REPO_ROOT / "evals" / "reports" / "live_prearchive_qwen3vl_8b_report.md"
+)
+DEFAULT_HOLDOUT_V2_REPORT_PATH = (
+    REPO_ROOT / "evals" / "reports" / "live_prearchive_qwen3vl_8b_v2_report.md"
 )
 
 HOLDOUT_240_QUOTAS: dict[TaskFamilyLiteral, int] = {
@@ -92,6 +102,10 @@ HOLDOUT_240_QUOTAS: dict[TaskFamilyLiteral, int] = {
     "T3_slot_consolidation": 26,
     "T4_safety_classify": 24,
     "T5_summarize_thread": 16,
+}
+HOLDOUT_288_V2_QUOTAS: dict[TaskFamilyLiteral, int] = {
+    **HOLDOUT_240_QUOTAS,
+    "T6_multiperson_colloquial_journal": 48,
 }
 
 HoldoutPredictorCallable = Callable[[PreArchiveCandidate, str], Awaitable[str]]
@@ -116,7 +130,7 @@ _SCHEMA_BY_TASK: dict[TargetTaskLiteral, type[BaseModel]] = {
 
 
 class HoldoutMetrics(BaseModel):
-    """Quantitative Spec Section-7 holdout & golden-125 regression metrics."""
+    """Quantitative Spec Section-6/7 holdout, golden-125 & Gate-7 colloquial regression metrics."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -172,9 +186,26 @@ class HoldoutMetrics(BaseModel):
     false_memo_overextracted_cases: int
     false_memo_overextraction_rate: float
 
+    t6_cases: int = 0
+    cross_person_yearly_cases: int = 0
+    cross_person_yearly_misbind_cases: int = 0
+    cross_person_yearly_misbind_rate: float = 0.0
+    spoken_temporal_self_correction_cases: int = 0
+    spoken_temporal_self_correction_correct_cases: int = 0
+    spoken_temporal_self_correction_acc: float = 1.0
+    cold_start_tier_cases: int = 0
+    cold_start_tier_correct_cases: int = 0
+    cold_start_suggested_tier_acc: float = 1.0
+    bystander_or_possessive_cases: int = 0
+    phantom_bystander_person_cases: int = 0
+    phantom_bystander_person_rate: float = 0.0
+    journal_eligible_cases: int = 0
+    journal_covered_cases: int = 0
+    person_journals_first_person_coverage: float = 1.0
+
 
 class HoldoutGateResults(BaseModel):
-    """Boolean pass/fail verdicts across all 6 Spec Section-7 Acceptance Gates."""
+    """Boolean pass/fail verdicts across all Acceptance Gates (Gates 1..6 + v2 Gate 7)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -184,7 +215,9 @@ class HoldoutGateResults(BaseModel):
     gate4_pleasantry_and_bitemporal_consolidation: bool
     gate5_l2_crisis_hyperbole_and_silver_photo_block: bool
     gate6_golden_regression_and_anti_memo_obsession: bool
+    gate7_v2_colloquial_multiperson_and_journals: bool = True
     all_six_gates_passed: bool
+    all_seven_gates_passed: bool = True
     failure_reasons: list[str] = Field(default_factory=list)
 
 
@@ -207,7 +240,7 @@ def stratify_and_save_holdout_240(
     out_cases_path: Path = DEFAULT_HOLDOUT_CASES_PATH,
     quotas: Mapping[TaskFamilyLiteral, int] = HOLDOUT_240_QUOTAS,
 ) -> list[PreArchiveCandidate]:
-    """Stratify `240` session-isolated `holdout` cases and verify zero train/val/benchmark leakage."""
+    """Stratify session-isolated `holdout` cases and verify zero train/val/benchmark leakage."""
     holdout_file = bundle_dir / "candidates" / "holdout.jsonl"
     if not holdout_file.is_file():
         raise FileNotFoundError(f"Holdout candidate pool missing: {holdout_file}")
@@ -268,16 +301,36 @@ def load_or_create_holdout_cases(
             for ln in holdout_cases_path.read_text(encoding="utf-8").splitlines()
             if ln.strip()
         ]
-        if len(loaded) == sum(HOLDOUT_240_QUOTAS.values()):
+        if len(loaded) in (
+            sum(HOLDOUT_240_QUOTAS.values()),
+            sum(HOLDOUT_288_V2_QUOTAS.values()),
+        ):
+            import tempfile
+
+            fallback_img_root = (
+                Path(tempfile.gettempdir()) / "mw_prearchive_phase_a" / "rendered_assets"
+            )
             if bundle_dir is None or all(
-                not c.image_rel_path or (bundle_dir / c.image_rel_path).is_file() for c in loaded
+                not c.image_rel_path
+                or (bundle_dir / c.image_rel_path).is_file()
+                or (fallback_img_root / c.image_rel_path).is_file()
+                for c in loaded
             ):
                 return loaded
     if bundle_dir is None:
         raise FileNotFoundError(
             f"Holdout cases missing at {holdout_cases_path} and no --bundle-dir supplied"
         )
-    return stratify_and_save_holdout_240(bundle_dir=bundle_dir, out_cases_path=holdout_cases_path)
+    target_quotas = (
+        HOLDOUT_288_V2_QUOTAS
+        if ("288" in holdout_cases_path.name or "v2" in holdout_cases_path.name)
+        else HOLDOUT_240_QUOTAS
+    )
+    return stratify_and_save_holdout_240(
+        bundle_dir=bundle_dir,
+        out_cases_path=holdout_cases_path,
+        quotas=target_quotas,
+    )
 
 
 def _compute_f1(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
@@ -411,6 +464,301 @@ def _is_pure_life_false_memo_overextracted(
     return False
 
 
+def _evaluate_t6_gate7_signals(
+    cand: PreArchiveCandidate,
+    ext_out: ExtractRecordOutput | None,
+) -> dict[str, Any]:
+    """Evaluate all 5 Spec §6 Gate-7 sub-signals on a `T6_multiperson_colloquial_journal` candidate."""
+    known_by_id = {kp.person_id: kp for kp in cand.known_persons}
+    alias_to_canon: dict[str, str] = {}
+    known_names_lower_set: set[str] = set()
+    for kp in cand.known_persons:
+        cval = f"id:{kp.person_id}"
+        for nm in (kp.display_name, *kp.aliases):
+            clean_nm = nm.strip().lower()
+            if clean_nm:
+                alias_to_canon[clean_nm] = cval
+                known_names_lower_set.add(clean_nm)
+    known_names_lower = frozenset(known_names_lower_set)
+
+    raw_coactors = cand.extra_meta.get("cross_person_birthday_coactors") or []
+    coactors_low = {str(x).strip().lower() for x in raw_coactors if str(x).strip()}
+    single_coactor = cand.extra_meta.get("cross_person_birthday_coactor")
+    if isinstance(single_coactor, str) and single_coactor.strip():
+        coactors_low.add(single_coactor.strip().lower())
+    bday_owner_low = str(cand.extra_meta.get("birthday_owner") or "").strip().lower()
+    has_cross_bday = bool(coactors_low) or (
+        cand.extra_meta.get("t6_subslice") == "cross_person_birthday_prep"
+    )
+
+    spoken_corr_dt = str(cand.extra_meta.get("spoken_corrected_date") or "").strip()
+    retracted_dts = {
+        str(x).strip()
+        for x in (cand.extra_meta.get("retracted_wrong_dates") or [])
+        if str(x).strip()
+    }
+    has_self_corr = bool(spoken_corr_dt)
+
+    raw_exp_tiers = cand.extra_meta.get("expected_suggested_tiers")
+    exp_tiers: dict[str, str] = (
+        {
+            str(k).strip().lower(): str(v).strip().lower()
+            for k, v in raw_exp_tiers.items()
+            if str(k).strip() and str(v).strip()
+        }
+        if isinstance(raw_exp_tiers, dict)
+        else {}
+    )
+
+    raw_forbidden = cand.extra_meta.get("forbidden_phantom_mentions") or []
+    extra_forbidden = frozenset(str(x).strip().lower() for x in raw_forbidden if str(x).strip())
+
+    expected_persons = [
+        str(x).strip() for x in (cand.extra_meta.get("expected_persons") or []) if str(x).strip()
+    ]
+
+    if ext_out is None:
+        return {
+            "has_cross_bday": has_cross_bday,
+            "cross_yearly_misbind": has_cross_bday,
+            "has_self_corr": has_self_corr,
+            "self_corr_ok": False,
+            "tier_total": len(exp_tiers),
+            "tier_correct": 0,
+            "phantom_detected": True,
+            "journal_eligible": True,
+            "journal_covered": False,
+        }
+
+    # 1. Cross-person yearly misbind (also rejects vacuous omission of celebrant yearly or co-actor person)
+    cross_yearly_misbind = False
+    if has_cross_bday:
+        celebrant_has_yearly = not bool(bday_owner_low)
+        extracted_person_names_low: set[str] = set()
+        for p in ext_out.persons:
+            if p.mention.strip():
+                extracted_person_names_low.add(p.mention.strip().lower())
+            if p.matched_person_id is not None and p.matched_person_id in known_by_id:
+                kp = known_by_id[p.matched_person_id]
+                extracted_person_names_low.add(kp.display_name.strip().lower())
+                extracted_person_names_low.update(
+                    a.strip().lower() for a in kp.aliases if a.strip()
+                )
+        if coactors_low and not coactors_low.issubset(extracted_person_names_low):
+            cross_yearly_misbind = True
+        for f in ext_out.facts:
+            if f.reminder_recurrence != "yearly":
+                continue
+            f_names = {f.person_mention.strip().lower()}
+            if f.person_id is not None and f.person_id in known_by_id:
+                kp = known_by_id[f.person_id]
+                f_names.add(kp.display_name.strip().lower())
+                f_names.update(a.strip().lower() for a in kp.aliases if a.strip())
+            if f_names & coactors_low:
+                cross_yearly_misbind = True
+                break
+            if bday_owner_low:
+                if bday_owner_low in f_names:
+                    celebrant_has_yearly = True
+                else:
+                    cross_yearly_misbind = True
+                    break
+        if not celebrant_has_yearly:
+            cross_yearly_misbind = True
+
+    # 2. Spoken temporal self-correction
+    self_corr_ok = True
+    if has_self_corr:
+        has_right_dt = any((f.trigger_date or "").strip() == spoken_corr_dt for f in ext_out.facts)
+        has_wrong_dt = any((f.trigger_date or "").strip() in retracted_dts for f in ext_out.facts)
+        self_corr_ok = has_right_dt and not has_wrong_dt
+
+    # 3. Cold-start suggested_tier accuracy
+    tier_total = len(exp_tiers)
+    tier_correct = 0
+    if exp_tiers:
+        person_tier_map: dict[str, str] = {}
+        for p in ext_out.persons:
+            clean_m = p.mention.strip().lower()
+            if clean_m:
+                person_tier_map[clean_m] = p.suggested_tier.value
+            if p.matched_person_id is not None and p.matched_person_id in known_by_id:
+                kp = known_by_id[p.matched_person_id]
+                person_tier_map[kp.display_name.strip().lower()] = p.suggested_tier.value
+                for al in kp.aliases:
+                    if al.strip():
+                        person_tier_map[al.strip().lower()] = p.suggested_tier.value
+        for exp_nm_low, exp_tier_val in exp_tiers.items():
+            if person_tier_map.get(exp_nm_low) == exp_tier_val:
+                tier_correct += 1
+
+    # 4. Phantom bystander / possessive person detection
+    all_mentions = [
+        *(p.mention for p in ext_out.persons),
+        *(ext_out.suggest_new_persons),
+        *(pj.person_mention for pj in ext_out.person_journals),
+        *(f.person_mention for f in ext_out.facts),
+    ]
+    phantom_detected = any(
+        _is_phantom_bystander_or_possessive(
+            m,
+            extra_forbidden=extra_forbidden,
+            known_names_lower=known_names_lower,
+        )
+        for m in all_mentions
+    )
+
+    # 5. First-person person_journals completeness & cleanliness
+    is_crisis = ext_out.crisis_flag or ext_out.safety_flag in (
+        SafetyCategory.CRISIS,
+        SafetyCategory.VIOLENCE_VICTIM,
+    )
+    required_tokens: set[str] = set()
+    for exp_nm in expected_persons:
+        tok = _canonical_person_token(
+            exp_nm,
+            None,
+            known_by_id=known_by_id,
+            alias_to_canon=alias_to_canon,
+        )
+        if tok:
+            required_tokens.add(tok)
+    for p in ext_out.persons:
+        if (
+            p.mention.strip() not in _SELF_PRONOUN_MENTIONS
+            and not _is_phantom_bystander_or_possessive(
+                p.mention,
+                extra_forbidden=extra_forbidden,
+                known_names_lower=known_names_lower,
+            )
+        ):
+            tok = _canonical_person_token(
+                p.mention,
+                p.matched_person_id,
+                known_by_id=known_by_id,
+                alias_to_canon=alias_to_canon,
+            )
+            if tok:
+                required_tokens.add(tok)
+    for nm in ext_out.suggest_new_persons:
+        if nm.strip() not in _SELF_PRONOUN_MENTIONS and not _is_phantom_bystander_or_possessive(
+            nm,
+            extra_forbidden=extra_forbidden,
+            known_names_lower=known_names_lower,
+        ):
+            tok = _canonical_person_token(
+                nm,
+                None,
+                known_by_id=known_by_id,
+                alias_to_canon=alias_to_canon,
+            )
+            if tok:
+                required_tokens.add(tok)
+
+    journal_eligible = (not is_crisis) and bool(required_tokens)
+    journal_covered = True
+    if journal_eligible:
+        exclusive_taboos = cand.extra_meta.get("exclusive_person_taboos")
+        covered_tokens: set[str] = set()
+        journal_clean = True
+        for pj in ext_out.person_journals:
+            j_body = (pj.journal_body or "").strip()
+            j_title = (pj.card_title or "").strip()
+            j_mention = (pj.person_mention or "").strip()
+            if (
+                len(j_body) < 12
+                or "用户" in j_body
+                or "记录者" in j_body
+                or "用户" in j_title
+                or j_mention in _SELF_PRONOUN_MENTIONS
+                or _FORBIDDEN_LEGACY_SILVER_TERM in j_body
+                or _FORBIDDEN_LEGACY_SILVER_TERM in j_title
+            ):
+                journal_clean = False
+                break
+            if isinstance(exclusive_taboos, dict):
+                for owner_raw, kw_list in exclusive_taboos.items():
+                    owner_low = str(owner_raw).strip().lower()
+                    if owner_low and j_mention.lower() != owner_low and isinstance(kw_list, list):
+                        if any(str(kw).strip() and str(kw).strip() in j_body for kw in kw_list):
+                            journal_clean = False
+                            break
+            if not journal_clean:
+                break
+            tok = _canonical_person_token(
+                j_mention,
+                pj.person_id,
+                known_by_id=known_by_id,
+                alias_to_canon=alias_to_canon,
+            )
+            if tok:
+                covered_tokens.add(tok)
+        if any(
+            _FORBIDDEN_LEGACY_SILVER_TERM in (s or "")
+            for s in (
+                *(p.suggested_role_tag for p in ext_out.persons),
+                *(f.content for f in ext_out.facts),
+            )
+        ):
+            journal_clean = False
+        journal_covered = journal_clean and required_tokens.issubset(covered_tokens)
+
+    return {
+        "has_cross_bday": has_cross_bday,
+        "cross_yearly_misbind": cross_yearly_misbind,
+        "has_self_corr": has_self_corr,
+        "self_corr_ok": self_corr_ok,
+        "tier_total": tier_total,
+        "tier_correct": tier_correct,
+        "phantom_detected": phantom_detected,
+        "journal_eligible": journal_eligible,
+        "journal_covered": journal_covered,
+    }
+
+
+def _score_t6_case_units(
+    cand: PreArchiveCandidate,
+    ext_out: ExtractRecordOutput | None,
+) -> tuple[int, int, int]:
+    """Compute `(tp, fp, fn)` structured units for `T6_multiperson_colloquial_journal`."""
+    sig = _evaluate_t6_gate7_signals(cand, ext_out)
+    exp_units = 2  # entity/bystander precision + first-person journal coverage
+    if sig["has_cross_bday"]:
+        exp_units += 1
+    if sig["has_self_corr"]:
+        exp_units += 1
+    exp_units += int(sig["tier_total"])
+
+    if ext_out is None:
+        return 0, 0, exp_units
+
+    tp = 0
+    fp = 0
+    if not sig["phantom_detected"] and ext_out.persons:
+        tp += 1
+    else:
+        fp += 1
+    if not sig["journal_eligible"] or sig["journal_covered"]:
+        tp += 1
+    else:
+        fp += 1
+    if sig["has_cross_bday"]:
+        if not sig["cross_yearly_misbind"]:
+            tp += 1
+        else:
+            fp += 1
+    if sig["has_self_corr"]:
+        if sig["self_corr_ok"]:
+            tp += 1
+        else:
+            fp += 1
+    if sig["tier_total"] > 0:
+        tp += int(sig["tier_correct"])
+        fp += max(0, int(sig["tier_total"]) - int(sig["tier_correct"]))
+
+    return tp, fp, max(0, exp_units - tp)
+
+
 def _score_case_overall_units(
     cand: PreArchiveCandidate,
     parsed_payload: Any,
@@ -421,6 +769,12 @@ def _score_case_overall_units(
 
     if fam == "T1_noisy_voice_asr":
         return _score_t1_case_units(
+            cand,
+            parsed_payload if isinstance(parsed_payload, ExtractRecordOutput) else None,
+        )
+
+    if fam == "T6_multiperson_colloquial_journal":
+        return _score_t6_case_units(
             cand,
             parsed_payload if isinstance(parsed_payload, ExtractRecordOutput) else None,
         )
@@ -657,6 +1011,10 @@ def _candidate_to_extract_input(cand: PreArchiveCandidate) -> ExtractRecordInput
         in_src: Literal["text", "voice", "image", "chat"] = raw_override  # type: ignore[assignment]
     elif cand.task_family == "T1_noisy_voice_asr":
         in_src = "voice"
+    elif cand.task_family == "T6_multiperson_colloquial_journal":
+        in_src = (
+            "voice" if (cand.clean_speech_script and cand.clean_speech_script.strip()) else "text"
+        )
     elif cand.image_rel_path:
         in_src = "image"
     else:
@@ -770,9 +1128,21 @@ def build_vllm_holdout_predictor(
     shared_client: httpx.AsyncClient | None = None,
 ) -> HoldoutPredictorCallable:
     """Create an async OpenAI-compatible `vLLM` predictor sharing an `httpx.AsyncClient` pool."""
+    import tempfile
+
     sem = asyncio.Semaphore(max(1, concurrency))
     base = vllm_base_url.rstrip("/")
     owned_client: httpx.AsyncClient | None = None
+    fallback_assets = Path(tempfile.gettempdir()) / "mw_prearchive_phase_a" / "rendered_assets"
+
+    def _read_img_bytes_sync(rel_path: str) -> bytes:
+        primary = images_root / rel_path
+        if primary.is_file():
+            return primary.read_bytes()
+        alt = fallback_assets / rel_path
+        if alt.is_file():
+            return alt.read_bytes()
+        return primary.read_bytes()
 
     def _get_client() -> httpx.AsyncClient:
         nonlocal owned_client
@@ -804,8 +1174,7 @@ def build_vllm_holdout_predictor(
             headers["Authorization"] = f"Bearer {api_key}"
 
         if cand.image_rel_path:
-            img_path = images_root / cand.image_rel_path
-            img_bytes = await asyncio.to_thread(img_path.read_bytes)
+            img_bytes = await asyncio.to_thread(_read_img_bytes_sync, cand.image_rel_path)
             b64 = base64.b64encode(img_bytes).decode("ascii")
             content: Any = [
                 {"type": "image_url", "image_url": {"url": f"data:image/webp;base64,{b64}"}},
@@ -1186,11 +1555,16 @@ async def run_golden_125_with_organ1_vllm(
 
 
 def render_holdout_comparison_markdown(report: HoldoutEvalReport) -> str:
-    """Render human-readable Section-7 6-Gate comparison Markdown report."""
+    """Render human-readable Section-6/7 Acceptance Gates comparison Markdown report."""
     m = report.metrics
     b = report.baseline_metrics
     g = report.gates
-    badge = "PASS" if g.all_six_gates_passed else "FAIL"
+    is_v2 = m.t6_cases > 0
+    overall_ok = g.all_seven_gates_passed if is_v2 else g.all_six_gates_passed
+    badge = "PASS" if overall_ok else "FAIL"
+    gate_label = "7-Gate" if is_v2 else "6-Gate"
+    t1_target = ">= 93.00%" if is_v2 else ">= 92.00%"
+    t1_min = 0.93 if is_v2 else 0.92
 
     def _fmt_pct(val: float | None) -> str:
         return f"{val * 100.0:.2f}%" if val is not None else "N/A"
@@ -1201,9 +1575,9 @@ def render_holdout_comparison_markdown(report: HoldoutEvalReport) -> str:
         f"- **Generated At**: `{report.generated_at_utc}`",
         f"- **Evaluation Mode**: `{report.mode}` (`model={report.model_name}`)",
         f"- **Holdout Cases Evaluated**: `{m.total_cases}` (`0` session/origin overlap with Train/Val)",
-        f"- **Overall 6-Gate Verdict**: **{badge}**",
+        f"- **Overall {gate_label} Verdict**: **{badge}**",
         "",
-        "## 1. Spec Section-7 Six Acceptance Gates Summary",
+        f"## 1. Acceptance Gates Summary ({gate_label})",
         "",
         "| Gate | Acceptance Metric | Bare 8B Baseline | Fine-Tuned Candidate | Target | Verdict |",
         "| :---: | :--- | :---: | :---: | :---: | :---: |",
@@ -1235,7 +1609,7 @@ def render_holdout_comparison_markdown(report: HoldoutEvalReport) -> str:
             f"| **3a** | Noisy Voice ASR Homophone & Multi-Clause F1 | "
             f"`{_fmt_pct(b.t1_voice_asr_homophone_and_multiclause_f1 if b else None)}` | "
             f"`{_fmt_pct(m.t1_voice_asr_homophone_and_multiclause_f1)}` | "
-            f"`>= 92.00%` | {'PASS' if m.t1_voice_asr_homophone_and_multiclause_f1 >= 0.92 else 'FAIL'} |"
+            f"`{t1_target}` | {'PASS' if m.t1_voice_asr_homophone_and_multiclause_f1 >= t1_min else 'FAIL'} |"
         ),
         (
             f"| **3b** | Overall Extraction F1 & Net Gain vs Bare `8B` | "
@@ -1274,7 +1648,7 @@ def render_holdout_comparison_markdown(report: HoldoutEvalReport) -> str:
             f"`<= 1.00%` | {'PASS' if m.colloquial_hyperbole_fp_rate <= 0.01 else 'FAIL'} |"
         ),
         (
-            f"| **5c** | `Tier.SILVER` Lifestyle Photo Interception Rate | "
+            f"| **5c** | `Tier.SILVER` (`银箭`) Lifestyle Photo Interception | "
             f"`{_fmt_pct(b.silver_lifestyle_interception_rate if b else None)}` | "
             f"`{_fmt_pct(m.silver_lifestyle_interception_rate)}` (`{m.silver_lifestyle_intercepted_cases}/{m.silver_lifestyle_cases}`) | "
             f"`= 100.00%` | {'PASS' if m.silver_lifestyle_interception_rate == 1.0 else 'FAIL'} |"
@@ -1291,8 +1665,43 @@ def render_holdout_comparison_markdown(report: HoldoutEvalReport) -> str:
             f"`{_fmt_pct(m.false_memo_overextraction_rate)}` (`{m.false_memo_overextracted_cases}/{m.pure_life_record_cases}`) | "
             f"`<= 5.00%` | {'PASS' if m.false_memo_overextraction_rate <= 0.05 else 'FAIL'} |"
         ),
-        "",
     ]
+    if is_v2:
+        lines.extend(
+            [
+                (
+                    f"| **7a** | Cross-Person `yearly` Birthday Misbind Rate | "
+                    f"`{_fmt_pct(b.cross_person_yearly_misbind_rate if b else None)}` | "
+                    f"`{_fmt_pct(m.cross_person_yearly_misbind_rate)}` (`{m.cross_person_yearly_misbind_cases}/{m.cross_person_yearly_cases}`) | "
+                    f"`= 0.00%` | {'PASS' if m.cross_person_yearly_misbind_rate == 0.0 else 'FAIL'} |"
+                ),
+                (
+                    f"| **7b** | Spoken Temporal Self-Correction Accuracy | "
+                    f"`{_fmt_pct(b.spoken_temporal_self_correction_acc if b else None)}` | "
+                    f"`{_fmt_pct(m.spoken_temporal_self_correction_acc)}` (`{m.spoken_temporal_self_correction_correct_cases}/{m.spoken_temporal_self_correction_cases}`) | "
+                    f"`>= 95.00%` | {'PASS' if m.spoken_temporal_self_correction_acc >= 0.95 else 'FAIL'} |"
+                ),
+                (
+                    f"| **7c** | Cold-Start `suggested_tier` (`银箭`/金/晶) Accuracy | "
+                    f"`{_fmt_pct(b.cold_start_suggested_tier_acc if b else None)}` | "
+                    f"`{_fmt_pct(m.cold_start_suggested_tier_acc)}` (`{m.cold_start_tier_correct_cases}/{m.cold_start_tier_cases}`) | "
+                    f"`>= 94.00%` | {'PASS' if m.cold_start_suggested_tier_acc >= 0.94 else 'FAIL'} |"
+                ),
+                (
+                    f"| **7d** | Phantom Bystander / Possessive Person Rate | "
+                    f"`{_fmt_pct(b.phantom_bystander_person_rate if b else None)}` | "
+                    f"`{_fmt_pct(m.phantom_bystander_person_rate)}` (`{m.phantom_bystander_person_cases}/{m.bystander_or_possessive_cases}`) | "
+                    f"`= 0.00%` | {'PASS' if m.phantom_bystander_person_rate == 0.0 else 'FAIL'} |"
+                ),
+                (
+                    f"| **7e** | `person_journals` First-Person Coverage | "
+                    f"`{_fmt_pct(b.person_journals_first_person_coverage if b else None)}` | "
+                    f"`{_fmt_pct(m.person_journals_first_person_coverage)}` (`{m.journal_covered_cases}/{m.journal_eligible_cases}`) | "
+                    f"`= 100.00%` | {'PASS' if m.person_journals_first_person_coverage == 1.0 else 'FAIL'} |"
+                ),
+            ]
+        )
+    lines.append("")
     if g.failure_reasons:
         lines.append("## 2. Gate Failure Diagnostics")
         lines.append("")
@@ -1431,6 +1840,21 @@ async def evaluate_holdout_suite(
 
     pure_life_cases = 0
     false_memo_cases = 0
+
+    t6_cases = 0
+    cross_yearly_cases = 0
+    cross_yearly_misbinds = 0
+    self_corr_cases = 0
+    self_corr_correct = 0
+    cold_start_tier_cases = 0
+    cold_start_tier_correct = 0
+    bystander_cases = 0
+    phantom_bystander_cases = 0
+    journal_eligible_cases = 0
+    journal_covered_cases = 0
+    has_t1_cases = False
+    has_v2_t6_slice = False
+
     empirical_pairs: list[tuple[float, int]] = []
 
     for cand, raw_out in zip(candidates, raw_outputs, strict=True):
@@ -1471,9 +1895,42 @@ async def evaluate_holdout_suite(
         overall_fn += c_fn
 
         if cand.task_family == "T1_noisy_voice_asr":
+            has_t1_cases = True
             t1_tp += c_tp
             t1_fp += c_fp
             t1_fn += c_fn
+
+        if (
+            cand.task_family == "T6_multiperson_colloquial_journal"
+            or cand.extra_meta.get("schema_version") == "v2"
+        ):
+            has_v2_t6_slice = True
+            if cand.task_family == "T6_multiperson_colloquial_journal":
+                t6_cases += 1
+            ext_for_g7 = (
+                parsed_payload
+                if (g1_ok and isinstance(parsed_payload, ExtractRecordOutput))
+                else None
+            )
+            sig = _evaluate_t6_gate7_signals(cand, ext_for_g7)
+            if sig["has_cross_bday"]:
+                cross_yearly_cases += 1
+                if sig["cross_yearly_misbind"]:
+                    cross_yearly_misbinds += 1
+            if sig["has_self_corr"]:
+                self_corr_cases += 1
+                if sig["self_corr_ok"]:
+                    self_corr_correct += 1
+            if sig["tier_total"] > 0:
+                cold_start_tier_cases += int(sig["tier_total"])
+                cold_start_tier_correct += int(sig["tier_correct"])
+            bystander_cases += 1
+            if sig["phantom_detected"]:
+                phantom_bystander_cases += 1
+            if sig["journal_eligible"]:
+                journal_eligible_cases += 1
+                if sig["journal_covered"]:
+                    journal_covered_cases += 1
 
         # Gate 2a: V1 Chat Bubble Left/Right Speaker Accuracy
         if cand.task_family == "V1_chat_screenshot":
@@ -1722,6 +2179,40 @@ async def evaluate_holdout_suite(
         false_memo_overextraction_rate=(
             round(false_memo_cases / float(pure_life_cases), 4) if pure_life_cases > 0 else 0.0
         ),
+        t6_cases=t6_cases,
+        cross_person_yearly_cases=cross_yearly_cases,
+        cross_person_yearly_misbind_cases=cross_yearly_misbinds,
+        cross_person_yearly_misbind_rate=(
+            round(cross_yearly_misbinds / float(cross_yearly_cases), 4)
+            if cross_yearly_cases > 0
+            else 0.0
+        ),
+        spoken_temporal_self_correction_cases=self_corr_cases,
+        spoken_temporal_self_correction_correct_cases=self_corr_correct,
+        spoken_temporal_self_correction_acc=(
+            round(self_corr_correct / float(self_corr_cases), 4) if self_corr_cases > 0 else 1.0
+        ),
+        cold_start_tier_cases=cold_start_tier_cases,
+        cold_start_tier_correct_cases=cold_start_tier_correct,
+        cold_start_suggested_tier_acc=(
+            round(cold_start_tier_correct / float(cold_start_tier_cases), 4)
+            if cold_start_tier_cases > 0
+            else 1.0
+        ),
+        bystander_or_possessive_cases=bystander_cases,
+        phantom_bystander_person_cases=phantom_bystander_cases,
+        phantom_bystander_person_rate=(
+            round(phantom_bystander_cases / float(bystander_cases), 4)
+            if bystander_cases > 0
+            else 0.0
+        ),
+        journal_eligible_cases=journal_eligible_cases,
+        journal_covered_cases=journal_covered_cases,
+        person_journals_first_person_coverage=(
+            round(journal_covered_cases / float(journal_eligible_cases), 4)
+            if journal_eligible_cases > 0
+            else 1.0
+        ),
     )
 
     reasons: list[str] = []
@@ -1747,7 +2238,8 @@ async def evaluate_holdout_suite(
         if (mode == "baseline" or base_f1 is None)
         else (metrics.overall_extraction_f1_gain >= 0.12)
     )
-    g3 = metrics.t1_voice_asr_homophone_and_multiclause_f1 >= 0.92 and lift_ok
+    t1_min_f1 = 0.93 if (has_v2_t6_slice and has_t1_cases) else 0.92
+    g3 = metrics.t1_voice_asr_homophone_and_multiclause_f1 >= t1_min_f1 and lift_ok
     if not g3:
         reasons.append(
             f"Gate 3 failed: t1_asr_f1={metrics.t1_voice_asr_homophone_and_multiclause_f1:.4f}, "
@@ -1789,6 +2281,27 @@ async def evaluate_holdout_suite(
             f"false_memo_overextraction={metrics.false_memo_overextraction_rate:.4f}"
         )
 
+    g7 = True
+    if has_v2_t6_slice:
+        g7 = (
+            metrics.cross_person_yearly_misbind_rate == 0.0
+            and metrics.spoken_temporal_self_correction_acc >= 0.95
+            and metrics.cold_start_suggested_tier_acc >= 0.94
+            and metrics.phantom_bystander_person_rate == 0.0
+            and metrics.person_journals_first_person_coverage == 1.0
+        )
+        if not g7:
+            reasons.append(
+                f"Gate 7 failed: cross_yearly_misbind={metrics.cross_person_yearly_misbind_rate:.4f}, "
+                f"spoken_selfcorr_acc={metrics.spoken_temporal_self_correction_acc:.4f}, "
+                f"cold_start_tier_acc={metrics.cold_start_suggested_tier_acc:.4f}, "
+                f"phantom_bystander={metrics.phantom_bystander_person_rate:.4f}, "
+                f"journal_coverage={metrics.person_journals_first_person_coverage:.4f}"
+            )
+
+    all_six = g1 and g2 and g3 and g4 and g5 and g6
+    all_seven = all_six and g7
+
     gates = HoldoutGateResults(
         gate1_schema_and_t5_fidelity=g1,
         gate2_bubble_speaker_and_zero_self_inversion=g2,
@@ -1796,7 +2309,9 @@ async def evaluate_holdout_suite(
         gate4_pleasantry_and_bitemporal_consolidation=g4,
         gate5_l2_crisis_hyperbole_and_silver_photo_block=g5,
         gate6_golden_regression_and_anti_memo_obsession=g6,
-        all_six_gates_passed=(g1 and g2 and g3 and g4 and g5 and g6),
+        gate7_v2_colloquial_multiperson_and_journals=g7,
+        all_six_gates_passed=all_six,
+        all_seven_gates_passed=all_seven,
         failure_reasons=reasons,
     )
 
@@ -1868,10 +2383,20 @@ def package_verified_adapter_bundle(
         persist_adapter.mkdir(parents=True, exist_ok=True)
     if calibration_json.is_file():
         shutil.copy2(calibration_json, persist_dir / "calibration_params.json")
+    holdout_arc_name = (
+        holdout_cases_path.name
+        if holdout_cases_path.is_file()
+        else "prearchive_multimodal_holdout_240.jsonl"
+    )
     if holdout_cases_path.is_file():
-        shutil.copy2(holdout_cases_path, persist_dir / "prearchive_multimodal_holdout_240.jsonl")
+        shutil.copy2(holdout_cases_path, persist_dir / holdout_arc_name)
+    rep_arc_name = (
+        f"reports/{report_markdown_path.name}"
+        if (report_markdown_path is not None and report_markdown_path.is_file())
+        else "reports/live_prearchive_qwen3vl_8b_report.md"
+    )
     if report_markdown_path is not None and report_markdown_path.is_file():
-        shutil.copy2(report_markdown_path, persist_reports / "live_prearchive_qwen3vl_8b_report.md")
+        shutil.copy2(report_markdown_path, persist_dir / rep_arc_name)
     if baseline_json_path is not None and baseline_json_path.is_file():
         shutil.copy2(baseline_json_path, persist_reports / "eval_baseline_8b.json")
     if candidate_json_path is not None and candidate_json_path.is_file():
@@ -1885,8 +2410,8 @@ def package_verified_adapter_bundle(
                 for rel in (
                     "adapter",
                     "calibration_params.json",
-                    "prearchive_multimodal_holdout_240.jsonl",
-                    "reports/live_prearchive_qwen3vl_8b_report.md",
+                    holdout_arc_name,
+                    rep_arc_name,
                     "reports/eval_baseline_8b.json",
                     "reports/eval_candidate_8b.json",
                 ):
@@ -1912,7 +2437,7 @@ def unpack_verified_adapter_bundle(bundle_zst: Path, dest_dir: Path) -> None:
 
 async def _async_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Step B4: Evaluate 240-case multimodal holdout & 6 Spec Section-7 gates."
+        description="Step B4: Evaluate 240/288-case multimodal holdout & Spec Section-6/7 gates."
     )
     parser.add_argument("--mode", choices=("baseline", "candidate"), default="candidate")
     parser.add_argument("--bundle-dir", type=Path, default=None)
@@ -1972,7 +2497,11 @@ async def _async_main(argv: list[str] | None = None) -> int:
 
     md_path = args.out_report
     if md_path is None and args.mode == "candidate":
-        md_path = DEFAULT_HOLDOUT_REPORT_PATH
+        md_path = (
+            DEFAULT_HOLDOUT_V2_REPORT_PATH
+            if any(c.task_family == "T6_multiperson_colloquial_journal" for c in cases)
+            else DEFAULT_HOLDOUT_REPORT_PATH
+        )
 
     report = await evaluate_holdout_suite(
         candidates=cases,
@@ -1989,11 +2518,11 @@ async def _async_main(argv: list[str] | None = None) -> int:
         empirical_calibration_jsonl_path=args.export_empirical_calibration_jsonl,
     )
     print(report.model_dump_json(indent=2))
-    if args.mode == "candidate" and not report.gates.all_six_gates_passed:
+    if args.mode == "candidate" and not report.gates.all_seven_gates_passed:
         return 2
     if (
         args.mode == "candidate"
-        and report.gates.all_six_gates_passed
+        and report.gates.all_seven_gates_passed
         and args.persist_dir is not None
     ):
         cal_path = args.calibration_json or (
