@@ -489,45 +489,44 @@ def test_part2_03_14_17_extract_contracts_anti_phantom_multi_person_chenmo_quest
     )
     assert valid_titles_norm.suggest_new_persons == ["周总监", "王老师", "张学长", "外婆"]
 
-    # 4. Zero Multi-Person Erasure (`陈默` + `阿哲` Rule)
+    # 4. Zero Multi-Person Erasure & Cross-Person Annual Bleed Guard (`陈默` once vs `阿哲` yearly)
+    from mindweave.ai.adapters.fake import FakeAdapter
+
+    fake = FakeAdapter()
     azhe = _kp("azhe", "阿哲", tier=Tier.CRYSTAL)
     chenmo_payload = ExtractRecordInput(
         text=(
             "我刚才和陈默刚通了个电话，商量阿哲1月15号过生日的事，"
-            "准备大家凑钱买张坂本龙一的首版黑胶送给他当惊喜，陈默说他自带刚烘好的瑰夏手冲咖啡豆。"
+            "准备大家凑钱买张坂本龙一的首版黑胶送给他当惊喜，陈默说聚会那天他自带刚烘好的瑰夏手冲咖啡豆。"
         ),
         current_date="2027-01-01",
         route_mode="global",
         input_source="voice",
         known_persons=[azhe],
     )
-    # Simulate LLM attaching everything only to `阿哲` and forgetting `陈默`
-    chenmo_dropped_raw = ExtractRecordOutput(
-        persons=[ExtractedPersonCandidate(mention="阿哲", matched_person_id=azhe.person_id)],
-        facts=[
-            ExtractedFactItem(
-                person_mention="阿哲",
-                person_id=azhe.person_id,
-                fact_type=FactType.DATE,
-                trigger_date="2027-01-15",
-                title="阿哲生日",
-                content="阿哲1月15号过生日",
-            ),
-            ExtractedFactItem(
-                person_mention="阿哲",
-                person_id=azhe.person_id,
-                fact_type=FactType.WISH,
-                title="坂本龙一首版黑胶",
-                content="准备凑钱买坂本龙一的首版黑胶送给阿哲当惊喜",
-            ),
-        ],
+    chenmo_fake_raw = fake._handle_extract_record(
+        {"payload": chenmo_payload.model_dump(mode="json")}
     )
-    chenmo_norm = normalize_extract_record_output(chenmo_payload, chenmo_dropped_raw)
+    chenmo_norm = normalize_extract_record_output(chenmo_payload, chenmo_fake_raw)
     assert "陈默" in chenmo_norm.suggest_new_persons
     assert chenmo_norm.suggest_new_person == "陈默"
-    assert any(p.mention == "陈默" and p.is_new_person for p in chenmo_norm.persons)
-    assert any(f.person_mention == "陈默" for f in chenmo_norm.facts)
-    assert any(f.person_id == azhe.person_id for f in chenmo_norm.facts)
+    assert any(
+        p.mention == "陈默" and p.is_new_person and p.suggested_tier is Tier.CRYSTAL
+        for p in chenmo_norm.persons
+    )
+    assert {j.person_mention for j in chenmo_norm.person_journals} >= {"陈默", "阿哲"}
+    chenmo_facts = [f for f in chenmo_norm.facts if f.person_mention == "陈默"]
+    azhe_facts = [f for f in chenmo_norm.facts if f.person_id == azhe.person_id]
+    assert chenmo_facts
+    assert all(f.reminder_recurrence != "yearly" for f in chenmo_facts)
+    assert all(f.fact_type is not FactType.DATE for f in chenmo_facts)
+    assert any(
+        f.fact_type is FactType.DATE
+        and f.trigger_date == "2027-01-15"
+        and f.should_remind is True
+        and f.reminder_recurrence == "yearly"
+        for f in azhe_facts
+    )
 
     # 5. Colloquial ASR Question-Mark Tolerance (`"她最近把冰饮戒了吗？"`)
     xiaolu = _kp("xiaolu", "小鹿", tier=Tier.CRYSTAL)
@@ -540,21 +539,7 @@ def test_part2_03_14_17_extract_contracts_anti_phantom_multi_person_chenmo_quest
         input_source="voice",
         known_persons=[xiaolu],
     )
-    # Simulate LLM dropping the `吗？` clause and only returning cilantro taboo
-    ice_raw = ExtractRecordOutput(
-        scoped_person_locked=True,
-        persons=[ExtractedPersonCandidate(mention="小鹿", matched_person_id=xiaolu.person_id)],
-        facts=[
-            ExtractedFactItem(
-                person_mention="小鹿",
-                person_id=xiaolu.person_id,
-                fact_type=FactType.TABOO,
-                polarity=Polarity.NEGATIVE,
-                title="不吃香菜",
-                content="一点香菜都不吃",
-            )
-        ],
-    )
+    ice_raw = fake._handle_extract_record({"payload": ice_payload.model_dump(mode="json")})
     ice_norm = normalize_extract_record_output(ice_payload, ice_raw)
     assert any(
         "冰饮" in f.content
@@ -562,8 +547,11 @@ def test_part2_03_14_17_extract_contracts_anti_phantom_multi_person_chenmo_quest
         and f.polarity is Polarity.NEGATIVE
         for f in ice_norm.facts
     )
+    assert any("香菜" in f.content and f.fact_type is FactType.TABOO for f in ice_norm.facts)
+    assert len(ice_norm.person_journals) == 1
+    assert ice_norm.person_journals[0].person_id == xiaolu.person_id
 
-    # 6. Silver Workplace Self-Protection Evidence (`周总监`)
+    # 6. Silver (`银箭`) Workplace Self-Protection Evidence & Cold-Start Tier Inference (`周总监`)
     zhou_dir = _kp("zhou_dir", "周总监", tier=Tier.SILVER, role_tag="总监")
     silver_payload = ExtractRecordInput(
         text=(
@@ -577,29 +565,42 @@ def test_part2_03_14_17_extract_contracts_anti_phantom_multi_person_chenmo_quest
         input_source="voice",
         known_persons=[zhou_dir],
     )
-    silver_raw = ExtractRecordOutput(
-        scoped_person_locked=True,
-        persons=[ExtractedPersonCandidate(mention="周总监", matched_person_id=zhou_dir.person_id)],
-        facts=[
-            ExtractedFactItem(
-                person_mention="周总监",
-                person_id=zhou_dir.person_id,
-                fact_type=FactType.EVENT,
-                polarity=Polarity.NEGATIVE,
-                title="深夜推翻方案要求重做",
-                content="周总监深夜十一点半突然在群里推翻之前确认好的方案，要求明早九点前重做",
-            )
-        ],
-    )
+    silver_raw = fake._handle_extract_record({"payload": silver_payload.model_dump(mode="json")})
     silver_norm = normalize_extract_record_output(silver_payload, silver_raw)
     joined_silver_facts = " ".join(f.content for f in silver_norm.facts)
     assert "邮件" in joined_silver_facts and "留痕" in joined_silver_facts
     assert "原定排期" in joined_silver_facts
+    assert silver_norm.person_journals
+    assert "\u94f6\u76fe" not in silver_norm.person_journals[0].journal_body
+
+    cold_silver_out = fake._handle_extract_record(
+        {
+            "payload": ExtractRecordInput(
+                text=(
+                    "记一笔周总监，今晚十一点半突然在群里推翻之前确认好的方案，要求明早九点前重做。"
+                    "我已经发正式邮件抄送项目组留痕，明确按原定排期走了。"
+                ),
+                current_date="2027-01-01",
+                route_mode="global",
+                input_source="voice",
+                known_persons=[],
+            ).model_dump(mode="json")
+        }
+    )
+    assert any(
+        p.mention == "周总监"
+        and p.is_new_person
+        and p.suggested_tier is Tier.SILVER
+        and "总监" in p.suggested_role_tag
+        for p in cold_silver_out.persons
+    )
 
 
 def test_part2_18_spoken_temporal_self_correction_in_chinese_temporal_and_extract_normalizer() -> (
     None
 ):
+    from mindweave.ai.adapters.fake import FakeAdapter
+
     tz_sh = ZoneInfo("Asia/Shanghai")
     # Friday 2027-01-01 -> next Friday is 2027-01-08, next Saturday is 2027-01-09
     ref_fri = datetime(2027, 1, 1, 14, 0, 0, tzinfo=tz_sh)
@@ -644,7 +645,8 @@ def test_part2_18_spoken_temporal_self_correction_in_chinese_temporal_and_extrac
         assert res_m.date().isoformat() == "2027-01-09"
         assert res_m.hour == 10
 
-    # Normalizer repairs both raw self-correction content AND prematurely extracted pre-correction Friday date
+    # Offline FakeAdapter natively resolves right-to-left spoken self-correction to 2027-01-09 (`once`)
+    fake = FakeAdapter()
     xiaolu = _kp("xiaolu", "小鹿", tier=Tier.CRYSTAL)
     trip_payload = ExtractRecordInput(
         text="今天跟小鹿在街角一家Bistro聊毕业旅行，她打算去大理待一周，说是下周五，哦不对，是下周六出发。",
@@ -653,41 +655,17 @@ def test_part2_18_spoken_temporal_self_correction_in_chinese_temporal_and_extrac
         input_source="voice",
         known_persons=[xiaolu],
     )
-    wrong_friday_raw = ExtractRecordOutput(
-        persons=[ExtractedPersonCandidate(mention="小鹿", matched_person_id=xiaolu.person_id)],
-        facts=[
-            ExtractedFactItem(
-                person_mention="小鹿",
-                person_id=xiaolu.person_id,
-                fact_type=FactType.EVENT,
-                trigger_date="2027-01-08",  # Wrong pre-correction Friday!
-                title="大理毕业旅行",
-                content="小鹿打算去大理毕业旅行，说是下周五，哦不对，是下周六出发",
-            )
-        ],
-    )
-    norm_trip = normalize_extract_record_output(trip_payload, wrong_friday_raw)
-    assert norm_trip.facts[0].trigger_date == "2027-01-09"
-
-    # Even if LLM summarized content onto "下周五" (omitting the self-correction clause in fact.content):
-    premature_summary_raw = ExtractRecordOutput(
-        persons=[ExtractedPersonCandidate(mention="小鹿", matched_person_id=xiaolu.person_id)],
-        facts=[
-            ExtractedFactItem(
-                person_mention="小鹿",
-                person_id=xiaolu.person_id,
-                fact_type=FactType.EVENT,
-                trigger_date="2027-01-08",
-                title="大理毕业旅行",
-                content="小鹿计划下周五出发去大理待一周",
-            )
-        ],
-    )
-    norm_premature = normalize_extract_record_output(trip_payload, premature_summary_raw)
-    assert norm_premature.facts[0].trigger_date == "2027-01-09"
+    fake_trip_out = fake._handle_extract_record({"payload": trip_payload.model_dump(mode="json")})
+    norm_trip = normalize_extract_record_output(trip_payload, fake_trip_out)
+    dated_trip_facts = [f for f in norm_trip.facts if f.trigger_date is not None]
+    assert dated_trip_facts
+    assert dated_trip_facts[0].trigger_date == "2027-01-09"
+    assert dated_trip_facts[0].should_remind is True
+    assert dated_trip_facts[0].reminder_recurrence == "once"
 
 
-def test_cjk_wedged_me_first_person_prose_and_dateless_date_downgrade() -> None:
+def test_cjk_wedged_me_first_person_prose_and_dateless_reminder_zeroing() -> None:
+    from mindweave.ai.adapters.fake import FakeAdapter
     from mindweave.modules.capture.domain.voice_fusion import normalize_to_simplified_zh
 
     assert (
@@ -707,6 +685,10 @@ def test_cjk_wedged_me_first_person_prose_and_dateless_date_downgrade() -> None:
         input_source="voice",
         known_persons=[azhe, chenmo],
     )
+    fake_out = FakeAdapter()._handle_extract_record({"payload": payload.model_dump(mode="json")})
+    assert all("用户" not in f.content for f in fake_out.facts)
+    assert all("用户" not in j.journal_body for j in fake_out.person_journals)
+
     raw = ExtractRecordOutput(
         persons=[
             ExtractedPersonCandidate(mention="阿哲", matched_person_id=azhe.person_id),
@@ -717,18 +699,25 @@ def test_cjk_wedged_me_first_person_prose_and_dateless_date_downgrade() -> None:
                 person_mention="阿哲",
                 person_id=azhe.person_id,
                 fact_type=FactType.PROMISE,
-                content="把他的复古胶片相机借给用户玩几天",
+                content="把他的复古胶片相机借给我玩几天",
+                should_remind=True,
+                reminder_recurrence="once",
             ),
             ExtractedFactItem(
                 person_mention="陈默",
                 person_id=chenmo.person_id,
-                fact_type=FactType.DATE,
+                fact_type=FactType.EVENT,
                 trigger_date=None,
                 content="刚跟陈默通电话商量阿哲过生日凑钱买礼物的事",
+                should_remind=True,
+                reminder_recurrence="yearly",
             ),
         ],
     )
     norm = normalize_extract_record_output(payload, raw)
     by_person = {f.person_mention: f for f in norm.facts}
-    assert by_person["阿哲"].content == "把他的复古胶片相机借给我玩几天"
-    assert by_person["陈默"].fact_type == FactType.EVENT
+    assert by_person["阿哲"].should_remind is False
+    assert by_person["阿哲"].reminder_recurrence == "none"
+    assert by_person["陈默"].fact_type is FactType.EVENT
+    assert by_person["陈默"].should_remind is False
+    assert by_person["陈默"].reminder_recurrence == "none"

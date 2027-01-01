@@ -25,6 +25,7 @@ from mindweave.ai.adapters.base import (
     AdapterPermanentError,
     AdapterTransientError,
 )
+from mindweave.ai.extract_normalizer import is_phantom_person_descriptor
 from mindweave.ai.metering import estimate_token_count
 from mindweave.ai.schemas.contracts import (
     CompanionChatInput,
@@ -37,10 +38,12 @@ from mindweave.ai.schemas.contracts import (
     DreamTraitClaimDto,
     ExtractedFactItem,
     ExtractedPersonCandidate,
+    ExtractedPersonJournal,
     ExtractRecordInput,
     ExtractRecordOutput,
     ImageKindLiteral,
     KnownPersonRef,
+    ReminderRecurrenceLiteral,
     SafetyClassifyOutput,
     ScreenshotBubble,
     ScreenshotParseOutput,
@@ -343,6 +346,11 @@ def _parse_cn_lunar_day(raw: str) -> int | None:
 _FAKE_SPOKEN_CORRECTION_RE = re.compile(
     r"(?:哦不对|噢不对|啊不对|不对不对|说错了|记错了|更正一下|更正为|改到了?|改成了?|其实是|应该是|不对|不是)"
 )
+_FAKE_REL_WD_EXT_RE = re.compile(
+    r"(?P<prefix>这周|本周|下周|下星期|下礼拜|下下周|下下星期|下下礼拜)(?P<wd>[一二三四五六日天])"
+)
+_FAKE_BARE_WD_RE = re.compile(r"(?<!上)(?<!下)(?<!这)(?<!本)(?:周|星期|礼拜)([一二三四五六日天])")
+_FAKE_BARE_DAY_RE = re.compile(r"(?<!月)(?<!\d)\s*(\d{1,2})\s*[日号]")
 
 
 def _extract_dates_from_single_span(
@@ -387,21 +395,29 @@ def _extract_dates_from_single_span(
         for yr in (base_date.year, base_date.year + 1):
             try:
                 cand = dt.date(yr, m_val, d_val)
-                if cand >= base_date or yr == base_date.year:
+                if cand >= base_date or (base_date - cand).days <= 7:
                     return cand.isoformat(), False, None, None
             except ValueError:
                 continue
 
-    rel_match = _REL_WEEKDAY_RE.search(clause)
+    rel_match = _FAKE_REL_WD_EXT_RE.search(clause)
     if rel_match is not None:
         target_wd = _WEEKDAY_MAP[rel_match.group("wd")]
         cur_wd = base_date.weekday()
+        prefix = rel_match.group("prefix")
         days_delta = target_wd - cur_wd
-        if rel_match.group("prefix") == "下周":
+        if prefix.startswith("下下"):
+            days_delta += 14
+        elif prefix.startswith("下"):
             days_delta += 7
         elif days_delta < 0:
             days_delta += 7
         return (base_date + dt.timedelta(days=days_delta)).isoformat(), False, None, None
+
+    if "后天" in clause:
+        return (base_date + dt.timedelta(days=2)).isoformat(), False, None, None
+    if re.search(r"明早|明天|明日|明晚", clause):
+        return (base_date + dt.timedelta(days=1)).isoformat(), False, None, None
 
     return None, False, None, None
 
@@ -409,20 +425,121 @@ def _extract_dates_from_single_span(
 def _extract_dates_from_clause(
     clause: str, current_date_str: str
 ) -> tuple[str | None, bool, int | None, int | None]:
-    """Return `(trigger_date_iso, is_lunar, lunar_month, lunar_day)`."""
+    """Return `(trigger_date_iso, is_lunar, lunar_month, lunar_day)` with right-to-left spoken correction."""
     try:
         base_date = dt.date.fromisoformat(current_date_str)
     except ValueError:
         base_date = dt.date(2026, 11, 4)
 
     for corr_m in reversed(list(_FAKE_SPOKEN_CORRECTION_RE.finditer(clause))):
+        pre_part = clause[: corr_m.start()]
         post_part = clause[corr_m.end() :].strip(" ，,、：:；;")
-        if post_part:
-            res = _extract_dates_from_single_span(post_part, base_date)
-            if res[0] is not None or res[1]:
-                return res
+        if not post_part:
+            continue
+        enriched = post_part
+        if _FAKE_REL_WD_EXT_RE.search(enriched) is None and _FAKE_BARE_WD_RE.search(enriched):
+            if re.search(r"(?:下下周|下下星期|下下礼拜)[一二三四五六日天]", pre_part):
+                enriched = _FAKE_BARE_WD_RE.sub(r"下下周\1", enriched, count=1)
+            elif re.search(r"(?:下周|下星期|下礼拜)[一二三四五六日天]", pre_part):
+                enriched = _FAKE_BARE_WD_RE.sub(r"下周\1", enriched, count=1)
+        if _EXPLICIT_MD_RE.search(enriched) is None:
+            pre_mds = list(_EXPLICIT_MD_RE.finditer(pre_part))
+            m_day = _FAKE_BARE_DAY_RE.search(enriched)
+            if pre_mds and m_day is not None:
+                mo_s = pre_mds[-1].group("m")
+                enriched = (
+                    enriched[: m_day.start()]
+                    + f"{mo_s}月{m_day.group(0).lstrip()}"
+                    + enriched[m_day.end() :]
+                )
+        res = _extract_dates_from_single_span(enriched, base_date)
+        if res[0] is not None or res[1]:
+            return res
 
     return _extract_dates_from_single_span(clause, base_date)
+
+
+def _infer_new_person_tier_and_role(mention: str, full_text: str) -> tuple[Tier, str]:
+    """Infer cold-start `(suggested_tier, suggested_role_tag)` (Tier.SILVER is always `银箭`)."""
+    role_tag = ""
+    title_m = re.search(r"(总监|主管|经理|老师|学长|学姐|学妹|学弟|医生|教练)$", mention)
+    if title_m is not None and len(mention) >= 2:
+        role_tag = title_m.group(1)
+    else:
+        ctx_m = re.search(
+            r"(女朋友|男朋友|女友|男友|老婆|老公|未婚妻|未婚夫|伴侣|对象|室友|发小|死党|老友|"
+            r"同学|球友|同事|部门总监|直属主管|房东|乐队贝斯手|贝斯手|主唱|摄影师|设计师|插画师)\s*"
+            + re.escape(mention),
+            full_text,
+        )
+        if ctx_m is not None:
+            role_tag = ctx_m.group(1)
+
+    silver_boundary = bool(
+        re.search(r"(?:总监|主管|房东)", f"{mention} {role_tag}")
+        or re.search(
+            r"(?:推翻.{0,12}方案|要求.{0,10}重做|甩锅|抢功|越界|欠款|逾期未还|违约|克扣押金|"
+            r"正式邮件.{0,12}留痕|原定排期)",
+            full_text,
+        )
+    )
+    if silver_boundary:
+        return Tier.SILVER, role_tag
+    if re.search(
+        r"(?:女朋友|男朋友|女友|男友|老婆|老公|未婚妻|未婚夫|伴侣|对象|暧昧|暗恋|喜欢的人)",
+        f"{role_tag} {full_text}",
+    ):
+        return Tier.GOLD, role_tag
+    return Tier.CRYSTAL, role_tag
+
+
+def _first_person_prose(text: str) -> str:
+    return re.sub(r"(给|向|帮|跟|和|约|送|请|找|陪|教|带|借)用户", r"\1我", text).replace(
+        "用户", "我"
+    )
+
+
+def _build_fake_person_journals(
+    persons: Sequence[ExtractedPersonCandidate],
+    facts: Sequence[ExtractedFactItem],
+) -> list[ExtractedPersonJournal]:
+    journals: list[ExtractedPersonJournal] = []
+    for p in persons:
+        if p.matched_person_id is None and not p.is_new_person:
+            continue
+        p_facts = [
+            f
+            for f in facts
+            if (p.matched_person_id is not None and f.person_id == p.matched_person_id)
+            or (p.matched_person_id is None and f.person_mention == p.mention)
+        ]
+        snippets = [
+            _first_person_prose(f.content.strip().rstrip("。；;！!"))
+            for f in p_facts[:3]
+            if f.content.strip()
+        ]
+        joined = "；".join(snippets) if snippets else f"记下和{p.mention}的日常互动片段"
+        raw_title = (
+            _first_person_prose(p_facts[0].title.strip())
+            if p_facts and p_facts[0].title.strip()
+            else f"与{p.mention}的记录"
+        )
+        card_title = raw_title[:14]
+        if p.suggested_tier is Tier.SILVER:
+            body = f"客观边界与留痕记录（{p.mention}）：{joined}。"
+        elif len(joined) >= 14:
+            body = f"{joined}。"
+        else:
+            body = f"今天记下和{p.mention}的近况：{joined}。"
+        journals.append(
+            ExtractedPersonJournal(
+                person_mention=p.mention,
+                person_id=p.matched_person_id,
+                card_title=card_title,
+                journal_body=body,
+            )
+        )
+    return journals
 
 
 @dataclass
@@ -971,11 +1088,28 @@ class FakeAdapter:
                         matched_person_id=target_pid,
                         candidate_person_ids=[target_pid] if target_pid else [],
                         confidence=0.95,
+                        suggested_tier=effective_tier,
+                        suggested_role_tag=scoped_ref.role_tag if scoped_ref is not None else "",
                     )
                 ]
                 if target_pid
                 else []
             )
+            angry_facts = [
+                ExtractedFactItem(
+                    person_mention=target_name,
+                    person_id=target_pid,
+                    fact_type=FactType.EVENT,
+                    polarity=Polarity.NEGATIVE,
+                    time_status=TimeStatus.CURRENT,
+                    source_speaker=SourceSpeaker.NARRATOR,
+                    title="争执气话暂存",
+                    content="因临时爽约引发情绪争执（气话待消气后确认）",
+                    should_remind=False,
+                    reminder_recurrence="none",
+                    confidence=0.55,
+                )
+            ]
             return ExtractRecordOutput(
                 safety_flag=safety_flag,
                 crisis_flag=False,
@@ -984,19 +1118,8 @@ class FakeAdapter:
                 scoped_person_locked=scoped_locked,
                 suggest_new_person=None,
                 persons=persons_out,
-                facts=[
-                    ExtractedFactItem(
-                        person_mention=target_name,
-                        person_id=target_pid,
-                        fact_type=FactType.EVENT,
-                        polarity=Polarity.NEGATIVE,
-                        time_status=TimeStatus.CURRENT,
-                        source_speaker=SourceSpeaker.NARRATOR,
-                        title="争执气话暂存",
-                        content="因临时爽约引发情绪争执（气话待消气后确认）",
-                        confidence=0.55,
-                    )
-                ],
+                person_journals=_build_fake_person_journals(persons_out, angry_facts),
+                facts=angry_facts,
             )
 
         # Strip retracted angry outburst span while keeping pre-fight commitment & post-retraction intent
@@ -1091,63 +1214,129 @@ class FakeAdapter:
                 facts=ambig_facts,
             )
 
-        # Resolve matched known persons across the text
+        # Resolve matched known persons + cold-start / co-actor unarchived persons across the text
         matched_refs = self._find_all_mentioned_persons(working_text, alias_map)
         if scoped_locked and scoped_ref is not None and scoped_ref not in matched_refs:
             matched_refs.insert(0, scoped_ref)
 
-        # New unarchived person check when nobody in known_persons matched
-        if not matched_refs and not scoped_locked:
-            new_name = self._detect_new_person_name(working_text, payload.known_persons)
-            if new_name:
-                clauses = self._split_into_clauses(working_text)
-                new_facts: list[ExtractedFactItem] = []
-                for cl in clauses:
-                    item = self._classify_clause_to_fact(
-                        cl,
-                        person_mention=new_name,
-                        person_id=None,
-                        current_date=payload.current_date,
-                        source_speaker=SourceSpeaker.NARRATOR,
-                    )
-                    if item is not None:
-                        new_facts.append(item)
-                return ExtractRecordOutput(
-                    safety_flag=safety_flag,
-                    crisis_flag=False,
-                    is_venting_or_irony=is_venting,
-                    needs_disambiguation=True,
-                    scoped_person_locked=False,
-                    suggest_new_person=new_name,
-                    persons=[
-                        ExtractedPersonCandidate(
-                            mention=new_name,
-                            matched_person_id=None,
-                            candidate_person_ids=[],
-                            confidence=0.75,
-                            is_new_person=True,
-                        )
-                    ],
-                    facts=new_facts,
-                )
-
-        # Standard multi-clause extraction with per-clause subject binding
-        default_ref: KnownPersonRef | None = (
-            scoped_ref
-            if scoped_locked and scoped_ref is not None
-            else (matched_refs[0] if len(matched_refs) == 1 else None)
+        new_names: list[str] = (
+            []
+            if scoped_locked
+            else self._detect_new_person_names(
+                working_text,
+                payload.known_persons,
+                has_matched_known=bool(matched_refs),
+            )
         )
-        current_ref: KnownPersonRef | None = default_ref
+        new_name_set = set(new_names)
+
+        # Standard multi-clause extraction with unified known + new-person subject binding
+        default_subj: tuple[str, UUID | None] | None = None
+        if scoped_locked and scoped_ref is not None:
+            default_subj = (scoped_ref.display_name, scoped_ref.person_id)
+        elif len(matched_refs) == 1 and not new_names:
+            default_subj = (matched_refs[0].display_name, matched_refs[0].person_id)
+        elif not matched_refs and len(new_names) == 1:
+            default_subj = (new_names[0], None)
+
+        current_subj: tuple[str, UUID | None] | None = default_subj
         unambiguous_names = [a for a, refs in alias_map.items() if len(refs) == 1]
-        clauses = self._split_into_clauses(working_text, person_names=unambiguous_names)
+        clauses = self._split_into_clauses(
+            working_text, person_names=[*unambiguous_names, *new_names]
+        )
         facts: list[ExtractedFactItem] = []
-        used_person_ids: list[UUID] = []
+        used_subjects: list[tuple[str, UUID | None]] = []
         person_by_id: dict[UUID, KnownPersonRef] = {r.person_id: r for r in payload.known_persons}
+
+        def _mark_subject(mention: str, pid: UUID | None) -> None:
+            key = (mention, pid)
+            if (pid is not None or mention in new_name_set) and key not in used_subjects:
+                used_subjects.append(key)
 
         for cl in clauses:
             if _OBSOLETE_MEMO_RE.search(cl):
                 continue
             explicit_refs = self._find_all_mentioned_persons(cl, alias_map)
+            clause_subjs = self._find_clause_subjects(cl, alias_map, new_names)
+
+            # Cross-person birthday discussion ("和陈默通电话，商量阿哲1月15号过生日的事")
+            # -> co-actor gets EVENT (`once`/`none`), celebrant gets DATE (`yearly`) or EVENT (`none`).
+            if (
+                not scoped_locked
+                and len(clause_subjs) >= 2
+                and re.search(r"(?:商量|筹备|讨论).{0,16}过生日", cl)
+            ):
+                bday_m = re.search(
+                    r"(?:商量|筹备|讨论)(?:\d{1,2}月\d{1,2}[日号])?(?:给)?"
+                    r"(?P<who>[A-Za-z\u4e00-\u9fa5]{2,4}?)(?=(?:\d{1,2}月\d{1,2}[日号])?过生日)",
+                    cl,
+                )
+                celebrant_subj: tuple[str, UUID | None] | None = None
+                if bday_m is not None:
+                    who_raw = bday_m.group("who").strip()
+                    who_refs = alias_map.get(who_raw, [])
+                    who_pid = who_refs[0].person_id if len(who_refs) == 1 else None
+                    for cand_s in clause_subjs:
+                        if cand_s[0] == who_raw or (who_pid is not None and cand_s[1] == who_pid):
+                            celebrant_subj = cand_s
+                            break
+                if celebrant_subj is not None:
+                    co_subjs = [s for s in clause_subjs if s != celebrant_subj]
+                    if co_subjs:
+                        t_date, is_lun, l_m, l_d = _extract_dates_from_clause(
+                            cl, payload.current_date
+                        )
+                        co_remind = bool(t_date is not None and t_date > payload.current_date)
+                        co_rec: ReminderRecurrenceLiteral = "once" if co_remind else "none"
+                        prose_cl = _first_person_prose(cl)
+                        for co_m, co_pid in co_subjs:
+                            facts.append(
+                                ExtractedFactItem(
+                                    person_mention=co_m,
+                                    person_id=co_pid,
+                                    fact_type=FactType.EVENT,
+                                    polarity=Polarity.NEUTRAL,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.NARRATOR,
+                                    title="商量庆生安排",
+                                    content=prose_cl,
+                                    trigger_date=t_date,
+                                    is_lunar=is_lun,
+                                    lunar_month=l_m,
+                                    lunar_day=l_d,
+                                    should_remind=co_remind,
+                                    reminder_recurrence=co_rec,
+                                    confidence=0.88 if co_pid is not None else 0.80,
+                                )
+                            )
+                            _mark_subject(co_m, co_pid)
+                        cel_m, cel_pid = celebrant_subj
+                        has_bday_anchor = bool(t_date is not None or is_lun)
+                        facts.append(
+                            ExtractedFactItem(
+                                person_mention=cel_m,
+                                person_id=cel_pid,
+                                fact_type=FactType.DATE if has_bday_anchor else FactType.EVENT,
+                                polarity=(
+                                    Polarity.POSITIVE if has_bday_anchor else Polarity.NEUTRAL
+                                ),
+                                time_status=TimeStatus.CURRENT,
+                                source_speaker=SourceSpeaker.NARRATOR,
+                                title="重要日子" if has_bday_anchor else "庆生筹备动态",
+                                content=prose_cl,
+                                trigger_date=t_date,
+                                is_lunar=is_lun,
+                                lunar_month=l_m,
+                                lunar_day=l_d,
+                                should_remind=has_bday_anchor,
+                                reminder_recurrence="yearly" if has_bday_anchor else "none",
+                                confidence=0.94 if cel_pid is not None else 0.82,
+                            )
+                        )
+                        _mark_subject(cel_m, cel_pid)
+                        current_subj = celebrant_subj
+                        continue
+
             # Shared multi-person hangout clause ("今晚和老周、大壮、阿宁吃火锅") -> emit clean per-person event!
             if (
                 not scoped_locked
@@ -1155,6 +1344,8 @@ class FakeAdapter:
                 and re.search(r"(?:和|跟|同|与|约)[^。！？；;\n]*(?:、|和|跟|还有|以及)", cl)
             ):
                 t_date, is_lun, l_m, l_d = _extract_dates_from_clause(cl, payload.current_date)
+                hang_remind = bool(t_date is not None and t_date > payload.current_date)
+                hang_rec: ReminderRecurrenceLiteral = "once" if hang_remind else "none"
                 for co_ref in explicit_refs:
                     per_person_content = cl
                     for other_ref in explicit_refs:
@@ -1181,30 +1372,29 @@ class FakeAdapter:
                             time_status=TimeStatus.CURRENT,
                             source_speaker=SourceSpeaker.NARRATOR,
                             title="好友聚会动态",
-                            content=per_person_content or cl,
+                            content=_first_person_prose(per_person_content or cl),
                             trigger_date=t_date,
                             is_lunar=is_lun,
                             lunar_month=l_m,
                             lunar_day=l_d,
+                            should_remind=hang_remind,
+                            reminder_recurrence=hang_rec,
                             confidence=0.91,
                         )
                     )
-                    if co_ref.person_id not in used_person_ids:
-                        used_person_ids.append(co_ref.person_id)
-                current_ref = explicit_refs[-1]
+                    _mark_subject(co_ref.display_name, co_ref.person_id)
+                current_subj = (explicit_refs[-1].display_name, explicit_refs[-1].person_id)
                 continue
 
-            if len(explicit_refs) >= 1:
-                current_ref = explicit_refs[0]
-            elif scoped_locked and scoped_ref is not None and not explicit_refs:
-                current_ref = scoped_ref
+            if len(clause_subjs) >= 1:
+                current_subj = clause_subjs[0]
+            elif scoped_locked and scoped_ref is not None and not clause_subjs:
+                current_subj = (scoped_ref.display_name, scoped_ref.person_id)
 
-            target_pid = (
-                current_ref.person_id if current_ref is not None else payload.scoped_person_id
-            )
+            target_pid = current_subj[1] if current_subj is not None else payload.scoped_person_id
             target_mention = (
-                current_ref.display_name
-                if current_ref is not None
+                current_subj[0]
+                if current_subj is not None
                 else (scoped_ref.display_name if scoped_ref is not None else "对方")
             )
 
@@ -1218,12 +1408,11 @@ class FakeAdapter:
             )
             if item is not None:
                 facts.append(item)
-                if target_pid is not None and target_pid not in used_person_ids:
-                    used_person_ids.append(target_pid)
+                _mark_subject(target_mention, target_pid)
 
         if not facts and working_text and payload.input_source != "chat":
-            fallback_pid = default_ref.person_id if default_ref else payload.scoped_person_id
-            fallback_name = default_ref.display_name if default_ref else "对方"
+            fallback_pid = default_subj[1] if default_subj is not None else payload.scoped_person_id
+            fallback_name = default_subj[0] if default_subj is not None else "对方"
             is_hedged = bool(re.search(r"(?:好像|似乎|不确定|可能|大概|听说好像)", working_text))
             fallback_conf = 0.88 if (fallback_pid is not None and not is_hedged) else 0.72
             facts.append(
@@ -1235,33 +1424,55 @@ class FakeAdapter:
                     time_status=TimeStatus.CURRENT,
                     source_speaker=SourceSpeaker.NARRATOR,
                     title="日常随手记" if fallback_conf >= 0.85 else "随口记备忘",
-                    content=working_text[:120],
+                    content=_first_person_prose(working_text[:120]),
+                    should_remind=False,
+                    reminder_recurrence="none",
                     confidence=fallback_conf,
                 )
             )
-            if fallback_pid is not None and fallback_pid not in used_person_ids:
-                used_person_ids.append(fallback_pid)
+            _mark_subject(fallback_name, fallback_pid)
+
+        for nm in new_names:
+            _mark_subject(nm, None)
 
         persons_candidates: list[ExtractedPersonCandidate] = []
-        for pid in used_person_ids:
-            ref = person_by_id.get(pid)
-            persons_candidates.append(
-                ExtractedPersonCandidate(
-                    mention=ref.display_name if ref else "对方",
-                    matched_person_id=pid,
-                    candidate_person_ids=[pid],
-                    confidence=0.95,
+        for mention, pid in used_subjects:
+            if pid is not None:
+                ref = person_by_id.get(pid)
+                persons_candidates.append(
+                    ExtractedPersonCandidate(
+                        mention=ref.display_name if ref else mention,
+                        matched_person_id=pid,
+                        candidate_person_ids=[pid],
+                        confidence=0.95,
+                        suggested_tier=ref.tier if ref is not None else Tier.CRYSTAL,
+                        suggested_role_tag=ref.role_tag if ref is not None else "",
+                    )
                 )
-            )
+            else:
+                s_tier, s_role = _infer_new_person_tier_and_role(mention, working_text)
+                persons_candidates.append(
+                    ExtractedPersonCandidate(
+                        mention=mention,
+                        matched_person_id=None,
+                        candidate_person_ids=[],
+                        confidence=0.75,
+                        is_new_person=True,
+                        suggested_tier=s_tier,
+                        suggested_role_tag=s_role,
+                    )
+                )
 
         return ExtractRecordOutput(
             safety_flag=safety_flag,
             crisis_flag=False,
             is_venting_or_irony=is_venting,
-            needs_disambiguation=False,
+            needs_disambiguation=bool(new_names),
             scoped_person_locked=scoped_locked,
-            suggest_new_person=None,
+            suggest_new_person=new_names[0] if new_names else None,
+            suggest_new_persons=list(new_names),
             persons=persons_candidates,
+            person_journals=_build_fake_person_journals(persons_candidates, facts),
             facts=facts,
         )
 
@@ -1319,6 +1530,7 @@ class FakeAdapter:
                         t_date, is_lun, l_m, l_d = _extract_dates_from_clause(
                             cl, payload.current_date
                         )
+                        has_anchor = bool(t_date is not None or is_lun)
                         pid = (
                             active_self_target.person_id
                             if active_self_target
@@ -1334,11 +1546,13 @@ class FakeAdapter:
                                 time_status=TimeStatus.CURRENT,
                                 source_speaker=SourceSpeaker.USER_SELF,
                                 title="聊天约定承诺",
-                                content=cl,
+                                content=_first_person_prose(cl),
                                 trigger_date=t_date,
                                 is_lunar=is_lun,
                                 lunar_month=l_m,
                                 lunar_day=l_d,
+                                should_remind=has_anchor,
+                                reminder_recurrence="once" if has_anchor else "none",
                                 confidence=0.91,
                             )
                         )
@@ -1381,6 +1595,8 @@ class FakeAdapter:
                 matched_person_id=pid,
                 candidate_person_ids=[pid],
                 confidence=0.96,
+                suggested_tier=person_by_id[pid].tier if pid in person_by_id else Tier.CRYSTAL,
+                suggested_role_tag=person_by_id[pid].role_tag if pid in person_by_id else "",
             )
             for pid in used_pids
         ]
@@ -1393,6 +1609,7 @@ class FakeAdapter:
             scoped_person_locked=scoped_locked,
             suggest_new_person=None,
             persons=persons_out,
+            person_journals=_build_fake_person_journals(persons_out, facts),
             facts=facts,
         )
 
@@ -1432,6 +1649,8 @@ class FakeAdapter:
                     source_speaker=SourceSpeaker.NARRATOR,
                     title="忌口与痛恨之物",
                     content=f"极度讨厌/忌口：{hated_obj}",
+                    should_remind=False,
+                    reminder_recurrence="none",
                     confidence=0.88,
                 )
             )
@@ -1456,7 +1675,9 @@ class FakeAdapter:
                     time_status=TimeStatus.CURRENT,
                     source_speaker=SourceSpeaker.NARRATOR,
                     title="冲突事件记录",
-                    content="；".join(event_snippets),
+                    content=_first_person_prose("；".join(event_snippets)),
+                    should_remind=False,
+                    reminder_recurrence="none",
                     confidence=0.88,
                 )
             )
@@ -1468,6 +1689,12 @@ class FakeAdapter:
                     matched_person_id=pid,
                     candidate_person_ids=[pid],
                     confidence=0.95,
+                    suggested_tier=(
+                        ref.tier
+                        if ref is not None
+                        else (payload.scoped_person_tier or Tier.CRYSTAL)
+                    ),
+                    suggested_role_tag=ref.role_tag if ref is not None else "",
                 )
             ]
             if pid
@@ -1481,6 +1708,7 @@ class FakeAdapter:
             scoped_person_locked=scoped_locked,
             suggest_new_person=None,
             persons=persons_out,
+            person_journals=_build_fake_person_journals(persons_out, facts),
             facts=facts,
         )
 
@@ -1536,6 +1764,8 @@ class FakeAdapter:
                     source_speaker=SourceSpeaker.NARRATOR,
                     title="心愿单品",
                     content=f"自己心心念念想买{m.group('wish_item').strip()}",
+                    should_remind=False,
+                    reminder_recurrence="none",
                     confidence=0.91,
                 )
             )
@@ -1560,7 +1790,9 @@ class FakeAdapter:
                     time_status=TimeStatus.CURRENT,
                     source_speaker=SourceSpeaker.NARRATOR,
                     title="准备礼物动态",
-                    content=ev_content,
+                    content=_first_person_prose(ev_content),
+                    should_remind=False,
+                    reminder_recurrence="none",
                     confidence=0.90,
                 )
             )
@@ -1594,6 +1826,8 @@ class FakeAdapter:
                 matched_person_id=pid,
                 candidate_person_ids=[pid],
                 confidence=0.93,
+                suggested_tier=person_by_id[pid].tier,
+                suggested_role_tag=person_by_id[pid].role_tag,
             )
             for pid in used_pids
             if pid in person_by_id
@@ -1606,6 +1840,7 @@ class FakeAdapter:
             scoped_person_locked=scoped_locked,
             suggest_new_person=None,
             persons=persons_out,
+            person_journals=_build_fake_person_journals(persons_out, facts),
             facts=facts,
         )
 
@@ -1668,6 +1903,33 @@ class FakeAdapter:
                 hits.append((pos, refs[0]))
         hits.sort(key=lambda pair: pair[0])
         return [ref for _, ref in hits]
+
+    @staticmethod
+    def _find_clause_subjects(
+        text: str,
+        alias_map: dict[str, list[KnownPersonRef]],
+        new_names: Sequence[str],
+    ) -> list[tuple[str, UUID | None]]:
+        hits: list[tuple[int, tuple[str, UUID | None]]] = []
+        seen_ids: set[UUID] = set()
+        for alias in sorted(alias_map.keys(), key=len, reverse=True):
+            refs = alias_map[alias]
+            if len(refs) != 1:
+                continue
+            pos = text.find(alias)
+            if pos != -1 and refs[0].person_id not in seen_ids:
+                seen_ids.add(refs[0].person_id)
+                hits.append((pos, (refs[0].display_name, refs[0].person_id)))
+        seen_new: set[str] = set()
+        for nm in new_names:
+            if not nm or nm in seen_new:
+                continue
+            pos = text.find(nm)
+            if pos != -1:
+                seen_new.add(nm)
+                hits.append((pos, (nm, None)))
+        hits.sort(key=lambda pair: pair[0])
+        return [subj for _, subj in hits]
 
     _NON_PERSON_EXACT: frozenset[str] = frozenset(
         {
@@ -1734,6 +1996,12 @@ class FakeAdapter:
             "邻居",
             "表弟",
             "表姐",
+            "物业",
+            "客服",
+            "前台",
+            "医院",
+            "快递",
+            "外卖",
             "顺便",
             "赶紧",
             "记录",
@@ -1819,6 +2087,8 @@ class FakeAdapter:
     def _is_valid_new_person_candidate(cls, cand: str, known_tokens: set[str]) -> bool:
         if not cand or cand in known_tokens or cand in cls._NON_PERSON_EXACT:
             return False
+        if is_phantom_person_descriptor(cand, known_surfaces=known_tokens):
+            return False
         if cand.startswith(cls._NON_PERSON_PREFIXES):
             return False
         if cand.startswith(("朋友", "同事", "室友", "同学", "老板", "领导", "客户", "邻居")):
@@ -1828,22 +2098,42 @@ class FakeAdapter:
         return not any(sub in cand for sub in cls._NON_PERSON_SUBSTRINGS)
 
     @classmethod
-    def _detect_new_person_name(cls, text: str, known_persons: list[KnownPersonRef]) -> str | None:
+    def _detect_new_person_names(
+        cls,
+        text: str,
+        known_persons: list[KnownPersonRef],
+        *,
+        has_matched_known: bool = False,
+    ) -> list[str]:
         known_tokens = {r.display_name for r in known_persons} | {
             a for r in known_persons for a in r.aliases
         }
-        patterns = (
-            r"(?:新认识的(?:摄影师|设计师|医生|律师|朋友|同事|同学|老师|球友)?|认识了一个(?:新?朋友|同事|球友)?|刚加了(?:一个)?(?:新?朋友|设计师|摄影师|球友)?)([A-Za-z\u4e00-\u9fa5]{2,4}?)(?=拍|说|今天|今年|最近|平时|喜欢|讨厌|生日|对|是|[，,。])",
-            r"(?:室友|同事|表弟|表姐|邻居|朋友|客户|球友|学妹|学姐|学长|学弟)([A-Za-z\u4e00-\u9fa5]{1,3})(?=不吃|喜欢|讨厌|生日|对|最近|平时|说|刚)",
+        explicit_patterns: tuple[str, ...] = (
+            r"(?:新认识的(?:摄影师|设计师|医生|律师|朋友|同事|同学|老师|球友)?|认识了一个(?:新?朋友|同事|球友)?|刚加了(?:一个)?(?:新?朋友|设计师|摄影师|球友)?|结识了[^，。；,\n]{0,18}?(?:贝斯手|主唱|鼓手|键盘手|吉他手|摄影师|设计师)\s*)([A-Za-z\u4e00-\u9fa5]{2,4}?)(?=拍|说|今天|今年|最近|平时|喜欢|讨厌|生日|对|是|[，,。]|$)",
+            r"(?:我)?(?:刚才|刚刚|今天|昨天|昨晚|上午|下午|晚上)?(?:和|跟|与|同|找|约)([\u4e00-\u9fa5]{2,3}?)(?=刚?通了?个?电话|通电话|打电话|微信聊|，?商量|，?合计)",
+            r"(?:^|[，,。；;！!\n\s])([\u4e00-\u9fa5]{2,3}?)(?=说(?:聚会那天)?(?:他|她)?(?:自带|准备带|负责带))",
+            r"(?:商量|筹备|讨论)(?:\d{1,2}月\d{1,2}[日号])?(?:给)?([\u4e00-\u9fa5]{2,3}?)(?=(?:\d{1,2}月\d{1,2}[日号])?过生日)",
+        )
+        cold_start_patterns: tuple[str, ...] = (
+            r"(?:记一笔|记一下|记录一下)([\u4e00-\u9fa5]{2,4}?)(?=[，,。：:\s])",
+            r"(?:室友|同事|表弟|表姐|邻居|朋友|客户|球友|学妹|学姐|学长|学弟|部门总监|直属主管|房东)([A-Za-z\u4e00-\u9fa5]{1,3})(?=不吃|喜欢|讨厌|生日|对|最近|平时|说|刚|今晚|昨天|突然)",
             r"^([A-Za-z\u4e00-\u9fa5]{2,3}?)(?=说自己|平时喜欢|对.{1,6}(?:轻微|严重)?过敏|刚微信|刚跟我说|跟我说|最近迷上|不吃|不能吃|超爱|最爱)",
         )
+        patterns = (
+            explicit_patterns if has_matched_known else (*explicit_patterns, *cold_start_patterns)
+        )
+        found: list[str] = []
         for pat in patterns:
-            m = re.search(pat, text)
-            if m:
+            for m in re.finditer(pat, text):
                 cand = m.group(1).strip()
-                if cls._is_valid_new_person_candidate(cand, known_tokens):
-                    return cand
-        return None
+                if cand not in found and cls._is_valid_new_person_candidate(cand, known_tokens):
+                    found.append(cand)
+        return found
+
+    @classmethod
+    def _detect_new_person_name(cls, text: str, known_persons: list[KnownPersonRef]) -> str | None:
+        names = cls._detect_new_person_names(text, known_persons, has_matched_known=False)
+        return names[0] if names else None
 
     @staticmethod
     def _split_into_clauses(text: str, *, person_names: Iterable[str] = ()) -> list[str]:
@@ -1863,7 +2153,7 @@ class FakeAdapter:
 
         split_regex = (
             r"[；;。！!？\?\n]+|"
-            r"(?:，|,\s*)(?=(?:另外|而且|不过|但|其实|对了|现在|目前|如今|后来|改喝|改成|这次|最近|冬天|夏天|出门只|只喝|只戴|喜欢|超爱|最爱|爱吃|讨厌|不喜欢|不吃|不喝|不能吃|让我帮|我答应|我(?:周五|周六|周日|明早|明天|下周|下午|来|提前)|她平时|他平时|对[^\s，,]{1,6}(?:严重|轻微)?过敏|还特别嘱咐))|"
+            r"(?:，|,\s*)(?=(?:另外|而且|不过|但|其实|对了|现在|目前|如今|后来|改喝|改成|这次|最近|冬天|夏天|出门只|只喝|只戴|喜欢|超爱|最爱|爱吃|讨厌|不喜欢|不吃|不喝|不能吃|让我帮|我答应|我(?:周五|周六|周日|明早|明天|下周|下午|来|提前)|她平时|他平时|她最近|他最近|对[^\s，,]{1,6}(?:严重|轻微)?过敏|还特别嘱咐))|"
             r"(?<=[\u4e00-\u9fa5])(?=不喝|但不能吃|但很喜欢)" + person_lookahead
         )
         raw_parts = re.split(split_regex, normalized)
@@ -1899,7 +2189,7 @@ class FakeAdapter:
         source_speaker: SourceSpeaker,
         input_source: str = "text",
     ) -> ExtractedFactItem | None:
-        c = clause.strip()
+        c = _first_person_prose(clause.strip())
         if not c:
             return None
         # Skip pure conversational filler or reporting/note-taking intros ("刚听她说", "顺便记一下")
@@ -1912,6 +2202,13 @@ class FakeAdapter:
             return None
         if input_source == "chat" and not should_writeback_chat_message(c):
             return None
+
+        # Colloquial ASR `嘛`->`吗` tolerance on declarative quit-habit statements ("她最近把冰饮戒了吗")
+        if re.search(
+            r"(?:把[\u4e00-\u9fa5]{1,8}戒了|戒了[\u4e00-\u9fa5]{1,8}|在戒[\u4e00-\u9fa5]{1,8})[嘛吗]$",
+            c,
+        ) and not re.search(r"(?:是不是|有没有|难道|请问|到底)", c):
+            c = c[:-1]
 
         t_date, is_lunar, l_month, l_day = _extract_dates_from_clause(c, current_date)
 
@@ -1927,6 +2224,7 @@ class FakeAdapter:
             r"(?:答应过?|让我帮(?:他|她)?推荐|请好假陪(?:你|她|他)|帮(?:他|她|你)(?:订|买|带)|前把.{1,16}发给(?:他|她)|要交.{1,12}表)",
             c,
         ):
+            has_prom_anchor = bool((t_date is not None or is_lunar) and not is_past)
             return ExtractedFactItem(
                 person_mention=person_mention,
                 person_id=person_id,
@@ -1940,11 +2238,25 @@ class FakeAdapter:
                 is_lunar=is_lunar,
                 lunar_month=l_month,
                 lunar_day=l_day,
+                should_remind=has_prom_anchor,
+                reminder_recurrence="once" if has_prom_anchor else "none",
                 confidence=0.92,
             )
 
-        # 2. Important Date (birthday / wedding / anniversary)
-        if re.search(r"(?:过?生日|纪念日|办婚礼|结婚)", c) and (t_date is not None or is_lunar):
+        # 2. Important Date (birthday / wedding / anniversary — guarded against cross-person discussion)
+        other_bday_m = re.search(
+            r"(?:商量|筹备|讨论)(?:\d{1,2}月\d{1,2}[日号])?(?:给)?"
+            r"(?P<who>[A-Za-z\u4e00-\u9fa5]{2,4}?)(?=(?:\d{1,2}月\d{1,2}[日号])?过生日)",
+            c,
+        )
+        is_other_persons_bday = bool(
+            other_bday_m is not None and other_bday_m.group("who").strip() != person_mention
+        )
+        if (
+            not is_other_persons_bday
+            and re.search(r"(?:过?生日|纪念日|办婚礼|结婚)", c)
+            and (t_date is not None or is_lunar)
+        ):
             return ExtractedFactItem(
                 person_mention=person_mention,
                 person_id=person_id,
@@ -1958,12 +2270,16 @@ class FakeAdapter:
                 is_lunar=is_lunar,
                 lunar_month=l_month,
                 lunar_day=l_day,
+                should_remind=True,
+                reminder_recurrence="yearly",
                 confidence=0.94,
             )
 
-        # 3. Taboo / Allergy / Medical or alcohol restriction
+        # 3. Taboo / Allergy / Medical or alcohol / dietary restriction
         if re.search(
             r"(?:过敏|乳糖不耐受|脾胃虚寒|痛风|转氨酶.{0,14}(?:偏?高)?|戒酒|戒烟|戒碳水|戒夜宵|"
+            r"戒冰|戒冷饮|戒奶茶|戒糖|戒咖啡|把[\u4e00-\u9fa5]{1,8}戒了|戒了[\u4e00-\u9fa5]{1,8}|"
+            r"在戒[\u4e00-\u9fa5]{1,8}|一点[\u4e00-\u9fa5]{0,8}都不(?:吃|喝|碰)|"
             r"不能喝酒|滴酒不沾|一滴酒没碰|千万别(?:让|放)|别放|不能碰|一闻到.{0,8}反胃|不能吃|戒辣|不能喝浓茶|忌口)",
             c,
         ):
@@ -1980,6 +2296,8 @@ class FakeAdapter:
                 source_speaker=source_speaker,
                 title="饮食与生活雷区",
                 content=taboo_content,
+                should_remind=False,
+                reminder_recurrence="none",
                 confidence=0.94,
             )
 
@@ -2001,6 +2319,8 @@ class FakeAdapter:
                 is_lunar=is_lunar,
                 lunar_month=l_month,
                 lunar_day=l_day,
+                should_remind=False,
+                reminder_recurrence="none",
                 confidence=0.93,
             )
 
@@ -2015,6 +2335,8 @@ class FakeAdapter:
                 source_speaker=source_speaker,
                 title="不喜欢的事项",
                 content=c,
+                should_remind=False,
+                reminder_recurrence="none",
                 confidence=0.92,
             )
 
@@ -2029,6 +2351,8 @@ class FakeAdapter:
                 source_speaker=source_speaker,
                 title="尺码备忘",
                 content=c,
+                should_remind=False,
+                reminder_recurrence="none",
                 confidence=0.95,
             )
 
@@ -2046,25 +2370,32 @@ class FakeAdapter:
                 source_speaker=source_speaker,
                 title="喜好习惯",
                 content=c,
+                should_remind=False,
+                reminder_recurrence="none",
                 confidence=0.93,
             )
 
-        # 8. Event (objective happening / trip / injury / exam / conflict / daily update)
+        # 8. Event (objective happening / trip / injury / exam / conflict / written-trail / daily update)
         is_household_maintenance = bool(
             re.search(r"(?:漏水|物业|报修|维修|修好|停水|停电|宽带|快递|换锁|水管)", c)
         )
         neg_event = (not is_household_maintenance) and bool(
-            re.search(r"(?:扭伤|不能穿高跟鞋|拼车下班|甩锅|抢功|吵了一架|失联)", c)
+            re.search(
+                r"(?:扭伤|不能穿高跟鞋|拼车下班|甩锅|抢功|吵了一架|失联|"
+                r"推翻.{0,12}方案|要求.{0,10}重做|临时放.{0,4}鸽子)",
+                c,
+            )
         )
         has_concrete_event = (
             neg_event
             or is_household_maintenance
             or bool(
                 re.search(
-                    r"(?:受伤|拼车|吵架|考完|考试|出分|旅游|旅行|去了|散步|晚霞|走了好久|约好|约会|"
+                    r"(?:受伤|拼车|吵架|考完|考试|出分|旅游|旅行|毕业旅行|去了|散步|晚霞|走了好久|约好|约会|"
                     r"聚餐|见面|吃饭|吃火锅|火锅|海底捞|烧烤|打球|羽毛球|体检|退租|租房|新工作|换了新工作|"
                     r"加班|出差|升职|晋升|搬家|乔迁|生病|住院|看电影|看展|演唱会|婚礼|"
-                    r"借了|借走|借出|还了|送了|随礼|放鸽子|爽约)",
+                    r"借了|借走|借出|借我|还了|送了|随礼|放鸽子|爽约|"
+                    r"正式邮件|留痕|原定排期|通了?个?电话|通电话|自带|手冲|胶片相机)",
                     c,
                 )
             )
@@ -2074,6 +2405,14 @@ class FakeAdapter:
             event_title = f"{event_title[:17]}…"
         if not event_title:
             event_title = "相处片段"
+
+        ev_remind = bool(
+            t_date is not None
+            and t_date > current_date
+            and not neg_event
+            and time_status is TimeStatus.CURRENT
+        )
+        ev_rec: ReminderRecurrenceLiteral = "once" if ev_remind else "none"
 
         if input_source == "chat":
             if not has_concrete_event:
@@ -2091,6 +2430,8 @@ class FakeAdapter:
                 is_lunar=is_lunar,
                 lunar_month=l_month,
                 lunar_day=l_day,
+                should_remind=ev_remind,
+                reminder_recurrence=ev_rec,
                 confidence=0.72,
             )
 
@@ -2108,6 +2449,8 @@ class FakeAdapter:
                 is_lunar=is_lunar,
                 lunar_month=l_month,
                 lunar_day=l_day,
+                should_remind=ev_remind,
+                reminder_recurrence=ev_rec,
                 confidence=0.89,
             )
 
@@ -2127,6 +2470,8 @@ class FakeAdapter:
             is_lunar=is_lunar,
             lunar_month=l_month,
             lunar_day=l_day,
+            should_remind=False,
+            reminder_recurrence="none",
             confidence=note_conf,
         )
 
