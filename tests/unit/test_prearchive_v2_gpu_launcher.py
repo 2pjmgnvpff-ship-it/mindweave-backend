@@ -306,16 +306,48 @@ def test_run_prearchive_v2_gpu_script_syntax_permissions_and_closed_loop_contrac
     assert "ml.prearchive.evaluate_holdout" in sh_text
     assert "evals/cases/prearchive_multimodal_holdout_288_v2.jsonl" in sh_text
     assert "evals.run_organ1_v2_colloquial_eval" in sh_text
+    assert '--base-url "http://127.0.0.1:${STUDENT_PORT}/v1"' in sh_text
+    assert '--model "${SERVED_LORA_MODEL_NAME}"' in sh_text
     assert "ml.lora.fit_conformal_calibration" in sh_text
     assert "Karkanors/mw-extract-safety-qwen3vl-8b-lora-v2" in sh_text
     assert "Karkanors/mw-prearchive-multimodal-sft-v2" in sh_text
 
-    # 6. Gate 8b live :8008 serving preservation
+    # 6. Fix Round 1 Critical #1 & #2: ModelGateway helper wheels, vLLM/LF preflight & .webp fail-fast
+    for required_wheel_mod in (
+        "ahocorasick_rs",
+        "re2",
+        "json_repair",
+        "genai_prices",
+        "phonenumbers",
+        "pydantic_settings",
+        "structlog",
+        "rapidfuzz",
+        "tenacity",
+        "sqlalchemy",
+        "httpx",
+        "jinja2",
+    ):
+        assert f'"{required_wheel_mod}"' in sh_text, (
+            f"Missing helper check for {required_wheel_mod}"
+        )
+    assert 'find_spec("vllm")' in sh_text
+    assert 'find_spec("llamafactory")' in sh_text
+    assert (
+        "/".join(("", "tmp", "mw_prearchive_phase_a", "prearchive_raw_bundle.tar.zst")) in sh_text
+    )
+    assert "/".join(("", "tmp", "mw_prearchive_v2", "prearchive_raw_bundle.tar.zst")) in sh_text
+    assert "MW_MERGE_V1_RAW_CANDIDATES" in sh_text
+    assert "*.webp" in sh_text
+    assert '(lf_dir / "images").exists()' in sh_text
+    assert "shutil.rmtree(stage_cands" in sh_text
+    assert "st_ino" in sh_text and "st_mtime_ns" in sh_text
+
+    # 7. Gate 8b live :8008 serving preservation
     assert "MW_KEEP_SERVING_AFTER_EVAL" in sh_text
     assert "mw-extract-safety-lora-v2" in sh_text
     assert "8008" in sh_text
 
-    # 7. Zero AGPL / unsloth-zoo, zero deprecated vLLM CLI flag, zero legacy Silver term
+    # 8. Zero AGPL / unsloth-zoo, zero deprecated vLLM CLI flag, zero legacy Silver term
     owned_paths = (
         ML_LORA_DIR / "train_qwen3vl_sft.py",
         ML_LORA_DIR / "dataset_info.json",
@@ -329,3 +361,43 @@ def test_run_prearchive_v2_gpu_script_syntax_permissions_and_closed_loop_contrac
         assert "unsloth-zoo" not in raw.lower()
         assert "unsloth_zoo" not in raw.lower()
     assert "--guided-decoding-backend" not in sh_text
+
+
+def test_reconcile_v2_lf_dataset_files_replaces_stale_diverged_inode(tmp_path: Path) -> None:
+    """When both base and v2 ShareGPT files exist with distinct inodes, older mtime is refreshed."""
+    runner_path = ML_LORA_DIR / "run_prearchive_v2_gpu.sh"
+    sh_text = runner_path.read_text(encoding="utf-8")
+
+    start_marker = "reconcile_v2_lf_dataset_files() {"
+    assert start_marker in sh_text
+    fn_start = sh_text.index(start_marker)
+    fn_end = sh_text.index("\n}\n", fn_start) + 3
+    reconcile_fn_src = sh_text[fn_start:fn_end]
+
+    lf_dir = tmp_path / "lf_data"
+    lf_dir.mkdir(parents=True)
+    stale_v2 = lf_dir / "sft_prearchive_v2_text_train.jsonl"
+    fresh_base = lf_dir / "sft_prearchive_text_train.jsonl"
+
+    stale_v2.write_text('{"id": "stale_old_row"}\n', encoding="utf-8")
+    os.utime(stale_v2, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+
+    fresh_base.write_text('{"id": "fresh_relabeled_v2_row"}\n', encoding="utf-8")
+    os.utime(fresh_base, ns=(1_800_000_000_000_000_000, 1_800_000_000_000_000_000))
+    assert stale_v2.stat().st_ino != fresh_base.stat().st_ino
+
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    harness = (
+        "set -euo pipefail\n"
+        f'MW_PYTHON="{sys.executable}"\n'
+        f'LF_DATA_DIR="{lf_dir}"\n'
+        f'SCRIPT_DIR="{ML_LORA_DIR}"\n'
+        f"{reconcile_fn_src}\n"
+        "reconcile_v2_lf_dataset_files\n"
+    )
+    proc = subprocess.run([bash_bin, "-c", harness], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"reconcile_v2_lf_dataset_files failed: {proc.stderr}"
+
+    assert stale_v2.read_text(encoding="utf-8") == '{"id": "fresh_relabeled_v2_row"}\n'
+    assert stale_v2.stat().st_ino == fresh_base.stat().st_ino
+    assert (lf_dir / "dataset_info.json").is_file()

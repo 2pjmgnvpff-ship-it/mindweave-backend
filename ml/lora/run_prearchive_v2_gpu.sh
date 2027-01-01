@@ -68,6 +68,8 @@ done
 V1_RAW_BUNDLE_ARCHIVE="${MW_PREARCHIVE_V1_BUNDLE_PATH:-}"
 if [[ -z "${V1_RAW_BUNDLE_ARCHIVE}" ]]; then
   for cand_v1_bundle in \
+    "/tmp/mw_prearchive_phase_a/prearchive_raw_bundle.tar.zst" \
+    "/tmp/mw_prearchive_v2/prearchive_raw_bundle.tar.zst" \
     "/mnt/local-scratch/mw_work/prearchive_raw_bundle.tar.zst" \
     "${MW_WORK_DIR}/prearchive_raw_bundle.tar.zst" \
     "${V1_GDRIVE_PERSIST_DIR}/prearchive_raw_bundle.tar.zst"; do
@@ -220,6 +222,16 @@ ds_info_src = Path(sys.argv[2])
 lf_dir.mkdir(parents=True, exist_ok=True)
 shutil.copy2(ds_info_src, lf_dir / "dataset_info.json")
 
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
 FILE_PAIRS = (
     ("sft_prearchive_vision_train.jsonl", "sft_prearchive_v2_vision_train.jsonl"),
     ("sft_prearchive_vision_val.jsonl", "sft_prearchive_v2_vision_val.jsonl"),
@@ -229,16 +241,20 @@ FILE_PAIRS = (
 for base_name, v2_name in FILE_PAIRS:
     base_p = lf_dir / base_name
     v2_p = lf_dir / v2_name
-    if v2_p.is_file() and not base_p.is_file():
-        try:
-            os.link(v2_p, base_p)
-        except OSError:
-            shutil.copy2(v2_p, base_p)
-    elif base_p.is_file() and not v2_p.is_file():
-        try:
-            os.link(base_p, v2_p)
-        except OSError:
-            shutil.copy2(base_p, v2_p)
+    base_exists = base_p.is_file()
+    v2_exists = v2_p.is_file()
+    if v2_exists and not base_exists:
+        _link_or_copy(v2_p, base_p)
+    elif base_exists and not v2_exists:
+        _link_or_copy(base_p, v2_p)
+    elif base_exists and v2_exists:
+        base_st = base_p.stat()
+        v2_st = v2_p.stat()
+        if base_st.st_ino != v2_st.st_ino:
+            if base_st.st_mtime_ns >= v2_st.st_mtime_ns:
+                _link_or_copy(base_p, v2_p)
+            else:
+                _link_or_copy(v2_p, base_p)
 PY
 }
 
@@ -290,13 +306,34 @@ else
 fi
 echo "[Organ-1 v2 GPU] Detected ${GPU_NAME} (${GPU_TOTAL_MIB} MiB) -> teacher_quant=${TEACHER_QUANT_MODE}, student_flash_attn=${RESOLVED_ATTN}"
 
-echo "[Organ-1 v2 GPU] Verifying pure-Python helper wheels (pinning existing CUDA torch/transformers)..."
-"${MW_PYTHON}" - <<'PY'
+echo "[Organ-1 v2 GPU] Verifying vLLM, LLaMA-Factory & pure-Python helper wheels (pinning CUDA torch/transformers)..."
+"${MW_PYTHON}" - "${VLLM_BIN}" "${LF_CLI_BIN}" <<'PY'
 import ctypes
 import importlib.util
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+
+vllm_bin, lf_cli_bin = sys.argv[1:3]
+vllm_ok = (
+    importlib.util.find_spec("vllm") is not None
+    or shutil.which(vllm_bin) is not None
+    or Path(vllm_bin).is_file()
+)
+if not vllm_ok:
+    raise SystemExit(
+        "[Step B0] ERROR: 'vllm' is required for Qwen3-VL-32B teacher labeling and 8B evaluation."
+    )
+lf_ok = (
+    importlib.util.find_spec("llamafactory") is not None
+    or shutil.which(lf_cli_bin) is not None
+    or Path(lf_cli_bin).is_file()
+)
+if not lf_ok:
+    raise SystemExit(
+        "[Step B0] ERROR: 'llamafactory' (llamafactory-cli) is required for Qwen3-VL-8B SFT and merge export."
+    )
 
 constraints_path = Path("/tmp/mw_prearchive_v2_constraints.txt")
 pinned_lines: list[str] = []
@@ -323,6 +360,20 @@ REQUIRED_HELPERS = [
     ("mapie", "mapie>=1.0.0"),
     ("sklearn", "scikit-learn>=1.5.0"),
     ("huggingface_hub", "huggingface_hub[hf_xet]>=0.27.0"),
+    ("ahocorasick_rs", "ahocorasick-rs>=0.22.0"),
+    ("re2", "google-re2>=1.1"),
+    ("json_repair", "json-repair>=0.30.0"),
+    ("genai_prices", "genai-prices>=0.0.15"),
+    ("phonenumbers", "phonenumberslite>=8.13.0"),
+    ("pydantic_settings", "pydantic-settings>=2.6.0"),
+    ("structlog", "structlog>=24.4.0"),
+    ("rapidfuzz", "rapidfuzz>=3.9.0"),
+    ("tenacity", "tenacity>=9.0.0"),
+    ("sqlalchemy", "sqlalchemy>=2.0.36"),
+    ("httpx", "httpx[http2]>=0.27.2"),
+    ("jinja2", "Jinja2>=3.1.4"),
+    ("yaml", "pyyaml>=6.0.2"),
+    ("PIL", "pillow>=10.0.0"),
 ]
 try:
     ctypes.CDLL("libcublas.so.12")
@@ -389,10 +440,11 @@ with archive_path.open("rb") as fh:
 PY
 fi
 
-# Merge missing v1 vision assets & non-T6 candidates if supplied in a separate v1 raw bundle
-if [[ -n "${V1_RAW_BUNDLE_ARCHIVE}" ]] && [[ -f "${V1_RAW_BUNDLE_ARCHIVE}" ]] && [[ ! -d "${RAW_BUNDLE_DIR}/images" ]]; then
-  echo "[Step B0] Merging vision assets & v1 candidates from ${V1_RAW_BUNDLE_ARCHIVE}..."
-  "${MW_PYTHON}" - "${V1_RAW_BUNDLE_ARCHIVE}" "${V1_RAW_BUNDLE_DIR}" "${RAW_BUNDLE_DIR}" <<'PY'
+# Extract/symlink vision images/ from V1_RAW_BUNDLE_ARCHIVE when not bundled inside T6_BUNDLE_ARCHIVE
+# (WITHOUT merging raw V1..T5 candidates unless MW_MERGE_V1_RAW_CANDIDATES=1 to avoid redundant T1 ASR!)
+if [[ -n "${V1_RAW_BUNDLE_ARCHIVE}" ]] && [[ -f "${V1_RAW_BUNDLE_ARCHIVE}" ]] && [[ ! -d "${RAW_BUNDLE_DIR}/images" || "${MW_MERGE_V1_RAW_CANDIDATES:-0}" == "1" ]]; then
+  echo "[Step B0] Provisioning vision images/ from ${V1_RAW_BUNDLE_ARCHIVE} (merge_v1_candidates=${MW_MERGE_V1_RAW_CANDIDATES:-0})..."
+  "${MW_PYTHON}" - "${V1_RAW_BUNDLE_ARCHIVE}" "${V1_RAW_BUNDLE_DIR}" "${RAW_BUNDLE_DIR}" "${MW_MERGE_V1_RAW_CANDIDATES:-0}" <<'PY'
 import json
 import os
 import shutil
@@ -404,14 +456,21 @@ import zstandard as zstd
 v1_archive = Path(sys.argv[1])
 v1_dir = Path(sys.argv[2])
 raw_dir = Path(sys.argv[3])
+merge_v1_cands = sys.argv[4] == "1"
 
-if not (v1_dir / "bundle_manifest.json").is_file():
+need_unpack = not (v1_dir / "images").is_dir() or (
+    merge_v1_cands and not (v1_dir / "candidates").is_dir()
+)
+if need_unpack:
     v1_dir.mkdir(parents=True, exist_ok=True)
     dctx = zstd.ZstdDecompressor()
     with v1_archive.open("rb") as fh:
         with dctx.stream_reader(fh) as reader:
             with tarfile.open(fileobj=reader, mode="r|") as tf:
-                tf.extractall(v1_dir, filter="data")
+                for member in tf:
+                    norm_name = member.name.lstrip("./")
+                    if merge_v1_cands or norm_name == "images" or norm_name.startswith("images/"):
+                        tf.extract(member, path=v1_dir, filter="data")
 
 if (v1_dir / "images").is_dir() and not (raw_dir / "images").exists():
     try:
@@ -419,31 +478,44 @@ if (v1_dir / "images").is_dir() and not (raw_dir / "images").exists():
     except OSError:
         shutil.copytree(v1_dir / "images", raw_dir / "images")
 
-v1_cands_dir = v1_dir / "candidates"
-raw_cands_dir = raw_dir / "candidates"
-raw_cands_dir.mkdir(parents=True, exist_ok=True)
-for split in ("train", "val", "holdout"):
-    v1_sp = v1_cands_dir / f"{split}.jsonl"
-    raw_sp = raw_cands_dir / f"{split}.jsonl"
-    if not v1_sp.is_file():
-        continue
-    existing_lines = (
-        [ln for ln in raw_sp.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if raw_sp.is_file()
-        else []
-    )
-    seen_ids = {json.loads(ln)["candidate_id"] for ln in existing_lines}
-    merged_lines = list(existing_lines)
-    for ln in v1_sp.read_text(encoding="utf-8").splitlines():
-        if not ln.strip():
+if merge_v1_cands:
+    v1_cands_dir = v1_dir / "candidates"
+    raw_cands_dir = raw_dir / "candidates"
+    raw_cands_dir.mkdir(parents=True, exist_ok=True)
+    for split in ("train", "val", "holdout"):
+        v1_sp = v1_cands_dir / f"{split}.jsonl"
+        raw_sp = raw_cands_dir / f"{split}.jsonl"
+        if not v1_sp.is_file():
             continue
-        cid = json.loads(ln).get("candidate_id")
-        if cid and cid not in seen_ids:
-            seen_ids.add(cid)
-            merged_lines.append(ln)
-    raw_sp.write_text("\n".join(merged_lines) + "\n", encoding="utf-8")
+        existing_lines = (
+            [ln for ln in raw_sp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if raw_sp.is_file()
+            else []
+        )
+        seen_ids = {json.loads(ln)["candidate_id"] for ln in existing_lines}
+        merged_lines = list(existing_lines)
+        for ln in v1_sp.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            cid = json.loads(ln).get("candidate_id")
+            if cid and cid not in seen_ids:
+                seen_ids.add(cid)
+                merged_lines.append(ln)
+        raw_sp.write_text("\n".join(merged_lines) + "\n", encoding="utf-8")
 PY
 fi
+
+# Hard Step B0 fail-fast check: vision .webp assets MUST exist before Step B1 starts
+if [[ ! -d "${RAW_BUNDLE_DIR}/images" ]]; then
+  echo "[Step B0] ERROR: Missing ${RAW_BUNDLE_DIR}/images directory (neither ${T6_BUNDLE_ARCHIVE} nor V1_RAW_BUNDLE_ARCHIVE supplied vision images)." >&2
+  exit 1
+fi
+WEBP_ASSET_COUNT="$(find -L "${RAW_BUNDLE_DIR}/images" -type f -name '*.webp' 2>/dev/null | wc -l | tr -d '[:space:]')"
+if [[ -z "${WEBP_ASSET_COUNT}" ]] || (( WEBP_ASSET_COUNT == 0 )); then
+  echo "[Step B0] ERROR: Found 0 .webp vision assets under ${RAW_BUNDLE_DIR}/images!" >&2
+  exit 1
+fi
+echo "[Step B0] Verified ${WEBP_ASSET_COUNT} .webp vision assets under ${RAW_BUNDLE_DIR}/images."
 
 # ---------------------------------------------------------------------------
 # Step B1 & Step B2 Fast-Skip Check (if complete 5,600-row v2 SFT dataset exists: 5,040 Train + 560 Val)
@@ -465,7 +537,7 @@ from pathlib import Path
 
 lf_dir = Path(sys.argv[1])
 manifest_path = lf_dir / "labeling_manifest.json"
-if not manifest_path.is_file():
+if not manifest_path.is_file() or not (lf_dir / "images").exists():
     raise SystemExit(1)
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 expected = {
@@ -527,11 +599,13 @@ PY
   T6_STAGE_DIR="${MW_WORK_DIR}/t6_speech_stage"
   NEED_T6_STAGE="$("${MW_PYTHON}" - "${RAW_BUNDLE_DIR}" "${T6_STAGE_DIR}" <<'PY'
 import json
+import shutil
 import sys
 from pathlib import Path
 
 raw_cands = Path(sys.argv[1]) / "candidates"
 stage_cands = Path(sys.argv[2]) / "candidates"
+shutil.rmtree(stage_cands, ignore_errors=True)
 stage_cands.mkdir(parents=True, exist_ok=True)
 
 staged_total = 0
@@ -880,6 +954,8 @@ MINDWEAVE_LORA_EXTRACT_MODEL="${SERVED_LORA_MODEL_NAME}" \
 MINDWEAVE_LORA_API_KEY="${MINDWEAVE_LORA_API_KEY:-EMPTY}" \
   "${MW_PYTHON}" -m evals.run_organ1_v2_colloquial_eval \
   --provider lora_extract \
+  --base-url "http://127.0.0.1:${STUDENT_PORT}/v1" \
+  --model "${SERVED_LORA_MODEL_NAME}" \
   --out "${COLLOQUIAL_GATE7_REPORT_MD}"
 
 echo "[Step B4.3c] Fitting empirical MAPIE conformal calibration & verifying ECE < 0.05..."
