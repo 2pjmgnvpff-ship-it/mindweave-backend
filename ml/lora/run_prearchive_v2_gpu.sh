@@ -36,6 +36,16 @@ if [[ ! -x "${LF_CLI_BIN}" ]]; then
   LF_CLI_BIN="$(command -v llamafactory-cli || echo llamafactory-cli)"
 fi
 
+run_llamafactory_cli() {
+  if "${MW_PYTHON}" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('llamafactory') is not None and importlib.util.find_spec('llamafactory.cli') is not None else 1)" >/dev/null 2>&1; then
+    "${MW_PYTHON}" -m llamafactory.cli "$@"
+  elif [[ -n "${MW_LF_CLI_BIN:-}" ]] && [[ -x "${MW_LF_CLI_BIN}" ]]; then
+    "${MW_LF_CLI_BIN}" "$@"
+  else
+    "${LF_CLI_BIN}" "$@"
+  fi
+}
+
 MW_WORK_DIR="${MW_WORK_DIR:-/mnt/local-scratch/mw_prearchive_v2_work}"
 MW_PERSIST_DIR="${MW_PERSIST_DIR:-/mnt/local-scratch/mw_persist/prearchive-vl-v2}"
 GDRIVE_PERSIST_DIR="${MW_GDRIVE_PERSIST_DIR:-/content/drive/MyDrive/mindweave-artifacts/prearchive-vl-v2}"
@@ -383,8 +393,12 @@ REQUIRED_HELPERS = [
     ("structlog", "structlog>=24.4.0"),
     ("rapidfuzz", "rapidfuzz>=3.9.0"),
     ("tenacity", "tenacity>=9.0.0"),
-    ("sqlalchemy", "sqlalchemy>=2.0.36"),
+    ("greenlet", "greenlet>=3.0.0"),
+    ("sqlalchemy", "sqlalchemy[asyncio]>=2.0.36"),
+    ("cryptography", "cryptography>=43.0.0"),
+    ("jwt", "pyjwt[crypto]>=2.9.0"),
     ("httpx", "httpx[http2]>=0.27.2"),
+    ("h2", "httpx[http2]>=0.27.2"),
     ("jinja2", "Jinja2>=3.1.4"),
     ("yaml", "pyyaml>=6.0.2"),
     ("PIL", "pillow>=10.0.0"),
@@ -856,7 +870,7 @@ if [[ "${MW_FORCE_RETRAIN:-0}" != "1" ]] && [[ -f "${ADAPTER_DIR}/adapter_model.
 else
   echo "[Step B3] Training Qwen/Qwen3-VL-8B-Instruct bf16 rsLoRA v2 (flash_attn=${RESOLVED_ATTN}, unfrozen projector, Liger CE)..."
   if [[ "${MW_DISABLE_QWEN3VL_LIGER_PATCH:-0}" == "1" ]]; then
-    "${LF_CLI_BIN}" train "${RUNTIME_SFT_YAML}" "flash_attn=${RESOLVED_ATTN}"
+    run_llamafactory_cli train "${RUNTIME_SFT_YAML}" "flash_attn=${RESOLVED_ATTN}"
   else
     "${MW_PYTHON}" -m ml.lora.train_qwen3vl_sft "${RUNTIME_SFT_YAML}"
   fi
@@ -867,7 +881,7 @@ sync_persist_to_gdrive
 
 echo "[Step B3] Merging & exporting standalone bf16 v2 checkpoint for vLLM..."
 mkdir -p "${MERGED_DIR}"
-"${LF_CLI_BIN}" export "${RUNTIME_EXPORT_YAML}"
+run_llamafactory_cli export "${RUNTIME_EXPORT_YAML}"
 
 "${MW_PYTHON}" - "${MERGED_DIR}" <<'PY'
 import json

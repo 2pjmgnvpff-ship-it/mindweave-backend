@@ -415,3 +415,62 @@ def test_run_prearchive_v2_gpu_dispatches_vllm_triton_and_sdpa_on_blackwell() ->
     assert "TORCH_SDPA" in sh_text
     assert "VLLM_ATTN_ARGS[@]" in sh_text
     assert sh_text.count('"${VLLM_ATTN_ARGS[@]}"') >= 3
+
+
+def test_run_llamafactory_cli_executes_via_mw_python_module_and_checks_greenlet(
+    tmp_path: Path,
+) -> None:
+    """`run_llamafactory_cli` must run `MW_PYTHON -m llamafactory.cli` (avoiding global shebang drift)
+    and `REQUIRED_HELPERS` must include `greenlet` for SQLAlchemy asyncio in Step B4.3b."""
+    runner_path = ML_LORA_DIR / "run_prearchive_v2_gpu.sh"
+    sh_text = runner_path.read_text(encoding="utf-8")
+
+    for required_async_mod in ("greenlet", "cryptography", "jwt", "h2"):
+        assert f'"{required_async_mod}"' in sh_text, (
+            f"Missing helper preflight check for {required_async_mod}"
+        )
+
+    assert 'run_llamafactory_cli export "${RUNTIME_EXPORT_YAML}"' in sh_text
+
+    start_marker = "run_llamafactory_cli() {"
+    assert start_marker in sh_text
+    fn_start = sh_text.index(start_marker)
+    fn_end = sh_text.index("\n}\n", fn_start) + 3
+    lf_fn_src = sh_text[fn_start:fn_end]
+
+    fake_site = tmp_path / "lf_site"
+    lf_pkg = fake_site / "llamafactory"
+    lf_pkg.mkdir(parents=True)
+    (lf_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (lf_pkg / "cli.py").write_text(
+        "import sys\nif __name__ == '__main__':\n    print('MW_PYTHON_MODULE_OK', *sys.argv[1:])\n",
+        encoding="utf-8",
+    )
+
+    poison_bin_dir = tmp_path / "poison_bin"
+    poison_bin_dir.mkdir(parents=True)
+    poison_cli = poison_bin_dir / "llamafactory-cli"
+    poison_cli.write_text("#!/usr/bin/env bash\necho POISON_GLOBAL_SHEBANG >&2\nexit 99\n")
+    poison_cli.chmod(0o755)
+
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(fake_site)
+    harness = (
+        "set -euo pipefail\n"
+        f'MW_PYTHON="{sys.executable}"\n'
+        'MW_LF_CLI_BIN="/nonexistent/opt/lf-venv/bin/llamafactory-cli"\n'
+        f'LF_CLI_BIN="{poison_cli}"\n'
+        f"{lf_fn_src}\n"
+        "run_llamafactory_cli export /tmp/runtime_export.yaml\n"
+    )
+    proc = subprocess.run(
+        [bash_bin, "-c", harness],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"run_llamafactory_cli failed: {proc.stderr}"
+    assert "MW_PYTHON_MODULE_OK export /tmp/runtime_export.yaml" in proc.stdout
+    assert "POISON_GLOBAL_SHEBANG" not in proc.stderr
