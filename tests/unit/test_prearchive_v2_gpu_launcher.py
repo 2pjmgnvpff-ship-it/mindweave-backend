@@ -401,3 +401,17 @@ def test_reconcile_v2_lf_dataset_files_replaces_stale_diverged_inode(tmp_path: P
     assert stale_v2.read_text(encoding="utf-8") == '{"id": "fresh_relabeled_v2_row"}\n'
     assert stale_v2.stat().st_ino == fresh_base.stat().st_ino
     assert (lf_dir / "dataset_info.json").is_file()
+
+
+def test_run_prearchive_v2_gpu_dispatches_vllm_triton_and_sdpa_on_blackwell() -> None:
+    """When RESOLVED_ATTN=='sdpa' (Blackwell sm_120), all 3 vLLM launches receive TRITON_ATTN + TORCH_SDPA."""
+    runner_path = ML_LORA_DIR / "run_prearchive_v2_gpu.sh"
+    sh_text = runner_path.read_text(encoding="utf-8")
+
+    assert "VLLM_ATTN_ARGS" in sh_text
+    assert "--attention-backend" in sh_text
+    assert "TRITON_ATTN" in sh_text
+    assert "--mm-encoder-attn-backend" in sh_text
+    assert "TORCH_SDPA" in sh_text
+    assert "VLLM_ATTN_ARGS[@]" in sh_text
+    assert sh_text.count('"${VLLM_ATTN_ARGS[@]}"') >= 3

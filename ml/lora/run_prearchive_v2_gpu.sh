@@ -304,7 +304,21 @@ else
   # A100 80GB Ampere: int8_per_channel_weight_only fits 32B teacher + 8K multimodal KV cleanly
   TEACHER_QUANT_MODE="int8_per_channel_weight_only"
 fi
-echo "[Organ-1 v2 GPU] Detected ${GPU_NAME} (${GPU_TOTAL_MIB} MiB) -> teacher_quant=${TEACHER_QUANT_MODE}, student_flash_attn=${RESOLVED_ATTN}"
+
+VLLM_ATTN_ARGS=()
+if [[ -n "${MW_VLLM_ATTN_BACKEND:-}" ]]; then
+  VLLM_ATTN_ARGS+=(--attention-backend "${MW_VLLM_ATTN_BACKEND}")
+elif [[ "${RESOLVED_ATTN}" == "sdpa" ]]; then
+  # Blackwell sm_120 (Colab G4 CUDA 13.0): Triton JIT paged attention avoids FA2 PTX version mismatch
+  VLLM_ATTN_ARGS+=(--attention-backend TRITON_ATTN)
+  export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
+fi
+if [[ -n "${MW_VLLM_MM_ENCODER_ATTN_BACKEND:-}" ]]; then
+  VLLM_ATTN_ARGS+=(--mm-encoder-attn-backend "${MW_VLLM_MM_ENCODER_ATTN_BACKEND}")
+elif [[ "${RESOLVED_ATTN}" == "sdpa" ]]; then
+  VLLM_ATTN_ARGS+=(--mm-encoder-attn-backend TORCH_SDPA)
+fi
+echo "[Organ-1 v2 GPU] Detected ${GPU_NAME} (${GPU_TOTAL_MIB} MiB) -> teacher_quant=${TEACHER_QUANT_MODE}, student_flash_attn=${RESOLVED_ATTN}, vllm_attn_args=(${VLLM_ATTN_ARGS[*]:-auto})"
 
 echo "[Organ-1 v2 GPU] Verifying vLLM, LLaMA-Factory & pure-Python helper wheels (pinning CUDA torch/transformers)..."
 "${MW_PYTHON}" - "${VLLM_BIN}" "${LF_CLI_BIN}" <<'PY'
@@ -708,6 +722,7 @@ PY
       --limit-mm-per-prompt '{"image": 1}'
       --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}'
       --trust-remote-code
+      "${VLLM_ATTN_ARGS[@]}"
     )
     case "${TEACHER_QUANT_MODE}" in
       bf16|bfloat16|none)
@@ -895,6 +910,7 @@ else
     --limit-mm-per-prompt '{"image": 1}' \
     --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}' \
     --trust-remote-code \
+    "${VLLM_ATTN_ARGS[@]}" \
     >"${LOG_DIR}/vllm_baseline_8b_v2.log" 2>&1 &
   ACTIVE_VLLM_PID="$!"
   wait_for_vllm_ready "http://127.0.0.1:${STUDENT_PORT}/v1/models" 360
@@ -928,6 +944,7 @@ nohup "${VLLM_BIN}" serve "${MERGED_DIR}" \
   --limit-mm-per-prompt '{"image": 1}' \
   --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}' \
   --trust-remote-code \
+  "${VLLM_ATTN_ARGS[@]}" \
   </dev/null >"${LOG_DIR}/vllm_candidate_8b_v2.log" 2>&1 &
 ACTIVE_VLLM_PID="$!"
 wait_for_vllm_ready "http://127.0.0.1:${STUDENT_PORT}/v1/models" 360
