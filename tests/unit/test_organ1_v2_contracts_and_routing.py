@@ -173,6 +173,27 @@ def test_extracted_fact_item_model_fields_set_distinguishes_llm_json_from_legacy
     assert legacy_event.should_remind is False
     assert legacy_event.reminder_recurrence == "none"
 
+    # Legacy Python stubs MUST NOT pollute model_fields_set with should_remind/reminder_recurrence,
+    # even when subsequently wrapped/re-validated inside ExtractRecordOutput(facts=[...])!
+    assert "should_remind" not in legacy_date_stub.model_fields_set
+    assert "reminder_recurrence" not in legacy_date_stub.model_fields_set
+    wrapped_date = ExtractRecordOutput(facts=[legacy_date_stub])
+    assert "should_remind" not in wrapped_date.facts[0].model_fields_set
+    assert "reminder_recurrence" not in wrapped_date.facts[0].model_fields_set
+
+    wrapped_event = ExtractRecordOutput(
+        facts=[
+            ExtractedFactItem(
+                person_mention="小鹿",
+                fact_type=FactType.EVENT,
+                content="下周六去大理",
+                trigger_date="2027-01-09",
+            )
+        ]
+    )
+    assert "should_remind" not in wrapped_event.facts[0].model_fields_set
+    assert "reminder_recurrence" not in wrapped_event.facts[0].model_fields_set
+
 
 def test_extract_record_prompt_v2_specifies_tiers_journals_recurrence_and_bans_yindun() -> None:
     reg = PromptRegistry()

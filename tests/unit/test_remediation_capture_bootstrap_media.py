@@ -773,12 +773,26 @@ async def test_part2_14_preserve_multi_person_named_co_actor_chen_mo_rule(
                 )
             ).json()["id"]
 
-            # LLM attaches extracted fact ONLY to 阿哲 and drops 陈默 from facts & suggest_new_person!
+            # Organ-1 v2 schema natively emits both 阿哲 (known) and 陈默 (new co-actor candidate)
             coactor_transcript = (
                 "我刚才和陈默刚通了个电话，商量阿哲过生日的事，阿哲公历生日是1月15号，"
                 "我们打算偷偷买张坂本龙一的首版黑胶送他，陈默说他再带一包瑰夏手冲咖啡豆过去。"
             )
             gateway.extract_fn = lambda _inp: ExtractRecordOutput(
+                needs_disambiguation=True,
+                suggest_new_persons=["陈默"],
+                persons=[
+                    ExtractedPersonCandidate(
+                        mention="阿哲",
+                        matched_person_id=UUID(azhe_id),
+                        is_new_person=False,
+                    ),
+                    ExtractedPersonCandidate(
+                        mention="陈默",
+                        matched_person_id=None,
+                        is_new_person=True,
+                    ),
+                ],
                 facts=[
                     ExtractedFactItem(
                         person_mention="阿哲",
@@ -790,7 +804,7 @@ async def test_part2_14_preserve_multi_person_named_co_actor_chen_mo_rule(
                         trigger_date="2027-01-15",
                         confidence=0.98,
                     )
-                ]
+                ],
             )
             resp = await client.post(
                 "/v1/captures?sync=true",

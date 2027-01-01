@@ -197,19 +197,23 @@ class ExtractedFactItem(BaseModel):
                 )
             )
             if has_anchor and self.fact_type in (FactType.DATE, FactType.PROMISE):
-                self.should_remind = True
-                self.reminder_recurrence = "yearly" if self.fact_type is FactType.DATE else "once"
-                return self
-        elif (
+                object.__setattr__(self, "should_remind", True)
+                object.__setattr__(
+                    self,
+                    "reminder_recurrence",
+                    "yearly" if self.fact_type is FactType.DATE else "once",
+                )
+            return self
+        if (
             "should_remind" not in self.model_fields_set
             and "reminder_recurrence" in self.model_fields_set
         ):
-            self.should_remind = self.reminder_recurrence != "none"
+            object.__setattr__(self, "should_remind", self.reminder_recurrence != "none")
 
         if not self.should_remind:
-            self.reminder_recurrence = "none"
+            object.__setattr__(self, "reminder_recurrence", "none")
         elif self.reminder_recurrence == "none":
-            self.reminder_recurrence = "once"
+            object.__setattr__(self, "reminder_recurrence", "once")
         return self
 
 

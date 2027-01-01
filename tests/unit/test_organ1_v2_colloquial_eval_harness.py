@@ -595,3 +595,83 @@ async def test_silver_written_trail_accepts_paraphrased_first_keyword_when_other
     )
     assert rep.metrics.silver_written_trail_preservation_rate == 1.0
     assert rep.gate7_passed is True
+
+
+async def test_nameless_bystander_case_allows_unassigned_empty_mention_diary_note() -> None:
+    cases = load_colloquial_v2_cases(DEFAULT_COLLOQUIAL_V2_CASES_PATH)
+    gold_pred = build_gold_predictor(cases)
+    nameless_case = next(c for c in cases if not c.expected.expected_persons)
+
+    # 1. `persons=[]`, `suggest_new_persons=[]`, `person_journals=[]` + unassigned note (`person_mention=""`)
+    # creates zero PersonRows and zero reminders -> must PASS with `phantom_bystander_person_rate == 0.0`.
+    async def _unassigned_diary_note_pred(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text != nameless_case.input_text:
+            return base
+        unassigned_note = ExtractedFactItem(
+            person_mention="",
+            person_id=None,
+            fact_type=FactType.NOTE,
+            title="春夜加班返程随记",
+            content="加完班打车回家听着温柔的爵士萨克斯，春夜细雨空气清新",
+            should_remind=False,
+            reminder_recurrence="none",
+        )
+        return base.model_copy(update={"facts": [unassigned_note]})
+
+    rep_ok = await evaluate_colloquial_v2_suite(
+        _unassigned_diary_note_pred,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+        apply_normalizer=False,
+    )
+    assert rep_ok.phantom_bystander_person_rate == 0.0
+    assert rep_ok.metrics.passed_cases == 36
+    assert rep_ok.gate7_passed is True
+
+    # 2. If the nameless case spawns `should_remind=True`, it must fail `gate7_passed`.
+    async def _unassigned_with_reminder_pred(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text != nameless_case.input_text:
+            return base
+        bad_remind = ExtractedFactItem(
+            person_mention="",
+            person_id=None,
+            fact_type=FactType.EVENT,
+            title="误建提醒",
+            content="加完班打车回家取包裹",
+            trigger_date="2027-03-26",
+            should_remind=True,
+            reminder_recurrence="once",
+        )
+        return base.model_copy(update={"facts": [bad_remind]})
+
+    rep_bad_rem = await evaluate_colloquial_v2_suite(
+        _unassigned_with_reminder_pred,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+        apply_normalizer=False,
+    )
+    assert rep_bad_rem.gate7_passed is False
+
+    # 3. Any non-empty `person_mention` on a fact or journal in the 0-person case still flags phantom!
+    async def _named_fact_on_nameless_pred(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text != nameless_case.input_text:
+            return base
+        phantom_fact = ExtractedFactItem(
+            person_mention="隔壁老张",
+            person_id=None,
+            fact_type=FactType.NOTE,
+            title="伪造人物",
+            content="伪造了一个未出现的人物",
+            should_remind=False,
+            reminder_recurrence="none",
+        )
+        return base.model_copy(update={"facts": [phantom_fact]})
+
+    rep_phantom = await evaluate_colloquial_v2_suite(
+        _named_fact_on_nameless_pred,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+        apply_normalizer=False,
+    )
+    assert rep_phantom.phantom_bystander_person_rate > 0.0
+    assert rep_phantom.gate7_passed is False

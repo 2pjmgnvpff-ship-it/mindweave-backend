@@ -424,7 +424,9 @@ def _evaluate_single_output(
     is_ma_taboo = bool(exp.expected_ma_taboo_person and exp.expected_ma_taboo_keywords)
     is_silver_boundary = bool(exp.silver_boundary_person)
     is_pure_life = bool(
-        case.slice == "pure_life_record_zero_reminder" or exp.require_zero_reminders
+        case.slice == "pure_life_record_zero_reminder"
+        or exp.require_zero_reminders
+        or not exp.expected_persons
     )
     celeb_yearly_eval = bool(is_cross_prep and exp.celebrant_yearly_person)
     coactor_targets = len(exp.coactor_forbidden_yearly_mentions) if is_cross_prep else 0
@@ -493,10 +495,14 @@ def _evaluate_single_output(
     forbidden_norms = {_norm_surface(m) for m in exp.forbidden_phantom_mentions if _norm_surface(m)}
     has_phantom = False
     if not exp.expected_persons and (
-        out.persons or out.suggest_new_persons or out.person_journals or out.facts
+        out.persons
+        or out.suggest_new_persons
+        or out.suggest_new_person
+        or any(j.person_mention.strip() for j in out.person_journals)
+        or any(f.person_mention.strip() for f in out.facts)
     ):
         has_phantom = True
-        failures.append("nameless_bystander_case_fabricated_person_or_fact")
+        failures.append("nameless_bystander_case_fabricated_person")
 
     for raw_m in emitted_mentions:
         nm = _norm_surface(raw_m)
