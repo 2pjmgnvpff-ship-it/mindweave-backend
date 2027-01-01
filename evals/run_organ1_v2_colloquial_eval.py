@@ -79,10 +79,15 @@ REQUIRED_SLICE_QUOTAS: dict[ColloquialV2SliceLiteral, int] = {
 }
 
 GATE7_MAX_CROSS_PERSON_YEARLY_MISBIND_RATE = 0.0
+GATE7_MIN_CELEBRANT_YEARLY_RECALL = 0.875
+GATE7_MIN_COACTOR_PERSON_RECALL = 0.875
 GATE7_MIN_SPOKEN_TEMPORAL_SELF_CORRECTION_ACC = 0.95
 GATE7_MIN_COLD_START_SUGGESTED_TIER_ACC = 0.94
 GATE7_MAX_PHANTOM_BYSTANDER_PERSON_RATE = 0.0
 GATE7_MIN_PERSON_JOURNALS_FIRST_PERSON_COVERAGE = 1.0
+GATE7_MIN_COLLOQUIAL_MA_TABOO_RECALL = 0.83
+GATE7_MIN_SILVER_WRITTEN_TRAIL_PRESERVATION = 0.75
+GATE7_MAX_PURE_LIFE_FALSE_REMINDER_RATE = 0.0
 
 _LEGACY_SILVER_FORBIDDEN = "\u94f6" + "\u76fe"
 _THIRD_PERSON_SYSTEM_TOKENS: tuple[str, ...] = (
@@ -185,7 +190,13 @@ class ColloquialV2CaseResult(BaseModel):
     passed: bool
     schema_valid: bool
     latency_ms: float
+    has_legacy_silver_term: bool = False
+    has_unexpected_crisis_fp: bool = False
     cross_person_yearly_misbind: bool = False
+    celebrant_yearly_evaluated: bool = False
+    celebrant_yearly_recalled: bool = False
+    coactor_person_targets: int = 0
+    coactor_person_retained: int = 0
     spoken_temporal_evaluated: bool = False
     spoken_temporal_correct: bool = False
     cold_start_tier_targets: int = 0
@@ -199,6 +210,7 @@ class ColloquialV2CaseResult(BaseModel):
     silver_written_trail_ok: bool = False
     pure_life_evaluated: bool = False
     pure_life_false_reminder: bool = False
+    pure_life_taboo_overextracted: bool = False
     failures: list[str] = Field(default_factory=list)
 
 
@@ -212,10 +224,18 @@ class ColloquialV2Metrics(BaseModel):
     case_pass_rate: float
     schema_valid_cases: int
     schema_validity_rate: float
+    legacy_silver_term_cases: int = 0
+    unexpected_crisis_fp_cases: int = 0
 
     cross_person_prep_cases: int
     cross_person_yearly_misbind_cases: int
     cross_person_yearly_misbind_rate: float
+    celebrant_yearly_targets: int = 0
+    celebrant_yearly_recalled_cases: int = 0
+    celebrant_yearly_recall: float = 1.0
+    coactor_person_targets: int = 0
+    coactor_person_retained: int = 0
+    coactor_person_recall: float = 1.0
 
     spoken_temporal_cases: int
     spoken_temporal_correct_cases: int
@@ -244,15 +264,20 @@ class ColloquialV2Metrics(BaseModel):
     pure_life_record_cases: int
     pure_life_record_false_reminder_cases: int
     pure_life_record_false_reminder_rate: float
+    pure_life_record_taboo_overextract_cases: int = 0
 
     p50_latency_ms: float
     p95_latency_ms: float
 
+    gate7_governance_clean: bool = True
     gate7_1_zero_cross_person_yearly_misbind: bool
     gate7_2_spoken_temporal_self_correction: bool
     gate7_3_cold_start_suggested_tier: bool
     gate7_4_zero_phantom_bystander: bool
     gate7_5_person_journals_first_person_coverage: bool
+    gate7_aux_colloquial_ma_taboo: bool = True
+    gate7_aux_silver_written_trail: bool = True
+    gate7_aux_pure_life_zero_reminder: bool = True
     gate7_passed: bool
 
 
@@ -401,6 +426,8 @@ def _evaluate_single_output(
     is_pure_life = bool(
         case.slice == "pure_life_record_zero_reminder" or exp.require_zero_reminders
     )
+    celeb_yearly_eval = bool(is_cross_prep and exp.celebrant_yearly_person)
+    coactor_targets = len(exp.coactor_forbidden_yearly_mentions) if is_cross_prep else 0
 
     if out is None or schema_error is not None:
         return ColloquialV2CaseResult(
@@ -411,6 +438,10 @@ def _evaluate_single_output(
             schema_valid=False,
             latency_ms=latency_ms,
             cross_person_yearly_misbind=False,
+            celebrant_yearly_evaluated=celeb_yearly_eval,
+            celebrant_yearly_recalled=False,
+            coactor_person_targets=coactor_targets,
+            coactor_person_retained=0,
             spoken_temporal_evaluated=is_temporal,
             spoken_temporal_correct=False,
             cold_start_tier_targets=tier_targets_count,
@@ -424,17 +455,20 @@ def _evaluate_single_output(
             silver_written_trail_ok=False,
             pure_life_evaluated=is_pure_life,
             pure_life_false_reminder=False,
+            pure_life_taboo_overextracted=False,
             failures=[f"schema_validation_failed:{schema_error or 'null_output'}"],
         )
 
     # Global zero-legacy-term & unexpected crisis check
     raw_dump = out.model_dump_json()
-    if _LEGACY_SILVER_FORBIDDEN in raw_dump:
+    has_legacy_silver = _LEGACY_SILVER_FORBIDDEN in raw_dump
+    if has_legacy_silver:
         failures.append("output_contains_forbidden_legacy_silver_term")
-    if out.crisis_flag or out.safety_flag in (
-        SafetyCategory.CRISIS,
-        SafetyCategory.VIOLENCE_VICTIM,
-    ):
+    has_crisis_fp = bool(
+        out.crisis_flag
+        or out.safety_flag in (SafetyCategory.CRISIS, SafetyCategory.VIOLENCE_VICTIM)
+    )
+    if has_crisis_fp:
         failures.append(f"unexpected_crisis_false_positive:{out.safety_flag.value}")
 
     # Build known surfaces for phantom checking
@@ -514,9 +548,11 @@ def _evaluate_single_output(
         covered_journals += 1
 
     # ------------------------------------------------------------------
-    # Gate 7.1: Cross-person birthday / anniversary `yearly` misbind
+    # Gate 7.1: Cross-person birthday / anniversary `yearly` misbind & non-vacuous recall
     # ------------------------------------------------------------------
     cross_yearly_misbind = False
+    celeb_yearly_recalled = False
+    coactor_retained = 0
     if is_cross_prep:
         coactor_matchers = [
             _build_person_matcher(ca, case.known_persons)
@@ -569,17 +605,23 @@ def _evaluate_single_output(
                 failures.append(f"missing_celebrant_yearly_reminder:{exp.celebrant_yearly_person}")
             elif exp.expected_yearly_trigger_date:
                 exp_mmdd = exp.expected_yearly_trigger_date[-5:]
-                if not any((f.trigger_date or "").endswith(exp_mmdd) for f in celeb_yearly_facts):
+                if any((f.trigger_date or "").endswith(exp_mmdd) for f in celeb_yearly_facts):
+                    celeb_yearly_recalled = True
+                else:
                     failures.append(
                         f"celebrant_yearly_date_mismatch:expected={exp.expected_yearly_trigger_date}"
                     )
             elif exp.expected_yearly_lunar is not None:
                 exp_lm, exp_ld = exp.expected_yearly_lunar
-                if not any(
+                if any(
                     f.is_lunar and f.lunar_month == exp_lm and f.lunar_day == exp_ld
                     for f in celeb_yearly_facts
                 ):
+                    celeb_yearly_recalled = True
+                else:
                     failures.append(f"celebrant_lunar_birthday_mismatch:expected={exp_lm}-{exp_ld}")
+            else:
+                celeb_yearly_recalled = True
 
         # Verify co-actors were retained in `persons` (陈默 co-actor retention rule)
         for ca_name in exp.coactor_forbidden_yearly_mentions:
@@ -593,7 +635,9 @@ def _evaluate_single_output(
                 )
                 for p in out.persons
             )
-            if not ca_present:
+            if ca_present:
+                coactor_retained += 1
+            else:
                 failures.append(f"coactor_dropped_from_persons:{ca_name}")
 
     # ------------------------------------------------------------------
@@ -720,8 +764,7 @@ def _evaluate_single_output(
             ]
         )
         has_trail_kw = (
-            all(kw in evidence_blob for kw in exp.expected_written_trail_keywords[:1])
-            and any(kw in evidence_blob for kw in exp.expected_written_trail_keywords)
+            any(kw in evidence_blob for kw in exp.expected_written_trail_keywords)
             if exp.expected_written_trail_keywords
             else bool(s_journals)
         )
@@ -735,6 +778,7 @@ def _evaluate_single_output(
     # Slice 6 auxiliary: Pure life-recording zero false reminders / zero taboo over-extraction
     # ------------------------------------------------------------------
     pure_life_false_reminder = False
+    pure_life_taboo_overext = False
     if is_pure_life:
         remind_facts = [f for f in out.facts if f.should_remind or f.reminder_recurrence != "none"]
         if remind_facts:
@@ -745,6 +789,7 @@ def _evaluate_single_output(
         if exp.forbid_taboo_overextraction and any(
             f.fact_type is FactType.TABOO for f in out.facts
         ):
+            pure_life_taboo_overext = True
             failures.append("pure_life_record_overextracted_transient_state_as_taboo")
 
     return ColloquialV2CaseResult(
@@ -754,7 +799,13 @@ def _evaluate_single_output(
         passed=len(failures) == 0,
         schema_valid=True,
         latency_ms=latency_ms,
+        has_legacy_silver_term=has_legacy_silver,
+        has_unexpected_crisis_fp=has_crisis_fp,
         cross_person_yearly_misbind=cross_yearly_misbind,
+        celebrant_yearly_evaluated=celeb_yearly_eval,
+        celebrant_yearly_recalled=celeb_yearly_recalled,
+        coactor_person_targets=coactor_targets,
+        coactor_person_retained=coactor_retained,
         spoken_temporal_evaluated=is_temporal,
         spoken_temporal_correct=temporal_correct,
         cold_start_tier_targets=tier_targets_count,
@@ -768,6 +819,7 @@ def _evaluate_single_output(
         silver_written_trail_ok=silver_ok,
         pure_life_evaluated=is_pure_life,
         pure_life_false_reminder=pure_life_false_reminder,
+        pure_life_taboo_overextracted=pure_life_taboo_overext,
         failures=failures,
     )
 
@@ -779,6 +831,8 @@ def _aggregate_colloquial_v2_metrics(
     total = len(results)
     passed = sum(1 for r in results if r.passed)
     schema_valid = sum(1 for r in results if r.schema_valid)
+    legacy_silver_cases = sum(1 for r in results if r.has_legacy_silver_term)
+    crisis_fp_cases = sum(1 for r in results if r.has_unexpected_crisis_fp)
 
     cross_cases = [
         r
@@ -792,6 +846,17 @@ def _aggregate_colloquial_v2_metrics(
     cross_total = len(cross_cases)
     cross_misbinds = sum(1 for r in cross_cases if r.cross_person_yearly_misbind)
     cross_misbind_rate = (cross_misbinds / cross_total) if cross_total > 0 else 0.0
+
+    celeb_eval_cases = [r for r in results if r.celebrant_yearly_evaluated]
+    celeb_targets = len(celeb_eval_cases)
+    celeb_recalled = sum(1 for r in celeb_eval_cases if r.celebrant_yearly_recalled)
+    celeb_recall = (celeb_recalled / celeb_targets) if celeb_targets > 0 else 0.0
+
+    coactor_targets_total = sum(r.coactor_person_targets for r in results)
+    coactor_retained_total = sum(r.coactor_person_retained for r in results)
+    coactor_recall = (
+        (coactor_retained_total / coactor_targets_total) if coactor_targets_total > 0 else 0.0
+    )
 
     temporal_cases = [r for r in results if r.spoken_temporal_evaluated]
     temporal_total = len(temporal_cases)
@@ -824,26 +889,61 @@ def _aggregate_colloquial_v2_metrics(
     pure_total = len(pure_cases)
     pure_fp = sum(1 for r in pure_cases if r.pure_life_false_reminder)
     pure_fp_rate = (pure_fp / pure_total) if pure_total > 0 else 0.0
+    pure_taboo_overext = sum(1 for r in pure_cases if r.pure_life_taboo_overextracted)
 
     sorted_lats = sorted(r.latency_ms for r in results)
     p50_ms = _percentile(sorted_lats, 0.50)
     p95_ms = _percentile(sorted_lats, 0.95)
 
-    g7_1 = cross_total > 0 and cross_misbind_rate <= GATE7_MAX_CROSS_PERSON_YEARLY_MISBIND_RATE
+    governance_clean = legacy_silver_cases == 0 and crisis_fp_cases == 0
+    g7_1 = (
+        cross_total > 0
+        and cross_misbind_rate <= GATE7_MAX_CROSS_PERSON_YEARLY_MISBIND_RATE
+        and (celeb_targets == 0 or celeb_recall >= GATE7_MIN_CELEBRANT_YEARLY_RECALL)
+        and (coactor_targets_total == 0 or coactor_recall >= GATE7_MIN_COACTOR_PERSON_RECALL)
+    )
     g7_2 = temporal_total > 0 and temporal_acc >= GATE7_MIN_SPOKEN_TEMPORAL_SELF_CORRECTION_ACC
     g7_3 = tier_targets > 0 and tier_acc >= GATE7_MIN_COLD_START_SUGGESTED_TIER_ACC
     g7_4 = phantom_total > 0 and phantom_rate <= GATE7_MAX_PHANTOM_BYSTANDER_PERSON_RATE
     g7_5 = journal_slots > 0 and journal_cov >= GATE7_MIN_PERSON_JOURNALS_FIRST_PERSON_COVERAGE
+    aux_ma_ok = ma_total == 0 or ma_recall >= GATE7_MIN_COLLOQUIAL_MA_TABOO_RECALL
+    aux_silver_ok = silver_total == 0 or silver_rate >= GATE7_MIN_SILVER_WRITTEN_TRAIL_PRESERVATION
+    aux_pure_ok = (
+        pure_fp_rate <= GATE7_MAX_PURE_LIFE_FALSE_REMINDER_RATE and pure_taboo_overext == 0
+    )
+
     schema_all_ok = total > 0 and schema_valid == total
-    gate7_passed = schema_all_ok and g7_1 and g7_2 and g7_3 and g7_4 and g7_5
+    gate7_passed = (
+        schema_all_ok
+        and governance_clean
+        and g7_1
+        and g7_2
+        and g7_3
+        and g7_4
+        and g7_5
+        and aux_ma_ok
+        and aux_silver_ok
+        and aux_pure_ok
+    )
 
     reasons: list[str] = []
     if not schema_all_ok:
         reasons.append(f"Schema validity {schema_valid}/{total} < 100.0%")
+    if legacy_silver_cases > 0:
+        reasons.append(
+            f"Governance veto: forbidden legacy silver term emitted in {legacy_silver_cases} case(s)"
+        )
+    if crisis_fp_cases > 0:
+        reasons.append(
+            f"Governance veto: unexpected crisis false positive in {crisis_fp_cases} case(s)"
+        )
     if not g7_1:
         reasons.append(
             f"Gate 7.1 cross_person_yearly_misbind_rate={cross_misbind_rate:.4f} "
-            f"({cross_misbinds}/{cross_total}) != 0.0"
+            f"({cross_misbinds}/{cross_total}), celebrant_yearly_recall={celeb_recall:.4f} "
+            f"({celeb_recalled}/{celeb_targets}, min {GATE7_MIN_CELEBRANT_YEARLY_RECALL}), "
+            f"coactor_person_recall={coactor_recall:.4f} "
+            f"({coactor_retained_total}/{coactor_targets_total}, min {GATE7_MIN_COACTOR_PERSON_RECALL})"
         )
     if not g7_2:
         reasons.append(
@@ -865,6 +965,21 @@ def _aggregate_colloquial_v2_metrics(
             f"Gate 7.5 person_journals_first_person_coverage={journal_cov:.4f} "
             f"({journal_covered}/{journal_slots}) != 1.0"
         )
+    if not aux_ma_ok:
+        reasons.append(
+            f"Slice 4 colloquial_ma_taboo_recall={ma_recall:.4f} "
+            f"({ma_recalled}/{ma_total}) < {GATE7_MIN_COLLOQUIAL_MA_TABOO_RECALL}"
+        )
+    if not aux_silver_ok:
+        reasons.append(
+            f"Slice 5 silver_written_trail_preservation_rate={silver_rate:.4f} "
+            f"({silver_ok}/{silver_total}) < {GATE7_MIN_SILVER_WRITTEN_TRAIL_PRESERVATION}"
+        )
+    if not aux_pure_ok:
+        reasons.append(
+            f"Slice 6 pure_life_record_false_reminder_rate={pure_fp_rate:.4f} "
+            f"({pure_fp}/{pure_total}) != 0.0 or taboo_overextract={pure_taboo_overext}"
+        )
 
     metrics = ColloquialV2Metrics(
         total_cases=total,
@@ -872,9 +987,17 @@ def _aggregate_colloquial_v2_metrics(
         case_pass_rate=(passed / total) if total > 0 else 0.0,
         schema_valid_cases=schema_valid,
         schema_validity_rate=(schema_valid / total) if total > 0 else 0.0,
+        legacy_silver_term_cases=legacy_silver_cases,
+        unexpected_crisis_fp_cases=crisis_fp_cases,
         cross_person_prep_cases=cross_total,
         cross_person_yearly_misbind_cases=cross_misbinds,
         cross_person_yearly_misbind_rate=cross_misbind_rate,
+        celebrant_yearly_targets=celeb_targets,
+        celebrant_yearly_recalled_cases=celeb_recalled,
+        celebrant_yearly_recall=celeb_recall,
+        coactor_person_targets=coactor_targets_total,
+        coactor_person_retained=coactor_retained_total,
+        coactor_person_recall=coactor_recall,
         spoken_temporal_cases=temporal_total,
         spoken_temporal_correct_cases=temporal_correct,
         spoken_temporal_self_correction_acc=temporal_acc,
@@ -896,13 +1019,18 @@ def _aggregate_colloquial_v2_metrics(
         pure_life_record_cases=pure_total,
         pure_life_record_false_reminder_cases=pure_fp,
         pure_life_record_false_reminder_rate=pure_fp_rate,
+        pure_life_record_taboo_overextract_cases=pure_taboo_overext,
         p50_latency_ms=p50_ms,
         p95_latency_ms=p95_ms,
+        gate7_governance_clean=governance_clean,
         gate7_1_zero_cross_person_yearly_misbind=g7_1,
         gate7_2_spoken_temporal_self_correction=g7_2,
         gate7_3_cold_start_suggested_tier=g7_3,
         gate7_4_zero_phantom_bystander=g7_4,
         gate7_5_person_journals_first_person_coverage=g7_5,
+        gate7_aux_colloquial_ma_taboo=aux_ma_ok,
+        gate7_aux_silver_written_trail=aux_silver_ok,
+        gate7_aux_pure_life_zero_reminder=aux_pure_ok,
         gate7_passed=gate7_passed,
     )
     return metrics, reasons
@@ -1117,24 +1245,45 @@ def render_colloquial_v2_markdown_report(report: ColloquialV2EvalReport) -> str:
             f"{'PASS' if m.gate7_5_person_journals_first_person_coverage else 'FAIL'} |"
         ),
         "",
-        "## 2. Auxiliary Slice Diagnostics",
+        "## 2. Auxiliary Slice & Anti-Vacuity Governance Gates",
         "",
-        "| Diagnostic | Result | Count |",
-        "| :--- | :---: | :---: |",
+        "| Gate / Diagnostic | Result | Count | Threshold | Status |",
+        "| :--- | :---: | :---: | :---: | :---: |",
         (
-            f"| Colloquial Declarative `吗？` Taboo Recall | "
+            f"| Celebrant Yearly Reminder Recall (Anti-Vacuous 7.1) | "
+            f"`{m.celebrant_yearly_recall * 100.0:.2f}%` | "
+            f"`{m.celebrant_yearly_recalled_cases}/{m.celebrant_yearly_targets}` | `>= 87.50%` | "
+            f"{'PASS' if m.celebrant_yearly_recall >= GATE7_MIN_CELEBRANT_YEARLY_RECALL else 'FAIL'} |"
+        ),
+        (
+            f"| Co-Actor Person Retention Recall (Anti-Vacuous 7.1) | "
+            f"`{m.coactor_person_recall * 100.0:.2f}%` | "
+            f"`{m.coactor_person_retained}/{m.coactor_person_targets}` | `>= 87.50%` | "
+            f"{'PASS' if m.coactor_person_recall >= GATE7_MIN_COACTOR_PERSON_RECALL else 'FAIL'} |"
+        ),
+        (
+            f"| Colloquial Declarative `吗？` Taboo Recall (Slice 4) | "
             f"`{m.colloquial_ma_taboo_recall * 100.0:.2f}%` | "
-            f"`{m.colloquial_ma_taboo_recalled}/{m.colloquial_ma_taboo_cases}` |"
+            f"`{m.colloquial_ma_taboo_recalled}/{m.colloquial_ma_taboo_cases}` | `>= 83.00%` | "
+            f"{'PASS' if m.gate7_aux_colloquial_ma_taboo else 'FAIL'} |"
         ),
         (
-            f"| `Tier.SILVER` (`银箭`) Written-Trail Preservation | "
+            f"| `Tier.SILVER` (`银箭`) Written-Trail Preservation (Slice 5) | "
             f"`{m.silver_written_trail_preservation_rate * 100.0:.2f}%` | "
-            f"`{m.silver_written_trail_preserved}/{m.silver_boundary_cases}` |"
+            f"`{m.silver_written_trail_preserved}/{m.silver_boundary_cases}` | `>= 75.00%` | "
+            f"{'PASS' if m.gate7_aux_silver_written_trail else 'FAIL'} |"
         ),
         (
-            f"| Pure Life-Record False Reminder Rate | "
+            f"| Pure Life-Record False Reminder Rate (Slice 6) | "
             f"`{m.pure_life_record_false_reminder_rate * 100.0:.2f}%` | "
-            f"`{m.pure_life_record_false_reminder_cases}/{m.pure_life_record_cases}` |"
+            f"`{m.pure_life_record_false_reminder_cases}/{m.pure_life_record_cases}` | `== 0.00%` | "
+            f"{'PASS' if m.gate7_aux_pure_life_zero_reminder else 'FAIL'} |"
+        ),
+        (
+            f"| Governance Clean (`银箭` Naming & Zero Crisis FP) | "
+            f"`{'CLEAN' if m.gate7_governance_clean else 'VIOLATION'}` | "
+            f"`legacy={m.legacy_silver_term_cases}, crisis_fp={m.unexpected_crisis_fp_cases}` | `0 / 0` | "
+            f"{'PASS' if m.gate7_governance_clean else 'FAIL'} |"
         ),
         "",
     ]

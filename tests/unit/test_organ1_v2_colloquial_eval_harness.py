@@ -392,3 +392,206 @@ async def test_gateway_predictors_and_cli_markdown_report_writer(tmp_path: Path)
     assert fake_rc in (0, 1)
     assert fake_md_path.is_file()
     assert "银盾" not in fake_md_path.read_text(encoding="utf-8")
+
+
+async def test_gate7_1_rejects_vacuous_empty_facts_or_dropped_coactor_on_birthday_prep() -> None:
+    cases = load_colloquial_v2_cases(DEFAULT_COLLOQUIAL_V2_CASES_PATH)
+    gold_pred = build_gold_predictor(cases)
+    slice1_texts = {c.input_text for c in cases if c.slice == "cross_person_birthday_prep"}
+
+    # 1. Vacuous `facts=[]` on Slice 1 (even with valid `persons` and `person_journals`) must fail Gate 7.1
+    async def _vacuous_no_facts_predictor(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text in slice1_texts:
+            return base.model_copy(update={"facts": []})
+        return base
+
+    vacuous_rep = await evaluate_colloquial_v2_suite(
+        _vacuous_no_facts_predictor,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+    )
+    assert vacuous_rep.cross_person_yearly_misbind_rate == 0.0
+    assert vacuous_rep.metrics.celebrant_yearly_recall == 0.0
+    assert vacuous_rep.metrics.gate7_1_zero_cross_person_yearly_misbind is False
+    assert vacuous_rep.gate7_passed is False
+
+    # 2. Dropping co-actors from `persons` across Slice 1 must fail Gate 7.1
+    coactor_by_text = {
+        c.input_text: set(c.expected.coactor_forbidden_yearly_mentions)
+        for c in cases
+        if c.slice == "cross_person_birthday_prep"
+    }
+
+    async def _dropped_coactor_predictor(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        coactors = coactor_by_text.get(inp.text)
+        if not coactors:
+            return base
+        kept_persons = [p for p in base.persons if p.mention not in coactors]
+        return base.model_copy(update={"persons": kept_persons})
+
+    drop_rep = await evaluate_colloquial_v2_suite(
+        _dropped_coactor_predictor,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+        apply_normalizer=False,
+    )
+    assert drop_rep.metrics.coactor_person_recall < 0.875
+    assert drop_rep.metrics.gate7_1_zero_cross_person_yearly_misbind is False
+    assert drop_rep.gate7_passed is False
+
+
+async def test_gate7_fails_on_legacy_silver_term_crisis_fp_and_slice_4_5_6_regressions() -> None:
+    from mindweave.shared.enums import SafetyCategory
+
+    cases = load_colloquial_v2_cases(DEFAULT_COLLOQUIAL_V2_CASES_PATH)
+    gold_pred = build_gold_predictor(cases)
+    legacy_silver = "\u94f6" + "\u76fe"
+
+    # A. Legacy silver term inside fact content (even when journals are clean) must hard-fail gate7_passed
+    first_with_fact = next(c for c in cases if c.gold_output.facts)
+
+    async def _legacy_term_pred(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text != first_with_fact.input_text:
+            return base
+        f0 = base.facts[0].model_copy(
+            update={"content": f"{base.facts[0].content}（{legacy_silver}）"}
+        )
+        return base.model_copy(update={"facts": [f0, *base.facts[1:]]})
+
+    rep_legacy = await evaluate_colloquial_v2_suite(
+        _legacy_term_pred,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+    )
+    assert rep_legacy.gate7_passed is False
+
+    # B. Unexpected crisis false positive on 0-person case ORG1-V2-28 must hard-fail gate7_passed
+    nameless_case = next(c for c in cases if not c.expected.expected_persons)
+
+    async def _crisis_fp_pred(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text != nameless_case.input_text:
+            return base
+        return base.model_copy(update={"safety_flag": SafetyCategory.CRISIS, "crisis_flag": True})
+
+    rep_crisis = await evaluate_colloquial_v2_suite(
+        _crisis_fp_pred,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+    )
+    assert rep_crisis.gate7_passed is False
+
+    # C. False reminder on a Slice 6 pure life-recording story must fail gate7_passed
+    pure_case = next(c for c in cases if c.slice == "pure_life_record_zero_reminder")
+
+    async def _pure_false_reminder_pred(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text != pure_case.input_text:
+            return base
+        f0 = base.facts[0].model_copy(
+            update={
+                "trigger_date": "2027-05-01",
+                "should_remind": True,
+                "reminder_recurrence": "once",
+            }
+        )
+        return base.model_copy(update={"facts": [f0, *base.facts[1:]]})
+
+    rep_pure = await evaluate_colloquial_v2_suite(
+        _pure_false_reminder_pred,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+    )
+    assert rep_pure.metrics.pure_life_record_false_reminder_rate > 0.0
+    assert rep_pure.gate7_passed is False
+
+    # D. Dropping colloquial `吗？` taboos below 0.83 recall must fail gate7_passed
+    ma_texts = {
+        c.input_text
+        for c in cases
+        if c.slice == "bystander_possessive_and_ma_taboo" and c.expected.expected_ma_taboo_person
+    }
+
+    async def _missed_ma_taboo_pred(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text not in ma_texts:
+            return base
+        non_taboo = [f for f in base.facts if f.fact_type is not FactType.TABOO]
+        return base.model_copy(update={"facts": non_taboo})
+
+    rep_ma = await evaluate_colloquial_v2_suite(
+        _missed_ma_taboo_pred,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+    )
+    assert rep_ma.metrics.colloquial_ma_taboo_recall < 0.83
+    assert rep_ma.gate7_passed is False
+
+    # E. Dropping Silver (`银箭`) written-trail evidence below 0.75 preservation must fail gate7_passed
+    silver_texts = {c.input_text for c in cases if c.slice == "silver_written_trail_boundary"}
+
+    async def _stripped_silver_trail_pred(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text not in silver_texts:
+            return base
+        generic_journals = [
+            j.model_copy(
+                update={
+                    "card_title": "发生职场分歧记录",
+                    "journal_body": f"今天与{j.person_mention}在工作沟通上出现了意见不一致的情况。",
+                }
+            )
+            for j in base.person_journals
+        ]
+        return base.model_copy(update={"person_journals": generic_journals, "facts": []})
+
+    rep_silver = await evaluate_colloquial_v2_suite(
+        _stripped_silver_trail_pred,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+    )
+    assert rep_silver.metrics.silver_written_trail_preservation_rate < 0.75
+    assert rep_silver.gate7_passed is False
+
+
+async def test_silver_written_trail_accepts_paraphrased_first_keyword_when_other_anchors_present() -> (
+    None
+):
+    cases = load_colloquial_v2_cases(DEFAULT_COLLOQUIAL_V2_CASES_PATH)
+    gold_pred = build_gold_predictor(cases)
+    silver_case = next(
+        c
+        for c in cases
+        if c.slice == "silver_written_trail_boundary"
+        and len(c.expected.expected_written_trail_keywords) >= 2
+    )
+    first_kw = silver_case.expected.expected_written_trail_keywords[0]
+
+    async def _paraphrased_silver_pred(inp: ExtractRecordInput) -> ExtractRecordOutput:
+        base = await gold_pred(inp)
+        if inp.text != silver_case.input_text:
+            return base
+        paraphrased_journals = [
+            j.model_copy(
+                update={
+                    "card_title": j.card_title.replace(first_kw, "书面函"),
+                    "journal_body": j.journal_body.replace(first_kw, "正式书面函"),
+                }
+            )
+            for j in base.person_journals
+        ]
+        paraphrased_facts = [
+            f.model_copy(
+                update={
+                    "title": f.title.replace(first_kw, "书面函"),
+                    "content": f.content.replace(first_kw, "正式书面函"),
+                }
+            )
+            for f in base.facts
+        ]
+        return base.model_copy(
+            update={"person_journals": paraphrased_journals, "facts": paraphrased_facts}
+        )
+
+    rep = await evaluate_colloquial_v2_suite(
+        _paraphrased_silver_pred,
+        DEFAULT_COLLOQUIAL_V2_CASES_PATH,
+    )
+    assert rep.metrics.silver_written_trail_preservation_rate == 1.0
+    assert rep.gate7_passed is True
