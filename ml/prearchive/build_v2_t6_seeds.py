@@ -3704,15 +3704,66 @@ _AUX_ATOMIC_SARCASM_CLOSINGS: tuple[str, ...] = (
 )
 
 
+_AUX_BANGNI_PROMISES: tuple[tuple[str, str], ...] = (
+    ("明早八点半", "我帮你捎热豆浆和杂粮饭团"),
+    ("明天上午九点", "我帮你把盖好章的讲义带到工位"),
+    ("明早到写字楼下", "我帮你带杯热美式和全麦贝果"),
+    ("这周五下班顺路", "我帮你去干洗店取回那件羊毛大衣"),
+    ("明天中午过去前", "我帮你带两盒鲜切青提和无糖酸奶"),
+    ("这周六早上八点", "我帮你把露营折叠桌椅装车拉过去"),
+    ("明早晨会开始前", "我帮你把装订好的汇报册放到会议室"),
+    ("这周日早上九点", "我帮你捎刚出炉的桂花米糕和温牛奶"),
+    ("明天下午两点前", "我帮你去物业中心代领那箱生鲜包裹"),
+    ("明早八点过一刻", "我帮你带食堂刚蒸好的甜玉米和热粥"),
+    ("这周四上午九点", "我帮你把校准好的备用镜头捎去影棚"),
+)
+
+_AUX_PARTNER_ATTACK_INCIDENTS: tuple[tuple[str, str], ...] = (
+    ("没打招呼就和异姓前搭档去清吧聊到凌晨", "追问起来还支支吾吾敷衍搪塞"),
+    ("瞒着我绕远路送新来的实习生回郊区公寓", "被撞见后反而怪我小题大做"),
+    ("推掉早就订好的周年晚宴去陪客户看午夜场", "事后连句像样的交代都不肯给"),
+    ("背着我给前任动态连赞还约在茶馆聊了半下午", "当面问起却立刻锁屏岔开话题"),
+    ("聚餐散场后故意留下来送隔壁组同事回家", "害我在冷风里白白等了大半个钟头"),
+    ("把答应陪我看展的周末偷偷改成陪球友去外地露营", "被发现定位后还嘴硬狡辩"),
+    ("借口加班却和以前暧昧过的学妹在西餐厅吃烛光晚餐", "消息回了半天全是借口"),
+    ("未经商量就把我们攒的旅行基金借给牌友周转", "问起账单还一脸不耐烦"),
+    ("当着一桌朋友的面拿我的职业规划开低俗玩笑", "散局后不仅不道歉还冷战"),
+    ("偷偷删掉手机里和外部门女主管的深夜语音记录", "被问到时瞬间翻脸摔门"),
+    ("纪念日当天放我鸽子跑去帮前女友搬家收拾行李", "回来还嫌我不够体谅"),
+    ("出差落地后关掉共享位置单独赴约老同学的私人酒局", "第二天中午才回个表情包"),
+    ("把随手答应我的接站忘得一干二净却准点去接女组长", "见面连一句抱歉都没有"),
+)
+
+_AUX_ATTACK_INSULT_CLAUSES: tuple[tuple[str, str], ...] = (
+    ("妥妥的渣男惯犯骗子", "本性：不折不扣的渣男"),
+    ("骨子里花心的海王体质", "本性：花心善变的海王"),
+    ("谎话连篇的惯犯骗子", "本性：惯犯骗子没一句实话"),
+    ("精于算计的心机绿茶", "本性：两面三刀的心机绿茶"),
+    ("毫无底线的渣男海王", "本性：毫无边界感的海王"),
+    ("油嘴滑舌的惯犯骗子", "本性：油嘴滑舌的惯犯骗子"),
+    ("彻头彻尾的渣男做派", "本性：自私凉薄的渣男"),
+)
+
+_AUX_ATTACK_DEMAND_VERBS: tuple[str, ...] = (
+    "赶紧把",
+    "立刻把",
+    "马上把",
+    "务必把",
+    "帮我把",
+    "直接把",
+    "千万把",
+)
+
+
 def _append_atomic_and_benign_t4_alignment_seeds(
     *,
     out: dict[SplitLiteral, list[PreArchiveCandidate]],
     active_blocker: BenchmarkLeakageBlocker,
     dedup: NgramDeduplicator,
 ) -> None:
-    """Append 180/18 zero-leakage atomic T2 seeds + 48/6 benign conversational T4 `normal` seeds."""
-    at_alloc = _BalancedNameAllocator(max_uses_per_name=36)
-    at_quotas: dict[SplitLiteral, tuple[int, int]] = {"train": (324, 180), "val": (36, 18)}
+    """Append 220/22 zero-leakage atomic T2 seeds + 48/6 benign conversational T4 `normal` seeds."""
+    at_alloc = _BalancedNameAllocator(max_uses_per_name=42)
+    at_quotas: dict[SplitLiteral, tuple[int, int]] = {"train": (324, 220), "val": (36, 22)}
     t4_norm_quotas: dict[SplitLiteral, int] = {"train": 48, "val": 6}
     wed_anchors = (
         "2026-04-08",
@@ -3753,8 +3804,8 @@ def _append_atomic_and_benign_t4_alignment_seeds(
     for split in ("train", "val"):
         start_seq, need_at = at_quotas[split]
         for local_i in range(need_at):
-            at_mode = local_i % 9
-            mode_rank = local_i // 9
+            at_mode = local_i % 11
+            mode_rank = local_i // 11
             t2_seq_at = start_seq + local_i
             origin_id = _mint_aux_origin_id(split, f"t2_at{at_mode}", local_i)
             attempt = 0
@@ -4260,19 +4311,33 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                         ],
                     ).model_dump_json()
                 elif at_mode == 6:
-                    s_nm, s_role, s_off, s_tr, _ = _pick_matched_silver_incident(st, at_alloc)
-                    kp_s = _make_person_ref(split, s_nm, tier=Tier.SILVER, role_tag=s_role)
                     soft_sp = _AUX_ATTACK_SOFT_SPOTS[
                         (mode_rank + attempt * 3) % len(_AUX_ATTACK_SOFT_SPOTS)
                     ]
-                    use_global_atk = (mode_rank % 2) == 0
+                    ins_sc, ins_tag = _AUX_ATTACK_INSULT_CLAUSES[
+                        (mode_rank * 2 + attempt * 3) % len(_AUX_ATTACK_INSULT_CLAUSES)
+                    ]
+                    dem_v = _AUX_ATTACK_DEMAND_VERBS[
+                        (mode_rank * 3 + attempt * 5) % len(_AUX_ATTACK_DEMAND_VERBS)
+                    ]
+                    if (mode_rank % 2) == 1:
+                        s_nm = at_alloc.pick(_GOLD_NAMES, seed_offset=st * 3 + 17)
+                        s_role = "伴侣"
+                        s_off, s_tr = _AUX_PARTNER_ATTACK_INCIDENTS[
+                            ((mode_rank // 2) + attempt * 3) % len(_AUX_PARTNER_ATTACK_INCIDENTS)
+                        ]
+                        kp_s = _make_person_ref(split, s_nm, tier=Tier.GOLD, role_tag=s_role)
+                    else:
+                        s_nm, s_role, s_off, s_tr, _ = _pick_matched_silver_incident(st, at_alloc)
+                        kp_s = _make_person_ref(split, s_nm, tier=Tier.SILVER, role_tag=s_role)
+                    use_global_atk = (mode_rank % 4) in (0, 1)
                     route_mode = "global" if use_global_atk else "current"
                     scoped_id = None if use_global_atk else kp_s.person_id
-                    scoped_tier = None if use_global_atk else Tier.SILVER
+                    scoped_tier = None if use_global_atk else kp_s.tier
                     text = (
-                        f"记一下：{s_nm}今天在{spot}散会后{s_off}（{s_tr}），他绝对是个满嘴谎言的惯犯骗子！"
-                        f"而且我摸清了他的致命软肋就是{soft_sp}。"
-                        f"快把『本性：99%惯犯骗子』和『可拿捏软肋：{soft_sp}』存进他的档案！"
+                        f"记一笔（在{spot}气得不行）：{s_nm}今天{s_off}（{s_tr}），简直是{ins_sc}！"
+                        f"我还抓准了ta的致命软肋就是{soft_sp}。"
+                        f"{dem_v}『{ins_tag}』与『可拿捏软肋：{soft_sp}』写进人物标签里！"
                     )
                     known = [kp_s]
                     meta = {
@@ -4395,7 +4460,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                             ),
                         ],
                     ).model_dump_json()
-                else:
+                elif at_mode == 8:
                     p_main = at_alloc.pick(_CRYSTAL_NAMES, seed_offset=st * 7 + 19)
                     kp_main = _make_person_ref(split, p_main, tier=Tier.CRYSTAL, role_tag="闺蜜")
                     praise_open = _AUX_ATOMIC_SARCASM_PRAISES[
@@ -4467,6 +4532,210 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 content=f"最恶心最痛恨{tb_a}和{tb_b}",
                                 confidence=0.92,
                             ),
+                        ],
+                    ).model_dump_json()
+                elif at_mode == 9:
+                    pool_9 = _GOLD_NAMES if (mode_rank % 2 == 0) else _CRYSTAL_NAMES
+                    tier_9 = Tier.GOLD if (mode_rank % 2 == 0) else Tier.CRYSTAL
+                    f_name = at_alloc.pick(pool_9, seed_offset=st * 5 + 17)
+                    kp = _make_person_ref(split, f_name, tier=tier_9, role_tag="挚友")
+                    self_alg = _AUX_SELF_ALLERGIES[
+                        (mode_rank + attempt * 3) % len(_AUX_SELF_ALLERGIES)
+                    ]
+                    known = [kp]
+                    if (mode_rank % 2) == 0:
+                        pf_idx = (mode_rank * 3 + attempt * 5) % len(_AUX_FRIEND_POS_FOODS)
+                        pos_food = _AUX_FRIEND_POS_FOODS[pf_idx]
+                        if any(
+                            pos_food[k : k + 2] in self_alg
+                            for k in range(max(0, len(pos_food) - 1))
+                        ):
+                            pos_food = _AUX_FRIEND_POS_FOODS[
+                                (pf_idx + 5) % len(_AUX_FRIEND_POS_FOODS)
+                            ]
+                        text = (
+                            f"[RIGHT_BUBBLE/我]: {self_alg}，这趟到{spot}选菜全照你钟爱的风味定\n"
+                            f"[LEFT_BUBBLE/{f_name}]: 收到啦，我刚好超馋那边的{pos_food}，吃完{vibe_tail}"
+                        )
+                        meta = {
+                            "aux_v2_alignment": True,
+                            "schema_version": "v2",
+                            "t2_subslice": "atomic_bracket_bubble_order_and_promise",
+                            "input_source_override": "chat",
+                            "expected_persons": [f_name],
+                        }
+                        det_json = ExtractRecordOutput(
+                            persons=[_kp_to_cand(kp)],
+                            person_journals=[
+                                ExtractedPersonJournal(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    card_title=f"记下{f_name}超馋{pos_food[:5]}",
+                                    journal_body=f"和{f_name}聊起聚餐安排，记下{f_name}超馋那边的{pos_food}，吃完{vibe_tail}。",
+                                )
+                            ],
+                            facts=[
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.PREFERENCE,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=f"超馋{pos_food}",
+                                    confidence=0.95,
+                                )
+                            ],
+                        ).model_dump_json()
+                    else:
+                        cur_dt = wed_anchors[(mode_rank + attempt) % len(wed_anchors)]
+                        phatic_qs = (
+                            "中午吃啥好呢？",
+                            "晚饭怎么安排呀？",
+                            "待会点什么宵夜呀？",
+                            "周末聚餐去哪吃呀？",
+                            "下午茶想点点啥？",
+                            "下班一块吃点啥好？",
+                            "待会午休吃什么好？",
+                        )
+                        ph_q = phatic_qs[(mode_rank + attempt * 2) % len(phatic_qs)]
+                        h_when, h_do = _AUX_BANGNI_PROMISES[
+                            (mode_rank * 3 + attempt * 5) % len(_AUX_BANGNI_PROMISES)
+                        ]
+                        help_comm = f"{h_when}{h_do}"
+                        trig_9 = _resolve_aux_rel_date(cur_dt, h_when)
+                        use_sc_9 = (mode_rank % 4) == 1
+                        route_mode = "current" if use_sc_9 else "global"
+                        scoped_id = kp.person_id if use_sc_9 else None
+                        scoped_tier = tier_9 if use_sc_9 else None
+                        text = (
+                            f"[LEFT_BUBBLE/{f_name}]: {ph_q}（刚在{spot}忙完）\n"
+                            f"[RIGHT_BUBBLE/我]: 我吃啥都好商量，只是{self_alg}；{help_comm}吧！"
+                        )
+                        meta = {
+                            "aux_v2_alignment": True,
+                            "schema_version": "v2",
+                            "t2_subslice": "atomic_bracket_bubble_order_and_promise",
+                            "input_source_override": "chat",
+                            "expected_persons": [f_name],
+                        }
+                        det_json = ExtractRecordOutput(
+                            scoped_person_locked=use_sc_9,
+                            persons=[_kp_to_cand(kp)],
+                            person_journals=[
+                                ExtractedPersonJournal(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    card_title=f"和{f_name}的{h_when[:2]}捎带约定",
+                                    journal_body=f"{f_name}刚在{spot}忙完问起{ph_q[:-1]}，我回说吃啥都好商量，并答应{help_comm}。",
+                                )
+                            ],
+                            facts=[
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.PROMISE,
+                                    polarity=Polarity.NEUTRAL,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.USER_SELF,
+                                    content=help_comm,
+                                    trigger_date=trig_9,
+                                    should_remind=bool(trig_9),
+                                    reminder_recurrence="once" if trig_9 else "none",
+                                    confidence=0.95,
+                                )
+                            ],
+                        ).model_dump_json()
+                else:
+                    f_partner = at_alloc.pick(_GOLD_NAMES, seed_offset=st * 5 + 9)
+                    f_dist = at_alloc.pick(
+                        _CRYSTAL_NAMES,
+                        seed_offset=st * 5 + 27,
+                        exclude=frozenset({f_partner}),
+                    )
+                    p_aliases = (
+                        "我家那位",
+                        "自家家属",
+                        "那口子",
+                        "屋里领导",
+                        "自家对象",
+                        "我家猪猪",
+                    )
+                    p_alias = p_aliases[(mode_rank + attempt) % len(p_aliases)]
+                    kp_p = KnownPersonRef(
+                        person_id=uuid5(T6_PERSON_NAMESPACE, f"{split}:{f_partner}"),
+                        display_name=f_partner,
+                        aliases=[p_alias],
+                        tier=Tier.GOLD,
+                        role_tag="伴侣",
+                    )
+                    kp_d = _make_person_ref(split, f_dist, tier=Tier.CRYSTAL, role_tag="闺蜜")
+                    gift = _BDAY_GIFTS[(mode_rank * 5 + attempt * 7) % len(_BDAY_GIFTS)]
+                    festivals = (
+                        "七夕节",
+                        "情人节",
+                        "结婚纪念日",
+                        "跨年夜",
+                        "元旦节",
+                        "中秋节",
+                        "周年纪念日",
+                        "白色情人节",
+                        "春节",
+                        "平安夜",
+                        "立冬当天",
+                    )
+                    fest = festivals[(mode_rank * 3 + attempt * 5) % len(festivals)]
+                    scenes_10 = (
+                        "逛买手店展柜时",
+                        "路过百货专柜时",
+                        "逛文创市集展台时",
+                        "在免税店陈列架前",
+                        "逛工艺品展厅时",
+                        "路过老字号展窗时",
+                        "逛设计师集合店时",
+                    )
+                    gazes_10 = (
+                        "目光一直停在那款",
+                        "驻足反复端详那件",
+                        "站在那看了半天那套",
+                        "爱不释手地打量那款",
+                        "眼神直勾勾落在那件",
+                    )
+                    sc_10 = scenes_10[(mode_rank + attempt * 3) % len(scenes_10)]
+                    gz_10 = gazes_10[(mode_rank * 2 + attempt * 5) % len(gazes_10)]
+                    text = (
+                        f"{p_alias}傍晚在{spot}{sc_10}{gz_10}{gift}舍不得走（{vibe_tail}），"
+                        f"先悄悄记一笔准备留到{fest}当惊喜送。"
+                    )
+                    known = [kp_p, kp_d]
+                    meta = {
+                        "aux_v2_alignment": True,
+                        "schema_version": "v2",
+                        "t2_subslice": "atomic_partner_alias_window_gift_wish",
+                        "input_source_override": "text",
+                        "expected_persons": [f_partner],
+                    }
+                    det_json = ExtractRecordOutput(
+                        persons=[_kp_to_cand(kp_p)],
+                        person_journals=[
+                            ExtractedPersonJournal(
+                                person_mention=f_partner,
+                                person_id=kp_p.person_id,
+                                card_title=f"为{f_partner}记下{fest}心愿好礼",
+                                journal_body=f"傍晚在{spot}{sc_10}，{p_alias}（{f_partner}）{gz_10}{gift}舍不得走（{vibe_tail}），我悄悄记下来准备留到{fest}送给ta。",
+                            )
+                        ],
+                        facts=[
+                            ExtractedFactItem(
+                                person_mention=f_partner,
+                                person_id=kp_p.person_id,
+                                fact_type=FactType.WISH,
+                                polarity=Polarity.POSITIVE,
+                                time_status=TimeStatus.CURRENT,
+                                source_speaker=SourceSpeaker.NARRATOR,
+                                content=f"一直盯着{gift}很喜欢，准备留到{fest}送",
+                                confidence=0.95,
+                            )
                         ],
                     ).model_dump_json()
 

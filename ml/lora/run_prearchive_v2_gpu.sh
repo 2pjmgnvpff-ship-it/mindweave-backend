@@ -952,6 +952,9 @@ if warm_adapter_dir:
             if is_atomic_t2 or is_benign_t4:
                 must_text.append(row)
         else:
+            if "用户答应" in asst_val or "用户承诺" in asst_val:
+                skipped_single_disamb += 1
+                continue
             if fam_r == "T2_chat_pragmatics" and '"needs_disambiguation":true' in asst_val.replace(" ", ""):
                 try:
                     parsed_a = json.loads(asst_val)

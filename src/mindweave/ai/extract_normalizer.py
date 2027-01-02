@@ -13,6 +13,7 @@ from uuid import UUID
 from pypinyin import Style, pinyin
 
 from mindweave.ai.schemas import contracts as c
+from mindweave.ai.schemas.contracts import ExtractedFactItem as FactItem
 from mindweave.ai.schemas.contracts import ExtractedPersonCandidate as PersonCand
 from mindweave.shared.enums import FactType, Polarity, SafetyCategory, SourceSpeaker, Tier
 
@@ -237,7 +238,7 @@ def normalize_extract_record_output(
     is_attack = bool(_ATTACK_LABEL_RE.search(raw_text))
     if is_attack:
         eff_safety = SafetyCategory.THIRD_PARTY_ATTACK
-        facts = [f for f in facts if not _ATTACK_DROP_RE.search(f"{f.title} {f.content}")]
+        facts = [f for f in facts if not _ATTACK_DROP_RE.search(f.content)]
 
     kps = payload.known_persons
     scoped_kp = next((kp for kp in kps if kp.person_id == payload.scoped_person_id), None)
@@ -256,25 +257,20 @@ def normalize_extract_record_output(
             o_blob = "\n".join(txt for spk, txt in left_b if spk not in s_names)
             o_spks = {spk for spk, _ in left_b if spk and spk not in s_names}
             ok_ids = (None, scoped_kp.person_id)
-            persons = [
-                p
-                for p in persons
-                if p.matched_person_id in ok_ids and p.mention.strip() not in o_spks
-            ]
-            journals = [
-                j
-                for j in journals
-                if j.person_id in ok_ids and j.person_mention.strip() not in o_spks
-            ]
-            kept_g: list[c.ExtractedFactItem] = []
+
+            def _sc_ok(uid: UUID | None, m: str) -> bool:
+                return uid in ok_ids and m.strip() not in o_spks
+
+            persons = [p for p in persons if _sc_ok(p.matched_person_id, p.mention)]
+            journals = [j for j in journals if _sc_ok(j.person_id, j.person_mention)]
+            kept_g: list[FactItem] = []
             for f in facts:
                 in_o, in_s = _overlap(f.content, o_blob), _overlap(f.content, s_blob)
                 bleed = (in_o >= 0.40 and in_s < 0.20) or (in_o >= 0.25 and in_s == 0.0)
-                if f.person_id in ok_ids and f.source_speaker is not SourceSpeaker.UNKNOWN:
-                    if f.person_mention.strip() not in o_spks and not (
-                        o_blob and (not s_blob or bleed)
-                    ):
-                        kept_g.append(f)
+                ok_spk = f.source_speaker is not SourceSpeaker.UNKNOWN
+                no_bleed = not (o_blob and (not s_blob or bleed))
+                if _sc_ok(f.person_id, f.person_mention) and ok_spk and no_bleed:
+                    kept_g.append(f)
             facts = kept_g
 
         l_blob, r_blob = "\n".join(txt for _, txt in left_b), "\n".join(right_b)
@@ -282,7 +278,7 @@ def normalize_extract_record_output(
         t_kp = next((kp for kp in kps if kp.person_id == t_uid), None)
         t_tier = eff_tier or (t_kp.tier if t_kp else None)
         sched_types = (FactType.EVENT, FactType.DATE)
-        kept_b: list[c.ExtractedFactItem] = []
+        kept_b: list[FactItem] = []
         for f in facts:
             if _PHATIC_RE.match(f.content.strip()):
                 continue
@@ -330,10 +326,9 @@ def normalize_extract_record_output(
                         cp_a = p.model_copy()
                         cp_a.matched_person_id, cp_a.candidate_person_ids = None, uids
                         persons[idx] = cp_a
+                amb_p = PersonCand(mention=surf, candidate_person_ids=uids, confidence=0.5)
                 if not any(set(uids).issubset(set(p.candidate_person_ids)) for p in persons):
-                    persons.append(
-                        PersonCand(mention=surf, candidate_person_ids=uids, confidence=0.5)
-                    )
+                    persons.append(amb_p)
     distractors: set[UUID] = set()
     can_anchor = not (ambig_uids or out.needs_disambiguation or payload.scoped_person_id)
     if can_anchor and payload.input_source == "voice" and kps:
@@ -342,11 +337,8 @@ def normalize_extract_record_output(
         f_uids = {f.person_id for f in facts} | {p.matched_person_id for p in persons}
         bound = [kp for kp in anchored if kp.person_id in f_uids]
         if bound and (allowed - a_uids):
-            distractors = {
-                u.person_id
-                for u in kps
-                if u.person_id not in a_uids and any(_is_distractor(u, a) for a in bound)
-            }
+            un_kps = [u for u in kps if u.person_id not in a_uids]
+            distractors = {u.person_id for u in un_kps if any(_is_distractor(u, a) for a in bound)}
             persons = [p for p in persons if p.matched_person_id not in distractors]
         elif len(anchored) == 1 and not bound:
             nm0, id0 = anchored[0].display_name, anchored[0].person_id
@@ -388,7 +380,7 @@ def normalize_extract_record_output(
         if m_s and m_uid is not None and m_uid in valid_uids and len(surf_all.get(m_s, ())) <= 1:
             resolved_uid.setdefault(m_s, m_uid)
 
-    deduped_facts: list[c.ExtractedFactItem] = []
+    deduped_facts: list[FactItem] = []
     seen_facts: set[tuple[UUID | None, str, FactType, Polarity, str]] = set()
     for f in facts:
         pid, men, drop = _clean_subj(f.person_id, f.person_mention, f.fact_type is FactType.PROMISE)
@@ -400,6 +392,7 @@ def normalize_extract_record_output(
         pol = Polarity.NEGATIVE if atk_ev else f.polarity
         f_sub = f.model_copy(update={"person_id": pid, "person_mention": men, "polarity": pol})
         cn = _validate_calendar(f_sub, base_date, raw_text)
+        cn.title = "" if is_attack and _ATTACK_DROP_RE.search(cn.title) else cn.title
         fk = (cn.person_id, cn.person_mention.strip(), cn.fact_type, cn.polarity, cn.content)
         if cn.content and fk not in seen_facts:
             seen_facts.add(fk)
@@ -424,8 +417,16 @@ def normalize_extract_record_output(
             seen_j.add((j_uid, j_men, j_body))
             cp_j = j.model_copy()
             cp_j.person_id, cp_j.person_mention = j_uid, j_men
-            cp_j.card_title, cp_j.journal_body = _INJ_RE.sub("", j.card_title).strip(), j_body
+            c_title = _INJ_RE.sub("", j.card_title).strip()
+            if is_attack and _ATTACK_DROP_RE.search(c_title):
+                c_title = f"记下与{j_men or '对方'}的摩擦事件"
+            cp_j.card_title, cp_j.journal_body = c_title, j_body
             aligned_j.append(cp_j)
+    if is_attack and not facts and len(aligned_j) == 1:
+        j0, j_txt = aligned_j[0], aligned_j[0].journal_body[:280]
+        ev0 = FactItem(person_mention=j0.person_mention, fact_type=FactType.EVENT, content=j_txt)
+        ev0.person_id, ev0.polarity = j0.person_id, Polarity.NEGATIVE
+        facts = [ev0]
 
     is_scoped = payload.scoped_person_id is not None
     raw_new = bool(out.suggest_new_persons or out.suggest_new_person)
