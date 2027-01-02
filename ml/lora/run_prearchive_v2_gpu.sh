@@ -967,7 +967,7 @@ if warm_adapter_dir:
             if micro_polish:
                 if is_atomic_t2:
                     must_text.append(row)
-                    if at_m in (2, 11):
+                    if at_m in (2, 5) or (at_m == 11 and (((seq_n - 324) // 12) % 2 == 0)):
                         must_text.append(row)
                 elif 0 <= seq_n < 324:
                     early_t2_buckets[seq_n // 75].append(row)
@@ -977,7 +977,7 @@ if warm_adapter_dir:
                     pool_text_by_fam[fam_r].append(row)
             else:
                 must_text.append(row)
-                if is_atomic_t2 or is_benign_t4 or at_m in (2, 11):
+                if is_atomic_t2 or is_benign_t4 or at_m in (2, 5, 11):
                     must_text.append(row)
         else:
             if "用户答应" in asst_val or "用户承诺" in asst_val:
@@ -998,12 +998,19 @@ if warm_adapter_dir:
         rng.shuffle(t4_anchor_pool)
         for b_idx in sorted(early_t2_buckets):
             b_rows = list(early_t2_buckets[b_idx])
-            retracted = [r for r in b_rows if "全是气话" in str((r.get("conversations") or [{}])[0].get("value") or "")]
-            rest = [r for r in b_rows if r not in retracted]
+            prio = [
+                r
+                for r in b_rows
+                if (
+                    "全是气话" in str((r.get("conversations") or [{}])[0].get("value") or "")
+                    or "【微信群聊截图 OCR】" in str((r.get("conversations") or [{}])[0].get("value") or "")
+                )
+            ]
+            rest = [r for r in b_rows if r not in prio]
             rng.shuffle(rest)
-            take_b = (retracted + rest)[:28]
+            take_b = (prio + rest)[:28]
             must_text.extend(take_b)
-        must_text.extend(clean_cross_bday[:48])
+        must_text.extend(clean_cross_bday[:12])
         must_text.extend(t4_anchor_pool[:40])
 
     default_text_replay = "72" if micro_polish else "540"
@@ -1112,7 +1119,10 @@ exp_cfg["export_dir"] = merged_dir
 Path(exp_dst).write_text(yaml.safe_dump(exp_cfg, sort_keys=False), encoding="utf-8")
 PY
 
-if [[ "${MW_FORCE_RETRAIN:-0}" != "1" ]] && [[ -f "${ADAPTER_DIR}/adapter_model.safetensors" ]]; then
+if [[ "${MW_SKIP_TRAIN_WISE_FT_ONLY:-0}" == "1" ]] && [[ -f "${MW_PERSIST_DIR}/adapter_stage2b_raw/adapter_model.safetensors" ]]; then
+  echo "[Step B3] MW_SKIP_TRAIN_WISE_FT_ONLY=1: reusing ${MW_PERSIST_DIR}/adapter_stage2b_raw for WiSE-FT merge."
+  copy_clean_adapter_without_checkpoints "${MW_PERSIST_DIR}/adapter_stage2b_raw" "${ADAPTER_DIR}"
+elif [[ "${MW_FORCE_RETRAIN:-0}" != "1" ]] && [[ -f "${ADAPTER_DIR}/adapter_model.safetensors" ]]; then
   echo "[Step B3] Completed v2 adapter already exists at ${ADAPTER_DIR}/adapter_model.safetensors — skipping train."
 else
   echo "[Step B3] Training Qwen/Qwen3-VL-8B-Instruct bf16 rsLoRA v2 (flash_attn=${RESOLVED_ATTN}, unfrozen projector, Liger CE)..."
@@ -1121,12 +1131,28 @@ else
   else
     "${MW_PYTHON}" -m ml.lora.train_qwen3vl_sft "${RUNTIME_SFT_YAML}"
   fi
+  if [[ -n "${MW_WARM_START_ADAPTER_DIR:-}" ]]; then
+    copy_clean_adapter_without_checkpoints "${ADAPTER_DIR}" "${MW_PERSIST_DIR}/adapter_stage2b_raw"
+  fi
+fi
+
+if [[ -n "${MW_WARM_START_ADAPTER_DIR:-}" ]] && [[ -n "${MW_WISE_FT_ALPHA:-}" ]]; then
+  RAW_STAGE2B_SRC="${MW_PERSIST_DIR}/adapter_stage2b_raw"
+  if [[ ! -f "${RAW_STAGE2B_SRC}/adapter_model.safetensors" ]]; then
+    copy_clean_adapter_without_checkpoints "${ADAPTER_DIR}" "${RAW_STAGE2B_SRC}"
+  fi
+  echo "[Step B3] Applying WiSE-FT linear LoRA interpolation (alpha=${MW_WISE_FT_ALPHA}) between ${MW_WARM_START_ADAPTER_DIR} and ${RAW_STAGE2B_SRC}..."
+  "${MW_PYTHON}" -m ml.lora.train_qwen3vl_sft --wise-ft \
+    "${MW_WARM_START_ADAPTER_DIR}" \
+    "${RAW_STAGE2B_SRC}" \
+    "${ADAPTER_DIR}" \
+    "${MW_WISE_FT_ALPHA}"
 fi
 
 copy_clean_adapter_without_checkpoints "${ADAPTER_DIR}" "${MW_PERSIST_DIR}/adapter"
 sync_persist_to_gdrive
 
-if [[ "${MW_FORCE_RETRAIN:-0}" != "1" ]] && [[ -f "${MERGED_DIR}/model.safetensors.index.json" ]]; then
+if [[ "${MW_FORCE_RETRAIN:-0}" != "1" ]] && [[ "${MW_SKIP_TRAIN_WISE_FT_ONLY:-0}" != "1" ]] && [[ -f "${MERGED_DIR}/model.safetensors.index.json" ]]; then
   echo "[Step B3] Standalone bf16 merged checkpoint already exists at ${MERGED_DIR} — skipping re-export."
 else
   echo "[Step B3] Merging & exporting standalone bf16 v2 checkpoint for vLLM..."
@@ -1239,6 +1265,7 @@ MINDWEAVE_AI_TIMEOUT_SECONDS="${MINDWEAVE_AI_TIMEOUT_SECONDS:-90.0}" \
   --provider lora_extract \
   --base-url "http://127.0.0.1:${STUDENT_PORT}/v1" \
   --model "${SERVED_LORA_MODEL_NAME}" \
+  --max-concurrency "${MW_B4_COLLOQ_CONCURRENCY:-4}" \
   --out "${COLLOQUIAL_GATE7_REPORT_MD}"
 
 echo "[Step B4.3c] Fitting empirical MAPIE conformal calibration & verifying ECE < 0.05..."

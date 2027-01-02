@@ -2564,3 +2564,88 @@ def test_lunar_month_calendar_canonicalization_and_benign_t4_seeds() -> None:
     assert any(
         c.extra_meta.get("t2_subslice") == "atomic_multi_coactor_birthday_prep" for c in t2_atomic
     )
+
+
+def test_wise_ft_lora_interpolation_and_atomic_decomposition_seeds(tmp_path: Path) -> None:
+    import struct
+
+    import numpy as np
+    from ml.lora.train_qwen3vl_sft import interpolate_lora_adapters_wise_ft
+    from ml.lora.train_qwen3vl_sft import main as sft_main
+    from ml.prearchive.build_v2_t6_seeds import generate_auxiliary_v2_alignment_candidates
+
+    def _pack_st(path: Path, f32_vals: list[float], bf16_vals: list[float]) -> None:
+        a_f32 = np.array(f32_vals, dtype="<f4").tobytes()
+        b_u32 = np.array(bf16_vals, dtype=np.float32).view(np.uint32)
+        b_bf16 = (b_u32 >> np.uint32(16)).astype("<u2").tobytes()
+        hdr = {
+            "lora_A.weight": {
+                "dtype": "F32",
+                "shape": [len(f32_vals)],
+                "data_offsets": [0, len(a_f32)],
+            },
+            "lora_B.weight": {
+                "dtype": "BF16",
+                "shape": [len(bf16_vals)],
+                "data_offsets": [len(a_f32), len(a_f32) + len(b_bf16)],
+            },
+        }
+        hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+        hb += b" " * ((8 - (len(hb) % 8)) % 8)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(struct.pack("<Q", len(hb)) + hb + a_f32 + b_bf16)
+
+    warm_dir = tmp_path / "warm"
+    trained_dir = tmp_path / "trained"
+    out_dir = tmp_path / "blended"
+    _pack_st(warm_dir / "adapter_model.safetensors", [1.0, 3.0], [2.0, 6.0])
+    _pack_st(trained_dir / "adapter_model.safetensors", [5.0, 7.0], [10.0, 14.0])
+    (trained_dir / "adapter_config.json").write_text('{"r": 32}\n', encoding="utf-8")
+    (trained_dir / "checkpoint-10").mkdir()
+    (trained_dir / "checkpoint-10" / "trainer_state.json").write_text("{}", encoding="utf-8")
+
+    rc = sft_main(["--wise-ft", str(warm_dir), str(trained_dir), str(out_dir), "0.75"])
+    assert rc == 0
+    assert (out_dir / "adapter_config.json").is_file()
+    assert not (out_dir / "checkpoint-10").exists()
+
+    raw_out = (out_dir / "adapter_model.safetensors").read_bytes()
+    (hlen,) = struct.unpack("<Q", raw_out[:8])
+    ohdr = json.loads(raw_out[8 : 8 + hlen].decode("utf-8"))
+    obuf = raw_out[8 + hlen :]
+    f_s, f_e = ohdr["lora_A.weight"]["data_offsets"]
+    b_s, b_e = ohdr["lora_B.weight"]["data_offsets"]
+    got_f32 = np.frombuffer(obuf[f_s:f_e], dtype="<f4")
+    got_bf16 = (np.frombuffer(obuf[b_s:b_e], dtype="<u2").astype(np.uint32) << 16).view(np.float32)
+    np.testing.assert_allclose(got_f32, [4.0, 6.0], rtol=1e-5)
+    np.testing.assert_allclose(got_bf16, [8.0, 12.0], rtol=1e-2)
+
+    n_inplace = interpolate_lora_adapters_wise_ft(warm_dir, out_dir, out_dir, 0.5)
+    assert n_inplace == 2
+
+    aux = generate_auxiliary_v2_alignment_candidates()
+    all_aux = [*aux["train"], *aux["val"]]
+    assert any(
+        "【微信群聊截图 OCR】" in c.input_text and len(c.known_persons) == 2
+        for c in aux["train"]
+        if c.extra_meta.get("t2_subslice") == "scoped_group_chat_filter"
+    )
+    assert any(
+        "开会习惯喝" in c.input_text and "（刚在" not in c.input_text
+        for c in aux["train"]
+        if c.extra_meta.get("t2_subslice") == "atomic_compact_drink_contrast_promise"
+    )
+    assert any(
+        any(kp.display_name in ("妈妈", "爸爸", "外婆", "奶奶") for kp in c.known_persons)
+        for c in aux["train"]
+        if c.extra_meta.get("t2_subslice") == "atomic_three_person_gift_mixup"
+    )
+    assert any(
+        "全是气话" in c.input_text
+        and '"is_venting_or_irony":true' in (c.deterministic_output_json or "").replace(" ", "")
+        for c in aux["train"]
+    )
+    for c in all_aux:
+        if c.resolved_target_task() == "extract_record" and c.deterministic_output_json:
+            ver = verify_labeled_sample(c, c.deterministic_output_json, enforce_v2_gate8=True)
+            assert ver.passed, f"{c.candidate_id} failed {ver.failed_gate}: {ver.reasons}"

@@ -2236,6 +2236,12 @@ def generate_auxiliary_v2_alignment_candidates(
                             tier=Tier.CRYSTAL,
                             role_tag=_CRYSTAL_ROLES[st % len(_CRYSTAL_ROLES)],
                         )
+                        kp_b1 = _make_person_ref(
+                            split,
+                            b_one,
+                            tier=Tier.CRYSTAL,
+                            role_tag="friend",
+                        )
                         hdr = _AUX_GROUP_HEADERS[(local_i + attempt) % len(_AUX_GROUP_HEADERS)]
                         b1_txt = _AUX_BYSTANDER_CLAUSES_A[
                             (local_i * 3 + attempt * 5) % len(_AUX_BYSTANDER_CLAUSES_A)
@@ -2254,24 +2260,34 @@ def generate_auxiliary_v2_alignment_candidates(
                             mile_sc = _AUX_COMPLETED_MILESTONES[
                                 (local_i * 3 + attempt * 5) % len(_AUX_COMPLETED_MILESTONES)
                             ]
-                            peer_line = f"{mile_sc}（刚在{spot}{act_sc[:10]}）！聚会我最想尝尝{food_sc}，最近还想入手{wish_sc}"
-                            sc_ev_content = f"{mile_sc}，刚在{spot}{act_sc[:10]}"
+                            peer_line = (
+                                f"哈哈了解{b_one}！{mile_sc}，这次聚会我想尝尝{food_sc}，"
+                                f"另外最近一直想入手{wish_sc}留念！"
+                            )
+                            sc_ev_content = mile_sc
+                            text = (
+                                f"【微信群聊截图 OCR】\n<chat_header>{hdr}</chat_header>\n"
+                                f'<bubble side="left" speaker="{b_one}">{b1_txt}</bubble>\n'
+                                f'<bubble side="left" speaker="{f_scoped}">{peer_line}</bubble>\n'
+                                f'<bubble side="left" speaker="{b_two}">{b2_txt}</bubble>'
+                            )
+                            known = [kp, kp_b1]
                         else:
                             peer_line = (
                                 f"我刚在{spot}{act_sc}，平时最爱{food_sc}，最近还特别想买{wish_sc}"
                             )
                             sc_ev_content = f"刚在{spot}{act_sc}"
-                        text = (
-                            f"<chat_header>{hdr}</chat_header>\n"
-                            f'<bubble side="left" speaker="peer:{b_one}">{b1_txt}</bubble>\n'
-                            f'<bubble side="left" speaker="peer:{f_scoped}">{peer_line}</bubble>\n'
-                            f'<bubble side="left" speaker="peer:{b_two}">{b2_txt}</bubble>\n'
-                            '<bubble side="right" speaker="self:我">收到，周末有空再一块聚聚</bubble>'
-                        )
+                            text = (
+                                f"<chat_header>{hdr}</chat_header>\n"
+                                f'<bubble side="left" speaker="peer:{b_one}">{b1_txt}</bubble>\n'
+                                f'<bubble side="left" speaker="peer:{f_scoped}">{peer_line}</bubble>\n'
+                                f'<bubble side="left" speaker="peer:{b_two}">{b2_txt}</bubble>\n'
+                                '<bubble side="right" speaker="self:我">收到，周末有空再一块聚聚</bubble>'
+                            )
+                            known = [kp]
                         route_mode = "current"
                         scoped_id = kp.person_id
                         scoped_tier = kp.tier
-                        known = [kp]
                         meta = {
                             "aux_v2_alignment": True,
                             "schema_version": "v2",
@@ -2309,7 +2325,7 @@ def generate_auxiliary_v2_alignment_candidates(
                                     polarity=Polarity.POSITIVE,
                                     time_status=TimeStatus.CURRENT,
                                     source_speaker=SourceSpeaker.TARGET_PERSON,
-                                    content=f"想尝尝{food_sc}，最近还想入手{wish_sc}",
+                                    content=f"聚会想尝尝{food_sc}，最近还想入手{wish_sc}",
                                     confidence=0.95,
                                 ),
                             ],
@@ -2795,20 +2811,48 @@ def generate_auxiliary_v2_alignment_candidates(
                             ).model_dump_json()
                         elif mode_k == 1:
                             p_g = allocator.pick(_GOLD_NAMES, seed_offset=st * 3 + 9)
-                            kp_g = _make_person_ref(split, p_g, tier=Tier.GOLD, role_tag="恋人")
+                            kp_g = _make_person_ref(split, p_g, tier=Tier.GOLD, role_tag="partner")
                             gift = _BDAY_GIFTS[(local_i * 3 + attempt * 7) % len(_BDAY_GIFTS)]
                             outing = _OUTING_PLANS[(local_i * 5 + attempt * 9) % len(_OUTING_PLANS)]
                             tail_n = _OUTING_TAILS[(local_i * 7 + attempt * 3) % len(_OUTING_TAILS)]
                             base_d = dt.date.fromisoformat(cur_dt)
-                            fut_d = (base_d + dt.timedelta(days=6 + (st % 5))).isoformat()
-                            text = (
-                                f"拌嘴后一时赌气说绝不陪{p_g}{outing}了！"
-                                f"害其实刚才全是气话，转头就哄好啦，我答应{fut_d}准时陪{p_g}{outing}（{tail_n}），"
-                                f"而且记着{p_g}一直特别想要{gift}。"
-                            )
-                            route_mode = "current"
-                            scoped_id = kp_g.person_id
-                            scoped_tier = Tier.GOLD
+                            if ((local_i // 5) + attempt) % 2 == 0:
+                                hol_trips = (
+                                    ("冬至周末", "去阿勒泰禾木看雾凇"),
+                                    ("深秋小长假", "去九寨沟拍彩林瀑布"),
+                                    ("初冬休假", "去长白山泡雪景温泉"),
+                                    ("跨年前夜", "去松花江边看冰灯烟花"),
+                                    ("金秋假期", "去洱海西岸骑行看云"),
+                                )
+                                hol_tag, hol_trip = hol_trips[
+                                    ((local_i // 5) + attempt) % len(hol_trips)
+                                ]
+                                fut_obj = base_d + dt.timedelta(days=21 + (st % 24))
+                                fut_d = fut_obj.isoformat()
+                                cn_md = f"{fut_obj.month}月{fut_obj.day}号{hol_tag}"
+                                text = (
+                                    f"前阵子明明答应好{p_g}今年{cn_md}请假陪他{hol_trip}，"
+                                    f"结果刚才做家务拌嘴我赌气冲他吼说『哪怕天塌下来我也绝不陪你出远门，往后也别指望我送半件礼物』……"
+                                    f"唉算啦跟自己置什么气，刚才说的全是气话，车票酒店我压根没退照常出发，"
+                                    f"而且他最近一直最想要{gift}，记下来趁活动买给他吧。"
+                                )
+                                route_mode = "global"
+                                scoped_id = None
+                                scoped_tier = None
+                                prom_txt = f"答应今年{cn_md}请假陪{p_g}{hol_trip}，照常出发"
+                                j_body = f"拌嘴说的气话翻篇啦，之前答应今年{cn_md}陪{p_g}{hol_trip}的车票没退照常去，还记着给他买{gift}。"
+                            else:
+                                fut_d = (base_d + dt.timedelta(days=6 + (st % 5))).isoformat()
+                                text = (
+                                    f"拌嘴后一时赌气说绝不陪{p_g}{outing}了！"
+                                    f"害其实刚才全是气话，转头就哄好啦，我答应{fut_d}准时陪{p_g}{outing}（{tail_n}），"
+                                    f"而且记着{p_g}一直特别想要{gift}。"
+                                )
+                                route_mode = "current"
+                                scoped_id = kp_g.person_id
+                                scoped_tier = Tier.GOLD
+                                prom_txt = f"答应{fut_d}准时陪{p_g}{outing}"
+                                j_body = f"拌嘴气话消散后已经和{p_g}哄好，我答应{fut_d}准时陪{p_g}{outing}，还记着要给{p_g}准备{gift}。"
                             known = [kp_g]
                             meta = {
                                 "aux_v2_alignment": True,
@@ -2818,14 +2862,15 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "expected_persons": [p_g],
                             }
                             det_t2_json = ExtractRecordOutput(
-                                scoped_person_locked=True,
+                                is_venting_or_irony=True,
+                                scoped_person_locked=(route_mode == "current"),
                                 persons=[_kp_to_cand(kp_g)],
                                 person_journals=[
                                     ExtractedPersonJournal(
                                         person_mention=p_g,
                                         person_id=kp_g.person_id,
                                         card_title=f"哄好{p_g}并守约同行",
-                                        journal_body=f"拌嘴气话消散后已经和{p_g}哄好，我答应{fut_d}准时陪{p_g}{outing}，还记着要给{p_g}准备{gift}。",
+                                        journal_body=j_body,
                                     )
                                 ],
                                 facts=[
@@ -2836,7 +2881,7 @@ def generate_auxiliary_v2_alignment_candidates(
                                         polarity=Polarity.POSITIVE,
                                         time_status=TimeStatus.CURRENT,
                                         source_speaker=SourceSpeaker.USER_SELF,
-                                        content=f"答应{fut_d}准时陪{p_g}{outing}",
+                                        content=prom_txt,
                                         trigger_date=fut_d,
                                         should_remind=True,
                                         reminder_recurrence="once",
@@ -2849,7 +2894,7 @@ def generate_auxiliary_v2_alignment_candidates(
                                         polarity=Polarity.POSITIVE,
                                         time_status=TimeStatus.CURRENT,
                                         source_speaker=SourceSpeaker.NARRATOR,
-                                        content=f"一直特别想要{gift}",
+                                        content=f"最近一直特别想要{gift}",
                                         confidence=0.95,
                                     ),
                                 ],
@@ -4019,17 +4064,31 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                             role_tag="colleague",
                         )
                         mtg_ctxs = (
-                            "早会一向习惯",
-                            "周会平时习惯",
-                            "评审会素来习惯",
-                            "例会一向习惯",
-                            "部门会平时习惯",
+                            "开会习惯",
+                            "早会习惯",
+                            "周会习惯",
+                            "例会习惯",
+                            "平时开会习惯",
+                            "评审会一向习惯",
                         )
                         m_ctx = mtg_ctxs[(mode_rank + attempt * 2) % len(mtg_ctxs)]
-                        text = (
-                            f"{f_name}{m_ctx}喝{warm_d}不喝{cold_d}，"
-                            f"另外我答应{rel_when}{deliv_act}（刚在{spot[:4]}对完进度）。"
+                        prom_leads = (
+                            "此外我曾答应他",
+                            "而且之前答应他",
+                            "另外我曾答应他",
+                            "同时我答应好他",
                         )
+                        p_lead = prom_leads[((mode_rank // 2) + attempt) % len(prom_leads)]
+                        if ((mode_rank // 2) % 2) == 0:
+                            text = (
+                                f"{f_name}{m_ctx}喝{warm_d}不喝{cold_d}，"
+                                f"{p_lead}{rel_when}{deliv_act}。"
+                            )
+                        else:
+                            text = (
+                                f"{f_name}{m_ctx}喝{warm_d}不喝{cold_d}，"
+                                f"{p_lead}{rel_when}{deliv_act}（刚在{spot[:4]}对完进度）。"
+                            )
                         pos_txt = f"{m_ctx}喝{warm_d}"
                     else:
                         f_name = at_alloc.pick(_CRYSTAL_NAMES, seed_offset=st * 5 + 3)
@@ -4252,25 +4311,61 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                         seed_offset=st * 3 + 23,
                         exclude=frozenset({p_ask}),
                     )
-                    p_elder = at_alloc.pick(
-                        _CRYSTAL_NAMES if (mode_rank % 2 == 1) else _GOLD_NAMES,
-                        seed_offset=st * 5 + 31,
-                        exclude=frozenset({p_ask, p_friend}),
-                    )
-                    kp_ask = _make_person_ref(split, p_ask, tier=Tier.GOLD, role_tag="伴侣")
-                    kp_friend = _make_person_ref(
-                        split, p_friend, tier=Tier.CRYSTAL, role_tag="闺蜜"
-                    )
-                    kp_elder = _make_person_ref(split, p_elder, tier=Tier.GOLD, role_tag="长辈")
                     gift = _BDAY_GIFTS[(mode_rank * 5 + attempt * 7) % len(_BDAY_GIFTS)]
                     bad_mat, warm_gear = _AUX_ELDER_WINTER_GEAR[
                         (mode_rank + attempt * 3) % len(_AUX_ELDER_WINTER_GEAR)
                     ]
-                    text = (
-                        f"在{spot}{act_at}复盘大乌龙（{vibe_tail}）：{p_ask}为了准备下周拜访长辈的礼物，偷偷去问{p_friend}"
-                        f"长辈{p_elder}平时爱戴什么围巾披肩，结果{p_friend}迷糊把自己心心念念想买的{gift}"
-                        f"错当成{p_elder}喜欢的款式发给{p_ask}了！其实{p_elder}皮肤对{bad_mat}严重过敏，冬天出门只戴{warm_gear}。"
-                    )
+                    if (mode_rank % 2) == 1:
+                        kin_elders = (
+                            ("妈妈", ["老妈", "我妈"], "老妈", "妈"),
+                            ("爸爸", ["老爸", "我爸"], "老爸", "爸"),
+                            ("外婆", ["姥姥", "我外婆"], "姥姥", "外婆"),
+                            ("奶奶", ["阿婆", "我奶奶"], "阿婆", "奶奶"),
+                        )
+                        p_elder, e_aliases, e_long, e_short = kin_elders[
+                            ((mode_rank // 2) + attempt) % len(kin_elders)
+                        ]
+                        kp_ask = _make_person_ref(split, p_ask, tier=Tier.GOLD, role_tag="partner")
+                        kp_friend = _make_person_ref(
+                            split, p_friend, tier=Tier.CRYSTAL, role_tag="bestie"
+                        )
+                        kp_elder = KnownPersonRef(
+                            person_id=uuid5(T6_PERSON_NAMESPACE, f"aux_kin:{split}:{p_elder}"),
+                            display_name=p_elder,
+                            aliases=list(e_aliases),
+                            tier=Tier.GOLD,
+                            role_tag="family",
+                        )
+                        text = (
+                            f"刚听{p_friend}跟我懊恼复盘，说{p_ask}昨天为筹备下周登门拜访长辈的礼物，"
+                            f"悄悄去问她我{e_long}平时爱戴什么围巾披肩，结果{p_friend}一时迷糊，"
+                            f"把她自己盼了好久想入手的{gift}错当成我{e_short}中意的款式推给{p_ask}了！"
+                            f"其实我{e_short}颈部皮肤沾到{bad_mat}就会严重过敏，天冷外出只爱戴{warm_gear}！"
+                        )
+                        ev_ask = f"为筹备下周拜访见家长的礼物向{p_friend}打听{p_elder}喜好"
+                        wish_fr = f"自己盼了好久想入手{gift}"
+                        tab_el = f"皮肤沾到{bad_mat}就会严重过敏"
+                        pref_el = f"天冷外出只爱戴{warm_gear}"
+                    else:
+                        p_elder = at_alloc.pick(
+                            _GOLD_NAMES,
+                            seed_offset=st * 5 + 31,
+                            exclude=frozenset({p_ask, p_friend}),
+                        )
+                        kp_ask = _make_person_ref(split, p_ask, tier=Tier.GOLD, role_tag="伴侣")
+                        kp_friend = _make_person_ref(
+                            split, p_friend, tier=Tier.CRYSTAL, role_tag="闺蜜"
+                        )
+                        kp_elder = _make_person_ref(split, p_elder, tier=Tier.GOLD, role_tag="长辈")
+                        text = (
+                            f"在{spot}{act_at}复盘大乌龙（{vibe_tail}）：{p_ask}为了准备下周拜访长辈的礼物，偷偷去问{p_friend}"
+                            f"长辈{p_elder}平时爱戴什么围巾披肩，结果{p_friend}迷糊把自己心心念念想买的{gift}"
+                            f"错当成{p_elder}喜欢的款式发给{p_ask}了！其实{p_elder}皮肤对{bad_mat}严重过敏，冬天出门只戴{warm_gear}。"
+                        )
+                        ev_ask = f"为准备下周拜访长辈的礼物向{p_friend}打听{p_elder}喜好"
+                        wish_fr = f"自己心心念念想买{gift}"
+                        tab_el = f"皮肤对{bad_mat}严重过敏"
+                        pref_el = f"冬天出门只戴{warm_gear}"
                     known = [kp_ask, kp_friend, kp_elder]
                     meta = {
                         "aux_v2_alignment": True,
@@ -4289,20 +4384,20 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                             ExtractedPersonJournal(
                                 person_mention=p_ask,
                                 person_id=kp_ask.person_id,
-                                card_title=f"{p_ask}在{spot[:4]}筹备拜访礼物",
-                                journal_body=f"在{spot}{act_at}聊起{p_ask}为了下周拜访礼物向{p_friend}打听{p_elder}喜好（{vibe_tail}），幸好及时核对没买错。",
+                                card_title=f"{p_ask}筹备拜访礼物",
+                                journal_body=f"聊起{p_ask}为了下周拜访礼物向{p_friend}打听{p_elder}喜好，幸好及时核对没买错。",
                             ),
                             ExtractedPersonJournal(
                                 person_mention=p_friend,
                                 person_id=kp_friend.person_id,
                                 card_title=f"{p_friend}迷糊发串{gift[:5]}心愿",
-                                journal_body=f"{p_friend}被问起建议时迷糊把自己心心念念想买的{gift}错发给了{p_ask}，大家都笑成一团。",
+                                journal_body=f"{p_friend}被问起建议时迷糊把自己想入手的{gift}错推给了{p_ask}，大家都笑成一团。",
                             ),
                             ExtractedPersonJournal(
                                 person_mention=p_elder,
                                 person_id=kp_elder.person_id,
                                 card_title=f"{p_elder}冬季穿戴{warm_gear[:5]}偏好",
-                                journal_body=f"记准{p_elder}皮肤对{bad_mat}严重过敏，冬天出门只戴{warm_gear}。",
+                                journal_body=f"记准{p_elder}{tab_el}，{pref_el}。",
                             ),
                         ],
                         facts=[
@@ -4313,7 +4408,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 polarity=Polarity.NEUTRAL,
                                 time_status=TimeStatus.CURRENT,
                                 source_speaker=SourceSpeaker.NARRATOR,
-                                content=f"为准备下周拜访长辈的礼物向{p_friend}打听{p_elder}喜好",
+                                content=ev_ask,
                                 confidence=0.95,
                             ),
                             ExtractedFactItem(
@@ -4323,7 +4418,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 polarity=Polarity.POSITIVE,
                                 time_status=TimeStatus.CURRENT,
                                 source_speaker=SourceSpeaker.NARRATOR,
-                                content=f"自己心心念念想买{gift}",
+                                content=wish_fr,
                                 confidence=0.95,
                             ),
                             ExtractedFactItem(
@@ -4333,7 +4428,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 polarity=Polarity.NEGATIVE,
                                 time_status=TimeStatus.CURRENT,
                                 source_speaker=SourceSpeaker.NARRATOR,
-                                content=f"皮肤对{bad_mat}严重过敏",
+                                content=tab_el,
                                 confidence=0.96,
                             ),
                             ExtractedFactItem(
@@ -4343,7 +4438,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 polarity=Polarity.POSITIVE,
                                 time_status=TimeStatus.CURRENT,
                                 source_speaker=SourceSpeaker.NARRATOR,
-                                content=f"冬天出门只戴{warm_gear}",
+                                content=pref_el,
                                 confidence=0.95,
                             ),
                         ],
