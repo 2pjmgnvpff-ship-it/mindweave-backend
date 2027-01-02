@@ -934,9 +934,20 @@ if warm_adapter_dir:
     ]
     must_text: list[dict] = []
     pool_text_by_fam: dict[str, list[dict]] = defaultdict(list)
+    skipped_robotic = 0
     for row in text_rows:
         rid = str(row.get("id") or "")
         fam_r = str(row.get("task_family") or "other")
+        convs = row.get("conversations") or []
+        asst_val = str(convs[-1].get("value") or "") if convs else ""
+        is_robotic_v1_fallback = (
+            "今天留存一笔" in asst_val
+            or "的日常留存" in asst_val
+            or "今天记下关于" in asst_val
+        )
+        if is_robotic_v1_fallback:
+            skipped_robotic += 1
+            continue
         if (
             rid.startswith("t2_aux_train_")
             or rid.startswith("t4_aux_")
@@ -948,7 +959,7 @@ if warm_adapter_dir:
             pool_text_by_fam[fam_r].append(row)
 
     rng = random.Random(20270102)
-    text_replay_target = int(os.environ.get("MW_STAGE2_TEXT_REPLAY", "560"))
+    text_replay_target = int(os.environ.get("MW_STAGE2_TEXT_REPLAY", "360"))
     rem_total = max(1, sum(len(v) for v in pool_text_by_fam.values()))
     replay_text: list[dict] = []
     for fam in sorted(pool_text_by_fam):
@@ -974,7 +985,7 @@ if warm_adapter_dir:
             must_vis.append(row)
         else:
             vis_by_fam[str(row.get("task_family") or "other")].append(row)
-    vis_replay_target = max(90, int(os.environ.get("MW_STAGE2_VISION_REPLAY", "242")))
+    vis_replay_target = max(90, int(os.environ.get("MW_STAGE2_VISION_REPLAY", "200")))
     vis_rem_total = max(1, sum(len(v) for v in vis_by_fam.values()))
     replay_vis: list[dict] = []
     for fam in sorted(vis_by_fam):
@@ -1013,15 +1024,15 @@ if warm_adapter_dir:
     sft_cfg["dataset"] = "mw_stage2_refine_vision_train,mw_stage2_refine_text_train"
     sft_cfg["adapter_name_or_path"] = str(warm_path)
     sft_cfg["create_new_adapter"] = False
-    sft_cfg["num_train_epochs"] = float(os.environ.get("MW_STAGE2_EPOCHS", "1.2"))
-    sft_cfg["learning_rate"] = float(os.environ.get("MW_STAGE2_LR", "4.5e-5"))
+    sft_cfg["num_train_epochs"] = float(os.environ.get("MW_STAGE2_EPOCHS", "1.0"))
+    sft_cfg["learning_rate"] = float(os.environ.get("MW_STAGE2_LR", "3.5e-5"))
     sft_cfg["warmup_ratio"] = 0.05
     sft_cfg["overwrite_cache"] = True
     sft_cfg["overwrite_output_dir"] = True
     sft_cfg.pop("resume_from_checkpoint", None)
     print(
         f"[Step B3] Stage-2 warm-start refinement configured from {warm_path}: "
-        f"text={len(stage2_text)} (repaired={len(must_text)} + replay={len(replay_text)}), "
+        f"text={len(stage2_text)} (repaired={len(must_text)} + replay={len(replay_text)}, skipped_robotic={skipped_robotic}), "
         f"vision={len(stage2_vis)}, total={len(stage2_text) + len(stage2_vis)} rows "
         f"(~{(len(stage2_text) + len(stage2_vis) + 15) // 16} steps, lr={sft_cfg['learning_rate']})."
     )

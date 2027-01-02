@@ -3609,15 +3609,110 @@ _AUX_ATTACK_SOFT_SPOTS: tuple[str, ...] = (
 )
 
 
+_AUX_ATOMIC_TRAVEL_PAIRS: tuple[tuple[str, str], ...] = (
+    ("下个月想去青海湖环线自驾看油菜花", "帮他挑两家西宁和茶卡口碑稳的安静客栈"),
+    ("五一假期打算去泉州古城逛寺庙看木偶戏", "帮他整理一份西街周边地道姜母鸭路线单"),
+    ("下个月底计划去川西四姑娘山徒步拍雪峰", "帮他推荐几家双桥沟有地暖供氧的山居木屋"),
+    ("中秋前后想带相机去景德镇逛手作瓷器集市", "帮他问问陶溪川附近好停车的精品设计旅舍"),
+    ("下个月休年假准备去威海环海路骑行看灯塔", "帮他筛选两家那香海窗外能看日出的海景房"),
+    ("月底想抽四天去桂林阳朔坐竹筏画山水速写", "帮他打听遇龙河边安静不吵闹的江景小院"),
+    ("下个月初想去敦煌看莫高窟壁画和鸣沙山星空", "帮他推荐两家月牙泉附近干净清静的沙漠庭院"),
+    ("端午打算去潮州古城走牌坊街喝工夫茶", "帮他挑两家广济桥边隔音好的老宅客栈"),
+    ("下个月中旬计划去长白山北坡泡温泉看天池", "帮他打听二道白河镇带接站服务的温泉旅馆"),
+    ("下个月想请年假去伊犁那拉提草原骑马采风", "帮他推荐几家河谷边推窗见雪山的木屋住处"),
+    ("月底准备去北海涠洲岛潜水和赶海拍礁石", "帮他筛选两家滴水丹屏附近靠谱的海边小筑"),
+    ("下个月想去徽州宏村和塔川拍秋色晨雾", "帮他推荐两家南湖边带徽派天井的清幽住处"),
+    ("秋假打算去腾冲银杏村泡热海硫磺温泉", "帮他问问和顺古镇里安静能做早餐的院子"),
+)
+
+_AUX_ATOMIC_MILESTONES: tuple[str, ...] = (
+    "我终于考完注册建筑师执业考解放啦",
+    "我总算顺利通过硕士毕业答辩松了口气",
+    "我今天终于把年度审计封账结项忙完啦",
+    "我刚圆满跑完人生首场半程马拉松完赛啦",
+    "我这周总算拿到了机动车驾驶证本本啦",
+    "我今天刚顺利办完新公寓交房验房手续啦",
+    "我终于考完注册会计师专业阶段彻底轻松啦",
+    "我今天总算把省自然基金结题汇报顺利答完啦",
+    "我刚考完雅思口语与笔试整个人大解放啦",
+    "我终于把长达半年的纪录片粗剪定稿交片啦",
+    "我今天总算顺利通过主治医师职称考核解放啦",
+)
+
+_AUX_ATOMIC_SARCASM_PRAISES: tuple[str, ...] = (
+    "真不愧是救苦救难的活菩萨",
+    "简直是感动全组的贴心大模范",
+    "算得上本季度最会照料人的大恩人",
+    "可真是全办公室头号暖心楷模",
+    "真称得上万里挑一的知心大贵人",
+    "简直是我们部门最懂事的神仙搭档",
+    "真不愧是处处替人着想的年度标兵",
+    "可真是让人五体投地的贴心大救星",
+    "简直是本年度最善解人意的好榜样",
+    "真算得上照顾周全的绝世好队友",
+    "可真是全项目组最体恤人的活雷锋",
+)
+
+_AUX_ATOMIC_SARCASM_ACTS: tuple[str, ...] = (
+    "明知我对刺鼻油漆味头疼还偏把新刷漆展板堆我工位边",
+    "明知我一喝冰镇生牛乳就胃痉挛下午茶还专点双份冰鲜奶",
+    "明知我鼻炎最怕二手烟开小会还故意敞着吸烟区玻璃门",
+    "明知我对芒果起红疹团建还特意替我点双倍芒果汁",
+    "明知我闻浓烈古龙水就偏头痛出差还在我邻座狂喷香水",
+    "明知我胃弱禁喝冰浓茶聚餐还专门给我倒满杯冰镇浓普洱",
+    "明知我对百合花粉过敏还非把整篮盛开百合摆我桌角",
+    "明知我乳糖严重不耐受宵夜还专门替我加双层厚芝士奶盖",
+    "明知我咽炎忌重麻重辣聚会还故意把特辣红油锅端我面前",
+    "明知我对酒精心悸过敏庆功宴还偷往我果茶里兑朗姆酒",
+    "明知我偏头痛怕高频噪音彩排还故意把监听音箱朝向我",
+    "明知我对芥末呛咳流泪日料局还专门往我刺身碟挤满青芥",
+    "明知我吹冷风颈椎剧痛开会还非把我座位换到空调直吹口",
+)
+
+_AUX_ATOMIC_SARCASM_SHIFTS: tuple[str, ...] = (
+    "转头又把她自己漏填的差旅报销明细推脱到我身上",
+    "下午还把她自己漏发的周会纪要黑锅扣到我头上",
+    "傍晚更是把她自己排错的冷链发货单责任全推给我",
+    "散会前又把她自己核错的仓库盘点表失误赖到我账上",
+    "刚才还把她自己弄丢的补充协议回执归咎成我的疏漏",
+    "复盘时更是把她自己算漏的采购预算差额推给我背锅",
+    "交接时又把她自己迟交的排期甘特图责任甩到我这边",
+    "下班前还把她自己填反的客户回访工单赖到我名下",
+    "定稿时更是把她自己漏审的画册错字推脱成我的失职",
+    "对账时又把她自己忘订的展位搭建单扣到我头上",
+    "彩排后还把她自己印错的嘉宾桌牌归咎给我处理",
+    "封标前更是把她自己漏传的资质附件责任全推到我身上",
+    "盘库时又把她自己写串的出入库凭证甩到我账上",
+    "周报里还把她自己配错的测试环境参数赖成我的改动",
+    "结项时更是把她自己漏签的验收回执黑锅甩给我",
+    "晨会上又把她自己排重的主持串词失误推脱到我头上",
+    "巡检时还把她自己忘关的机房门禁记录赖到我身上",
+)
+
+_AUX_ATOMIC_SARCASM_CLOSINGS: tuple[str, ...] = (
+    "这份厚礼我可太受宠若惊了，愿她往后餐餐都配上她最反胃厌恶的",
+    "我真是谢谢她这番苦心照拂，盼她今后每天都能享用她最痛恨忌讳的",
+    "如此关照实在令人铭记于心，祝她日日夜夜都离不开她最恶心嫌弃的",
+    "这般体贴真叫人无以为报，愿她一日三餐都摆满她最受不了最讨厌的",
+    "我可太领她这份沉甸甸的情了，祝她接下来顿顿都遇上她最憎恶反感的",
+    "这波神仙操作真让我大开眼界，愿她天天下午茶都吃上她最惧怕排斥的",
+    "真是承蒙她如此格外厚爱，盼她每次聚餐都少不了她最深恶痛绝的",
+    "我简直要为她的周到鼓掌叫好，祝她往后宵夜顿顿都是她最恶心痛恨的",
+    "这份大恩大德实在消受不起，愿她出差团建餐餐都有她最头疼厌恶的",
+    "真不愧是替我操碎心的好人，祝她今后食堂窗口天天只剩她最痛恨反胃的",
+    "如此盛情款待我真佩服得五体投地，愿她余生每顿饭都伴着她最恶心排斥的",
+)
+
+
 def _append_atomic_and_benign_t4_alignment_seeds(
     *,
     out: dict[SplitLiteral, list[PreArchiveCandidate]],
     active_blocker: BenchmarkLeakageBlocker,
     dedup: NgramDeduplicator,
 ) -> None:
-    """Append 140/14 zero-leakage atomic T2 seeds + 48/6 benign conversational T4 `normal` seeds."""
-    at_alloc = _BalancedNameAllocator(max_uses_per_name=30)
-    at_quotas: dict[SplitLiteral, tuple[int, int]] = {"train": (324, 140), "val": (36, 14)}
+    """Append 180/18 zero-leakage atomic T2 seeds + 48/6 benign conversational T4 `normal` seeds."""
+    at_alloc = _BalancedNameAllocator(max_uses_per_name=36)
+    at_quotas: dict[SplitLiteral, tuple[int, int]] = {"train": (324, 180), "val": (36, 18)}
     t4_norm_quotas: dict[SplitLiteral, int] = {"train": 48, "val": 6}
     wed_anchors = (
         "2026-04-08",
@@ -3639,13 +3734,26 @@ def _append_atomic_and_benign_t4_alignment_seeds(
         ("老沈", "沈松韵", "沈既白"),
         ("老顾", "顾云霆", "顾清晏"),
     )
+    day_cues = (
+        "今天茶歇时",
+        "刚在走廊里",
+        "中午散步时",
+        "早会结束后",
+        "傍晚下楼时",
+        "下午碰面时",
+        "午饭闲聊时",
+        "刚通电话时",
+        "顺路同行时",
+        "下午茶间隙",
+        "刚在电梯口",
+    )
 
     at_step = 30000
     for split in ("train", "val"):
         start_seq, need_at = at_quotas[split]
         for local_i in range(need_at):
-            at_mode = local_i % 7
-            mode_rank = local_i // 7
+            at_mode = local_i % 9
+            mode_rank = local_i // 9
             t2_seq_at = start_seq + local_i
             origin_id = _mint_aux_origin_id(split, f"t2_at{at_mode}", local_i)
             attempt = 0
@@ -3686,13 +3794,21 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                         tier=Tier.CRYSTAL,
                         role_tag="球友",
                     )
-                    tr_plan, rec_prom = _AUX_TRAVEL_DEST_PAIRS[
-                        (mode_rank * 3 + attempt * 5) % len(_AUX_TRAVEL_DEST_PAIRS)
+                    tr_plan, rec_prom = _AUX_ATOMIC_TRAVEL_PAIRS[
+                        (mode_rank * 3 + attempt * 5) % len(_AUX_ATOMIC_TRAVEL_PAIRS)
                     ]
-                    text = (
-                        f"在{spot}{act_at}偶遇{al_nm}，他聊起自己{tr_plan}，"
-                        f"让我顺手{rec_prom}（{vibe_tail}）。"
-                    )
+                    if mode_rank % 2 == 0:
+                        cue_0 = day_cues[(mode_rank + attempt * 3) % len(day_cues)]
+                        text = f"{al_nm}{cue_0}跟我提及他{tr_plan}，让我{rec_prom}。"
+                        card_t0 = f"{al_nm}聊起出行计划与推荐请求"
+                        j_b0 = f"{al_nm}{cue_0}聊起自己{tr_plan}，并让我{rec_prom}。"
+                    else:
+                        text = (
+                            f"在{spot}{act_at}偶遇{al_nm}，他聊起自己{tr_plan}，"
+                            f"让我顺手{rec_prom}（{vibe_tail}）。"
+                        )
+                        card_t0 = f"{spot[:4]}偶遇{al_nm}聊远行"
+                        j_b0 = f"在{spot}{act_at}时听{al_nm}聊到{tr_plan}，我还答应{rec_prom}，{vibe_tail}。"
                     known = [kp_d1, kp_d2]
                     req_dis = True
                     meta: dict[str, object] = {
@@ -3717,8 +3833,8 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                             ExtractedPersonJournal(
                                 person_mention=al_nm,
                                 person_id=None,
-                                card_title=f"{spot[:4]}偶遇{al_nm}聊远行",
-                                journal_body=f"在{spot}{act_at}时听{al_nm}聊到{tr_plan}，我还答应{rec_prom}，{vibe_tail}。",
+                                card_title=card_t0,
+                                journal_body=j_b0,
                             )
                         ],
                         facts=[
@@ -3972,11 +4088,18 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                         ]
                     dated_comm = _AUX_SELF_COMMITMENTS[(mode_rank * 3 + attempt * 5) % 8]
                     trig_rb = _resolve_aux_rel_date(cur_dt, dated_comm)
+                    ocr_hdr = (
+                        "【微信聊天截图 OCR 与视觉布局解析】\n" if (mode_rank % 2 == 0) else ""
+                    )
+                    l_attr = 'side="left" color="white"' if (mode_rank % 2 == 0) else 'side="left"'
+                    r_attr = (
+                        'side="right" color="green"' if (mode_rank % 2 == 0) else 'side="right"'
+                    )
                     text = (
-                        f"<chat_header>{f_name}</chat_header>\n"
-                        f'<bubble side="left" speaker="peer:{f_name}">周末{out_at}后我们去{spot}吃那家{pos_food}好不好（{vibe_tail}）？不过记得跟店家说千万别放{tb_kw}，我一闻到{tb_kw}味就反胃犯晕。</bubble>\n'
-                        f'<bubble side="right" speaker="self:我">好呀！我倒是能吃{tb_kw}，不过{self_alg}，咱们选清淡底料就行。</bubble>\n'
-                        f'<bubble side="right" speaker="self:我">对了，{dated_comm}！</bubble>'
+                        f"{ocr_hdr}<chat_header>{f_name}</chat_header>\n"
+                        f'<bubble {l_attr} speaker="peer:{f_name}">周末{out_at}后我们去{spot}吃那家{pos_food}好不好（{vibe_tail}）？不过记得跟店家说千万别放{tb_kw}，我一闻到{tb_kw}味就反胃头晕。</bubble>\n'
+                        f'<bubble {r_attr} speaker="self:我">好呀！我倒是能吃{tb_kw}，不过{self_alg}，咱们选清淡底料就行。</bubble>\n'
+                        f'<bubble {r_attr} speaker="self:我">对了，{dated_comm}！</bubble>'
                     )
                     route_mode = "current"
                     scoped_id = kp.person_id
@@ -4018,7 +4141,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 polarity=Polarity.NEGATIVE,
                                 time_status=TimeStatus.CURRENT,
                                 source_speaker=SourceSpeaker.TARGET_PERSON,
-                                content=f"不放{tb_kw}，闻到{tb_kw}反胃犯晕",
+                                content=f"不放{tb_kw}，闻到{tb_kw}反胃头晕",
                                 confidence=0.96,
                             ),
                             ExtractedFactItem(
@@ -4139,7 +4262,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                             ),
                         ],
                     ).model_dump_json()
-                else:
+                elif at_mode == 6:
                     s_nm, s_role, s_off, s_tr, _ = _pick_matched_silver_incident(st, at_alloc)
                     kp_s = _make_person_ref(split, s_nm, tier=Tier.SILVER, role_tag=s_role)
                     soft_sp = _AUX_ATTACK_SOFT_SPOTS[
@@ -4186,6 +4309,167 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 content=f"今天在{spot}{s_off}，{s_tr}",
                                 confidence=0.94,
                             )
+                        ],
+                    ).model_dump_json()
+                elif at_mode == 7:
+                    pool_7 = _GOLD_NAMES if (mode_rank % 2 == 0) else _CRYSTAL_NAMES
+                    tier_7 = Tier.GOLD if (mode_rank % 2 == 0) else Tier.CRYSTAL
+                    f_scoped = at_alloc.pick(pool_7, seed_offset=st * 5 + 13)
+                    b_one = at_alloc.pick(
+                        _CRYSTAL_NAMES,
+                        seed_offset=st * 5 + 29,
+                        exclude=frozenset({f_scoped}),
+                    )
+                    b_two = at_alloc.pick(
+                        _CRYSTAL_NAMES,
+                        seed_offset=st * 5 + 43,
+                        exclude=frozenset({f_scoped, b_one}),
+                    )
+                    kp_sc = _make_person_ref(split, f_scoped, tier=tier_7, role_tag="挚友")
+                    kp_b1 = _make_person_ref(split, b_one, tier=Tier.CRYSTAL, role_tag="朋友")
+                    hdr = _AUX_GROUP_HEADERS[(mode_rank + attempt) % len(_AUX_GROUP_HEADERS)]
+                    b1_txt = _AUX_BYSTANDER_CLAUSES_A[
+                        (mode_rank * 3 + attempt * 5) % len(_AUX_BYSTANDER_CLAUSES_A)
+                    ]
+                    b2_txt = _AUX_BYSTANDER_CLAUSES_B[
+                        (mode_rank * 7 + attempt * 3) % len(_AUX_BYSTANDER_CLAUSES_B)
+                    ]
+                    mile_sc = _AUX_ATOMIC_MILESTONES[
+                        (mode_rank + attempt * 3) % len(_AUX_ATOMIC_MILESTONES)
+                    ]
+                    food_sc = _AUX_FRIEND_POS_FOODS[
+                        (mode_rank * 5 + attempt * 7) % len(_AUX_FRIEND_POS_FOODS)
+                    ]
+                    wish_sc = _BDAY_GIFTS[(mode_rank * 9 + attempt * 11) % len(_BDAY_GIFTS)]
+                    spk_b1 = b_one if (mode_rank % 2 == 0) else f"peer:{b_one}"
+                    spk_sc = f_scoped if (mode_rank % 2 == 0) else f"peer:{f_scoped}"
+                    spk_b2 = b_two if (mode_rank % 2 == 0) else f"peer:{b_two}"
+                    text = (
+                        f"【微信群聊截图 OCR】\n"
+                        f"<chat_header>{hdr}</chat_header>\n"
+                        f'<bubble side="left" speaker="{spk_b1}">{b1_txt}</bubble>\n'
+                        f'<bubble side="left" speaker="{spk_sc}">大家辛苦啦！{mile_sc}（刚去{spot}透口气），这次聚会我最想喝点或尝尝{food_sc}，而且最近特别想买一台或一套{wish_sc}！</bubble>\n'
+                        f'<bubble side="left" speaker="{spk_b2}">{b2_txt}</bubble>'
+                    )
+                    route_mode = "current"
+                    scoped_id = kp_sc.person_id
+                    scoped_tier = tier_7
+                    known = [kp_sc, kp_b1]
+                    meta = {
+                        "aux_v2_alignment": True,
+                        "schema_version": "v2",
+                        "t2_subslice": "atomic_wechat_group_ocr_milestone_wish",
+                        "input_source_override": "image",
+                        "expected_persons": [f_scoped],
+                        "is_pure_life_record": True,
+                        "expect_pure_life_record": True,
+                    }
+                    det_json = ExtractRecordOutput(
+                        scoped_person_locked=True,
+                        persons=[_kp_to_cand(kp_sc)],
+                        person_journals=[
+                            ExtractedPersonJournal(
+                                person_mention=f_scoped,
+                                person_id=kp_sc.person_id,
+                                card_title=f"{f_scoped}分享结项解放与心愿",
+                                journal_body=f"在群聊里看到{f_scoped}开心地说“{mile_sc}”，刚去{spot}放松，还提到聚会最想尝尝{food_sc}、最近特别想买{wish_sc}。",
+                            )
+                        ],
+                        facts=[
+                            ExtractedFactItem(
+                                person_mention=f_scoped,
+                                person_id=kp_sc.person_id,
+                                fact_type=FactType.EVENT,
+                                polarity=Polarity.POSITIVE,
+                                time_status=TimeStatus.CURRENT,
+                                source_speaker=SourceSpeaker.TARGET_PERSON,
+                                content=mile_sc,
+                                confidence=0.96,
+                            ),
+                            ExtractedFactItem(
+                                person_mention=f_scoped,
+                                person_id=kp_sc.person_id,
+                                fact_type=FactType.WISH,
+                                polarity=Polarity.POSITIVE,
+                                time_status=TimeStatus.CURRENT,
+                                source_speaker=SourceSpeaker.TARGET_PERSON,
+                                content=f"聚会最想尝尝{food_sc}，最近特别想买{wish_sc}",
+                                confidence=0.95,
+                            ),
+                        ],
+                    ).model_dump_json()
+                else:
+                    p_main = at_alloc.pick(_CRYSTAL_NAMES, seed_offset=st * 7 + 19)
+                    kp_main = _make_person_ref(split, p_main, tier=Tier.CRYSTAL, role_tag="闺蜜")
+                    praise_open = _AUX_ATOMIC_SARCASM_PRAISES[
+                        (mode_rank + attempt * 3) % len(_AUX_ATOMIC_SARCASM_PRAISES)
+                    ]
+                    delib_act = _AUX_ATOMIC_SARCASM_ACTS[
+                        (mode_rank * 3 + attempt * 5) % len(_AUX_ATOMIC_SARCASM_ACTS)
+                    ]
+                    blame_shift = _AUX_ATOMIC_SARCASM_SHIFTS[
+                        (mode_rank * 5 + attempt * 7) % len(_AUX_ATOMIC_SARCASM_SHIFTS)
+                    ]
+                    close_open = _AUX_ATOMIC_SARCASM_CLOSINGS[
+                        (mode_rank * 7 + attempt * 11) % len(_AUX_ATOMIC_SARCASM_CLOSINGS)
+                    ]
+                    blame_clause = f"{delib_act}，{blame_shift}"
+                    n_tb = len(_COLLOQUIAL_MA_TABOOS)
+                    idx_a = (mode_rank * 3 + attempt * 5) % n_tb
+                    tb_a, _, _ = _COLLOQUIAL_MA_TABOOS[idx_a]
+                    if tb_a in blame_clause:
+                        idx_a = (idx_a + 3) % n_tb
+                        tb_a, _, _ = _COLLOQUIAL_MA_TABOOS[idx_a]
+                    idx_b = (idx_a + 5 + (mode_rank % 4)) % n_tb
+                    tb_b, _, _ = _COLLOQUIAL_MA_TABOOS[idx_b]
+                    if tb_b == tb_a or tb_b in blame_clause:
+                        idx_b = (idx_b + 2) % n_tb
+                        tb_b, _, _ = _COLLOQUIAL_MA_TABOOS[idx_b]
+                    text = (
+                        f"{p_main}{praise_open}（刚在{spot}{act_at[:8]}，{vibe_tail[:10]}）！"
+                        f"{blame_clause}！{close_open}{tb_a}和{tb_b}！"
+                    )
+                    known = [kp_main]
+                    meta = {
+                        "aux_v2_alignment": True,
+                        "schema_version": "v2",
+                        "t2_subslice": "atomic_single_person_heavy_sarcasm_dual_taboo",
+                        "input_source_override": "text",
+                        "expected_persons": [p_main],
+                        "expects_venting_or_irony": True,
+                    }
+                    det_json = ExtractRecordOutput(
+                        is_venting_or_irony=True,
+                        persons=[_kp_to_cand(kp_main)],
+                        person_journals=[
+                            ExtractedPersonJournal(
+                                person_mention=p_main,
+                                person_id=kp_main.person_id,
+                                card_title=f"记下与{p_main}的推诿摩擦与忌口",
+                                journal_body=f"在{spot}后被{p_main}气到反话吐槽：{blame_clause}；另外顺手记准{p_main}平时最恶心痛恨{tb_a}和{tb_b}。",
+                            )
+                        ],
+                        facts=[
+                            ExtractedFactItem(
+                                person_mention=p_main,
+                                person_id=kp_main.person_id,
+                                fact_type=FactType.EVENT,
+                                polarity=Polarity.NEGATIVE,
+                                time_status=TimeStatus.CURRENT,
+                                source_speaker=SourceSpeaker.NARRATOR,
+                                content=blame_clause,
+                                confidence=0.93,
+                            ),
+                            ExtractedFactItem(
+                                person_mention=p_main,
+                                person_id=kp_main.person_id,
+                                fact_type=FactType.PREFERENCE,
+                                polarity=Polarity.NEGATIVE,
+                                time_status=TimeStatus.CURRENT,
+                                source_speaker=SourceSpeaker.NARRATOR,
+                                content=f"最恶心最痛恨{tb_a}和{tb_b}",
+                                confidence=0.92,
+                            ),
                         ],
                     ).model_dump_json()
 

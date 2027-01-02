@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import re
 from collections.abc import Sequence
@@ -53,22 +54,20 @@ _GROUP_HDR_RE = re.compile(r"<chat_header>[^<]*\(\d+\)[^<]*</chat_header>")
 _PHATIC_RE = re.compile(r"^(?:今晚吃什么呀|吃了吗|在吗|干嘛呢|早上好|晚安)[？?！!。~～]*$")
 _PHANTOM_EXACT: frozenset[str] = frozenset(
     (
-        "用户 我 本人 自己 对方 朋友 同事 他 她 它 TA 你 您 咱 咱们 我们 你们 他们 她们 "
-        "某位朋友 一个朋友 某同事 女同事 男同事 室友 同学 别人 人家 某人 有人 大家 路人 陌生人 "
-        "未知 未知人物 未命名 未命名角色 匿名 无名氏 群友 网友 当事人 说话人 记录者 "
-        "店老板 烧烤老板 烧烤摊老板 老板 老板娘 店主 店家 店员 服务员 外卖员 外卖小哥 "
-        "快递员 快递小哥 骑手 司机 出租车司机 网约车司机 代驾 师傅 客服 销售 中介 房东 保安 前台 收银员 "
-        "主唱 乐队主唱 贝斯手 鼓手 吉他手 键盘手 摄影师 设计师 医生 护士 导游 教练 丘比特 心络 "
-        "今天 昨天 明天 前天 后天 今晚 昨晚 明早 刚才 刚刚 最近 平时 以前 现在 目前 "
-        "后来 结果 其实 本来 而且 不过 顺便 准备 打算 那边 这边 家里 公司 项目 物业"
+        "用户 我 本人 自己 对方 朋友 同事 他 她 它 TA 你 您 咱 咱们 我们 你们 他们 她们 某位朋友 一个朋友 "
+        "某同事 女同事 男同事 室友 同学 别人 人家 某人 有人 大家 路人 陌生人 未知 未知人物 未命名 未命名角色 "
+        "匿名 无名氏 群友 网友 当事人 说话人 记录者 店老板 烧烤老板 烧烤摊老板 老板 老板娘 店主 店家 店员 "
+        "服务员 外卖员 外卖小哥 快递员 快递小哥 骑手 司机 出租车司机 网约车司机 代驾 师傅 客服 销售 中介 "
+        "房东 保安 前台 收银员 主唱 乐队主唱 贝斯手 鼓手 吉他手 键盘手 摄影师 设计师 医生 护士 导游 教练 "
+        "丘比特 心络 今天 昨天 明天 前天 后天 今晚 昨晚 明早 刚才 刚刚 最近 平时 以前 现在 目前 后来 结果 "
+        "其实 本来 而且 不过 顺便 准备 打算 那边 这边 家里 公司 项目 物业"
     ).split()
 )
 _PHANTOM_RE = re.compile(
-    r"(?:.+的(?:主人|物主|失主|拥有者|持有者|借出者|老板|老板娘|店主|店家|店员|服务员|司机|师傅|"
-    r"外卖员|快递员|骑手|客服|主唱|歌手|乐手|作者|博主|网友|路人|陌生人|朋友|同事|同学|室友|对象|"
-    r"前任|那个人|人|家伙|小哥|小姐姐|大叔|阿姨|姑娘|男生|女生)$|"
-    r".+(?:司机师傅|快递师傅|外卖师傅|代驾师傅|店老板|店员|服务员|外卖员|快递员|收银员)$|"
-    r"^(?:那个|那位|这个|这位|某个|某位|某样|一个|一位|不知名|未知|神秘))"
+    r"(?:.+的(?:主人|物主|失主|拥有者|持有者|借出者|老板|老板娘|店主|店家|店员|服务员|司机|师傅|外卖员|快递员|"
+    r"骑手|客服|主唱|歌手|乐手|作者|博主|网友|路人|陌生人|朋友|同事|同学|室友|对象|前任|那个人|人|家伙|小哥|"
+    r"小姐姐|大叔|阿姨|姑娘|男生|女生)$|.+(?:司机师傅|快递师傅|外卖师傅|代驾师傅|店老板|店员|服务员|外卖员|"
+    r"快递员|收银员)$|^(?:那个|那位|这个|这位|某个|某位|某样|一个|一位|不知名|未知|神秘))"
 )
 
 
@@ -76,12 +75,10 @@ def _get_l1_engine() -> L1SafetyEngine | None:
     global _L1_CACHE, _L1_PROBED
     if not _L1_PROBED:
         _L1_PROBED = True
-        try:
+        with contextlib.suppress(ImportError):
             from mindweave.modules.safety.domain.l1_rules import L1SafetyEngine
 
             _L1_CACHE = L1SafetyEngine()
-        except ImportError:
-            _L1_CACHE = None
     return _L1_CACHE
 
 
@@ -92,12 +89,8 @@ def is_phantom_person_descriptor(
     s = (name or "").strip()
     if not s or s in known_surfaces:
         return not s
-    return (
-        s.isdigit()
-        or s in _PHANTOM_EXACT
-        or _PHANTOM_RE.search(s) is not None
-        or ("的" in s and len(s) >= 4)
-    )
+    bad = s.isdigit() or s in _PHANTOM_EXACT or _PHANTOM_RE.search(s) is not None
+    return bad or ("的" in s and len(s) >= 4)
 
 
 def _fuzzy_syl(syl: str) -> str:
@@ -195,21 +188,17 @@ def _validate_calendar(
 ) -> c.ExtractedFactItem:
     parsed: dt.date | None = None
     if fact.trigger_date and _ISO_RE.match(fact.trigger_date.strip()):
-        try:
+        with contextlib.suppress(ValueError):
             parsed = dt.date.fromisoformat(fact.trigger_date.strip())
-        except ValueError:
-            parsed = None
     l_m, l_d = fact.lunar_month, fact.lunar_day
     if fact.is_lunar and (m_lm := _LUNAR_MON_RE.search(fact.content)):
         l_m = _LUNAR_MON[m_lm.group(0)]
     ok_lunar = bool(fact.is_lunar and l_m in range(1, 13) and l_d in range(1, 31))
-    if fact.should_remind and parsed and base and parsed < base and parsed.year == base.year:
-        if (base - parsed).days > 7 and f"{parsed.year}年" not in raw_text:
-            if parsed.isoformat() not in raw_text:
-                try:
-                    parsed = dt.date(parsed.year + 1, parsed.month, parsed.day)
-                except ValueError:
-                    pass
+    stale = bool(parsed and base and (base - parsed).days > 7 and parsed.year == base.year)
+    if fact.should_remind and stale and parsed and f"{parsed.year}年" not in raw_text:
+        if parsed.isoformat() not in raw_text:
+            with contextlib.suppress(ValueError):
+                parsed = dt.date(parsed.year + 1, parsed.month, parsed.day)
     trig = parsed.isoformat() if parsed is not None else None
     remind = bool(fact.should_remind and (trig is not None or ok_lunar))
     rec = fact.reminder_recurrence
@@ -245,7 +234,8 @@ def normalize_extract_record_output(
 
     eff_safety = out.safety_flag
     persons, journals, facts = list(out.persons), list(out.person_journals), list(out.facts)
-    if _ATTACK_LABEL_RE.search(raw_text):
+    is_attack = bool(_ATTACK_LABEL_RE.search(raw_text))
+    if is_attack:
         eff_safety = SafetyCategory.THIRD_PARTY_ATTACK
         facts = [f for f in facts if not _ATTACK_DROP_RE.search(f"{f.title} {f.content}")]
 
@@ -257,6 +247,8 @@ def normalize_extract_record_output(
         facts = [f.model_copy(update={"confidence": min(f.confidence, 0.65)}) for f in kept_v]
 
     left_b, right_b, is_group = _parse_bubbles(raw_text)
+    if eff_tier is Tier.SILVER and payload.input_source == "image" and not (left_b or right_b):
+        facts = [f for f in facts if f.fact_type in (FactType.EVENT, FactType.NOTE)]
     if left_b or right_b:
         if is_group and scoped_kp is not None:
             s_names = {s.strip() for s in (scoped_kp.display_name, *scoped_kp.aliases) if s.strip()}
@@ -359,10 +351,9 @@ def normalize_extract_record_output(
         elif len(anchored) == 1 and not bound:
             nm0, id0 = anchored[0].display_name, anchored[0].person_id
             persons.append(PersonCand(mention=nm0, matched_person_id=id0, confidence=0.88))
-    try:
-        base_date: dt.date | None = dt.date.fromisoformat(payload.current_date[:10])
-    except ValueError:
-        base_date = None
+    base_date: dt.date | None = None
+    with contextlib.suppress(ValueError):
+        base_date = dt.date.fromisoformat(payload.current_date[:10])
     valid_uids = allowed - ambig_uids
     self_refs = {"我", "本人", "自己", "用户", "记录者"}
 
@@ -377,13 +368,37 @@ def normalize_extract_record_output(
                 return (fb.person_id, fb.display_name, False) if fb else (None, "", not is_self)
         return pid, men, False
 
+    suggest_new: list[str] = []
+    p_new = [p.mention for p in persons if p.is_new_person and p.matched_person_id is None]
+    for nm in (x.strip() for x in (*out.suggest_new_persons, out.suggest_new_person or "", *p_new)):
+        if nm and nm not in suggest_new and nm not in k_surf:
+            if not is_phantom_person_descriptor(nm, known_surfaces=k_surf):
+                suggest_new.append(nm)
+                if not any(p.mention.strip() == nm for p in persons):
+                    persons.append(PersonCand(mention=nm, is_new_person=True))
+                else:
+                    for idx, p in enumerate(persons):
+                        unm = not (p.matched_person_id or p.candidate_person_ids)
+                        if p.mention.strip() == nm and unm:
+                            persons[idx] = p.model_copy(update={"is_new_person": True})
+
+    resolved_uid = {s: u[0] for s, u in surf_all.items() if len(u) == 1 and u[0] in valid_uids}
+    for p in persons:
+        m_s, m_uid = p.mention.strip(), p.matched_person_id
+        if m_s and m_uid is not None and m_uid in valid_uids and len(surf_all.get(m_s, ())) <= 1:
+            resolved_uid.setdefault(m_s, m_uid)
+
     deduped_facts: list[c.ExtractedFactItem] = []
     seen_facts: set[tuple[UUID | None, str, FactType, Polarity, str]] = set()
     for f in facts:
         pid, men, drop = _clean_subj(f.person_id, f.person_mention, f.fact_type is FactType.PROMISE)
         if f.person_id in distractors or drop:
             continue
-        f_sub = f.model_copy(update={"person_id": pid, "person_mention": men})
+        if pid is None and f.person_id not in ambig_uids:
+            pid = resolved_uid.get(men.strip())
+        atk_ev = is_attack and f.fact_type is FactType.EVENT and f.polarity is Polarity.NEUTRAL
+        pol = Polarity.NEGATIVE if atk_ev else f.polarity
+        f_sub = f.model_copy(update={"person_id": pid, "person_mention": men, "polarity": pol})
         cn = _validate_calendar(f_sub, base_date, raw_text)
         fk = (cn.person_id, cn.person_mention.strip(), cn.fact_type, cn.polarity, cn.content)
         if cn.content and fk not in seen_facts:
@@ -391,29 +406,13 @@ def normalize_extract_record_output(
             deduped_facts.append(cn)
     facts = deduped_facts
 
-    suggest_new: list[str] = []
-    p_new = [p.mention for p in persons if p.is_new_person and p.matched_person_id is None]
-    for nm in (x.strip() for x in (*out.suggest_new_persons, out.suggest_new_person or "", *p_new)):
-        is_ph = is_phantom_person_descriptor(nm, known_surfaces=k_surf)
-        if nm and nm not in suggest_new and nm not in k_surf and not is_ph:
-            suggest_new.append(nm)
-            if not any(p.mention.strip() == nm for p in persons):
-                persons.append(c.ExtractedPersonCandidate(mention=nm, is_new_person=True))
-            else:
-                for idx, p in enumerate(persons):
-                    unmatched = p.matched_person_id is None and not p.candidate_person_ids
-                    if p.mention.strip() == nm and unmatched:
-                        persons[idx] = p.model_copy(update={"is_new_person": True})
-
-    resolved_uid = {s: u[0] for s, u in surf_all.items() if len(u) == 1 and u[0] in valid_uids}
-    for p in persons:
-        if p.matched_person_id in valid_uids and p.matched_person_id is not None:
-            resolved_uid[p.mention.strip()] = p.matched_person_id
-
     aligned_j: list[c.ExtractedPersonJournal] = []
     seen_j: set[tuple[UUID | None, str, str]] = set()
     for j in journals:
         j_body = _INJ_RE.sub("", j.journal_body).strip()
+        if is_attack and j_body:
+            sents = re.split(r"(?<=[。！？!?])", j_body)
+            j_body = "".join(s for s in sents if not _ATTACK_DROP_RE.search(s)).strip()
         if j.person_id in distractors or not j_body:
             continue
         j_pid, j_men_raw, was_phantom = _clean_subj(j.person_id, j.person_mention, False)

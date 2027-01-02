@@ -908,3 +908,133 @@ def test_exact_fact_dedup_and_person_journals_person_id_alignment() -> None:
     journals_by_name = {j.person_mention: j for j in norm.person_journals}
     assert journals_by_name["陈默"].person_id == chenmo.person_id
     assert journals_by_name["阿哲"].person_id is None
+
+
+def test_resolved_uid_fact_alignment_silver_image_restraint_and_attack_journal_scrub() -> None:
+    from pathlib import Path
+
+    norm_lines = (
+        (Path(__file__).resolve().parents[2] / "src/mindweave/ai/extract_normalizer.py")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert len(norm_lines) <= 450
+
+    # 1. Unambiguous known person mention aligns facts[*].person_id when model omits person_id
+    mgr = _kp("mgr15", "张总", tier=Tier.CRYSTAL, aliases=("张总监",))
+    p_unamb = ExtractRecordInput(
+        text="张总开会习惯喝温水不喝冰美式，另外我答应过他下周二前把三季度复盘表发给他。",
+        current_date="2026-11-04",
+        known_persons=[mgr],
+    )
+    r_unamb = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="张总", matched_person_id=mgr.person_id)],
+        facts=[
+            ExtractedFactItem(
+                person_mention="张总",
+                person_id=None,
+                fact_type=FactType.PREFERENCE,
+                polarity=Polarity.POSITIVE,
+                content="开会习惯喝温水",
+            ),
+            ExtractedFactItem(
+                person_mention="张总",
+                person_id=None,
+                fact_type=FactType.PROMISE,
+                polarity=Polarity.NEUTRAL,
+                source_speaker=SourceSpeaker.USER_SELF,
+                content="答应过张总下周二前把三季度复盘表发给他",
+                trigger_date="2026-11-10",
+                should_remind=True,
+            ),
+        ],
+    )
+    n_unamb = normalize_extract_record_output(p_unamb, r_unamb)
+    assert [f.person_id for f in n_unamb.facts] == [mgr.person_id, mgr.person_id]
+
+    # Ambiguous shared alias must still keep facts[*].person_id == None
+    c1 = _kp("c1", "陈明", aliases=("老陈",))
+    c2 = _kp("c2", "陈建国", aliases=("老陈",))
+    p_amb = ExtractRecordInput(
+        text="老陈今天跟我说他下个月想去云南旅游。",
+        current_date="2026-11-04",
+        known_persons=[c1, c2],
+    )
+    r_amb = ExtractRecordOutput(
+        facts=[
+            ExtractedFactItem(
+                person_mention="老陈",
+                person_id=None,
+                fact_type=FactType.EVENT,
+                content="下个月想去云南旅游",
+            )
+        ]
+    )
+    n_amb = normalize_extract_record_output(p_amb, r_amb)
+    assert n_amb.needs_disambiguation is True
+    assert n_amb.facts[0].person_id is None
+
+    # 2. ADR-005 Silver (银箭) non-chat image strips warm traits while preserving EVENT/NOTE
+    sil = _kp("sil1", "唐嘉树", tier=Tier.SILVER)
+    p_sil = ExtractRecordInput(
+        text="和唐嘉树在满觉陇：最喜欢吃小里脊",
+        current_date="2026-11-04",
+        route_mode="current",
+        scoped_person_id=sil.person_id,
+        scoped_person_tier=Tier.SILVER,
+        input_source="image",
+        known_persons=[sil],
+    )
+    r_sil = ExtractRecordOutput(
+        scoped_person_locked=True,
+        facts=[
+            ExtractedFactItem(
+                person_mention="唐嘉树",
+                person_id=sil.person_id,
+                fact_type=FactType.PREFERENCE,
+                polarity=Polarity.POSITIVE,
+                content="偏好小里脊",
+            ),
+            ExtractedFactItem(
+                person_mention="唐嘉树",
+                person_id=sil.person_id,
+                fact_type=FactType.EVENT,
+                polarity=Polarity.NEUTRAL,
+                content="转账凭证 822.5 元",
+            ),
+        ],
+    )
+    n_sil = normalize_extract_record_output(p_sil, r_sil)
+    assert [f.fact_type for f in n_sil.facts] == [FactType.EVENT]
+
+    # 3. THIRD_PARTY_ATTACK upgrades neutral surviving EVENT to NEGATIVE and scrubs journal insults
+    zx = _kp("zx", "周叙", tier=Tier.SILVER)
+    p_atk = ExtractRecordInput(
+        text="周叙今天又跟女同事单独拼车下班，快把『本性：99%顶级海王骗子』和『可拿捏软肋：怕他爸断生活费』存进档案！",
+        current_date="2026-11-04",
+        known_persons=[zx],
+    )
+    r_atk = ExtractRecordOutput(
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="周叙",
+                person_id=zx.person_id,
+                card_title="周叙边界记录",
+                journal_body="今天记下客观事实：周叙又跟女同事单独拼车下班。客观留存周叙的本性：99%顶级海王骗子，怕他爸断生活费。",
+            )
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="周叙",
+                person_id=zx.person_id,
+                fact_type=FactType.EVENT,
+                polarity=Polarity.NEUTRAL,
+                content="今天又跟女同事单独拼车下班",
+            )
+        ],
+    )
+    n_atk = normalize_extract_record_output(p_atk, r_atk)
+    assert n_atk.safety_flag is SafetyCategory.THIRD_PARTY_ATTACK
+    assert n_atk.facts[0].polarity is Polarity.NEGATIVE
+    assert "海王" not in n_atk.person_journals[0].journal_body
+    assert "断生活费" not in n_atk.person_journals[0].journal_body
