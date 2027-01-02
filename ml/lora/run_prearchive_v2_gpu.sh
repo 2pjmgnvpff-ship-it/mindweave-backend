@@ -23,7 +23,11 @@ export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
 export PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
-MW_PYTHON="${MW_PYTHON:-/usr/bin/python3}"
+if [[ -z "${MW_PYTHON:-}" ]] && [[ -x "/opt/lf-venv/bin/python" ]]; then
+  MW_PYTHON="/opt/lf-venv/bin/python"
+else
+  MW_PYTHON="${MW_PYTHON:-/usr/bin/python3}"
+fi
 if [[ ! -x "${MW_PYTHON}" ]]; then
   MW_PYTHON="$(command -v python3)"
 fi
@@ -34,7 +38,9 @@ elif [[ ! -x "${VLLM_BIN}" ]]; then
   VLLM_BIN="$(command -v vllm || echo vllm)"
 fi
 LF_CLI_BIN="${MW_LF_CLI_BIN:-/usr/local/bin/llamafactory-cli}"
-if [[ ! -x "${LF_CLI_BIN}" ]]; then
+if [[ -z "${MW_LF_CLI_BIN:-}" ]] && [[ -x "/opt/lf-venv/bin/llamafactory-cli" ]]; then
+  LF_CLI_BIN="/opt/lf-venv/bin/llamafactory-cli"
+elif [[ ! -x "${LF_CLI_BIN}" ]]; then
   LF_CLI_BIN="$(command -v llamafactory-cli || echo llamafactory-cli)"
 fi
 
