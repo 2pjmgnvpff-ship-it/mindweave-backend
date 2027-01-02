@@ -1889,6 +1889,11 @@ async def evaluate_holdout_suite(
     for cand, raw_out in zip(candidates, raw_outputs, strict=True):
         task = cand.resolved_target_task()
         g1_ok, parsed_payload, _ = _verify_gate1_schema(cand, raw_out)
+        if mode == "candidate" and g1_ok and isinstance(parsed_payload, ExtractRecordOutput):
+            parsed_payload = normalize_extract_record_output(
+                _candidate_to_extract_input(cand),
+                parsed_payload,
+            )
 
         if task == "summarize_thread":
             t5_cases += 1

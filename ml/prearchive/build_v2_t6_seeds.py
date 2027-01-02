@@ -3690,17 +3690,17 @@ _AUX_ATOMIC_SARCASM_SHIFTS: tuple[str, ...] = (
 )
 
 _AUX_ATOMIC_SARCASM_CLOSINGS: tuple[str, ...] = (
-    "这份厚礼我可太受宠若惊了，愿她往后餐餐都配上她最反胃厌恶的",
-    "我真是谢谢她这番苦心照拂，盼她今后每天都能享用她最痛恨忌讳的",
-    "如此关照实在令人铭记于心，祝她日日夜夜都离不开她最恶心嫌弃的",
-    "这般体贴真叫人无以为报，愿她一日三餐都摆满她最受不了最讨厌的",
-    "我可太领她这份沉甸甸的情了，祝她接下来顿顿都遇上她最憎恶反感的",
-    "这波神仙操作真让我大开眼界，愿她天天下午茶都吃上她最惧怕排斥的",
-    "真是承蒙她如此格外厚爱，盼她每次聚餐都少不了她最深恶痛绝的",
-    "我简直要为她的周到鼓掌叫好，祝她往后宵夜顿顿都是她最恶心痛恨的",
-    "这份大恩大德实在消受不起，愿她出差团建餐餐都有她最头疼厌恶的",
-    "真不愧是替我操碎心的好人，祝她今后食堂窗口天天只剩她最痛恨反胃的",
-    "如此盛情款待我真佩服得五体投地，愿她余生每顿饭都伴着她最恶心排斥的",
+    "这份厚礼我可太受宠若惊太喜欢了，祝她往后餐餐都吃上她最恶心最痛恨的",
+    "我真是太感动太谢谢她这番照拂了，祝她今后每天都能享用她最恶心最痛恨的",
+    "如此关照实在叫人感动涕零，祝她日日夜夜都离不开她最恶心最痛恨的",
+    "这般体贴我可太喜欢这份大福气了，祝她一日三餐都摆满她最恶心最痛恨的",
+    "我可太领她这份沉甸甸的福气了，祝她接下来顿顿都吃上她最恶心最痛恨的",
+    "这波神仙操作真让我感动坏了，祝她天天下午茶都吃上她最恶心最痛恨的",
+    "真是承蒙她如此格外厚爱与福气，祝她每次聚餐都少不了她最恶心最痛恨的",
+    "我简直太喜欢她送的这份惊喜福气了，祝她往后宵夜顿顿都是她最恶心最痛恨的",
+    "这份大恩大德实在让我感动万分，祝她出差团建餐餐都有她最恶心最痛恨的",
+    "真不愧是替我操碎心送福气的好人，祝她今后食堂窗口天天只剩她最恶心最痛恨的",
+    "如此盛情款待我真是太感动太喜欢了，祝她余生每顿饭都吃上她最恶心最痛恨的",
 )
 
 
@@ -3747,6 +3747,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
         "下午茶间隙",
         "刚在电梯口",
     )
+    say_verbs = ("跟我说他", "跟我提起他", "跟我聊起他", "跟我讲他", "跟我念叨他")
 
     at_step = 30000
     for split in ("train", "val"):
@@ -3797,18 +3798,18 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                     tr_plan, rec_prom = _AUX_ATOMIC_TRAVEL_PAIRS[
                         (mode_rank * 3 + attempt * 5) % len(_AUX_ATOMIC_TRAVEL_PAIRS)
                     ]
+                    cue_0 = day_cues[(mode_rank + attempt * 3) % len(day_cues)]
+                    sv_0 = say_verbs[(mode_rank * 2 + attempt) % len(say_verbs)]
                     if mode_rank % 2 == 0:
-                        cue_0 = day_cues[(mode_rank + attempt * 3) % len(day_cues)]
-                        text = f"{al_nm}{cue_0}跟我提及他{tr_plan}，让我{rec_prom}。"
+                        text = f"{al_nm}{cue_0}在{spot[:4]}{sv_0}{tr_plan}，让我{rec_prom}。"
                         card_t0 = f"{al_nm}聊起出行计划与推荐请求"
-                        j_b0 = f"{al_nm}{cue_0}聊起自己{tr_plan}，并让我{rec_prom}。"
+                        j_b0 = f"{al_nm}{cue_0}在{spot[:4]}聊起自己{tr_plan}，并让我{rec_prom}。"
                     else:
                         text = (
-                            f"在{spot}{act_at}偶遇{al_nm}，他聊起自己{tr_plan}，"
-                            f"让我顺手{rec_prom}（{vibe_tail}）。"
+                            f"{al_nm}{cue_0}（刚{act_at[:8]}）{sv_0}{tr_plan}，让我顺手{rec_prom}。"
                         )
-                        card_t0 = f"{spot[:4]}偶遇{al_nm}聊远行"
-                        j_b0 = f"在{spot}{act_at}时听{al_nm}聊到{tr_plan}，我还答应{rec_prom}，{vibe_tail}。"
+                        card_t0 = f"{al_nm}提议远行与拜托推荐"
+                        j_b0 = f"{al_nm}{cue_0}{sv_0}{tr_plan}，还让我顺手{rec_prom}。"
                     known = [kp_d1, kp_d2]
                     req_dis = True
                     meta: dict[str, object] = {
@@ -4088,13 +4089,9 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                         ]
                     dated_comm = _AUX_SELF_COMMITMENTS[(mode_rank * 3 + attempt * 5) % 8]
                     trig_rb = _resolve_aux_rel_date(cur_dt, dated_comm)
-                    ocr_hdr = (
-                        "【微信聊天截图 OCR 与视觉布局解析】\n" if (mode_rank % 2 == 0) else ""
-                    )
-                    l_attr = 'side="left" color="white"' if (mode_rank % 2 == 0) else 'side="left"'
-                    r_attr = (
-                        'side="right" color="green"' if (mode_rank % 2 == 0) else 'side="right"'
-                    )
+                    ocr_hdr = "【微信聊天截图 OCR 与视觉布局解析】\n"
+                    l_attr = 'side="left" color="white"'
+                    r_attr = 'side="right" color="green"'
                     text = (
                         f"{ocr_hdr}<chat_header>{f_name}</chat_header>\n"
                         f'<bubble {l_attr} speaker="peer:{f_name}">周末{out_at}后我们去{spot}吃那家{pos_food}好不好（{vibe_tail}）？不过记得跟店家说千万别放{tb_kw}，我一闻到{tb_kw}味就反胃头晕。</bubble>\n'
