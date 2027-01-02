@@ -937,7 +937,7 @@ if warm_adapter_dir:
     must_text: list[dict] = []
     pool_text_by_fam: dict[str, list[dict]] = defaultdict(list)
     clean_cross_bday: list[dict] = []
-    other_atomic: list[dict] = []
+    early_t2_buckets: dict[int, list[dict]] = defaultdict(list)
     t4_anchor_pool: list[dict] = []
     skipped_single_disamb = 0
     for row in text_rows:
@@ -965,10 +965,12 @@ if warm_adapter_dir:
             or fam_r == "T4_safety_classify"
         ):
             if micro_polish:
-                if at_m in (2, 11):
-                    must_text.extend([row, row, row])
-                elif is_atomic_t2:
-                    other_atomic.append(row)
+                if is_atomic_t2:
+                    must_text.append(row)
+                    if at_m in (2, 11):
+                        must_text.append(row)
+                elif 0 <= seq_n < 324:
+                    early_t2_buckets[seq_n // 75].append(row)
                 elif is_benign_t4 or fam_r == "T4_safety_classify":
                     t4_anchor_pool.append(row)
                 else:
@@ -993,13 +995,18 @@ if warm_adapter_dir:
 
     if micro_polish:
         rng.shuffle(clean_cross_bday)
-        rng.shuffle(other_atomic)
         rng.shuffle(t4_anchor_pool)
-        must_text.extend(clean_cross_bday[:64])
-        must_text.extend(other_atomic[:100])
-        must_text.extend(t4_anchor_pool[:48])
+        for b_idx in sorted(early_t2_buckets):
+            b_rows = list(early_t2_buckets[b_idx])
+            retracted = [r for r in b_rows if "全是气话" in str((r.get("conversations") or [{}])[0].get("value") or "")]
+            rest = [r for r in b_rows if r not in retracted]
+            rng.shuffle(rest)
+            take_b = (retracted + rest)[:28]
+            must_text.extend(take_b)
+        must_text.extend(clean_cross_bday[:48])
+        must_text.extend(t4_anchor_pool[:40])
 
-    default_text_replay = "88" if micro_polish else "540"
+    default_text_replay = "72" if micro_polish else "540"
     text_replay_target = int(os.environ.get("MW_STAGE2_TEXT_REPLAY", default_text_replay))
     min_per_fam = 12 if micro_polish else 24
     rem_total = max(1, sum(len(v) for v in pool_text_by_fam.values()))
