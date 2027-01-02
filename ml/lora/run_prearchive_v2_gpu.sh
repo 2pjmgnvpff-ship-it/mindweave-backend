@@ -1063,9 +1063,13 @@ fi
 copy_clean_adapter_without_checkpoints "${ADAPTER_DIR}" "${MW_PERSIST_DIR}/adapter"
 sync_persist_to_gdrive
 
-echo "[Step B3] Merging & exporting standalone bf16 v2 checkpoint for vLLM..."
-mkdir -p "${MERGED_DIR}"
-run_llamafactory_cli export "${RUNTIME_EXPORT_YAML}"
+if [[ "${MW_FORCE_RETRAIN:-0}" != "1" ]] && [[ -f "${MERGED_DIR}/model.safetensors.index.json" ]]; then
+  echo "[Step B3] Standalone bf16 merged checkpoint already exists at ${MERGED_DIR} — skipping re-export."
+else
+  echo "[Step B3] Merging & exporting standalone bf16 v2 checkpoint for vLLM..."
+  mkdir -p "${MERGED_DIR}"
+  run_llamafactory_cli export "${RUNTIME_EXPORT_YAML}"
+fi
 
 "${MW_PYTHON}" - "${MERGED_DIR}" <<'PY'
 import json
@@ -1167,6 +1171,7 @@ MINDWEAVE_AI_FALLBACK_PROVIDER="none" \
 MINDWEAVE_LORA_EXTRACT_BASE_URL="http://127.0.0.1:${STUDENT_PORT}/v1" \
 MINDWEAVE_LORA_EXTRACT_MODEL="${SERVED_LORA_MODEL_NAME}" \
 MINDWEAVE_LORA_API_KEY="${MINDWEAVE_LORA_API_KEY:-EMPTY}" \
+MINDWEAVE_AI_TIMEOUT_SECONDS="${MINDWEAVE_AI_TIMEOUT_SECONDS:-90.0}" \
   "${MW_PYTHON}" -m evals.run_organ1_v2_colloquial_eval \
   --provider lora_extract \
   --base-url "http://127.0.0.1:${STUDENT_PORT}/v1" \
