@@ -663,7 +663,7 @@ def _verify_semantic_and_anti_memo(
                     is_reconstructed_v1
                     or (
                         (not clean_ref or str(expected_new) in clean_ref)
-                        and _is_person_anchored_in_source([str(expected_new)], t1_anchor_pool)
+                        and _is_person_anchored_in_source([str(expected_new)], grounding)
                     )
                 )
             )
@@ -706,7 +706,7 @@ def _verify_semantic_and_anti_memo(
                         continue
                     if _is_person_anchored_in_source(
                         [kp.display_name, *kp.aliases],
-                        t1_anchor_pool,
+                        grounding,
                     ):
                         anchored_ids.add(kp.person_id)
             bound_ids = {f.person_id for f in parsed_payload.facts if f.person_id is not None} | {

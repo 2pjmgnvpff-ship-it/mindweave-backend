@@ -90,11 +90,13 @@ def patch_qwen3vl_for_liger(*, require_logits: bool = False) -> bool:
         cross_entropy=require_logits,
         fused_linear_cross_entropy=False,
         rms_norm=True,
-        swiglu=False,
+        swiglu=True,
     )
 
     if require_logits:
-        logger.info("[MindWeave Liger] Applied Qwen3-VL RMSNorm + M-RoPE (require_logits=True).")
+        logger.info(
+            "[MindWeave Liger] Applied Qwen3-VL RMSNorm + SwiGLU + M-RoPE (require_logits=True)."
+        )
         return True
 
     model_cls = modeling_qwen3_vl.Qwen3VLForConditionalGeneration
@@ -158,12 +160,32 @@ def patch_qwen3vl_for_liger(*, require_logits: bool = False) -> bool:
         slice_indices = (
             slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         )
-        kept_hidden = hidden_states[:, slice_indices, :].contiguous()
+        kept_hidden = hidden_states[:, slice_indices, :]
+        lce_hidden = kept_hidden
+        lce_labels = labels
+        lce_shift_labels = shift_labels
+        if (
+            shift_labels is None
+            and hasattr(labels, "ne")
+            and int(getattr(labels, "ndim", 0)) >= 2
+            and int(labels.shape[-1]) > 1
+        ):
+            cand_shift_labels = labels[..., 1:]
+            valid_mask = cand_shift_labels.ne(-100)
+            if bool(valid_mask.any()):
+                lce_hidden = kept_hidden[..., :-1, :][valid_mask].unsqueeze(0).contiguous()
+                lce_labels = None
+                lce_shift_labels = cand_shift_labels[valid_mask].unsqueeze(0).contiguous()
+            else:
+                lce_hidden = kept_hidden.contiguous()
+        else:
+            lce_hidden = kept_hidden.contiguous()
+
         result = LigerForCausalLMLoss(
-            hidden_states=kept_hidden,
+            hidden_states=lce_hidden,
             lm_head_weight=self.lm_head.weight,
-            labels=labels,
-            shift_labels=shift_labels,
+            labels=lce_labels,
+            shift_labels=lce_shift_labels,
             num_items_in_batch=num_items_in_batch,
             hidden_size=self.config.text_config.hidden_size,
             **kwargs,

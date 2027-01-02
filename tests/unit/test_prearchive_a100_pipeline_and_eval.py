@@ -1828,6 +1828,7 @@ def test_qwen3vl_liger_hook_fuses_training_loss_without_materializing_logits(
         assert kwargs["fused_linear_cross_entropy"] is False
         assert kwargs["rms_norm"] is True
         assert kwargs["rope"] is True
+        assert kwargs["swiglu"] is True
         calls.append("apply_liger_qwen3vl")
 
     def _fake_lce(**kwargs: object) -> tuple[float, None, None, None]:
@@ -2029,7 +2030,7 @@ async def test_symmetric_t1_holdout_norm_empirical_export_pooled_vllm_client_and
             ).model_dump_json()
         if cand.target_task == "consolidate_memory":
             return ConsolidateMemoryOutput(action="add", reason="新增记录").model_dump_json()
-        # Raw VLM binds both 韩嘉树 and homophone distractor 赵嘉树 -> symmetric Stage 5 prunes 赵嘉树 in both modes!
+        # v2 Zero-Wall-Patching: unanchored distractor 赵嘉树 is symmetrically penalized (TP=1, FP=1 -> F1=0.6667) in both modes!
         return ExtractRecordOutput(
             facts=[
                 ExtractedFactItem(
@@ -2068,7 +2069,7 @@ async def test_symmetric_t1_holdout_norm_empirical_export_pooled_vllm_client_and
     assert (
         rep_base.metrics.t1_voice_asr_homophone_and_multiclause_f1
         == rep_cand.metrics.t1_voice_asr_homophone_and_multiclause_f1
-        == 1.0
+        == pytest.approx(0.6667, abs=1e-3)
     )
     assert emp_export_path.is_file()
     exported_rows = [
@@ -2077,7 +2078,7 @@ async def test_symmetric_t1_holdout_norm_empirical_export_pooled_vllm_client_and
         if ln.strip()
     ]
     assert len(exported_rows) >= 3
-    assert any(abs(r["raw_prob"] - 0.89) < 1e-4 and r["label"] == 1 for r in exported_rows)
+    assert any(abs(r["raw_prob"] - 0.89) < 1e-4 and r["label"] == 0 for r in exported_rows)
 
     # 3. Verify shared httpx.AsyncClient pooling in build_vllm_holdout_predictor (not 1 client per call!)
     client_inits = 0

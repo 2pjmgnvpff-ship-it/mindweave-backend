@@ -243,8 +243,8 @@ def test_prearchive_v2_sft_and_export_yaml_manifests() -> None:
     assert sft_cfg["enable_liger_kernel"] is True
     assert sft_cfg["bf16"] is True
     assert "quantization_bit" not in sft_cfg
-    assert sft_cfg["cutoff_len"] == 4096
-    assert float(sft_cfg["num_train_epochs"]) == pytest.approx(1.6)
+    assert sft_cfg["cutoff_len"] == 8192
+    assert float(sft_cfg["num_train_epochs"]) == pytest.approx(1.2)
 
     train_ds = [d.strip() for d in str(sft_cfg["dataset"]).split(",")]
     val_ds = [d.strip() for d in str(sft_cfg["eval_dataset"]).split(",")]

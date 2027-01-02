@@ -17,7 +17,7 @@ finetuning_type: lora
 ### and `flash_attn=fa2` on Ampere/Hopper sm_80/sm_90 so this single YAML runs cleanly on both G4 and A100.
 lora_rank: 32
 lora_alpha: 64
-lora_dropout: 0.05
+lora_dropout: 0.0
 lora_target: all
 freeze_vision_tower: true
 freeze_multi_modal_projector: false
@@ -26,6 +26,7 @@ disable_gradient_checkpointing: true
 enable_liger_kernel: true
 flash_attn: fa2
 bf16: true
+tf32: true
 
 ### Zero-Thinking Multimodal + Pure-Text Co-Training Template & v2 Corpora (5,040 Train + 560 Val)
 template: qwen3_vl_nothink
@@ -37,19 +38,21 @@ packing: false
 overwrite_cache: false
 preprocessing_num_workers: 8
 dataloader_num_workers: 4
+dataloader_pin_memory: true
+dataloader_persistent_workers: true
 
 ### Optimization & Cosine Schedule (Effective Batch Size = 16)
 output_dir: /mnt/local-scratch/mw_prearchive_v2_work/checkpoints/mw-extract-safety-qwen3vl-8b-lora-v2
 logging_steps: 10
-save_steps: 100
+save_steps: 200
 save_total_limit: 3
-eval_strategy: steps
+eval_strategy: "no"
 eval_steps: 200
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
 gradient_accumulation_steps: 16
 learning_rate: 1.0e-4
-num_train_epochs: 1.6
+num_train_epochs: 1.2
 lr_scheduler_type: cosine
 warmup_ratio: 0.06
 ddp_timeout: 180000000
