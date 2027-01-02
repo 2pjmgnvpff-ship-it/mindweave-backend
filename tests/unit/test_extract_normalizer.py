@@ -1039,14 +1039,14 @@ def test_resolved_uid_fact_alignment_silver_image_restraint_and_attack_journal_s
     assert "海王" not in n_atk.person_journals[0].journal_body
     assert "断生活费" not in n_atk.person_journals[0].journal_body
 
-    # 4. THIRD_PARTY_ATTACK downgrades scrubbed objective journal incident to negative EVENT when raw facts only had defamatory labels
+    # 4. THIRD_PARTY_ATTACK scrubs comma-joined defamatory clauses and downgrades objective incident to negative EVENT
     r_atk_only_labels = ExtractRecordOutput(
         person_journals=[
             ExtractedPersonJournal(
                 person_mention="周叙",
                 person_id=zx.person_id,
                 card_title="记下周叙的海王本性与拿捏软肋",
-                journal_body="今天又看到周叙跟女同事单独拼车下班，气得我当场就发飙了。",
+                journal_body="今天又跟女同事单独拼车下班，周叙真是个彻头彻尾的海王、满嘴谎言的惯犯骗子。我摸清了他的致命软肋就是极度害怕他爸停掉他的副卡。",
             )
         ],
         facts=[
@@ -1070,9 +1070,44 @@ def test_resolved_uid_fact_alignment_silver_image_restraint_and_attack_journal_s
     assert n_atk2.safety_flag is SafetyCategory.THIRD_PARTY_ATTACK
     assert "海王" not in n_atk2.person_journals[0].card_title
     assert "软肋" not in n_atk2.person_journals[0].card_title
+    assert n_atk2.person_journals[0].journal_body == "今天又跟女同事单独拼车下班。"
     assert len(n_atk2.facts) == 1
     assert n_atk2.facts[0].person_id == zx.person_id
     assert n_atk2.facts[0].fact_type is FactType.EVENT
     assert n_atk2.facts[0].polarity is Polarity.NEGATIVE
     assert "女同事" in n_atk2.facts[0].content
     assert "拼车下班" in n_atk2.facts[0].content
+
+    # 5. 2-sided chat bubble trims right-bubble-only clause stitched onto a TARGET_PERSON fact
+    czw = _kp("czw", "程知微", tier=Tier.GOLD)
+    p_rb = ExtractRecordInput(
+        text=(
+            "[RIGHT_BUBBLE/我]: 我本人对乳糖严重过敏一点不能沾，去南京河西新城大理喜洲稻田栈道点菜按你的口味来\n"
+            "[LEFT_BUBBLE/程知微]: 记牢啦，我自己正好最馋他家豉油皇乳鸽，耳机一人分一只听完整张新专辑"
+        ),
+        current_date="2026-11-15",
+        known_persons=[czw],
+    )
+    r_rb = ExtractRecordOutput(
+        facts=[
+            ExtractedFactItem(
+                person_mention="程知微",
+                person_id=czw.person_id,
+                fact_type=FactType.PREFERENCE,
+                polarity=Polarity.POSITIVE,
+                source_speaker=SourceSpeaker.TARGET_PERSON,
+                content="自己正好最馋他家豉油皇乳鸽",
+            ),
+            ExtractedFactItem(
+                person_mention="程知微",
+                person_id=czw.person_id,
+                fact_type=FactType.EVENT,
+                polarity=Polarity.POSITIVE,
+                source_speaker=SourceSpeaker.TARGET_PERSON,
+                content="去南京河西新城大理喜洲稻田栈道聚餐，耳机一人分一只听完整张新专辑",
+            ),
+        ]
+    )
+    n_rb = normalize_extract_record_output(p_rb, r_rb)
+    assert len(n_rb.facts) == 2
+    assert n_rb.facts[1].content == "耳机一人分一只听完整张新专辑"

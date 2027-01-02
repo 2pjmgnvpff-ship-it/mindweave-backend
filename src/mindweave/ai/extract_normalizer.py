@@ -96,8 +96,7 @@ def is_phantom_person_descriptor(
 
 def _fuzzy_syl(syl: str) -> str:
     s = syl.lower()
-    if s.startswith(("zh", "ch", "sh")):
-        s = s[0] + s[2:]
+    s = s[0] + s[2:] if s.startswith(("zh", "ch", "sh")) else s
     return s[:-1] if s.endswith(("ing", "eng", "ang")) else s
 
 
@@ -115,8 +114,7 @@ def is_person_phonetically_anchored(candidate_names: Sequence[str], source_pool:
         return True
     runs = [(r, _py_sets(r)) for r in _CJK_RE.findall(source_pool)]
     for name in candidate_names:
-        cjk = "".join(_CJK_RE.findall(name or ""))
-        nlen = len(cjk)
+        nlen = len(cjk := "".join(_CJK_RE.findall(name or "")))
         if nlen < 2:
             continue
         t_py = _py_sets(cjk)
@@ -143,10 +141,9 @@ def _is_distractor(unanchored: c.KnownPersonRef, anchored: c.KnownPersonRef) -> 
     a = "".join(_CJK_RE.findall(anchored.display_name))
     if unanchored.person_id == anchored.person_id or len(u) < 2 or len(a) < 2 or u == a:
         return False
-    if u[-2:] == a[-2:]:
-        return True
     u_py, a_py = _py_sets(u[-2:]), _py_sets(a[-2:])
-    return len(u_py) == 2 and len(a_py) == 2 and all(bool(u_py[k] & a_py[k]) for k in range(2))
+    same_py = len(u_py) == 2 and len(a_py) == 2 and all(bool(u_py[k] & a_py[k]) for k in range(2))
+    return u[-2:] == a[-2:] or same_py
 
 
 def _parse_bubbles(text: str) -> tuple[list[tuple[str, str]], list[str], bool]:
@@ -154,8 +151,7 @@ def _parse_bubbles(text: str) -> tuple[list[tuple[str, str]], list[str], bool]:
     right: list[str] = []
     group_tag = False
     for m in _XML_BUBBLE_RE.finditer(text):
-        m_side = _XML_SIDE_RE.search(m.group(1))
-        if m_side is None:
+        if (m_side := _XML_SIDE_RE.search(m.group(1))) is None:
             continue
         side = m_side.group(1).lower()
         m_spk = _XML_SPK_RE.search(m.group(1))
@@ -184,9 +180,7 @@ def _overlap(text: str, blob: str) -> float:
     return (sum(1 for g in grams if g in blob) / len(grams)) if grams else 0.0
 
 
-def _validate_calendar(
-    fact: c.ExtractedFactItem, base: dt.date | None, raw_text: str
-) -> c.ExtractedFactItem:
+def _validate_calendar(fact: FactItem, base: dt.date | None, raw_text: str) -> FactItem:
     parsed: dt.date | None = None
     if fact.trigger_date and _ISO_RE.match(fact.trigger_date.strip()):
         with contextlib.suppress(ValueError):
@@ -201,14 +195,12 @@ def _validate_calendar(
             with contextlib.suppress(ValueError):
                 parsed = dt.date(parsed.year + 1, parsed.month, parsed.day)
     trig = parsed.isoformat() if parsed is not None else None
-    remind = bool(fact.should_remind and (trig is not None or ok_lunar))
-    rec = fact.reminder_recurrence
+    remind, rec = bool(fact.should_remind and (trig or ok_lunar)), fact.reminder_recurrence
     cp = fact.model_copy()
     cp.title = _INJ_RE.sub("", fact.title).strip()
     cp.content = _INJ_RE.sub("", fact.content).strip()
-    cp.trigger_date, cp.is_lunar = trig, ok_lunar
+    cp.trigger_date, cp.is_lunar, cp.should_remind = trig, ok_lunar, remind
     cp.lunar_month, cp.lunar_day = (l_m, l_d) if ok_lunar else (None, None)
-    cp.should_remind = remind
     cp.reminder_recurrence = ("once" if rec == "none" else rec) if remind else "none"
     return cp
 
@@ -279,14 +271,21 @@ def normalize_extract_record_output(
         t_tier = eff_tier or (t_kp.tier if t_kp else None)
         sched_types = (FactType.EVENT, FactType.DATE)
         kept_b: list[FactItem] = []
+
+        def _only_r(txt: str) -> bool:
+            return bool(r_blob) and _overlap(txt, r_blob) >= 0.45 and _overlap(txt, l_blob) < 0.20
+
         for f in facts:
             if _PHATIC_RE.match(f.content.strip()):
                 continue
-            in_r = bool(r_blob) and _overlap(f.content, r_blob) >= 0.45
-            in_only_r = in_r and _overlap(f.content, l_blob) < 0.20
-            from_r = f.source_speaker is SourceSpeaker.USER_SELF or in_only_r
+            from_r = f.source_speaker is SourceSpeaker.USER_SELF or _only_r(f.content)
             is_sched = f.fact_type in sched_types and bool(f.should_remind or f.trigger_date)
             if not from_r:
+                if r_blob and l_blob and f.fact_type is not FactType.PROMISE:
+                    cls = [s.strip() for s in re.split(r"[，,；;]", f.content) if s.strip()]
+                    l_cls = [s for s in cls if not _only_r(s)]
+                    if 0 < len(l_cls) < len(cls):
+                        f = f.model_copy(update={"content": "，".join(l_cls)})
                 kept_b.append(f)
             elif t_tier is not Tier.SILVER and (f.fact_type is FactType.PROMISE or is_sched):
                 kept_b.append(f.model_copy(update={"fact_type": FactType.PROMISE}))
@@ -404,8 +403,9 @@ def normalize_extract_record_output(
     for j in journals:
         j_body = _INJ_RE.sub("", j.journal_body).strip()
         if is_attack and j_body:
-            sents = re.split(r"(?<=[。！？!?])", j_body)
-            j_body = "".join(s for s in sents if not _ATTACK_DROP_RE.search(s)).strip()
+            pts = re.split(r"(?<=[，,；;。！？!?])", j_body)
+            j_body = "".join(s for s in pts if not _ATTACK_DROP_RE.search(s)).strip(" ，,；;")
+            j_body = f"{j_body}。" if j_body and j_body[-1] not in "。！？!?" else j_body
         if j.person_id in distractors or not j_body:
             continue
         j_pid, j_men_raw, was_phantom = _clean_subj(j.person_id, j.person_mention, False)
@@ -416,14 +416,14 @@ def normalize_extract_record_output(
         if (j_uid, j_men, j_body) not in seen_j:
             seen_j.add((j_uid, j_men, j_body))
             cp_j = j.model_copy()
-            cp_j.person_id, cp_j.person_mention = j_uid, j_men
-            c_title = _INJ_RE.sub("", j.card_title).strip()
-            if is_attack and _ATTACK_DROP_RE.search(c_title):
-                c_title = f"记下与{j_men or '对方'}的摩擦事件"
-            cp_j.card_title, cp_j.journal_body = c_title, j_body
+            cp_j.person_id, cp_j.person_mention, cp_j.journal_body = j_uid, j_men, j_body
+            c_t = _INJ_RE.sub("", j.card_title).strip()
+            cp_j.card_title = (
+                f"记下与{j_men}的摩擦" if is_attack and _ATTACK_DROP_RE.search(c_t) else c_t
+            )
             aligned_j.append(cp_j)
     if is_attack and not facts and len(aligned_j) == 1:
-        j0, j_txt = aligned_j[0], aligned_j[0].journal_body[:280]
+        j0, j_txt = aligned_j[0], aligned_j[0].journal_body.rstrip("。")[:280]
         ev0 = FactItem(person_mention=j0.person_mention, fact_type=FactType.EVENT, content=j_txt)
         ev0.person_id, ev0.polarity = j0.person_id, Polarity.NEGATIVE
         facts = [ev0]
