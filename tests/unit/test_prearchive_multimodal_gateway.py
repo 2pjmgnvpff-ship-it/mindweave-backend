@@ -489,8 +489,8 @@ def test_prearchive_prompts_render_multimodal_instructions() -> None:
         user_input="老周嘴硬吃不了辣全捞清汤",
     )
     assert ext_rendered.version == "2.0.0"
-    assert (
-        "lifestyle_photo" in ext_rendered.rendered_text or "实拍照片" in ext_rendered.rendered_text
+    assert any(
+        tok in ext_rendered.rendered_text for tok in ("lifestyle_photo", "实拍照片", "生活照")
     )
     assert (
         "documentary_receipt" in ext_rendered.rendered_text or "凭证" in ext_rendered.rendered_text

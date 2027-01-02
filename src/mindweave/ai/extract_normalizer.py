@@ -61,6 +61,7 @@ _PHANTOM_RE = re.compile(
     r"(?:.+的(?:主人|物主|失主|拥有者|持有者|借出者|老板|老板娘|店主|店家|店员|服务员|司机|师傅|"
     r"外卖员|快递员|骑手|客服|主唱|歌手|乐手|作者|博主|网友|路人|陌生人|朋友|同事|同学|室友|对象|"
     r"前任|那个人|人|家伙|小哥|小姐姐|大叔|阿姨|姑娘|男生|女生)$|"
+    r".+(?:司机师傅|快递师傅|外卖师傅|代驾师傅|店老板|店员|服务员|外卖员|快递员|收银员)$|"
     r"^(?:那个|那位|这个|这位|某个|某位|某样|一个|一位|不知名|未知|神秘))"
 )
 
@@ -285,14 +286,17 @@ def normalize_extract_record_output(
         for f in facts:
             if _PHATIC_RE.match(f.content.strip()):
                 continue
-            in_r = (
-                bool(r_blob)
-                and _overlap(f.content, r_blob) >= 0.45
-                and _overlap(f.content, l_blob) < 0.20
+            in_r = bool(r_blob) and _overlap(f.content, r_blob) >= 0.45
+            from_r = f.source_speaker is SourceSpeaker.USER_SELF or (
+                in_r and _overlap(f.content, l_blob) < 0.20
             )
-            from_r = f.source_speaker is SourceSpeaker.USER_SELF or in_r
-            if not (from_r and (t_tier is Tier.SILVER or f.fact_type is not FactType.PROMISE)):
+            is_sched = f.fact_type in (FactType.EVENT, FactType.DATE) and bool(
+                f.should_remind or f.trigger_date
+            )
+            if not from_r:
                 kept_b.append(f)
+            elif t_tier is not Tier.SILVER and (f.fact_type is FactType.PROMISE or is_sched):
+                kept_b.append(f.model_copy(update={"fact_type": FactType.PROMISE}))
         facts = kept_b
     allowed = {kp.person_id for kp in kps}
     k_surf = {s.strip() for kp in kps for s in _surfaces(kp) if s.strip()}

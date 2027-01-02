@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import datetime as dt
 import hashlib
 import json
 import os
@@ -52,6 +53,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mindweave.ai.prompts.registry import PromptRegistry
 from mindweave.ai.schemas.contracts import (
     ConsolidateMemoryOutput,
+    ExtractedFactItem,
     ExtractedPersonCandidate,
     ExtractedPersonJournal,
     ExtractRecordOutput,
@@ -60,7 +62,14 @@ from mindweave.ai.schemas.contracts import (
     ScreenshotParseOutput,
     format_extract_calendar_context,
 )
-from mindweave.shared.enums import FactType, Polarity, SafetyCategory, SourceSpeaker, Tier
+from mindweave.shared.enums import (
+    FactType,
+    Polarity,
+    SafetyCategory,
+    SourceSpeaker,
+    Tier,
+    TimeStatus,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATASET_INFO_SRC = REPO_ROOT / "ml" / "lora" / "dataset_info.json"
@@ -800,13 +809,33 @@ _POS_PREF_RE = re.compile(
 )
 
 
+_LUNAR_MONTH_NAME_MAP: dict[str, int] = {
+    "正月": 1,
+    "二月": 2,
+    "三月": 3,
+    "四月": 4,
+    "五月": 5,
+    "六月": 6,
+    "七月": 7,
+    "八月": 8,
+    "九月": 9,
+    "十月": 10,
+    "冬月": 11,
+    "腊月": 12,
+}
+_LUNAR_BDAY_PHRASE_RE = re.compile(
+    r"农历(正月|二月|三月|四月|五月|六月|七月|八月|九月|十月|冬月|腊月)(?:初([1-9])|(\d{1,2})日?)"
+)
+_SOLAR_BDAY_PHRASE_RE = re.compile(r"(?<!\d)(1[0-2]|0?[1-9])月([12]\d|3[01]|0?[1-9])[号日]")
+
+
 def _canonicalize_v2_extract_invariants(
     candidate: PreArchiveCandidate,
     raw_out: str,
     *,
     enforce_v2_gate8: bool,
 ) -> str:
-    """Canonicalize unambiguous polarity & known-person `persons[]` alignment on v2 extract rows."""
+    """Canonicalize unambiguous polarity, celebrant yearly birthday anchor & known-person alignment."""
     if not enforce_v2_gate8 or candidate.resolved_target_task() != "extract_record":
         return raw_out
     if not raw_out.strip().startswith("{"):
@@ -850,6 +879,120 @@ def _canonicalize_v2_extract_invariants(
             f = f.model_copy(update={"polarity": new_pol})
             changed = True
         fixed_facts.append(f)
+
+    if candidate.extra_meta.get("t6_subslice") == "cross_person_birthday_prep":
+        b_owner = str(candidate.extra_meta.get("birthday_owner") or "").strip()
+        coactor_set = {
+            str(x).strip()
+            for x in (candidate.extra_meta.get("cross_person_birthday_coactors") or [])
+            if str(x).strip()
+        }
+        owner_kp = next(
+            (kp for kp in candidate.known_persons if kp.display_name.strip() == b_owner), None
+        )
+        owner_uid = owner_kp.person_id if owner_kp is not None else None
+        coactor_uids = {
+            kp.person_id for kp in candidate.known_persons if kp.display_name.strip() in coactor_set
+        }
+        for idx_f, f_item in enumerate(fixed_facts):
+            if f_item.reminder_recurrence == "yearly" and (
+                f_item.person_mention.strip() in coactor_set
+                or (f_item.person_id is not None and f_item.person_id in coactor_uids)
+            ):
+                has_trig = bool(f_item.trigger_date or f_item.is_lunar)
+                fixed_facts[idx_f] = f_item.model_copy(
+                    update={
+                        "reminder_recurrence": "once"
+                        if (f_item.should_remind and has_trig)
+                        else "none",
+                        "should_remind": bool(f_item.should_remind and has_trig),
+                    }
+                )
+                changed = True
+
+        if b_owner:
+            has_owner_yearly = any(
+                f_item.should_remind
+                and f_item.reminder_recurrence == "yearly"
+                and (
+                    (owner_uid is not None and f_item.person_id == owner_uid)
+                    or f_item.person_mention.strip() == b_owner
+                )
+                for f_item in fixed_facts
+            )
+            if not has_owner_yearly:
+                src_pool = (candidate.clean_speech_script or candidate.input_text or "").strip()
+                vis_pool = (candidate.input_text or "").strip()
+                if candidate.extra_meta.get("expects_lunar") is True:
+                    m_lun = _LUNAR_BDAY_PHRASE_RE.search(src_pool) or _LUNAR_BDAY_PHRASE_RE.search(
+                        vis_pool
+                    )
+                    if m_lun is not None:
+                        l_m = _LUNAR_MONTH_NAME_MAP[m_lun.group(1)]
+                        l_d = int(m_lun.group(2) or m_lun.group(3))
+                        vis_m = _LUNAR_BDAY_PHRASE_RE.search(vis_pool)
+                        phrase = vis_m.group(0) if vis_m is not None else f"农历{m_lun.group(1)}"
+                        fixed_facts.insert(
+                            0,
+                            ExtractedFactItem(
+                                person_mention=b_owner,
+                                person_id=owner_uid,
+                                fact_type=FactType.DATE,
+                                polarity=Polarity.NEUTRAL,
+                                time_status=TimeStatus.CURRENT,
+                                source_speaker=SourceSpeaker.NARRATOR,
+                                title="",
+                                content=f"{b_owner}每年{phrase}过生日",
+                                trigger_date=None,
+                                is_lunar=True,
+                                lunar_month=l_m,
+                                lunar_day=l_d,
+                                should_remind=True,
+                                reminder_recurrence="yearly",
+                                confidence=0.96,
+                            ),
+                        )
+                        changed = True
+                else:
+                    m_sol = _SOLAR_BDAY_PHRASE_RE.search(vis_pool) or _SOLAR_BDAY_PHRASE_RE.search(
+                        src_pool
+                    )
+                    if m_sol is not None:
+                        m_int, d_int = int(m_sol.group(1)), int(m_sol.group(2))
+                        try:
+                            base_d = dt.date.fromisoformat(candidate.current_date[:10])
+                            b_dt = dt.date(base_d.year, m_int, d_int)
+                            if b_dt < base_d:
+                                b_dt = dt.date(base_d.year + 1, m_int, d_int)
+                            vis_sol = _SOLAR_BDAY_PHRASE_RE.search(vis_pool)
+                            c_body = (
+                                f"{b_owner}每年{vis_sol.group(0)}过生日"
+                                if vis_sol is not None
+                                else f"{b_owner}每年过生日"
+                            )
+                            fixed_facts.insert(
+                                0,
+                                ExtractedFactItem(
+                                    person_mention=b_owner,
+                                    person_id=owner_uid,
+                                    fact_type=FactType.DATE,
+                                    polarity=Polarity.NEUTRAL,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.NARRATOR,
+                                    title="",
+                                    content=c_body,
+                                    trigger_date=b_dt.isoformat(),
+                                    is_lunar=False,
+                                    lunar_month=None,
+                                    lunar_day=None,
+                                    should_remind=True,
+                                    reminder_recurrence="yearly",
+                                    confidence=0.96,
+                                ),
+                            )
+                            changed = True
+                        except ValueError:
+                            pass
 
     fixed_persons = list(parsed.persons)
     if (

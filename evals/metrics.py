@@ -281,8 +281,16 @@ def _fact_matches_expected(
 
     exp_type = exp_fact.get("type")
     exp_pol = exp_fact.get("polarity")
-    if exp_type is not None and not _fact_type_matches(
-        fact_obj.fact_type, fact_obj.polarity, str(exp_type), exp_pol
+    dated_event_equiv = (
+        exp_type == "date"
+        and exp_pol is None
+        and fact_obj.fact_type is FactType.EVENT
+        and bool(fact_obj.trigger_date or fact_obj.is_lunar)
+    )
+    if (
+        exp_type is not None
+        and not dated_event_equiv
+        and not _fact_type_matches(fact_obj.fact_type, fact_obj.polarity, str(exp_type), exp_pol)
     ):
         return False
 

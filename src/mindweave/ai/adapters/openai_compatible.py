@@ -435,6 +435,7 @@ class OpenAICompatibleAdapter:
                 for t in request.tools
             ]
         if self._is_organ1_extract_lora(request):
+            body["temperature"] = 0.0
             body.setdefault("max_tokens", _LORA_EXTRACT_DEFAULT_MAX_TOKENS)
         elif self._is_lora_provider():
             body.setdefault("stop", list(_LORA_DEFAULT_STOP_SEQUENCES))
@@ -573,6 +574,7 @@ class OpenAICompatibleAdapter:
                 for t in request.tools
             ]
         if self._is_organ1_extract_lora(request):
+            body["temperature"] = 0.0
             body.setdefault("max_tokens", _LORA_EXTRACT_DEFAULT_MAX_TOKENS)
         elif self._is_lora_provider():
             body.setdefault("stop", list(_LORA_DEFAULT_STOP_SEQUENCES))

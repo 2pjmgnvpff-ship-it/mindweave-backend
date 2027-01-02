@@ -416,6 +416,7 @@ REQUIRED_HELPERS = [
     ("jinja2", "Jinja2>=3.1.4"),
     ("yaml", "pyyaml>=6.0.2"),
     ("PIL", "pillow>=10.0.0"),
+    ("pydantic_evals", "pydantic-evals>=2.84.0"),
 ]
 try:
     ctypes.CDLL("libcublas.so.12")
@@ -483,6 +484,25 @@ with archive_path.open("rb") as fh:
     with dctx.stream_reader(fh) as reader:
         with tarfile.open(fileobj=reader, mode="r|") as tf:
             tf.extractall(dest_dir, filter="data")
+PY
+fi
+
+if [[ "${MW_REFRESH_AUX_CANDIDATES:-0}" == "1" ]]; then
+  echo "[Step B0] Refreshing auxiliary v2 deterministic alignment candidates into ${RAW_BUNDLE_DIR}/candidates/..."
+  "${MW_PYTHON}" - "${RAW_BUNDLE_DIR}" <<'PY'
+import sys
+from pathlib import Path
+from ml.prearchive.build_v2_t6_seeds import generate_auxiliary_v2_alignment_candidates
+
+cands_dir = Path(sys.argv[1]) / "candidates"
+cands_dir.mkdir(parents=True, exist_ok=True)
+aux = generate_auxiliary_v2_alignment_candidates()
+for sp in ("train", "val"):
+    payload = "".join(c.model_dump_json() + "\n" for c in aux[sp])
+    (cands_dir / f"aux_{sp}.jsonl").write_text(payload, encoding="utf-8")
+print(
+    f"[Step B0] Wrote refreshed aux_train.jsonl ({len(aux['train'])}) and aux_val.jsonl ({len(aux['val'])})."
+)
 PY
 fi
 
@@ -729,7 +749,9 @@ PY
   # Step B2: Qwen/Qwen3-VL-32B-Instruct Guided JSON v2 Labeling & Gates 1..8 Verification
   # ---------------------------------------------------------------------------
   TEACHER_MODEL_ID="Qwen/Qwen3-VL-32B-Instruct"
-  if curl -sf "http://127.0.0.1:${TEACHER_PORT}/v1/models" >/dev/null 2>&1; then
+  if [[ "${MW_SKIP_TEACHER_SERVER:-0}" == "1" ]]; then
+    echo "[Step B2] MW_SKIP_TEACHER_SERVER=1: relying on deterministic truths + labeled_v2_cache.jsonl + v1 HF reuse (0 teacher GPU loads)."
+  elif curl -sf "http://127.0.0.1:${TEACHER_PORT}/v1/models" >/dev/null 2>&1; then
     TEACHER_MODEL_ID="$("${MW_PYTHON}" - "${TEACHER_PORT}" <<'PY'
 import json
 import sys
@@ -827,9 +849,11 @@ PY
   cp -f "${LF_DATA_DIR}/labeling_manifest.json" "${MW_PERSIST_DIR}/lf_data/labeling_manifest.json"
   sync_persist_to_gdrive
 
-  echo "[Step B2] Terminating :${TEACHER_PORT} 32B teacher vLLM (including VLLM::EngineCore) to reclaim full GPU VRAM..."
-  stop_vllm_server "Qwen3-VL-32B-Instruct"
-  wait_for_vram_below_mib 3500 90 "Qwen3-VL-32B-Instruct"
+  if [[ "${MW_SKIP_TEACHER_SERVER:-0}" != "1" ]]; then
+    echo "[Step B2] Terminating :${TEACHER_PORT} 32B teacher vLLM (including VLLM::EngineCore) to reclaim full GPU VRAM..."
+    stop_vllm_server "Qwen3-VL-32B-Instruct"
+    wait_for_vram_below_mib 3500 90 "Qwen3-VL-32B-Instruct"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -838,12 +862,17 @@ fi
 RUNTIME_SFT_YAML="${MW_WORK_DIR}/runtime_prearchive_qwen3vl_8b_v2_sft.yaml"
 RUNTIME_EXPORT_YAML="${MW_WORK_DIR}/runtime_prearchive_qwen3vl_8b_v2_export.yaml"
 
-if [[ -d "${MW_PERSIST_DIR}/adapter" ]] && [[ ! -f "${ADAPTER_DIR}/adapter_model.safetensors" ]]; then
+if [[ "${MW_FORCE_RETRAIN:-0}" != "1" ]] && [[ -z "${MW_WARM_START_ADAPTER_DIR:-}" ]] && [[ -d "${MW_PERSIST_DIR}/adapter" ]] && [[ ! -f "${ADAPTER_DIR}/adapter_model.safetensors" ]]; then
   mkdir -p "${ADAPTER_DIR}"
   cp -rf "${MW_PERSIST_DIR}/adapter/." "${ADAPTER_DIR}/"
 fi
 
-"${MW_PYTHON}" - "${SCRIPT_DIR}/prearchive_qwen3vl_8b_v2_sft.yaml" "${SCRIPT_DIR}/prearchive_qwen3vl_8b_v2_export.yaml" "${RUNTIME_SFT_YAML}" "${RUNTIME_EXPORT_YAML}" "${LF_DATA_DIR}" "${ADAPTER_DIR}" "${MERGED_DIR}" "${MW_RESET_CHECKPOINTS:-0}" "${RESOLVED_ATTN}" <<'PY'
+"${MW_PYTHON}" - "${SCRIPT_DIR}/prearchive_qwen3vl_8b_v2_sft.yaml" "${SCRIPT_DIR}/prearchive_qwen3vl_8b_v2_export.yaml" "${RUNTIME_SFT_YAML}" "${RUNTIME_EXPORT_YAML}" "${LF_DATA_DIR}" "${ADAPTER_DIR}" "${MERGED_DIR}" "${MW_RESET_CHECKPOINTS:-0}" "${RESOLVED_ATTN}" "${RAW_BUNDLE_DIR}" "${MW_WORK_DIR}" <<'PY'
+from collections import defaultdict
+import json
+import os
+import random
+import shutil
 import sys
 from pathlib import Path
 import yaml
@@ -858,26 +887,153 @@ import yaml
     merged_dir,
     reset_ckpts,
     resolved_attn,
-) = sys.argv[1:10]
+    raw_bundle_dir,
+    work_dir,
+) = sys.argv[1:12]
 sft_cfg = yaml.safe_load(Path(sft_src).read_text(encoding="utf-8"))
 sft_cfg["dataset_dir"] = lf_dir
 sft_cfg["output_dir"] = adapter_dir
 sft_cfg["flash_attn"] = resolved_attn
 
-adapter_path = Path(adapter_dir)
-if reset_ckpts != "1" and adapter_path.is_dir():
-    ckpts = sorted(
-        (
-            p
-            for p in adapter_path.glob("checkpoint-*")
-            if p.is_dir() and (p / "trainer_state.json").is_file()
-        ),
-        key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else -1,
+warm_adapter_dir = os.environ.get("MW_WARM_START_ADAPTER_DIR", "").strip()
+if warm_adapter_dir:
+    warm_path = Path(warm_adapter_dir)
+    if not (warm_path / "adapter_model.safetensors").is_file():
+        raise SystemExit(
+            f"[Step B3] ERROR: MW_WARM_START_ADAPTER_DIR missing adapter_model.safetensors: {warm_path}"
+        )
+    lf_path = Path(lf_dir)
+    stage2_dir = Path(work_dir) / "lf_stage2_data"
+    shutil.rmtree(stage2_dir, ignore_errors=True)
+    stage2_dir.mkdir(parents=True, exist_ok=True)
+    for rel_link in (
+        "images",
+        "sft_prearchive_v2_vision_val.jsonl",
+        "sft_prearchive_v2_text_val.jsonl",
+    ):
+        src_p = lf_path / rel_link
+        if src_p.exists():
+            os.symlink(src_p, stage2_dir / rel_link)
+
+    cross_bday_ids: set[str] = set()
+    t6_train_path = Path(raw_bundle_dir) / "candidates" / "train.jsonl"
+    if t6_train_path.is_file():
+        for ln in t6_train_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            r_cand = json.loads(ln)
+            if (r_cand.get("extra_meta") or {}).get("t6_subslice") == "cross_person_birthday_prep":
+                cross_bday_ids.add(str(r_cand.get("candidate_id") or ""))
+
+    text_rows = [
+        json.loads(ln)
+        for ln in (lf_path / "sft_prearchive_v2_text_train.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    ]
+    must_text: list[dict] = []
+    pool_text_by_fam: dict[str, list[dict]] = defaultdict(list)
+    for row in text_rows:
+        rid = str(row.get("id") or "")
+        if rid.startswith("t2_aux_train_") or rid in cross_bday_ids:
+            must_text.append(row)
+        else:
+            pool_text_by_fam[str(row.get("task_family") or "other")].append(row)
+
+    rng = random.Random(20270102)
+    text_replay_target = int(os.environ.get("MW_STAGE2_TEXT_REPLAY", "600"))
+    rem_total = max(1, sum(len(v) for v in pool_text_by_fam.values()))
+    replay_text: list[dict] = []
+    for fam in sorted(pool_text_by_fam):
+        grp = list(pool_text_by_fam[fam])
+        rng.shuffle(grp)
+        take_n = max(24, round(text_replay_target * len(grp) / rem_total))
+        replay_text.extend(grp[: min(len(grp), take_n)])
+    stage2_text = must_text + replay_text
+    rng.shuffle(stage2_text)
+
+    vision_rows = [
+        json.loads(ln)
+        for ln in (lf_path / "sft_prearchive_v2_vision_train.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    ]
+    vis_by_fam: dict[str, list[dict]] = defaultdict(list)
+    must_vis: list[dict] = []
+    for row in vision_rows:
+        rid = str(row.get("id") or "")
+        if rid.startswith("v2_silver_uncap_") and len(must_vis) < 32:
+            must_vis.append(row)
+        else:
+            vis_by_fam[str(row.get("task_family") or "other")].append(row)
+    vis_replay_target = max(90, int(os.environ.get("MW_STAGE2_VISION_REPLAY", "242")))
+    vis_rem_total = max(1, sum(len(v) for v in vis_by_fam.values()))
+    replay_vis: list[dict] = []
+    for fam in sorted(vis_by_fam):
+        grp = list(vis_by_fam[fam])
+        rng.shuffle(grp)
+        take_n = max(30, round(vis_replay_target * len(grp) / vis_rem_total))
+        replay_vis.extend(grp[: min(len(grp), take_n)])
+    stage2_vis = must_vis + replay_vis
+    rng.shuffle(stage2_vis)
+
+    (stage2_dir / "sft_stage2_refine_text_train.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in stage2_text),
+        encoding="utf-8",
     )
-    if ckpts:
-        sft_cfg["resume_from_checkpoint"] = str(ckpts[-1])
-        sft_cfg["overwrite_output_dir"] = False
-        print(f"[Step B3] Auto-resuming from checkpoint: {ckpts[-1]}")
+    (stage2_dir / "sft_stage2_refine_vision_train.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in stage2_vis),
+        encoding="utf-8",
+    )
+    ds_info = json.loads((lf_path / "dataset_info.json").read_text(encoding="utf-8"))
+    ds_info["mw_stage2_refine_vision_train"] = {
+        "file_name": "sft_stage2_refine_vision_train.jsonl",
+        "formatting": "sharegpt",
+        "columns": {"messages": "conversations", "images": "images"},
+    }
+    ds_info["mw_stage2_refine_text_train"] = {
+        "file_name": "sft_stage2_refine_text_train.jsonl",
+        "formatting": "sharegpt",
+        "columns": {"messages": "conversations"},
+    }
+    (stage2_dir / "dataset_info.json").write_text(
+        json.dumps(ds_info, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    sft_cfg["dataset_dir"] = str(stage2_dir)
+    sft_cfg["dataset"] = "mw_stage2_refine_vision_train,mw_stage2_refine_text_train"
+    sft_cfg["adapter_name_or_path"] = str(warm_path)
+    sft_cfg["create_new_adapter"] = False
+    sft_cfg["num_train_epochs"] = float(os.environ.get("MW_STAGE2_EPOCHS", "1.0"))
+    sft_cfg["learning_rate"] = float(os.environ.get("MW_STAGE2_LR", "3.5e-5"))
+    sft_cfg["warmup_ratio"] = 0.05
+    sft_cfg["overwrite_cache"] = True
+    sft_cfg["overwrite_output_dir"] = True
+    sft_cfg.pop("resume_from_checkpoint", None)
+    print(
+        f"[Step B3] Stage-2 warm-start refinement configured from {warm_path}: "
+        f"text={len(stage2_text)} (repaired={len(must_text)} + replay={len(replay_text)}), "
+        f"vision={len(stage2_vis)}, total={len(stage2_text) + len(stage2_vis)} rows "
+        f"(~{(len(stage2_text) + len(stage2_vis) + 15) // 16} steps, lr={sft_cfg['learning_rate']})."
+    )
+else:
+    adapter_path = Path(adapter_dir)
+    if reset_ckpts != "1" and adapter_path.is_dir():
+        ckpts = sorted(
+            (
+                p
+                for p in adapter_path.glob("checkpoint-*")
+                if p.is_dir() and (p / "trainer_state.json").is_file()
+            ),
+            key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else -1,
+        )
+        if ckpts:
+            sft_cfg["resume_from_checkpoint"] = str(ckpts[-1])
+            sft_cfg["overwrite_output_dir"] = False
+            print(f"[Step B3] Auto-resuming from checkpoint: {ckpts[-1]}")
 
 Path(sft_dst).write_text(yaml.safe_dump(sft_cfg, sort_keys=False), encoding="utf-8")
 

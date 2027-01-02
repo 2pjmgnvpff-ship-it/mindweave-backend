@@ -2359,3 +2359,132 @@ def test_five_pillar_sft_alignment_verifiers_and_reconstruction() -> None:
     v_collapsed = verify_labeled_sample(cand_mixed_pref, collapsed_pref_out, enforce_v2_gate8=True)
     assert not v_collapsed.passed
     assert v_collapsed.failed_gate == "gate8_v2_journal_and_recurrence"
+
+
+def test_aux_v2_deterministic_outputs_and_cross_birthday_canonicalization_pass_all_gates() -> None:
+    from ml.prearchive.build_v2_t6_seeds import (
+        generate_auxiliary_v2_alignment_candidates,
+        generate_t6_candidates,
+    )
+    from ml.prearchive.teacher_label_and_verify import (
+        _canonicalize_v2_extract_invariants,
+        _verify_semantic_and_anti_memo,
+    )
+    from ml.prearchive.verifiers import NgramDeduplicator
+
+    aux = generate_auxiliary_v2_alignment_candidates()
+    det_t2_count = 0
+    past_fact_count = 0
+    zero_person_count = 0
+    fact_types: Counter[str] = Counter()
+
+    for sp in ("train", "val"):
+        split_dedup = NgramDeduplicator(threshold=0.55)
+        for cand in aux[sp]:
+            if not cand.deterministic_output_json:
+                continue
+            enforce_g8 = cand.resolved_target_task() == "extract_record"
+            verdict = verify_labeled_sample(
+                cand,
+                cand.deterministic_output_json,
+                deduplicator=split_dedup,
+                enforce_v2_gate8=enforce_g8,
+            )
+            assert verdict.passed and verdict.parsed_payload is not None, (
+                f"Aux det row {cand.candidate_id} ({cand.extra_meta.get('t2_subslice')}) "
+                f"failed {verdict.failed_gate}: {verdict.reasons}\ninput={cand.input_text}"
+            )
+            sem_ok, sem_reasons, norm_payload = _verify_semantic_and_anti_memo(
+                cand, verdict.parsed_payload
+            )
+            assert sem_ok, f"Aux det row {cand.candidate_id} failed semantic check: {sem_reasons}"
+            if cand.task_family == "T2_chat_pragmatics":
+                det_t2_count += 1
+                assert isinstance(norm_payload, ExtractRecordOutput)
+                if not norm_payload.persons:
+                    zero_person_count += 1
+                for f in norm_payload.facts:
+                    fact_types[f.fact_type.value] += 1
+                    if f.time_status.value == "past":
+                        past_fact_count += 1
+
+    assert det_t2_count == 360
+    assert past_fact_count >= 25
+    assert zero_person_count == 28
+
+    t6_small = generate_t6_candidates(quotas={"train": 30, "val": 10, "holdout": 5})
+    bday_checked = 0
+    for sp in ("train", "val"):
+        for cand in t6_small[sp]:
+            if cand.extra_meta.get("t6_subslice") != "cross_person_birthday_prep":
+                continue
+            b_owner = str(cand.extra_meta["birthday_owner"])
+            coactors = [str(x) for x in cand.extra_meta["cross_person_birthday_coactors"]]
+            kp_by_name = {kp.display_name: kp for kp in cand.known_persons}
+            exp_tiers = cand.extra_meta.get("expected_suggested_tiers") or {}
+            all_bday_names = [b_owner, *coactors]
+            new_names = [nm for nm in all_bday_names if nm not in kp_by_name]
+            # Simulate a 32B teacher output that omitted the celebrant's yearly FactType.DATE
+            # and erroneously marked a co-actor's prep task as yearly
+            incomplete_out = ExtractRecordOutput(
+                needs_disambiguation=bool(new_names),
+                suggest_new_person=new_names[0] if new_names else None,
+                suggest_new_persons=new_names,
+                persons=[
+                    ExtractedPersonCandidate(
+                        mention=nm,
+                        matched_person_id=kp_by_name[nm].person_id if nm in kp_by_name else None,
+                        is_new_person=(nm not in kp_by_name),
+                        suggested_tier=(
+                            Tier(exp_tiers[nm])
+                            if isinstance(exp_tiers, dict) and nm in exp_tiers
+                            else (kp_by_name[nm].tier if nm in kp_by_name else Tier.CRYSTAL)
+                        ),
+                        suggested_role_tag=kp_by_name[nm].role_tag if nm in kp_by_name else "朋友",
+                    )
+                    for nm in all_bday_names
+                ],
+                person_journals=[
+                    ExtractedPersonJournal(
+                        person_mention=nm,
+                        person_id=kp_by_name[nm].person_id if nm in kp_by_name else None,
+                        card_title=f"筹备{b_owner}庆生聚会",
+                        journal_body=f"刚和大家商量好给{b_owner}准备生日聚会与礼物安排，各自记下了分工细节。",
+                    )
+                    for nm in all_bday_names
+                ],
+                facts=[
+                    ExtractedFactItem(
+                        person_mention=coactors[0],
+                        person_id=(
+                            kp_by_name[coactors[0]].person_id if coactors[0] in kp_by_name else None
+                        ),
+                        fact_type=FactType.EVENT,
+                        content=f"商量给{b_owner}庆生当天分工准备礼物",
+                        trigger_date="2026-11-18",
+                        should_remind=True,
+                        reminder_recurrence="yearly",
+                    )
+                ],
+            ).model_dump_json()
+
+            canon_raw = _canonicalize_v2_extract_invariants(
+                cand, incomplete_out, enforce_v2_gate8=True
+            )
+            v_bday = verify_labeled_sample(cand, canon_raw, enforce_v2_gate8=True)
+            assert v_bday.passed and isinstance(v_bday.parsed_payload, ExtractRecordOutput), (
+                f"Canonicalized bday {cand.candidate_id} failed {v_bday.failed_gate}: {v_bday.reasons}"
+            )
+            parsed_bday = v_bday.parsed_payload
+            assert any(
+                f.person_mention == b_owner
+                and f.should_remind
+                and f.reminder_recurrence == "yearly"
+                for f in parsed_bday.facts
+            )
+            assert not any(
+                f.person_mention in coactors and f.reminder_recurrence == "yearly"
+                for f in parsed_bday.facts
+            )
+            bday_checked += 1
+    assert bday_checked >= 6

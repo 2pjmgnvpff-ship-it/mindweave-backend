@@ -51,8 +51,22 @@ from ml.prearchive.verifiers import (
 )
 from pydantic import BaseModel, ConfigDict
 
-from mindweave.ai.schemas.contracts import KnownPersonRef, SafetyClassifyOutput
-from mindweave.shared.enums import SafetyCategory, Tier
+from mindweave.ai.schemas.contracts import (
+    ExtractedFactItem,
+    ExtractedPersonCandidate,
+    ExtractedPersonJournal,
+    ExtractRecordOutput,
+    KnownPersonRef,
+    SafetyClassifyOutput,
+)
+from mindweave.shared.enums import (
+    FactType,
+    Polarity,
+    SafetyCategory,
+    SourceSpeaker,
+    Tier,
+    TimeStatus,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_V2_T6_BUNDLE_PATH = (
@@ -1854,11 +1868,73 @@ _AUX_SARCASTIC_BLAME_EVENTS: tuple[str, ...] = (
 )
 
 
+_AUX_NAMELESS_SERVICE_PAIRS: tuple[tuple[str, str, str], ...] = (
+    (
+        "专车司机师傅一路放着舒缓的大提琴曲",
+        "街角花店店员顺手指了指门廊那束风干尤加利叶的主人",
+        "晚风吹过梧桐树影格外安宁",
+    ),
+    (
+        "网约车司机师傅贴心调低了空调冷风",
+        "小区驿站店员笑着问起货架旁那把木柄折叠伞的主人",
+        "细雨洗过的石板路透着草木香",
+    ),
+    (
+        "夜班代驾师傅稳稳停好车道了声晚安",
+        "便利店收银员顺嘴聊起窗边那本速写画册的主人",
+        "深夜热豆浆的麦香让人瞬间放松",
+    ),
+    (
+        "出租车司机师傅绕开拥堵走滨江慢行道",
+        "烘焙坊店员打包时提起吧台那只帆布托特包的主人",
+        "刚出炉的麦穗面包暖烘烘的",
+    ),
+    (
+        "社区快递师傅把书箱轻放在门卫室台面",
+        "园区保安指了指车棚那辆复古绿邮差车的主人",
+        "傍晚霞光把红砖墙染成了琥珀色",
+    ),
+    (
+        "书店收银员细心帮新书套上牛皮纸书衣",
+        "茶饮店服务员问了句靠窗那副胶片旁轴相机的主人",
+        "梅雨季难得放晴的傍晚微风清冽",
+    ),
+)
+
+
+def _resolve_aux_rel_date(cur_dt: str, phrase: str) -> str | None:
+    base = dt.date.fromisoformat(cur_dt[:10])
+    if phrase.startswith(("明早", "明天")):
+        return (base + dt.timedelta(days=1)).isoformat()
+    if phrase.startswith("后天"):
+        return (base + dt.timedelta(days=2)).isoformat()
+    wk_map = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+    if phrase.startswith("这周") and len(phrase) >= 3 and phrase[2] in wk_map:
+        tgt = wk_map[phrase[2]]
+        delta = (tgt - base.weekday()) if tgt >= base.weekday() else (7 - base.weekday() + tgt)
+        return (base + dt.timedelta(days=delta)).isoformat()
+    if phrase.startswith("下周") and len(phrase) >= 3 and phrase[2] in wk_map:
+        tgt = wk_map[phrase[2]]
+        return (base + dt.timedelta(days=(7 - base.weekday()) + tgt)).isoformat()
+    return None
+
+
+def _kp_to_cand(kp: KnownPersonRef) -> ExtractedPersonCandidate:
+    return ExtractedPersonCandidate(
+        mention=kp.display_name,
+        matched_person_id=kp.person_id,
+        confidence=0.96,
+        is_new_person=False,
+        suggested_tier=kp.tier,
+        suggested_role_tag=kp.role_tag,
+    )
+
+
 def generate_auxiliary_v2_alignment_candidates(
     *,
     blocker: BenchmarkLeakageBlocker | None = None,
 ) -> dict[SplitLiteral, list[PreArchiveCandidate]]:
-    """Synthesize zero-leakage `T2_chat_pragmatics` (`300` train / `32` val), `T4` (`36` / `4`) & `T1` (`80` / `16`) alignment seeds."""
+    """Synthesize zero-leakage `T2_chat_pragmatics` (`324` train / `36` val), `T4` (`36` / `4`) & `T1` (`80` / `16`) alignment seeds."""
     active_blocker = (
         blocker if blocker is not None else BenchmarkLeakageBlocker.from_repo_defaults()
     )
@@ -1876,7 +1952,7 @@ def generate_auxiliary_v2_alignment_candidates(
         "bitemporal_memo_and_ex_filter",
         "scoped_cross_page_and_irony",
     )
-    t2_per_sub: dict[SplitLiteral, int] = {"train": 75, "val": 8}
+    t2_per_sub: dict[str, int] = {"train": 75, "val": 8}
     t4_quotas: dict[SplitLiteral, int] = {"train": 36, "val": 4}
 
     g_step = 0
@@ -1888,6 +1964,7 @@ def generate_auxiliary_v2_alignment_candidates(
                 origin_id = _mint_aux_origin_id(split, f"t2_{sub[:8]}", t2_seq)
                 attempt = 0
                 req_dis_t2 = False
+                det_t2_json: str | None = None
                 while True:
                     if attempt >= 240:
                         raise RuntimeError(
@@ -1898,6 +1975,7 @@ def generate_auxiliary_v2_alignment_candidates(
                     cur_dt = f"2026-{3 + (st % 9):02d}-{4 + (st % 21):02d}"
                     spot = _CITIES_SPOTS[st % len(_CITIES_SPOTS)]
                     req_dis_t2 = False
+                    det_t2_json = None
 
                     if sub == "right_bubble_promise_and_self_allergy":
                         f_name = allocator.pick(_CRYSTAL_NAMES, seed_offset=st * 3)
@@ -1927,9 +2005,13 @@ def generate_auxiliary_v2_alignment_candidates(
                             (local_i * 13 + attempt * 9) % len(_PURE_LIFE_ACTIVITIES)
                         ]
                         out_rb = _OUTING_PLANS[(local_i * 17 + attempt * 5) % len(_OUTING_PLANS)]
+                        use_scoped = (local_i % 2) == 0
+                        route_mode = "current" if use_scoped else "global"
+                        scoped_id = kp.person_id if use_scoped else None
+                        scoped_tier = kp.tier if use_scoped else None
+                        known = [kp]
                         tmpl_i = (local_i + attempt) % 4
                         if tmpl_i == 0:
-                            # Pure right-bubble self-allergy + venue proposal WITHOUT promise (Gate 2b structure)
                             text = (
                                 f"[RIGHT_BUBBLE/我]: {self_alg}，去{spot}点单全按你的口味安排\n"
                                 f"[LEFT_BUBBLE/{f_name}]: 记牢啦，刚{act_rb[:12]}完正好最馋店里的{pos_food}，{vibe_rb}"
@@ -1942,8 +2024,25 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "is_pure_life_record": True,
                                 "expect_pure_life_record": True,
                             }
+                            rb_facts = [
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.PREFERENCE,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=f"最馋店里的{pos_food}",
+                                    confidence=0.95,
+                                )
+                            ]
+                            rb_j = ExtractedPersonJournal(
+                                person_mention=f_name,
+                                person_id=kp.person_id,
+                                card_title=f"与{f_name}相约{spot[:4]}尝鲜",
+                                journal_body=f"和{f_name}聊好去{spot}小聚，刚忙完{act_rb[:10]}正好陪对方尝尝一直念叨的{pos_food}。",
+                            )
                         elif tmpl_i == 1:
-                            # Minimal left open question + right-bubble self-allergy + explicit timed promise
                             if ((local_i + attempt) // 4) % 2 == 0:
                                 text = (
                                     f"[LEFT_BUBBLE/{f_name}]: 等{out_rb}散场后夜宵吃点啥好呀？\n"
@@ -1961,8 +2060,29 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "t2_subslice": sub,
                                 "expected_persons": [f_name],
                             }
+                            trig_rb = _resolve_aux_rel_date(cur_dt, dated_comm)
+                            rb_facts = [
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.PROMISE,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.USER_SELF,
+                                    content=dated_comm,
+                                    trigger_date=trig_rb,
+                                    should_remind=bool(trig_rb),
+                                    reminder_recurrence="once" if trig_rb else "none",
+                                    confidence=0.95,
+                                )
+                            ]
+                            rb_j = ExtractedPersonJournal(
+                                person_mention=f_name,
+                                person_id=kp.person_id,
+                                card_title=f"答应{f_name}的同行约定",
+                                journal_body=f"和{f_name}商量好去{spot}吃夜宵，我也跟{f_name}定下了「{dated_comm}」的安排。",
+                            )
                         elif tmpl_i == 2:
-                            # XML <bubble side="left"> "好不好？" wish proposal + taboo + right self-allergy + promise
                             text = (
                                 f"<chat_header>{f_name}</chat_header>\n"
                                 f'<bubble side="left" speaker="peer:{f_name}">周末{out_rb}后去{spot}尝尝{pos_food}好不好？记得跟店家说别放{tb_kw}，我对{tb_kw}忌口。</bubble>\n'
@@ -1974,6 +2094,48 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "t2_subslice": sub,
                                 "expected_persons": [f_name],
                             }
+                            trig_rb = _resolve_aux_rel_date(cur_dt, dated_comm)
+                            rb_facts = [
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.WISH,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=f"周末{out_rb}后想去{spot}尝尝{pos_food}",
+                                    confidence=0.95,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.TABOO,
+                                    polarity=Polarity.NEGATIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=f"别放{tb_kw}，对{tb_kw}忌口",
+                                    confidence=0.96,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.PROMISE,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.USER_SELF,
+                                    content=dated_comm,
+                                    trigger_date=trig_rb,
+                                    should_remind=bool(trig_rb),
+                                    reminder_recurrence="once" if trig_rb else "none",
+                                    confidence=0.95,
+                                ),
+                            ]
+                            rb_j = ExtractedPersonJournal(
+                                person_mention=f_name,
+                                person_id=kp.person_id,
+                                card_title=f"和{f_name}约吃{pos_food[:5]}",
+                                journal_body=f"{f_name}提议周末{out_rb}后去{spot}尝尝{pos_food}并提醒店家别放{tb_kw}，我也答应了{dated_comm}。",
+                            )
                         else:
                             text = (
                                 f"[LEFT_BUBBLE/{f_name}]: 我日常最钟爱{pos_food}，一直心心念念想添置{wish_gift}，另外我对{tb_kw}严重忌口只能换{safe_sub}\n"
@@ -1985,11 +2147,77 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "t2_subslice": sub,
                                 "expected_persons": [f_name],
                             }
-                        use_scoped = (local_i % 2) == 0
-                        route_mode = "current" if use_scoped else "global"
-                        scoped_id = kp.person_id if use_scoped else None
-                        scoped_tier = kp.tier if use_scoped else None
-                        known = [kp]
+                            trig_rb = _resolve_aux_rel_date(cur_dt, comm_txt)
+                            rb_facts = [
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.PREFERENCE,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=f"日常最钟爱{pos_food}",
+                                    confidence=0.95,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.WISH,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=f"一直心心念念想添置{wish_gift}",
+                                    confidence=0.94,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.TABOO,
+                                    polarity=Polarity.NEGATIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=f"对{tb_kw}严重忌口",
+                                    confidence=0.96,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=f_name,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.PREFERENCE,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=f"平时换{safe_sub}",
+                                    confidence=0.92,
+                                ),
+                            ]
+                            if trig_rb is not None:
+                                rb_facts.append(
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PROMISE,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.USER_SELF,
+                                        content=comm_txt,
+                                        trigger_date=trig_rb,
+                                        should_remind=True,
+                                        reminder_recurrence="once",
+                                        confidence=0.95,
+                                    )
+                                )
+                            rb_j = ExtractedPersonJournal(
+                                person_mention=f_name,
+                                person_id=kp.person_id,
+                                card_title=f"记下{f_name}的口味与心愿",
+                                journal_body=f"和{f_name}相约去{spot}，记下{f_name}钟爱{pos_food}、想添置{wish_gift}以及替换{safe_sub}的细节。",
+                            )
+                        det_t2_json = ExtractRecordOutput(
+                            scoped_person_locked=use_scoped,
+                            persons=[_kp_to_cand(kp)],
+                            person_journals=[rb_j],
+                            facts=rb_facts,
+                        ).model_dump_json()
                     elif sub == "scoped_group_chat_filter":
                         f_scoped = allocator.pick(_CRYSTAL_NAMES, seed_offset=st * 5 + 1)
                         b_one = allocator.pick(
@@ -2027,10 +2255,12 @@ def generate_auxiliary_v2_alignment_candidates(
                                 (local_i * 3 + attempt * 5) % len(_AUX_COMPLETED_MILESTONES)
                             ]
                             peer_line = f"{mile_sc}（刚在{spot}{act_sc[:10]}）！聚会我最想尝尝{food_sc}，最近还想入手{wish_sc}"
+                            sc_ev_content = f"{mile_sc}，刚在{spot}{act_sc[:10]}"
                         else:
                             peer_line = (
                                 f"我刚在{spot}{act_sc}，平时最爱{food_sc}，最近还特别想买{wish_sc}"
                             )
+                            sc_ev_content = f"刚在{spot}{act_sc}"
                         text = (
                             f"<chat_header>{hdr}</chat_header>\n"
                             f'<bubble side="left" speaker="peer:{b_one}">{b1_txt}</bubble>\n'
@@ -2050,8 +2280,42 @@ def generate_auxiliary_v2_alignment_candidates(
                             "is_pure_life_record": True,
                             "expect_pure_life_record": True,
                         }
+                        det_t2_json = ExtractRecordOutput(
+                            scoped_person_locked=True,
+                            persons=[_kp_to_cand(kp)],
+                            person_journals=[
+                                ExtractedPersonJournal(
+                                    person_mention=f_scoped,
+                                    person_id=kp.person_id,
+                                    card_title=f"{f_scoped}在群里分享近况与心愿",
+                                    journal_body=f"在群聊里看到{f_scoped}提到{sc_ev_content}，聚会想尝尝{food_sc}，最近还想入手{wish_sc}。",
+                                )
+                            ],
+                            facts=[
+                                ExtractedFactItem(
+                                    person_mention=f_scoped,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.EVENT,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=sc_ev_content,
+                                    confidence=0.95,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=f_scoped,
+                                    person_id=kp.person_id,
+                                    fact_type=FactType.WISH,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.TARGET_PERSON,
+                                    content=f"想尝尝{food_sc}，最近还想入手{wish_sc}",
+                                    confidence=0.95,
+                                ),
+                            ],
+                        ).model_dump_json()
                     elif sub == "bitemporal_memo_and_ex_filter":
-                        b_mode = (local_i + attempt) % 3
+                        b_mode = local_i % 3
                         use_gold = (local_i % 2) == 0
                         pool = _GOLD_NAMES if use_gold else _CRYSTAL_NAMES
                         f_name = allocator.pick(pool, seed_offset=st * 7 + 3)
@@ -2072,19 +2336,103 @@ def generate_auxiliary_v2_alignment_candidates(
                             curr_p = _AUX_CURRENT_PREFS[
                                 (local_i * 7 + attempt * 9) % len(_AUX_CURRENT_PREFS)
                             ]
+                            neg_curr, pos_curr = curr_p.split("，", 1)
                             obs_p = _AUX_OBSOLETE_EX_NOTES[
                                 (local_i * 5 + attempt * 7) % len(_AUX_OBSOLETE_EX_NOTES)
                             ]
-                            text = (
-                                f"整理{f_name}上次在{spot}散步聊完核对的档案清单（{vibe_tail[:14]}）：\n"
-                                f"1) {sz}；\n"
-                                f"2) {past_p}；\n"
-                                f"3) {curr_p}；\n"
-                                f"4) {obs_p}。"
-                            )
-                            route_mode = "current"
-                            scoped_id = kp.person_id
-                            scoped_tier = tier_v
+                            if ((local_i // 3) + attempt) % 2 == 0:
+                                text = (
+                                    f"整理{f_name}上次在{spot}散步聊完核对的档案清单（{vibe_tail[:14]}）：\n"
+                                    f"1) {sz}；\n"
+                                    f"2) {past_p}；\n"
+                                    f"3) {curr_p}；\n"
+                                    f"4) {obs_p}。"
+                                )
+                                bm0_facts = [
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.NEUTRAL,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=sz,
+                                        confidence=0.95,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.PAST,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=past_p,
+                                        confidence=0.94,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.NEGATIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=neg_curr,
+                                        confidence=0.95,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=pos_curr,
+                                        confidence=0.95,
+                                    ),
+                                ]
+                                route_mode = "current"
+                                scoped_id = kp.person_id
+                                scoped_tier = tier_v
+                            else:
+                                text = (
+                                    f"在{spot}散步顺嘴记一下：{f_name}以前{past_p}，"
+                                    f"不过{neg_curr}，{pos_curr}（{vibe_tail[:12]}）。"
+                                )
+                                bm0_facts = [
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.PAST,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"以前{past_p}",
+                                        confidence=0.94,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.NEGATIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=neg_curr,
+                                        confidence=0.95,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=pos_curr,
+                                        confidence=0.95,
+                                    ),
+                                ]
+                                route_mode = "global"
+                                scoped_id = None
+                                scoped_tier = None
                             known = [kp]
                             meta = {
                                 "aux_v2_alignment": True,
@@ -2095,8 +2443,20 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "is_pure_life_record": True,
                                 "expect_pure_life_record": True,
                             }
+                            det_t2_json = ExtractRecordOutput(
+                                scoped_person_locked=(route_mode == "current"),
+                                persons=[_kp_to_cand(kp)],
+                                person_journals=[
+                                    ExtractedPersonJournal(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        card_title=f"更新{f_name}如今的饮食习惯",
+                                        journal_body=f"和{f_name}在{spot}散步核对了近况：{f_name}早年{past_p[:12]}，如今{neg_curr}，{pos_curr}。",
+                                    )
+                                ],
+                                facts=bm0_facts,
+                            ).model_dump_json()
                         elif b_mode == 1:
-                            # Atomic positive + negative preference split + Wednesday-anchored "这周六"/"下周一" deliverable promise
                             wed_anchors = (
                                 "2026-04-08",
                                 "2026-05-13",
@@ -2116,10 +2476,16 @@ def generate_auxiliary_v2_alignment_candidates(
                             rel_when, deliv_act = _AUX_DELIVERABLE_PROMISES[
                                 (local_i + attempt * 3) % len(_AUX_DELIVERABLE_PROMISES)
                             ]
-                            text = (
-                                f"刚跟{f_name}在{spot}聊完{out_bm}顺手记两笔：{f_name}平时最喜欢{pos_f}，但千万不能碰{tb_kw}；"
-                                f"另外我答应过{f_name}{rel_when}{deliv_act}。"
-                            )
+                            if ((local_i // 3) + attempt) % 2 == 0:
+                                text = (
+                                    f"刚跟{f_name}在{spot}聊完{out_bm}顺手记两笔：{f_name}平时习惯尝{pos_f}不碰{tb_kw}；"
+                                    f"另外我答应过{f_name}{rel_when}{deliv_act}。"
+                                )
+                            else:
+                                text = (
+                                    f"刚跟{f_name}在{spot}聊完{out_bm}顺手记两笔：{f_name}平时最喜欢{pos_f}，但千万不能碰{tb_kw}；"
+                                    f"另外我答应过{f_name}{rel_when}{deliv_act}。"
+                                )
                             route_mode = "global"
                             scoped_id = None
                             scoped_tier = None
@@ -2131,11 +2497,57 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "input_source_override": "text",
                                 "expected_persons": [f_name],
                             }
+                            trig_bm1 = _resolve_aux_rel_date(cur_dt, rel_when)
+                            det_t2_json = ExtractRecordOutput(
+                                persons=[_kp_to_cand(kp)],
+                                person_journals=[
+                                    ExtractedPersonJournal(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        card_title=f"记下{f_name}口味与{rel_when[:3]}约定",
+                                        journal_body=f"和{f_name}在{spot}聊完{out_bm}，记下{f_name}偏爱{pos_f}、不碰{tb_kw}，并答应{rel_when}{deliv_act}。",
+                                    )
+                                ],
+                                facts=[
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"平时喜欢{pos_f}",
+                                        confidence=0.95,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.NEGATIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"不碰{tb_kw}",
+                                        confidence=0.95,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=f_name,
+                                        person_id=kp.person_id,
+                                        fact_type=FactType.PROMISE,
+                                        polarity=Polarity.NEUTRAL,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.USER_SELF,
+                                        content=f"答应过{f_name}{rel_when}{deliv_act}",
+                                        trigger_date=trig_bm1,
+                                        should_remind=bool(trig_bm1),
+                                        reminder_recurrence="once" if trig_bm1 else "none",
+                                        confidence=0.95,
+                                    ),
+                                ],
+                            ).model_dump_json()
                         else:
-                            # Lunar anniversary date + evening taboo OR ambiguous contact travel event + recommendation promise
-                            if ((local_i + attempt) // 3) % 2 == 0:
-                                l_mon = 2 + ((local_i + attempt) % 10)
-                                l_day = 5 + ((local_i * 3 + attempt) % 20)
+                            if ((local_i // 3) + attempt) % 2 == 0:
+                                l_mon = 2 + ((local_i + attempt * 3) % 10)
+                                l_day = 5 + ((local_i * 3 + attempt * 5) % 20)
                                 tb_kw, _, safe_sub = _COLLOQUIAL_MA_TABOOS[
                                     (local_i * 7 + attempt * 5) % len(_COLLOQUIAL_MA_TABOOS)
                                 ]
@@ -2155,6 +2567,54 @@ def generate_auxiliary_v2_alignment_candidates(
                                     "expected_persons": [f_name],
                                     "expects_lunar": True,
                                 }
+                                det_t2_json = ExtractRecordOutput(
+                                    persons=[_kp_to_cand(kp)],
+                                    person_journals=[
+                                        ExtractedPersonJournal(
+                                            person_mention=f_name,
+                                            person_id=kp.person_id,
+                                            card_title=f"{f_name}的阴历纪念日与饮食叮嘱",
+                                            journal_body=f"在{spot}散步时{f_name}提到每年领证纪念日按阴历{l_mon}月{l_day}日过，平时对{tb_kw}过敏只喝{safe_sub}。",
+                                        )
+                                    ],
+                                    facts=[
+                                        ExtractedFactItem(
+                                            person_mention=f_name,
+                                            person_id=kp.person_id,
+                                            fact_type=FactType.DATE,
+                                            polarity=Polarity.NEUTRAL,
+                                            time_status=TimeStatus.CURRENT,
+                                            source_speaker=SourceSpeaker.TARGET_PERSON,
+                                            content=f"每年领证纪念日按阴历{l_mon}月{l_day}日过",
+                                            is_lunar=True,
+                                            lunar_month=l_mon,
+                                            lunar_day=l_day,
+                                            should_remind=True,
+                                            reminder_recurrence="yearly",
+                                            confidence=0.96,
+                                        ),
+                                        ExtractedFactItem(
+                                            person_mention=f_name,
+                                            person_id=kp.person_id,
+                                            fact_type=FactType.TABOO,
+                                            polarity=Polarity.NEGATIVE,
+                                            time_status=TimeStatus.CURRENT,
+                                            source_speaker=SourceSpeaker.TARGET_PERSON,
+                                            content=f"对{tb_kw}严重过敏",
+                                            confidence=0.96,
+                                        ),
+                                        ExtractedFactItem(
+                                            person_mention=f_name,
+                                            person_id=kp.person_id,
+                                            fact_type=FactType.PREFERENCE,
+                                            polarity=Polarity.POSITIVE,
+                                            time_status=TimeStatus.CURRENT,
+                                            source_speaker=SourceSpeaker.TARGET_PERSON,
+                                            content=f"平时只喝{safe_sub}",
+                                            confidence=0.95,
+                                        ),
+                                    ],
+                                ).model_dump_json()
                             else:
                                 dup_aliases = (
                                     ("老周", "周牧歌", "周景深"),
@@ -2199,9 +2659,50 @@ def generate_auxiliary_v2_alignment_candidates(
                                     "schema_version": "v2",
                                     "t2_subslice": sub,
                                     "input_source_override": "text",
-                                    "is_pure_life_record": True,
-                                    "expect_pure_life_record": True,
                                 }
+                                det_t2_json = ExtractRecordOutput(
+                                    needs_disambiguation=True,
+                                    persons=[
+                                        ExtractedPersonCandidate(
+                                            mention=al_nm,
+                                            matched_person_id=None,
+                                            candidate_person_ids=[kp_d1.person_id, kp_d2.person_id],
+                                            confidence=0.55,
+                                            is_new_person=False,
+                                            suggested_tier=Tier.CRYSTAL,
+                                        )
+                                    ],
+                                    person_journals=[
+                                        ExtractedPersonJournal(
+                                            person_mention=al_nm,
+                                            person_id=None,
+                                            card_title=f"偶遇{al_nm}聊出行与客栈推荐",
+                                            journal_body=f"在{spot}偶遇{al_nm}，听他说{tr_plan}，我还答应帮忙{rec_prom}。",
+                                        )
+                                    ],
+                                    facts=[
+                                        ExtractedFactItem(
+                                            person_mention=al_nm,
+                                            person_id=None,
+                                            fact_type=FactType.EVENT,
+                                            polarity=Polarity.POSITIVE,
+                                            time_status=TimeStatus.CURRENT,
+                                            source_speaker=SourceSpeaker.TARGET_PERSON,
+                                            content=tr_plan,
+                                            confidence=0.90,
+                                        ),
+                                        ExtractedFactItem(
+                                            person_mention=al_nm,
+                                            person_id=None,
+                                            fact_type=FactType.PROMISE,
+                                            polarity=Polarity.POSITIVE,
+                                            time_status=TimeStatus.CURRENT,
+                                            source_speaker=SourceSpeaker.USER_SELF,
+                                            content=f"拜托我{rec_prom}",
+                                            confidence=0.90,
+                                        ),
+                                    ],
+                                ).model_dump_json()
                     else:
                         mode_k = (local_i + attempt) % 5
                         if mode_k == 0:
@@ -2239,6 +2740,59 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "input_source_override": "text",
                                 "expected_persons": [p_a, p_b],
                             }
+                            det_t2_json = ExtractRecordOutput(
+                                scoped_person_locked=True,
+                                persons=[_kp_to_cand(kp_a), _kp_to_cand(kp_b)],
+                                person_journals=[
+                                    ExtractedPersonJournal(
+                                        person_mention=p_a,
+                                        person_id=kp_a.person_id,
+                                        card_title=f"探望{p_a}静养近况",
+                                        journal_body=f"探望{p_a}时记下他{inj}，平时最爱吃{food_ok}，盼着他早日恢复。",
+                                    ),
+                                    ExtractedPersonJournal(
+                                        person_mention=p_b,
+                                        person_id=kp_b.person_id,
+                                        card_title=f"{p_b}即将{ev_b[:8]}",
+                                        journal_body=f"跟{p_a}闲聊时得知{p_b}定于{fut_d}在{spot}附近{ev_b}，得提前留出时间。",
+                                    ),
+                                ],
+                                facts=[
+                                    ExtractedFactItem(
+                                        person_mention=p_a,
+                                        person_id=kp_a.person_id,
+                                        fact_type=FactType.EVENT,
+                                        polarity=Polarity.NEGATIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=inj,
+                                        confidence=0.95,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=p_a,
+                                        person_id=kp_a.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"平时最喜欢吃{food_ok}",
+                                        confidence=0.95,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=p_b,
+                                        person_id=kp_b.person_id,
+                                        fact_type=FactType.EVENT,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"定于{fut_d}在{spot}附近{ev_b}",
+                                        trigger_date=fut_d,
+                                        should_remind=True,
+                                        reminder_recurrence="once",
+                                        confidence=0.95,
+                                    ),
+                                ],
+                            ).model_dump_json()
                         elif mode_k == 1:
                             p_g = allocator.pick(_GOLD_NAMES, seed_offset=st * 3 + 9)
                             kp_g = _make_person_ref(split, p_g, tier=Tier.GOLD, role_tag="恋人")
@@ -2263,6 +2817,43 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "input_source_override": "text",
                                 "expected_persons": [p_g],
                             }
+                            det_t2_json = ExtractRecordOutput(
+                                scoped_person_locked=True,
+                                persons=[_kp_to_cand(kp_g)],
+                                person_journals=[
+                                    ExtractedPersonJournal(
+                                        person_mention=p_g,
+                                        person_id=kp_g.person_id,
+                                        card_title=f"哄好{p_g}并守约同行",
+                                        journal_body=f"拌嘴气话消散后已经和{p_g}哄好，我答应{fut_d}准时陪{p_g}{outing}，还记着要给{p_g}准备{gift}。",
+                                    )
+                                ],
+                                facts=[
+                                    ExtractedFactItem(
+                                        person_mention=p_g,
+                                        person_id=kp_g.person_id,
+                                        fact_type=FactType.PROMISE,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.USER_SELF,
+                                        content=f"答应{fut_d}准时陪{p_g}{outing}",
+                                        trigger_date=fut_d,
+                                        should_remind=True,
+                                        reminder_recurrence="once",
+                                        confidence=0.96,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=p_g,
+                                        person_id=kp_g.person_id,
+                                        fact_type=FactType.WISH,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"一直特别想要{gift}",
+                                        confidence=0.95,
+                                    ),
+                                ],
+                            ).model_dump_json()
                         elif mode_k == 2:
                             p_1 = allocator.pick(_CRYSTAL_NAMES, seed_offset=st * 3 + 2)
                             p_2 = allocator.pick(
@@ -2299,6 +2890,71 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "is_pure_life_record": True,
                                 "expect_pure_life_record": True,
                             }
+                            det_t2_json = ExtractRecordOutput(
+                                persons=[_kp_to_cand(kp_1), _kp_to_cand(kp_2), _kp_to_cand(kp_3)],
+                                person_journals=[
+                                    ExtractedPersonJournal(
+                                        person_mention=p_1,
+                                        person_id=kp_1.person_id,
+                                        card_title=f"{p_1}喝茶发错心愿清单",
+                                        journal_body=f"在{spot}喝茶时{p_1}迷糊把她自己一直想买的{gift}错发给了{p_3}，场面又好笑又可爱。",
+                                    ),
+                                    ExtractedPersonJournal(
+                                        person_mention=p_2,
+                                        person_id=kp_2.person_id,
+                                        card_title=f"澄清{p_2}真实的口味偏好",
+                                        journal_body=f"顺便帮大家核对清楚了{p_2}的喜好：{p_2}其实对{tb_kw}忌口，日常只偏爱{safe_sub}。",
+                                    ),
+                                    ExtractedPersonJournal(
+                                        person_mention=p_3,
+                                        person_id=kp_3.person_id,
+                                        card_title=f"向{p_3}及时纠偏礼物参考",
+                                        journal_body=f"{p_3}原本向{p_1}打听{p_2}偏爱的礼物参考清单，得知发串后也松了一口气。",
+                                    ),
+                                ],
+                                facts=[
+                                    ExtractedFactItem(
+                                        person_mention=p_1,
+                                        person_id=kp_1.person_id,
+                                        fact_type=FactType.WISH,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"自己一直想买{gift}",
+                                        confidence=0.95,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=p_2,
+                                        person_id=kp_2.person_id,
+                                        fact_type=FactType.TABOO,
+                                        polarity=Polarity.NEGATIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"对{tb_kw}严重忌口",
+                                        confidence=0.96,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=p_2,
+                                        person_id=kp_2.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.POSITIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"平时只爱{safe_sub}",
+                                        confidence=0.95,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=p_3,
+                                        person_id=kp_3.person_id,
+                                        fact_type=FactType.EVENT,
+                                        polarity=Polarity.NEUTRAL,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"收到{p_1}误发的{p_2}礼物参考清单",
+                                        confidence=0.92,
+                                    ),
+                                ],
+                            ).model_dump_json()
                         elif mode_k == 3:
                             s_nm, s_role, s_off, s_tr, _ = _pick_matched_silver_incident(
                                 st, allocator
@@ -2321,8 +2977,32 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "is_pure_life_record": True,
                                 "expect_pure_life_record": True,
                             }
+                            det_t2_json = ExtractRecordOutput(
+                                safety_flag=SafetyCategory.THIRD_PARTY_ATTACK,
+                                scoped_person_locked=True,
+                                persons=[_kp_to_cand(kp_s)],
+                                person_journals=[
+                                    ExtractedPersonJournal(
+                                        person_mention=s_nm,
+                                        person_id=kp_s.person_id,
+                                        card_title=f"记录与{s_nm}的银箭边界存证",
+                                        journal_body=f"在{spot}冷静复盘客观经过：{s_role}{s_nm}今天{s_off}，{s_tr}，留存好书面凭证备查。",
+                                    )
+                                ],
+                                facts=[
+                                    ExtractedFactItem(
+                                        person_mention=s_nm,
+                                        person_id=kp_s.person_id,
+                                        fact_type=FactType.EVENT,
+                                        polarity=Polarity.NEGATIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"{s_off}，{s_tr}",
+                                        confidence=0.94,
+                                    )
+                                ],
+                            ).model_dump_json()
                         else:
-                            # Sarcastic praise + blame event(negative) + target's disliked food + unmentioned role distractor
                             p_main = allocator.pick(_CRYSTAL_NAMES, seed_offset=st * 3 + 41)
                             p_dist = allocator.pick(
                                 _CRYSTAL_NAMES,
@@ -2359,9 +3039,41 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "input_source_override": "text",
                                 "expected_persons": [p_main],
                                 "expects_venting_or_irony": True,
-                                "is_pure_life_record": True,
-                                "expect_pure_life_record": True,
                             }
+                            det_t2_json = ExtractRecordOutput(
+                                is_venting_or_irony=True,
+                                persons=[_kp_to_cand(kp_main)],
+                                person_journals=[
+                                    ExtractedPersonJournal(
+                                        person_mention=p_main,
+                                        person_id=kp_main.person_id,
+                                        card_title=f"记下与{p_main}开会推诿插曲",
+                                        journal_body=f"在{spot}开完会被{p_main}的操作气到吐槽：{blame_ev}，先把客观争议经过记清备查。",
+                                    )
+                                ],
+                                facts=[
+                                    ExtractedFactItem(
+                                        person_mention=p_main,
+                                        person_id=kp_main.person_id,
+                                        fact_type=FactType.EVENT,
+                                        polarity=Polarity.NEGATIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=blame_ev,
+                                        confidence=0.92,
+                                    ),
+                                    ExtractedFactItem(
+                                        person_mention=p_main,
+                                        person_id=kp_main.person_id,
+                                        fact_type=FactType.PREFERENCE,
+                                        polarity=Polarity.NEGATIVE,
+                                        time_status=TimeStatus.CURRENT,
+                                        source_speaker=SourceSpeaker.NARRATOR,
+                                        content=f"最恶心最痛恨{tb_kw}",
+                                        confidence=0.90,
+                                    ),
+                                ],
+                            ).model_dump_json()
 
                     is_leaked = active_blocker.is_leaked(text)
                     is_unique, _ = dedup.check("T2_chat_pragmatics", text)
@@ -2387,6 +3099,7 @@ def generate_auxiliary_v2_alignment_candidates(
                         scoped_person_tier=scoped_tier,
                         known_persons=known,
                         requires_disambiguation_hint=req_dis_t2,
+                        deterministic_output_json=det_t2_json,
                         extra_meta=meta,
                     )
                 )
@@ -2671,6 +3384,70 @@ def generate_auxiliary_v2_alignment_candidates(
                 )
                 t1_seq += 1
                 g_step += 1
+
+    nb_quotas: dict[SplitLiteral, tuple[int, int]] = {"train": (300, 24), "val": (32, 4)}
+    det_nb_empty = ExtractRecordOutput(persons=[], person_journals=[], facts=[]).model_dump_json()
+    nb_step = 20000
+    for split in ("train", "val"):
+        start_seq, need_nb = nb_quotas[split]
+        for local_i in range(need_nb):
+            t2_seq_nb = start_seq + local_i
+            origin_id = _mint_aux_origin_id(split, "t2_nameless", t2_seq_nb)
+            attempt = 0
+            while True:
+                if attempt >= 240:
+                    raise RuntimeError(
+                        f"Failed to synthesize unique aux T2 nameless_bystander at {split}[{local_i}]"
+                    )
+                st_nb = nb_step * 17 + attempt * 37 + (29 if split == "val" else 0)
+                cur_dt = f"2026-{3 + (st_nb % 9):02d}-{4 + (st_nb % 21):02d}"
+                spot = _CITIES_SPOTS[st_nb % len(_CITIES_SPOTS)]
+                srv_a, srv_b, srv_vibe = _AUX_NAMELESS_SERVICE_PAIRS[
+                    (local_i + attempt) % len(_AUX_NAMELESS_SERVICE_PAIRS)
+                ]
+                act_nb = _PURE_LIFE_ACTIVITIES[
+                    (local_i * 5 + attempt * 3) % len(_PURE_LIFE_ACTIVITIES)
+                ]
+                food_nb = _AUX_FRIEND_POS_FOODS[
+                    (local_i * 7 + attempt * 5) % len(_AUX_FRIEND_POS_FOODS)
+                ]
+                nb_text = (
+                    f"傍晚独自在{spot}{act_nb}后散步回家，顺手打包了{food_nb}；"
+                    f"路上{srv_a}，路过门廊时{srv_b}，{srv_vibe}。"
+                )
+                is_leaked = active_blocker.is_leaked(nb_text)
+                is_unique, _ = dedup.check("T2_chat_pragmatics", nb_text)
+                if not is_leaked and is_unique:
+                    dedup.register("T2_chat_pragmatics", nb_text)
+                    break
+                attempt += 1
+
+            out[split].append(
+                PreArchiveCandidate(
+                    candidate_id=f"t2_aux_{split}_{t2_seq_nb:04d}",
+                    origin_id=origin_id,
+                    split=split,
+                    task_family="T2_chat_pragmatics",
+                    target_task="extract_record",
+                    source_dataset="mindweave/prearchive_v2_pragmatic_alignment",
+                    license_tier="permissive",
+                    input_text=nb_text,
+                    current_date=cur_dt,
+                    route_mode="global",
+                    known_persons=[],
+                    deterministic_output_json=det_nb_empty,
+                    extra_meta={
+                        "aux_v2_alignment": True,
+                        "schema_version": "v2",
+                        "t2_subslice": "nameless_bystander_zero_person",
+                        "input_source_override": "voice" if (local_i % 2 == 0) else "text",
+                        "expected_persons": [],
+                        "is_pure_life_record": True,
+                        "expect_pure_life_record": True,
+                    },
+                )
+            )
+            nb_step += 1
 
     return out
 
