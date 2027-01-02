@@ -1543,6 +1543,8 @@ async def run_golden_125_with_organ1_vllm(
         lora_extract_base_url=vllm_base_url,
         lora_api_key=api_key,
         lora_extract_model=model_name,
+        ai_timeout_seconds=120.0,
+        safety_timeout_seconds=60.0,
     )
     organ1_adapter = OpenAICompatibleAdapter(
         provider_name="lora_extract",
@@ -1560,7 +1562,7 @@ async def run_golden_125_with_organ1_vllm(
     )
     safety = SafetyService(gateway, timeout_seconds=settings.safety_timeout_seconds)
     suite = load_benchmark_suite()
-    sem = asyncio.Semaphore(max(1, concurrency))
+    sem = asyncio.Semaphore(max(1, min(concurrency, 12)))
 
     async def _eval_one(ds_name: str, case_dict: dict[str, Any]) -> CaseEvalResult:
         async with sem:
