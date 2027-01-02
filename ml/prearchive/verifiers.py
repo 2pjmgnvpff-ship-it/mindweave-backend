@@ -1078,6 +1078,105 @@ def _filter_self_declarative_clauses(self_lines: Sequence[str]) -> list[str]:
     return kept
 
 
+_XML_BUBBLE_TAG_RE = re.compile(
+    r"<bubble\b(?P<attrs>[^>]*)>(?P<text>[\s\S]*?)</bubble>",
+    re.IGNORECASE,
+)
+_XML_SIDE_ATTR_RE = re.compile(r'\bside\s*=\s*["\'](?P<val>[^"\']+)["\']', re.IGNORECASE)
+_XML_SPEAKER_ATTR_RE = re.compile(r'\bspeaker\s*=\s*["\'](?P<val>[^"\']+)["\']', re.IGNORECASE)
+_GENERIC_SELF_MODIFIER_TOKENS = frozenset(
+    {
+        "严重",
+        "一点",
+        "半点",
+        "一口",
+        "平时",
+        "自己",
+        "本人",
+        "点菜",
+        "点单",
+        "口味",
+        "喜好",
+        "安排",
+        "随便",
+        "都行",
+        "不过",
+        "而且",
+        "不用",
+        "迁就",
+        "虽然",
+        "听你",
+        "按你",
+        "按他",
+        "按她",
+        "馆子",
+        "那边",
+        "这边",
+    }
+)
+_PINYIN_INITIAL_RE = re.compile(r"^(?:zh|ch|sh|[bpmfdtnlgkhjqxrzcsyw])")
+
+
+def _extract_dialogue_self_and_other_lines(text: str) -> tuple[list[str], list[str]]:
+    """Extract `(self_lines, other_lines)` across bracketed, WeChat header, colon, and `<bubble>` XML formats."""
+    self_lines: list[str] = []
+    other_lines: list[str] = []
+    raw = text or ""
+
+    xml_matches = list(_XML_BUBBLE_TAG_RE.finditer(raw))
+    if xml_matches:
+        for m_xml in xml_matches:
+            attrs = m_xml.group("attrs") or ""
+            body = strip_wechat_quoted_blocks(m_xml.group("text") or "").strip()
+            if not body or is_system_noise_bubble(body):
+                continue
+            m_side = _XML_SIDE_ATTR_RE.search(attrs)
+            side_val = m_side.group("val").strip().lower() if m_side else ""
+            m_spk = _XML_SPEAKER_ATTR_RE.search(attrs)
+            spk_val = m_spk.group("val").strip().lower() if m_spk else ""
+            spk_tail = spk_val.split(":", 1)[-1].strip() if ":" in spk_val else spk_val
+            is_self = (
+                side_val == "right"
+                or spk_val.startswith("self:")
+                or spk_tail in {"我", "本人", "自己", "me", "self"}
+            )
+            if is_self:
+                self_lines.append(body)
+            else:
+                other_lines.append(body)
+        return self_lines, other_lines
+
+    chat_msgs = extract_chat_card_messages(raw)
+    self_lines = [str(m["text"]) for m in chat_msgs if m.get("sender") == "me" and m.get("text")]
+    other_lines = [str(m["text"]) for m in chat_msgs if m.get("sender") != "me" and m.get("text")]
+    return self_lines, other_lines
+
+
+def _extract_self_exclusive_trait_tokens(
+    self_declarative: Sequence[str],
+    other_joined: str,
+    person_names: set[str],
+) -> set[str]:
+    """Return specific allergen/dietary tokens appearing inside right-bubble self-trait clauses and absent from left bubbles."""
+    trait_clauses = [
+        clause
+        for clause in self_declarative
+        if _SELF_TRAIT_MARKER_RE.search(clause) is not None
+        or _FIRST_PERSON_SELF_TRAIT_RE.search(clause) is not None
+    ]
+    if not trait_clauses:
+        return set()
+    stripped = _SELF_TRAIT_MARKER_RE.sub(" ", " ".join(trait_clauses))
+    tokens: set[str] = set()
+    for tok in _extract_content_tokens(stripped, person_names):
+        if tok in _GENERIC_SELF_MODIFIER_TOKENS or tok in other_joined:
+            continue
+        # Exclude long venue/street names from allergen token set while keeping food/allergen terms
+        if len(tok) <= 4:
+            tokens.add(tok)
+    return tokens
+
+
 def _verify_gate3_right_bubble(
     candidate: PreArchiveCandidate,
     parsed_payload: Any,
@@ -1096,9 +1195,7 @@ def _verify_gate3_right_bubble(
         return reasons
 
     # Detect sneaky subject-object inversion where right-bubble user traits are falsely tagged as friend's
-    chat_msgs = extract_chat_card_messages(candidate.input_text)
-    self_lines = [str(m["text"]) for m in chat_msgs if m.get("sender") == "me" and m.get("text")]
-    other_lines = [str(m["text"]) for m in chat_msgs if m.get("sender") != "me" and m.get("text")]
+    self_lines, other_lines = _extract_dialogue_self_and_other_lines(candidate.input_text)
 
     if candidate.render_ground_truth is not None:
         gt = _normalize_render_gt(candidate.render_ground_truth)
@@ -1126,6 +1223,12 @@ def _verify_gate3_right_bubble(
         for alias in kp.aliases:
             person_names.add(normalize_for_overlap(alias))
 
+    self_trait_tokens = _extract_self_exclusive_trait_tokens(
+        self_declarative,
+        other_joined,
+        person_names,
+    )
+
     for idx, fact in enumerate(parsed_payload.facts):
         if (
             fact.fact_type is not FactType.PROMISE
@@ -1138,6 +1241,16 @@ def _verify_gate3_right_bubble(
         if fact.fact_type is FactType.PROMISE:
             continue
         fact_text = f"{fact.title} {fact.content}"
+        norm_fact_text = normalize_for_overlap(fact_text)
+        for trait_tok in self_trait_tokens:
+            if trait_tok in norm_fact_text:
+                reasons.append(
+                    f"Fact[{idx}] leaks right-bubble self-allergen/trait token {trait_tok!r} into friend fact"
+                )
+                break
+        if reasons:
+            break
+
         non_marker_tokens = _extract_content_tokens(
             _SELF_TRAIT_MARKER_RE.sub(" ", fact_text), person_names
         )
@@ -1169,11 +1282,7 @@ def _verify_gate3_right_bubble(
                 in_self = sum(1 for tok in fact_tokens if tok in self_joined)
                 in_other = sum(1 for tok in fact_tokens if tok in other_joined)
                 if (in_self > 0 and in_other == 0) or (
-                    len(fact_tokens) >= 2
-                    and in_self >= 2
-                    and in_self > in_other
-                    and fact.fact_type
-                    in (FactType.TABOO, FactType.PREFERENCE, FactType.WISH, FactType.EVENT)
+                    len(fact_tokens) >= 2 and in_self >= 2 and in_self > in_other
                 ):
                     reasons.append(
                         f"Fact[{idx}] content tokens originate from [RIGHT_BUBBLE/我], not target person"
@@ -1183,6 +1292,20 @@ def _verify_gate3_right_bubble(
     if not reasons:
         for j_idx, pj in enumerate(parsed_payload.person_journals):
             j_body = pj.journal_body or ""
+            norm_j_body = normalize_for_overlap(j_body)
+            for trait_tok in self_trait_tokens:
+                if trait_tok in norm_j_body:
+                    reasons.append(
+                        f"person_journals[{j_idx}] leaks right-bubble self-allergen/trait token {trait_tok!r}"
+                    )
+                    break
+            if reasons:
+                break
+            if self_trait_tokens and _FIRST_PERSON_SELF_TRAIT_RE.search(j_body) is not None:
+                reasons.append(
+                    f"person_journals[{j_idx}] leaks first-person self-allergy clause from right bubble"
+                )
+                break
             for m_obj in _SELF_TRAIT_MARKER_RE.finditer(j_body):
                 norm_m = normalize_for_overlap(m_obj.group(0))
                 if norm_m in self_joined and norm_m not in other_joined:
@@ -1235,9 +1358,18 @@ def _verify_gate4_person_whitelist(
                 "Candidate requires_disambiguation_hint=True but needs_disambiguation=False"
             )
             return reasons
-        if parsed_payload.suggest_new_person or parsed_payload.suggest_new_persons:
+        if (
+            parsed_payload.suggest_new_person
+            or parsed_payload.suggest_new_persons
+            or any(p.is_new_person for p in parsed_payload.persons)
+        ):
             reasons.append(
-                "Homonym disambiguation candidate must populate candidate_person_ids, not suggest_new_person"
+                "Homonym disambiguation candidate must populate candidate_person_ids, not suggest_new_person or is_new_person"
+            )
+            return reasons
+        if len(parsed_payload.persons) > 1:
+            reasons.append(
+                "Homonym disambiguation candidate must only emit the ambiguous contact entry, not extra background persons"
             )
             return reasons
         if not any(
@@ -1316,6 +1448,10 @@ def _fuzzy_asr_syllable(syl: str) -> str:
     return s
 
 
+def _pinyin_rime(syl: str) -> str:
+    return _PINYIN_INITIAL_RE.sub("", syl.lower())
+
+
 def _cjk_pinyin_sets(cjk_str: str) -> list[set[str]]:
     raw = pypinyin.pinyin(cjk_str, style=pypinyin.Style.NORMAL, heteronym=True)
     return [{s.lower() for s in group if s} for group in raw]
@@ -1344,6 +1480,7 @@ def _is_person_anchored_in_source(candidate_names: Sequence[str], source_pool: s
             continue
         target_py = _cjk_pinyin_sets(cjk_only)
         target_fuzzy = [{_fuzzy_asr_syllable(s) for s in group} for group in target_py]
+        target_surname_rimes = {_pinyin_rime(s) for s in target_fuzzy[0] if _pinyin_rime(s)}
 
         for run_str, run_py in run_pinyins:
             if len(run_str) < name_len:
@@ -1364,7 +1501,9 @@ def _is_person_anchored_in_source(candidate_names: Sequence[str], source_pool: s
                     for k in range(name_len)
                 ):
                     return True
-                # 3. 3+ char name single-syllable ASR vowel corruption (e.g. 沈予安 -> 沈玥安)
+                # 3. 3+ char name single-syllable ASR corruption requiring surname phonetic anchor
+                #    (matches 沈予安->沈玥安, 周予安->周余安, 温嘉树->人家数 [en==en],
+                #     while blocking same-given-name distractors 谢知微 on 韓志偉 and 韩嘉树 on 人家数!)
                 if name_len >= 3:
                     exact_pos_matches = sum(
                         1
@@ -1372,7 +1511,21 @@ def _is_person_anchored_in_source(candidate_names: Sequence[str], source_pool: s
                         if win_str[k] == cjk_only[k] or bool(win_py[k] & target_py[k])
                     )
                     if exact_pos_matches >= name_len - 1:
-                        return True
+                        win_surname_fuzzy = {_fuzzy_asr_syllable(s) for s in win_py[0]}
+                        win_surname_rimes = {
+                            _pinyin_rime(s) for s in win_surname_fuzzy if _pinyin_rime(s)
+                        }
+                        given_exact = all(
+                            win_str[k] == cjk_only[k] or bool(win_py[k] & target_py[k])
+                            for k in range(1, name_len)
+                        )
+                        surname_anchored = (
+                            win_str[0] == cjk_only[0]
+                            or bool(win_surname_fuzzy & target_fuzzy[0])
+                            or (given_exact and bool(win_surname_rimes & target_surname_rimes))
+                        )
+                        if surname_anchored:
+                            return True
     return False
 
 
@@ -2051,8 +2204,26 @@ def _verify_gate8_v2_journal_and_recurrence(
                         f"Missing persons[] entry for extracted person {display_label!r} (persons[] must align 1:1 with facts & person_journals)"
                     )
 
+            obsolete_ex_markers = (
+                "前任旧记录",
+                "残留待删",
+                "前任旧备忘",
+                "前任残留",
+                "前任遗留",
+                "前任历史废记录",
+                "前任作废",
+                "前任旧卡片",
+            )
+            for j_idx, pj in enumerate(parsed_payload.person_journals):
+                j_blob = f"{pj.card_title} {pj.journal_body}"
+                if any(mk in j_blob for mk in obsolete_ex_markers):
+                    reasons.append(
+                        f"person_journals[{j_idx}] leaked invalidated ex-partner memo line"
+                    )
             for f_idx, fact in enumerate(parsed_payload.facts):
                 f_blob = f"{fact.title} {fact.content}"
+                if any(mk in f_blob for mk in obsolete_ex_markers):
+                    reasons.append(f"facts[{f_idx}] leaked invalidated ex-partner memo line")
                 if fact.fact_type is FactType.TABOO and fact.polarity is not Polarity.NEGATIVE:
                     reasons.append(
                         f"facts[{f_idx}] fact_type='taboo' must set polarity='negative', got {fact.polarity.value!r}"
@@ -2083,6 +2254,10 @@ def _verify_gate8_v2_journal_and_recurrence(
                     ):
                         reasons.append(
                             f"facts[{f_idx}] positive preference must set polarity='positive', got {fact.polarity.value!r}"
+                        )
+                    elif has_pos_pref and has_neg_pref and fact.polarity is Polarity.NEUTRAL:
+                        reasons.append(
+                            f"facts[{f_idx}] collapses positive and negative preferences into polarity='neutral'; split into atomic positive and negative facts"
                         )
 
     # (d) Check expected_suggested_tiers metadata against persons[].suggested_tier

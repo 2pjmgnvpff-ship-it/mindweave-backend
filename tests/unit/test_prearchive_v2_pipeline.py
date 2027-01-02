@@ -2155,3 +2155,207 @@ def test_build_v2_auxiliary_pragmatic_and_boundary_seeds_zero_leakage_and_holdou
 
     after_sha = hashlib.sha256(holdout_path.read_bytes()).hexdigest()
     assert before_sha == after_sha
+
+
+def test_five_pillar_sft_alignment_verifiers_and_reconstruction() -> None:
+    from ml.prearchive.teacher_label_and_verify import (
+        _reconstruct_candidate_from_v1_sharegpt_row,
+        _verify_semantic_and_anti_memo,
+        render_production_prompt,
+    )
+    from ml.prearchive.verifiers import _is_person_anchored_in_source
+
+    # Pillar 3: Surname-anchored 3-char ASR matching & V1 distractor sanitization
+    assert _is_person_anchored_in_source(["韩知微"], "昨晚散场路上跟韓志偉在胡同散步")
+    assert not _is_person_anchored_in_source(["谢知微"], "昨晚散场路上跟韓志偉在胡同散步")
+    assert _is_person_anchored_in_source(["温嘉树"], "傍晚七点一刻等人家数在南京江边碰头")
+    assert not _is_person_anchored_in_source(["韩嘉树"], "傍晚七点一刻等人家数在南京江边碰头")
+    assert _is_person_anchored_in_source(["沈予安"], "今天和沈玥安去老街喝手冲咖啡")
+
+    id_han = str(_det_uuid("v1:han_zhiwei"))
+    id_xie = str(_det_uuid("v1:xie_zhiwei"))
+    v1_t1_buggy = {
+        "id": "t1_train_0828",
+        "task_family": "T1_noisy_voice_asr",
+        "target_task": "extract_record",
+        "conversations": [
+            {
+                "from": "human",
+                "value": (
+                    "<context><current_date>2026-11-15</current_date><route_mode>global</route_mode>"
+                    "<input_source>voice</input_source><scoped_person_id>None</scoped_person_id>"
+                    "<scoped_person_tier>None</scoped_person_tier><known_persons>"
+                    f'[{{"person_id":"{id_han}","display_name":"韩知微","aliases":[],"tier":"gold","role_tag":"老友"}},'
+                    f'{{"person_id":"{id_xie}","display_name":"谢知微","aliases":[],"tier":"gold","role_tag":"搭子"}}]'
+                    "</known_persons></context><user_input>昨晚散场地铁路上跟韓志偉在鼓楼胡同喝热茶</user_input>"
+                ),
+            },
+            {
+                "from": "gpt",
+                "value": json.dumps(
+                    {
+                        "persons": [
+                            {"mention": "韩知微", "matched_person_id": id_han},
+                            {"mention": "谢知微", "matched_person_id": id_xie},
+                        ],
+                        "facts": [],
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+    }
+    rec_t1 = _reconstruct_candidate_from_v1_sharegpt_row(v1_t1_buggy, split="train")
+    assert rec_t1.extra_meta["v1_bound_person_ids"] == [id_han]
+
+    # Pillar 4: Uncaptioned Tier.SILVER V2 row with stale v1_facts reconstructs to empty output
+    id_sil = str(_det_uuid("v1:gu_qinghe_silver"))
+    v1_sil_stale = {
+        "id": "v2_train_silver_stale",
+        "task_family": "V2_lifestyle_photo",
+        "target_task": "extract_record",
+        "images": ["images/v2_0050.webp"],
+        "conversations": [
+            {
+                "from": "human",
+                "value": (
+                    "<image>\n<context><current_date>2026-11-15</current_date><route_mode>current</route_mode>"
+                    f"<input_source>image</input_source><scoped_person_id>{id_sil}</scoped_person_id>"
+                    "<scoped_person_tier>silver</scoped_person_tier><known_persons>"
+                    f'[{{"person_id":"{id_sil}","display_name":"顾牧白","aliases":[],"tier":"silver","role_tag":"前同事/边界"}}]'
+                    "</known_persons></context><user_input></user_input>"
+                ),
+            },
+            {
+                "from": "gpt",
+                "value": json.dumps(
+                    {
+                        "persons": [{"mention": "顾牧白", "matched_person_id": id_sil}],
+                        "facts": [
+                            {
+                                "person_mention": "顾牧白",
+                                "person_id": id_sil,
+                                "fact_type": "event",
+                                "content": "在餐厅吃汉堡薯条",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+    }
+    rec_sil = _reconstruct_candidate_from_v1_sharegpt_row(v1_sil_stale, split="train")
+    assert rec_sil.extra_meta["is_silver_lifestyle_negative"] is True
+    assert rec_sil.ocr_ground_truth_text == ""
+    assert rec_sil.deterministic_output_json is not None
+    parsed_sil = ExtractRecordOutput.model_validate_json(rec_sil.deterministic_output_json)
+    assert parsed_sil.scoped_person_locked is True
+    assert parsed_sil.facts == [] and parsed_sil.persons == [] and parsed_sil.person_journals == []
+
+    # Pillar 1: T5 >195 chars drops deterministic V1 reuse and renders updated <=200 prompt
+    v1_t5_long = {
+        "id": "t5_train_long",
+        "task_family": "T5_summarize_thread",
+        "target_task": "summarize_thread",
+        "conversations": [
+            {
+                "from": "human",
+                "value": (
+                    "请仅围绕目标人物 `温予怀` 压缩摘要。\n"
+                    "<previous_summary>长期每两周喝茶。</previous_summary>\n"
+                    "<recent_turns>昨晚聊得很放松。</recent_turns>"
+                ),
+            },
+            {
+                "from": "gpt",
+                "value": "温予怀背景备忘：" + "长期保持每两周在老街茶寮喝茶畅聊。" * 13,
+            },
+        ],
+    }
+    rec_t5 = _reconstruct_candidate_from_v1_sharegpt_row(v1_t5_long, split="train")
+    assert rec_t5.deterministic_output_json is None
+    assert rec_t5.extra_meta["person_name"] == "温予怀"
+    rendered_t5 = render_production_prompt(rec_t5, PromptRegistry())
+    assert "严格不超过 200 字" in rendered_t5
+    t5_ok, _, _ = _verify_semantic_and_anti_memo(rec_t5, "摘要" + "内容" * 105)
+    assert not t5_ok
+
+    # Pillar 2: XML <bubble side="right"> self-allergen leaked into person_journals or NOTE fails Gate 3
+    p_peer = _det_uuid("t2:xml_peer")
+    kp_peer = KnownPersonRef(person_id=p_peer, display_name="程知夏", tier=Tier.CRYSTAL)
+    cand_xml_rb = PreArchiveCandidate(
+        candidate_id="t2_xml_rb_01",
+        origin_id="orig_t2_xml_rb_01",
+        split="train",
+        task_family="T2_chat_pragmatics",
+        input_text=(
+            '<bubble side="left" speaker="peer:程知夏">我对花生过敏不能碰，最馋清汤竹荪鸡煲</bubble>\n'
+            '<bubble side="right" speaker="self:我">记牢啦！我本人对核桃严重过敏一点不沾，明早九点我帮你捎豆浆</bubble>'
+        ),
+        known_persons=[kp_peer],
+    )
+    leaked_journal_out = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="程知夏", matched_person_id=p_peer)],
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="程知夏",
+                person_id=p_peer,
+                card_title="竹荪鸡煲约定",
+                journal_body="程知夏最馋清汤竹荪鸡煲且对花生过敏；我虽然对核桃严重过敏，但明早九点帮她捎豆浆。",
+            )
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="程知夏",
+                person_id=p_peer,
+                fact_type=FactType.TABOO,
+                polarity=Polarity.NEGATIVE,
+                source_speaker=SourceSpeaker.TARGET_PERSON,
+                content="对花生过敏",
+            ),
+            ExtractedFactItem(
+                person_mention="程知夏",
+                person_id=p_peer,
+                fact_type=FactType.PROMISE,
+                source_speaker=SourceSpeaker.USER_SELF,
+                content="明早九点帮程知夏捎豆浆",
+            ),
+        ],
+    ).model_dump_json()
+    v_xml_leak = verify_labeled_sample(cand_xml_rb, leaked_journal_out, enforce_v2_gate8=True)
+    assert not v_xml_leak.passed
+    assert v_xml_leak.failed_gate == "gate3_right_bubble"
+
+    # Pillar 5: Mixed positive + negative preference collapsed into polarity='neutral' fails Gate 8
+    cand_mixed_pref = PreArchiveCandidate(
+        candidate_id="t2_mixed_pref_01",
+        origin_id="orig_t2_mixed_pref_01",
+        split="train",
+        task_family="T2_chat_pragmatics",
+        input_text="程知夏平时开会习惯喝温水，千万不喝冰美式。",
+        known_persons=[kp_peer],
+    )
+    collapsed_pref_out = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="程知夏", matched_person_id=p_peer)],
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="程知夏",
+                person_id=p_peer,
+                card_title="饮水习惯备忘",
+                journal_body="记一下程知夏平时开会习惯喝温水，从来不喝冰美式。",
+            )
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="程知夏",
+                person_id=p_peer,
+                fact_type=FactType.PREFERENCE,
+                polarity=Polarity.NEUTRAL,
+                content="习惯喝温水，不喝冰美式",
+            )
+        ],
+    ).model_dump_json()
+    v_collapsed = verify_labeled_sample(cand_mixed_pref, collapsed_pref_out, enforce_v2_gate8=True)
+    assert not v_collapsed.passed
+    assert v_collapsed.failed_gate == "gate8_v2_journal_and_recurrence"

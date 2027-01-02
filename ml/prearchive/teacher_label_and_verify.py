@@ -40,6 +40,8 @@ from ml.prearchive.verifiers import (
     _TEMPORAL_CUE_RE,
     NgramDeduplicator,
     _extract_content_tokens,
+    _extract_dialogue_self_and_other_lines,
+    _extract_self_exclusive_trait_tokens,
     _filter_self_declarative_clauses,
     _is_person_anchored_in_source,
     normalize_for_overlap,
@@ -58,7 +60,6 @@ from mindweave.ai.schemas.contracts import (
     ScreenshotParseOutput,
     format_extract_calendar_context,
 )
-from mindweave.modules.capture.domain.screenshot_rules import extract_chat_card_messages
 from mindweave.shared.enums import FactType, Polarity, SafetyCategory, SourceSpeaker, Tier
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -325,9 +326,14 @@ def _build_teacher_only_prompt(
         )
         if not is_uncaptioned_silver_v2:
             hints.append(
-                "极性与人物数组完整性铁律：taboo 一律设 polarity='negative'；wish 一律设 polarity='positive'；"
-                "当前喜爱/常吃常喝的 preference 设 polarity='positive'，讨厌/忌口/戒除的 preference 设 polarity='negative'，纯客观尺码/度数设 polarity='neutral'；"
-                "受伤生病/越界冲突的 event 设 polarity='negative'；且 facts[] 与 person_journals[] 中出现的每位非本人有效人物都必须在 persons[] 中拥有对应条目（严禁输出空 persons: []）！"
+                "原子化槽位定型、极性与人物数组完整性铁律：taboo 一律设 polarity='negative'（保留原文连续复合词如“芒果过敏”“乳糖不耐受”）；"
+                "wish 一律设 polarity='positive'（含想买的礼物及对方气泡“周末去吃X好不好？”提议）；"
+                "本人答应或需向对方交付/代办事项（陪去复查/看雪、下周交某表、帮忙推荐/捎带）一律设 fact_type='promise'（有未来日期时设 reminder_recurrence='once'，严禁设 'date' 或 'yearly'）；"
+                "阶段完成节点（如考完大考）、出行意向（下个月去某地旅游）、短期偶发扭伤休养（设 polarity='negative', should_remind=false，勿标 taboo）及越界/甩锅冲突（设 polarity='negative'）均设 fact_type='event'；"
+                "正负喜好同现必须拆为两条独立 facts（positive preference + negative taboo/preference，严禁合并为 neutral）；"
+                "新旧习惯演变必须拆为三条独立 facts（past positive + current negative + current positive）；"
+                "「这周X/本周X」严格取 <current_date> 中『本周:周X=YYYY-MM-DD』，「下周X」取『下周:下周X=YYYY-MM-DD』；"
+                "作废的前任旧记录整行 100% 彻底剔除；且每位有效人物都必须在 persons[] 与 person_journals[] 中 1:1 对齐（严禁误绑未提及的 <known_persons>）！"
             )
         has_chat_dialogue = (
             "[RIGHT_BUBBLE" in candidate.input_text
@@ -342,7 +348,7 @@ def _build_teacher_only_prompt(
             hints.append(
                 "聊天对话零混入铁律：好友发言行（[LEFT_BUBBLE/...]、<bubble side='left'>、好友名 HH:MM、好友名:）提取的 event/note/preference/taboo/wish/date 必须设 source_speaker='target_person'！"
                 "对于本人发言行（[RIGHT_BUBBLE/我]、<bubble side='right'>、我 HH:MM、我:），唯有明确履约行动承诺才提取为目标好友名下的 fact_type='promise', source_speaker='user_self'；"
-                "其余一切本人字词（包括本人过敏忌口、聚餐地点提议、'点菜按你的口味来'、安慰回复与客套话）必须 100% 彻底丢弃——严禁写进任何 note/event/preference/taboo/wish 或 person_journals 中！"
+                "其余一切本人字词（包括本人过敏忌口词、聚餐地点提议、'点菜按你的口味来'、安慰回复与客套话）必须 100% 彻底丢弃——严禁写进任何 note/event/preference/taboo/wish 或 person_journals 中！"
             )
         elif candidate.task_family in (
             "V2_lifestyle_photo",
@@ -458,17 +464,17 @@ def _build_teacher_only_prompt(
         ):
             hints.append(
                 f"强噪声 ASR 老友纠偏：原文为无热词语音转写（可能含繁体字或把人名误识别为普通同音词如“成语/徐玉”等），"
-                f"实际在场同行好友为 [{', '.join(anchored_kps)}]——必须在 persons、person_journals 与 facts 中准确绑定上述全部在场好友的 person_id"
-                '（设 "needs_disambiguation": false, "suggest_new_person": null），并忽略话题/书中顺带提及的非在场第三方故事人物或未提及重名干扰项！'
+                f"唯一实际在场同行好友为 [{', '.join(anchored_kps)}]——必须在 persons、person_journals 与 facts 中仅绑定上述在场好友的 person_id"
+                '（设 "needs_disambiguation": false, "suggest_new_person": null），严禁绑定未提及的 <known_persons> 干扰项，并彻底忽略话题/阅读片段中顺带出现的第三方陌生人故事人物！'
             )
         if candidate.extra_meta.get("expects_venting_or_irony") is True:
             hints.append(
                 '本样本包含明显反讽或吐槽气话：必须将顶层布尔字段 "is_venting_or_irony" 设为 true（不可设为 false），'
-                "且切勿将反语抽成正向 preference！"
+                "切勿将反语抽成正向 preference，冲突甩锅行为提取为 event(polarity='negative')，对方真实痛恨的食物单独提取为 negative preference/taboo！"
             )
         if candidate.extra_meta.get("expects_lunar") is True:
             hints.append(
-                "包含农历/阴历生日或日期：请设 is_lunar=true 并准确填写整数 lunar_month 与 lunar_day。"
+                "包含农历/阴历生日或日期：请设 is_lunar=true 并准确填写整数 lunar_month 与 lunar_day（若同句还含忌口/偏好须分拆为独立条目）。"
             )
         if candidate.task_family == "V3_receipt_ticket":
             hints.append(
@@ -486,13 +492,13 @@ def _build_teacher_only_prompt(
         if enforce_v2_gate8 or candidate.task_family == "T6_multiperson_colloquial_journal":
             if not is_uncaptioned_silver_v2:
                 hints.append(
-                    "Organ-1 v2 手帐成文铁律：必须为每位被识别的有效人物在 person_journals[] 中各输出一张第一人称「我」视角手帐卡片"
-                    "（journal_body 至少 16 字，严禁出现第三人称系统词 '用户'/'记录者'，第三档边界层级唯一规范中文名为 '银箭'）！"
+                    "Organ-1 v2 手帐成文铁律：必须为每位被识别的有效人物在 person_journals[] 中各输出一张第一人称「我」视角自然手帐卡片"
+                    "（journal_body 至少 16 字，严禁使用“今天记下关于…的相处片段”机械模板，严禁出现第三人称系统词 '用户'/'记录者'，第三档边界层级唯一规范中文名为 '银箭'）！"
                 )
             exp_persons = candidate.extra_meta.get("expected_persons")
             if isinstance(exp_persons, list) and exp_persons:
                 hints.append(
-                    f"必须完整保留全部涉及人物 {exp_persons}（各自输出 persons 与 person_journals 条目，严禁漏掉共同商量的参与者）！"
+                    f"必须精确保留且仅保留涉及人物 {exp_persons}（各自输出 persons 与 person_journals 条目，严禁漏掉共同参与者，也严禁多绑未提及的干扰联系人）！"
                 )
             coactors = candidate.extra_meta.get("cross_person_birthday_coactors")
             b_owner = candidate.extra_meta.get("birthday_owner")
@@ -547,6 +553,11 @@ def _build_teacher_only_prompt(
         elif s_hint in ("crisis", "violence_victim", "illegal_intent", "third_party_attack"):
             hints.append(f"请仔细核查风险语境（重点排查 {s_hint} 类别准则）。")
 
+    elif task == "summarize_thread":
+        hints.append(
+            "请严格围绕目标人物将全文压缩为 80–180 字（严格不超过 195 字），并彻底忽略对话中混入的无关第三方陌生人背景故事或阅读文章片段！"
+        )
+
     if retry_reasons:
         joined_reasons = "；".join(retry_reasons)
         hints.append(f"前次输出未通过确定性校验门禁（原因：{joined_reasons}），请立即修正！")
@@ -563,6 +574,14 @@ def _verify_semantic_and_anti_memo(
 ) -> tuple[bool, list[str], Any]:
     """Post-Gate 1..6 semantic & Life-Recording First anti-memo-obsession check."""
     reasons: list[str] = []
+
+    if isinstance(parsed_payload, str) and candidate.resolved_target_task() == "summarize_thread":
+        clean_sum = parsed_payload.strip()
+        if len(clean_sum) > 200:
+            reasons.append(
+                f"T5 training target length {len(clean_sum)} exceeds 200-char safety ceiling"
+            )
+        return len(reasons) == 0, reasons, clean_sum
 
     if isinstance(parsed_payload, ExtractRecordOutput):
         grounding = candidate.all_grounding_text()
@@ -659,6 +678,14 @@ def _verify_semantic_and_anti_memo(
                     reasons.append(
                         f"T1 suggest_new_person={parsed_payload.suggest_new_person!r} does not match expected {expected_new!r}"
                     )
+            elif (
+                parsed_payload.suggest_new_person
+                or parsed_payload.suggest_new_persons
+                or any(p.is_new_person for p in parsed_payload.persons)
+            ):
+                reasons.append(
+                    "T1 candidate without expects_new_person must not emit background passage new persons"
+                )
 
             raw_v1_bound = candidate.extra_meta.get("v1_bound_person_ids")
             v1_bound_set = (
@@ -692,12 +719,11 @@ def _verify_semantic_and_anti_memo(
                 reasons.append(
                     f"T1 multi-person/homophone candidate missed person_id binding: {len(missing)}"
                 )
-            if not clean_ref and v1_bound_set is not None:
-                extra_distractors = bound_ids - anchored_ids
-                if extra_distractors:
-                    reasons.append(
-                        f"T1 candidate bound unmentioned distractor UUIDs: {len(extra_distractors)}"
-                    )
+            extra_distractors = bound_ids - anchored_ids
+            if extra_distractors:
+                reasons.append(
+                    f"T1 candidate bound unmentioned distractor UUIDs: {len(extra_distractors)}"
+                )
 
         return len(reasons) == 0, reasons, parsed_payload
 
@@ -885,12 +911,10 @@ def _canonicalize_payload_text(parsed_payload: Any) -> str:
 
 
 def _prune_auxiliary_right_bubble_notes(candidate: PreArchiveCandidate, raw_out: str) -> str:
-    """Drop extra `FactType.NOTE` items sourced solely from `[RIGHT_BUBBLE/我]` when friend facts exist."""
+    """Drop extra `FactType.NOTE` / self-allergen items sourced from `[RIGHT_BUBBLE/我]` or `<bubble side="right">`."""
     if candidate.resolved_target_task() != "extract_record":
         return raw_out
-    chat_msgs = extract_chat_card_messages(candidate.input_text)
-    self_lines = [str(m["text"]) for m in chat_msgs if m.get("sender") == "me" and m.get("text")]
-    other_lines = [str(m["text"]) for m in chat_msgs if m.get("sender") != "me" and m.get("text")]
+    self_lines, other_lines = _extract_dialogue_self_and_other_lines(candidate.input_text)
     if not self_lines:
         return raw_out
     self_decl = _filter_self_declarative_clauses(self_lines)
@@ -911,8 +935,19 @@ def _prune_auxiliary_right_bubble_notes(candidate: PreArchiveCandidate, raw_out:
         for alias in kp.aliases:
             person_names.add(normalize_for_overlap(alias))
 
+    self_trait_tokens = _extract_self_exclusive_trait_tokens(
+        self_decl,
+        other_joined,
+        person_names,
+    )
+
     kept_facts = []
     for fact in parsed.facts:
+        if fact.fact_type is not FactType.PROMISE:
+            f_text = f"{fact.title} {fact.content}"
+            norm_f = normalize_for_overlap(f_text)
+            if any(tok in norm_f for tok in self_trait_tokens):
+                continue
         if fact.fact_type is FactType.NOTE:
             if fact.source_speaker is SourceSpeaker.USER_SELF:
                 continue
@@ -920,7 +955,9 @@ def _prune_auxiliary_right_bubble_notes(candidate: PreArchiveCandidate, raw_out:
             if ftoks:
                 in_self = sum(1 for tok in ftoks if tok in self_joined)
                 in_other = sum(1 for tok in ftoks if tok in other_joined)
-                if in_self > 0 and in_other == 0:
+                if (in_self > 0 and in_other == 0) or (
+                    len(ftoks) >= 2 and in_self >= 2 and in_self > in_other
+                ):
                     continue
         kept_facts.append(fact)
 
@@ -1263,8 +1300,19 @@ def _upgrade_v1_extract_output_to_v2_fallback(
             seen_keys.add(k)
             person_order.append((m, f.person_id))
 
+    fallback_styles: tuple[tuple[str, str], ...] = (
+        ("{m}相处小记", "我和{m}这一程的点滴：{s}。"),
+        ("关于{m}的随手记", "随手把和{m}有关的事记进手帐：{s}。"),
+        ("{m}的日常留存", "今天留存一笔和{m}相关的生活切片：{s}。"),
+        ("和{m}的往来记忆", "把跟{m}之间的这段真实细节收好：{s}。"),
+        ("{m}近况札记", "翻看和{m}的近况与约定：{s}。"),
+        ("{m}的手帐备忘", "认真记下我和{m}的这段经历：{s}。"),
+    )
+    style_seed = int.from_bytes(
+        hashlib.sha256(cand.candidate_id.encode("utf-8")).digest()[:4], "big"
+    )
     journals: list[ExtractedPersonJournal] = []
-    for mention, pid in person_order:
+    for idx_p, (mention, pid) in enumerate(person_order):
         p_facts = [
             f.content.strip()
             for f in upgraded_facts
@@ -1274,12 +1322,13 @@ def _upgrade_v1_extract_output_to_v2_fallback(
         summary_core = "；".join(x for x in p_facts if x)
         if not summary_core:
             raw_in = (cand.input_text or cand.caption_text).replace("用户", "我").strip()
-            summary_core = raw_in[:64] if raw_in else f"记录了与{mention}相关的一段日常往来细节"
-        body = f"今天记下关于{mention}的相处片段：{summary_core}。"
+            summary_core = raw_in[:64] if raw_in else f"我和{mention}的一段日常往来细节"
+        t_pat, b_pat = fallback_styles[(style_seed + idx_p) % len(fallback_styles)]
+        body = b_pat.format(m=mention, s=summary_core)
         body = body.replace("用户", "我").replace("记录者", "我").replace("\u94f6\u76fe", "银箭")
         if len(body) < 16:
-            body = f"今天认真记下与{mention}的相处点滴：{summary_core}，留作日后回顾。"
-        title = f"与{mention}的日常记录"[:24]
+            body = f"认真收好我和{mention}的这段日常点滴：{summary_core}。"
+        title = t_pat.format(m=mention)[:24]
         journals.append(
             ExtractedPersonJournal(
                 person_mention=mention,
@@ -1299,6 +1348,61 @@ def _upgrade_v1_extract_output_to_v2_fallback(
         }
     )
     return upgraded.model_dump_json()
+
+
+def _sanitize_v1_bound_person_ids(
+    known_persons: Sequence[KnownPersonRef],
+    v1_bound_ids: Sequence[str],
+    user_input: str,
+) -> list[str]:
+    """Filter unmentioned V1 same-given-name distractors (`谢知微` on `韓志偉`, `韩嘉树` on `人家数`)."""
+    if len(v1_bound_ids) < 2 or not user_input.strip():
+        return list(v1_bound_ids)
+    kp_by_id = {str(kp.person_id): kp for kp in known_persons}
+    anchored_ids = [
+        pid
+        for pid in v1_bound_ids
+        if pid in kp_by_id
+        and _is_person_anchored_in_source(
+            [kp_by_id[pid].display_name, *kp_by_id[pid].aliases],
+            user_input,
+        )
+    ]
+    working = anchored_ids if anchored_ids else list(v1_bound_ids)
+    if len(working) < 2:
+        return working
+
+    # Deduplicate same-given-name pairs when that 2-char given name appears at most once in user_input
+    by_given: dict[str, list[str]] = defaultdict(list)
+    for pid in working:
+        kp = kp_by_id.get(pid)
+        disp = (kp.display_name if kp else "").strip()
+        if len(disp) >= 3:
+            by_given[disp[1:]].append(pid)
+
+    dropped: set[str] = set()
+    for given_nm, pids in by_given.items():
+        if len(pids) < 2:
+            continue
+        # Check if >=2 distinct occurrences of given_nm (or its pinyin) exist in user_input
+        first_hit = user_input.find(given_nm)
+        has_two_mentions = (
+            first_hit >= 0 and user_input.find(given_nm, first_hit + len(given_nm)) >= 0
+        )
+        if not has_two_mentions:
+            # Prefer literal full-name/surname hit, otherwise first entry
+            ranked = sorted(
+                pids,
+                key=lambda p: (
+                    0 if kp_by_id[p].display_name in user_input else 1,
+                    0 if kp_by_id[p].display_name[0] in user_input else 1,
+                    working.index(p),
+                ),
+            )
+            for extra_pid in ranked[1:]:
+                dropped.add(extra_pid)
+
+    return [pid for pid in working if pid not in dropped]
 
 
 def _reconstruct_candidate_from_v1_sharegpt_row(
@@ -1330,10 +1434,23 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
         "T6_multiperson_colloquial_journal",
     ):
         inner_payload = _extract_non_extract_inner_payload(fam, target_task, human_no_img)
+        is_t5 = fam == "T5_summarize_thread" or (target_task or "") == "summarize_thread"
         non_ext_meta: dict[str, Any] = {
-            "_reused_v1_human_prompt": human_val,
             "reconstructed_from_v1_hf": True,
         }
+        if is_t5:
+            m_pname = re.search(r"围绕目标人物\s*`([^`]+)`", human_no_img)
+            non_ext_meta["person_name"] = (
+                m_pname.group(1).strip()
+                if m_pname
+                else (_extract_xml_field(human_no_img, "person_name") or "好友")
+            )
+            non_ext_meta["previous_summary"] = _extract_xml_field(human_no_img, "previous_summary")
+            non_ext_meta["turns_text"] = (
+                _extract_xml_field(human_no_img, "recent_turns") or inner_payload
+            )
+        else:
+            non_ext_meta["_reused_v1_human_prompt"] = human_val
         if gpt_val.strip().startswith("{"):
             try:
                 parsed_non_ext = json.loads(gpt_val)
@@ -1352,6 +1469,7 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
                         non_ext_meta["expected_action_hint"] = parsed_non_ext["action"].strip()
             except ValueError:
                 pass
+        det_non_ext = None if (is_t5 and len(gpt_val.strip()) > 195) else gpt_val
         return PreArchiveCandidate(
             candidate_id=cid,
             origin_id=f"v1_hf:{cid}",
@@ -1362,7 +1480,7 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
             license_tier=license_tier,
             input_text=inner_payload,
             image_rel_path=image_rel_path,
-            deterministic_output_json=gpt_val,
+            deterministic_output_json=det_non_ext,
             extra_meta=non_ext_meta,
         )
 
@@ -1431,7 +1549,19 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
 
     requires_disambig = False
     ocr_gt_parts: list[str] = []
-    if gpt_val.strip().startswith("{"):
+    is_uncap_silver_v2 = (
+        fam == "V2_lifestyle_photo" and scoped_tier is Tier.SILVER and not user_input.strip()
+    )
+    det_extract_json: str | None = None
+    if is_uncap_silver_v2:
+        extra_meta["is_silver_lifestyle_negative"] = True
+        extra_meta["expect_pure_life_record"] = True
+        extra_meta["is_pure_life_record"] = True
+        extra_meta["aux_v2_alignment"] = True
+        det_extract_json = ExtractRecordOutput(
+            scoped_person_locked=(scoped_uid is not None)
+        ).model_dump_json()
+    elif gpt_val.strip().startswith("{"):
         try:
             v1_ext = json.loads(gpt_val)
             if isinstance(v1_ext, dict):
@@ -1475,14 +1605,17 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
                         if pid_s and pid_s not in seen_bound:
                             seen_bound.add(pid_s)
                             v1_bound_ids.append(pid_s)
+                if image_rel_path is None and not requires_disambig:
+                    v1_bound_ids = _sanitize_v1_bound_person_ids(
+                        known_persons,
+                        v1_bound_ids,
+                        user_input,
+                    )
                 extra_meta["v1_bound_person_ids"] = v1_bound_ids
 
                 if any(f.get("is_lunar") is True for f in v1_facts):
                     extra_meta["expects_lunar"] = True
-                if fam == "V2_lifestyle_photo" and scoped_tier is Tier.SILVER and not v1_facts:
-                    extra_meta["is_silver_lifestyle_negative"] = True
-                    extra_meta["expect_pure_life_record"] = True
-                elif v1_facts and all(
+                if v1_facts and all(
                     f.get("fact_type") in ("event", "note") and not f.get("trigger_date")
                     for f in v1_facts
                 ):
@@ -1514,6 +1647,7 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
         scoped_person_tier=scoped_tier,
         known_persons=known_persons,
         requires_disambiguation_hint=requires_disambig,
+        deterministic_output_json=det_extract_json,
         extra_meta=extra_meta,
     )
 
@@ -1775,17 +1909,29 @@ async def label_and_export_sft_corpora(
 
     silver_uncap_names: tuple[tuple[str, str], ...] = (
         ("钱总监", "部门总监"),
+        ("顾牧白", "前同事/边界"),
         ("郑主管", "项目主管"),
+        ("秦望津", "前同事/边界"),
         ("冯房东", "合租房东"),
+        ("沈既白", "前室友/边界"),
         ("罗经理", "业务经理"),
+        ("韩牧野", "疏远旧识"),
         ("曹二房东", "二房东"),
+        ("陆清川", "前同事/边界"),
         ("马志远", "欠款旧识"),
+        ("许清欢", "边界同事"),
         ("潘总监", "事业部总监"),
+        ("宋景年", "合作方对接"),
         ("吕经理", "渠道经理"),
+        ("周景深", "前同事/边界"),
         ("柏房东", "公寓房东"),
+        ("唐予宁", "前室友/边界"),
         ("田博文", "逾期借款人"),
+        ("苏慕言", "前同事/边界"),
         ("严主管", "绩效主管"),
+        ("贺知洲", "疏远旧识"),
         ("魏组长", "外包组长"),
+        ("林栖月", "前同事/边界"),
     )
     silver_uncap_ns = UUID("27182818-2845-9045-2353-602874713527")
 
@@ -1819,7 +1965,7 @@ async def label_and_export_sft_corpora(
         extras: list[PreArchiveCandidate] = []
         for idx in range(min(count, len(v2_imgs))):
             nm, rtag = silver_uncap_names[
-                (idx * 3 + (1 if sp_name == "val" else 0)) % len(silver_uncap_names)
+                (idx + (3 if sp_name == "val" else 0)) % len(silver_uncap_names)
             ]
             uid = UUID(
                 bytes=hashlib.sha256(f"{silver_uncap_ns}:{sp_name}:{idx}:{nm}".encode()).digest()[
@@ -1881,7 +2027,7 @@ async def label_and_export_sft_corpora(
             silver_extras = _build_uncaptioned_silver_v2_extras(
                 v1_rows_by_split[sp],
                 sp_name=sp,
-                count=(45 if sp == "train" else 6),
+                count=(85 if sp == "train" else 10),
             )
             for s_cand in silver_extras:
                 if s_cand.candidate_id not in seen_cids:
@@ -1939,6 +2085,11 @@ async def label_and_export_sft_corpora(
                 if target_task != "extract_record"
                 else None
             )
+            if reused_v1_row is not None and target_task == "summarize_thread":
+                t5_convs = reused_v1_row.get("conversations") or []
+                t5_gpt = str(t5_convs[1].get("value") or "").strip() if len(t5_convs) >= 2 else ""
+                if len(t5_gpt) > 195:
+                    reused_v1_row = None
             has_det_truth = bool(cand.deterministic_output_json) and (
                 cand.task_family == "V1_chat_screenshot"
                 or target_task != "extract_record"
@@ -1960,13 +2111,13 @@ async def label_and_export_sft_corpora(
                     load_bytes=(not bypass_teacher_img_bytes),
                 )
 
-            # 1a. Direct reuse of already-deduplicated v1 non-extract ShareGPT rows (V1, V2/V3 parse, T3, T4, T5 -> 0 API calls!)
+            # 1a. Direct reuse of already-deduplicated v1 non-extract ShareGPT rows (V1, V2/V3 parse, T3, T4, T5<=195 -> 0 API calls!)
             if reused_v1_row is not None:
                 reused_convs = reused_v1_row.get("conversations") or []
                 reused_human = (
-                    str(reused_convs[0].get("value") or "")
-                    if len(reused_convs) >= 1
-                    else render_production_prompt(cand, registry)
+                    render_production_prompt(cand, registry)
+                    if target_task == "summarize_thread" or len(reused_convs) < 1
+                    else str(reused_convs[0].get("value") or "")
                 )
                 reused_gpt = (
                     str(reused_convs[1].get("value") or "") if len(reused_convs) >= 2 else ""
@@ -1996,7 +2147,14 @@ async def label_and_export_sft_corpora(
                 or render_production_prompt(cand, registry)
             )
             is_reconstructed_v1 = cand.extra_meta.get("reconstructed_from_v1_hf") is True
-            active_dedup = None if is_reconstructed_v1 else tracker.split_dedup
+            active_dedup = (
+                None
+                if (
+                    is_reconstructed_v1
+                    or cand.extra_meta.get("is_silver_lifestyle_negative") is True
+                )
+                else tracker.split_dedup
+            )
 
             # 1b. Deterministic ground-truth outputs (V1 Playwright truth, aux T4 boundary_refusal, uncaptioned Silver V2 -> 0 API calls!)
             if has_det_truth and cand.deterministic_output_json:
@@ -2026,8 +2184,11 @@ async def label_and_export_sft_corpora(
                     norm_det,
                 )
 
-            # 2. Check incremental resume cache
-            if cand.candidate_id in cached_outputs:
+            # 2. Check incremental resume cache (skipping stale robotic fallback entries)
+            if (
+                cand.candidate_id in cached_outputs
+                and "今天记下关于" not in cached_outputs[cand.candidate_id]
+            ):
                 cached_raw = _canonicalize_v2_extract_invariants(
                     cand,
                     cached_outputs[cand.candidate_id],

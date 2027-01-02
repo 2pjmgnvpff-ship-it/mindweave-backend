@@ -1897,11 +1897,7 @@ async def evaluate_holdout_suite(
             if g1_ok and parsed_payload is not None:
                 json_valid += 1
 
-        if (
-            cand.task_family == "T1_noisy_voice_asr"
-            and g1_ok
-            and isinstance(parsed_payload, ExtractRecordOutput)
-        ):
+        if task == "extract_record" and g1_ok and isinstance(parsed_payload, ExtractRecordOutput):
             parsed_payload = normalize_extract_record_output(
                 _candidate_to_extract_input(cand),
                 parsed_payload,

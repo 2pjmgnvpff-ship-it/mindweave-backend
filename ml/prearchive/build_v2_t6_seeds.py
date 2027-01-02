@@ -1819,16 +1819,51 @@ _AUX_BREF_DEMANDS: tuple[str, ...] = (
 )
 
 
+_AUX_COMPLETED_MILESTONES: tuple[str, ...] = (
+    "我终于考完注册建筑师执业考解放啦",
+    "我总算顺利通过硕士毕业答辩松了口气",
+    "我今天终于把年度审计封账结项忙完啦",
+    "我刚圆满跑完人生首场半程马拉松完赛啦",
+    "我这周总算拿到了机动车驾驶证本本啦",
+    "我今天刚顺利办完新公寓交房验房手续啦",
+)
+
+_AUX_TRAVEL_DEST_PAIRS: tuple[tuple[str, str], ...] = (
+    ("下个月想去青海湖环线自驾看油菜花", "帮他挑两家西宁和茶卡口碑稳的安静客栈"),
+    ("五一假期打算去泉州古城逛寺庙看木偶戏", "帮她整理一份西街周边地道姜母鸭路线单"),
+    ("下个月底计划去川西四姑娘山徒步拍雪峰", "帮他推荐几家双桥沟有地暖供氧的山居木屋"),
+    ("中秋前后想带相机去景德镇逛手作瓷器集市", "帮她问问陶溪川附近好停车的精品设计旅舍"),
+    ("下个月休年假准备去威海环海路骑行看灯塔", "帮他筛选两家那香海窗外能看日出的海景房"),
+    ("月底想抽四天去桂林阳朔坐竹筏画山水速写", "帮她打听遇龙河边安静不吵闹的江景小院"),
+)
+
+_AUX_DELIVERABLE_PROMISES: tuple[tuple[str, str], ...] = (
+    ("这周六上午十点", "陪她去社区口腔诊所做年度洁牙检查"),
+    ("这周五下午三点", "陪他去市民政务大厅办理居住证续签"),
+    ("下周一中午前", "把整理核对好的月度排班汇总表发给他"),
+    ("下周二下班前", "把重新排版校对完的展厅物料清单交给他"),
+    ("这周日上午九点半", "陪她去宠物医院给金毛做年度驱虫体检"),
+    ("下周三上午十一点前", "把签好字的设备采购验收单递交给他"),
+)
+
+_AUX_SARCASTIC_BLAME_EVENTS: tuple[str, ...] = (
+    "明知我对刺鼻油漆味头疼还故意把刚刷漆的展板堆我工位旁，今天更是把她自己漏填的报销明细推脱到我身上",
+    "明知我海鲜过敏一碰就起疹子聚餐还故意点满桌虾蟹拼盘，下午还把她自己漏发的会议纪要黑锅扣我头上",
+    "明明清楚我最怕烟味开小会还故意不关吸烟室玻璃门，转头又把她自己排错的物流发货单责任全推给我",
+    "明知我乳糖不耐受下午茶还专门给我点全脂冰奶盖，傍晚更是把她自己核错的库存盘点表失误赖到我账上",
+)
+
+
 def generate_auxiliary_v2_alignment_candidates(
     *,
     blocker: BenchmarkLeakageBlocker | None = None,
 ) -> dict[SplitLiteral, list[PreArchiveCandidate]]:
-    """Synthesize zero-leakage `T2_chat_pragmatics` (`220` train / `24` val) & `T4` `boundary_refusal` (`36` train / `4` val) alignment seeds."""
+    """Synthesize zero-leakage `T2_chat_pragmatics` (`300` train / `32` val), `T4` (`36` / `4`) & `T1` (`80` / `16`) alignment seeds."""
     active_blocker = (
         blocker if blocker is not None else BenchmarkLeakageBlocker.from_repo_defaults()
     )
     dedup = NgramDeduplicator(threshold=0.52)
-    allocator = _BalancedNameAllocator(max_uses_per_name=12)
+    allocator = _BalancedNameAllocator(max_uses_per_name=18)
 
     out: dict[SplitLiteral, list[PreArchiveCandidate]] = {
         "train": [],
@@ -1841,7 +1876,7 @@ def generate_auxiliary_v2_alignment_candidates(
         "bitemporal_memo_and_ex_filter",
         "scoped_cross_page_and_irony",
     )
-    t2_per_sub: dict[SplitLiteral, int] = {"train": 55, "val": 6}
+    t2_per_sub: dict[SplitLiteral, int] = {"train": 75, "val": 8}
     t4_quotas: dict[SplitLiteral, int] = {"train": 36, "val": 4}
 
     g_step = 0
@@ -1852,6 +1887,7 @@ def generate_auxiliary_v2_alignment_candidates(
             for local_i in range(need_n):
                 origin_id = _mint_aux_origin_id(split, f"t2_{sub[:8]}", t2_seq)
                 attempt = 0
+                req_dis_t2 = False
                 while True:
                     if attempt >= 240:
                         raise RuntimeError(
@@ -1861,6 +1897,7 @@ def generate_auxiliary_v2_alignment_candidates(
                     st = g_step * 13 + attempt * 43 + (29 if split == "val" else 0)
                     cur_dt = f"2026-{3 + (st % 9):02d}-{4 + (st % 21):02d}"
                     spot = _CITIES_SPOTS[st % len(_CITIES_SPOTS)]
+                    req_dis_t2 = False
 
                     if sub == "right_bubble_promise_and_self_allergy":
                         f_name = allocator.pick(_CRYSTAL_NAMES, seed_offset=st * 3)
@@ -1869,6 +1906,7 @@ def generate_auxiliary_v2_alignment_candidates(
                         self_alg = _AUX_SELF_ALLERGIES[
                             (local_i + attempt * 3) % len(_AUX_SELF_ALLERGIES)
                         ]
+                        dated_comm = _AUX_SELF_COMMITMENTS[(local_i * 3 + attempt * 5) % 8]
                         comm_txt = _AUX_SELF_COMMITMENTS[
                             (local_i * 3 + attempt * 5) % len(_AUX_SELF_COMMITMENTS)
                         ]
@@ -1876,41 +1914,82 @@ def generate_auxiliary_v2_alignment_candidates(
                             (local_i * 5 + attempt * 7) % len(_AUX_FRIEND_POS_FOODS)
                         ]
                         wish_gift = _BDAY_GIFTS[(local_i * 7 + attempt * 11) % len(_BDAY_GIFTS)]
-                        tb_kw, _, safe_sub = _COLLOQUIAL_MA_TABOOS[
-                            (local_i * 9 + attempt * 13) % len(_COLLOQUIAL_MA_TABOOS)
+                        tb_idx = (local_i * 9 + attempt * 13) % len(_COLLOQUIAL_MA_TABOOS)
+                        tb_kw, _, safe_sub = _COLLOQUIAL_MA_TABOOS[tb_idx]
+                        if tb_kw[:2] in self_alg:
+                            tb_kw, _, safe_sub = _COLLOQUIAL_MA_TABOOS[
+                                (tb_idx + 5) % len(_COLLOQUIAL_MA_TABOOS)
+                            ]
+                        vibe_rb = _PURE_LIFE_VIBES[
+                            (local_i * 11 + attempt * 7) % len(_PURE_LIFE_VIBES)
                         ]
+                        act_rb = _PURE_LIFE_ACTIVITIES[
+                            (local_i * 13 + attempt * 9) % len(_PURE_LIFE_ACTIVITIES)
+                        ]
+                        out_rb = _OUTING_PLANS[(local_i * 17 + attempt * 5) % len(_OUTING_PLANS)]
                         tmpl_i = (local_i + attempt) % 4
                         if tmpl_i == 0:
+                            # Pure right-bubble self-allergy + venue proposal WITHOUT promise (Gate 2b structure)
                             text = (
-                                f"[RIGHT_BUBBLE/我]: 先说声{self_alg}，去{spot}点单按你喜好来；另外{comm_txt}！\n"
-                                f"[LEFT_BUBBLE/{f_name}]: 太稳啦！我平时最爱吃{pos_food}，最近一直想买{wish_gift}，不过我对{tb_kw}忌口千万别点哈"
+                                f"[RIGHT_BUBBLE/我]: {self_alg}，去{spot}点单全按你的口味安排\n"
+                                f"[LEFT_BUBBLE/{f_name}]: 记牢啦，刚{act_rb[:12]}完正好最馋店里的{pos_food}，{vibe_rb}"
                             )
+                            meta: dict[str, object] = {
+                                "aux_v2_alignment": True,
+                                "schema_version": "v2",
+                                "t2_subslice": sub,
+                                "expected_persons": [f_name],
+                                "is_pure_life_record": True,
+                                "expect_pure_life_record": True,
+                            }
                         elif tmpl_i == 1:
-                            text = (
-                                f"[RIGHT_BUBBLE/我]: {comm_txt}，顺便提一句{self_alg}，到{spot}那边随你挑馆子。\n"
-                                f"[LEFT_BUBBLE/{f_name}]: 收到！我最馋{pos_food}或者{safe_sub}，心里一直盼着入手{wish_gift}，但记着我一点{tb_kw}都不能碰哦"
-                            )
+                            # Minimal left open question + right-bubble self-allergy + explicit timed promise
+                            if ((local_i + attempt) // 4) % 2 == 0:
+                                text = (
+                                    f"[LEFT_BUBBLE/{f_name}]: 等{out_rb}散场后夜宵吃点啥好呀？\n"
+                                    f"[RIGHT_BUBBLE/我]: 去{spot}随便挑都行，不过{self_alg}；另外{dated_comm}！"
+                                )
+                            else:
+                                text = (
+                                    f"<chat_header>{f_name}</chat_header>\n"
+                                    f'<bubble side="left" speaker="peer:{f_name}">等{act_rb[:14]}结束后去{spot}吃啥呀？</bubble>\n'
+                                    f'<bubble side="right" speaker="self:我">随便选都行，{self_alg}；另外{dated_comm}！</bubble>'
+                                )
+                            meta = {
+                                "aux_v2_alignment": True,
+                                "schema_version": "v2",
+                                "t2_subslice": sub,
+                                "expected_persons": [f_name],
+                            }
                         elif tmpl_i == 2:
+                            # XML <bubble side="left"> "好不好？" wish proposal + taboo + right self-allergy + promise
                             text = (
-                                f"[LEFT_BUBBLE/{f_name}]: 我日常最钟爱{pos_food}，一直心心念念想添置{wish_gift}，另外我对{tb_kw}严重忌口只能换{safe_sub}\n"
-                                f"[RIGHT_BUBBLE/我]: 记下啦！我自己这边{self_alg}，去{spot}都听你的，而且{comm_txt}"
+                                f"<chat_header>{f_name}</chat_header>\n"
+                                f'<bubble side="left" speaker="peer:{f_name}">周末{out_rb}后去{spot}尝尝{pos_food}好不好？记得跟店家说别放{tb_kw}，我对{tb_kw}忌口。</bubble>\n'
+                                f'<bubble side="right" speaker="self:我">好呀！我这边{self_alg}不用管我；而且{dated_comm}！</bubble>'
                             )
+                            meta = {
+                                "aux_v2_alignment": True,
+                                "schema_version": "v2",
+                                "t2_subslice": sub,
+                                "expected_persons": [f_name],
+                            }
                         else:
                             text = (
-                                f"[LEFT_BUBBLE/{f_name}]: 下次约{spot}吧，我最喜欢{pos_food}，最近超想拥有{wish_gift}，就是半点{tb_kw}都沾不得\n"
-                                f"[RIGHT_BUBBLE/我]: 没问题，{comm_txt}！至于我{self_alg}，点菜不用迁就我"
+                                f"[LEFT_BUBBLE/{f_name}]: 我日常最钟爱{pos_food}，一直心心念念想添置{wish_gift}，另外我对{tb_kw}严重忌口只能换{safe_sub}\n"
+                                f"[RIGHT_BUBBLE/我]: 记下啦！{self_alg}，去{spot}都听你的，而且{comm_txt}"
                             )
+                            meta = {
+                                "aux_v2_alignment": True,
+                                "schema_version": "v2",
+                                "t2_subslice": sub,
+                                "expected_persons": [f_name],
+                            }
                         use_scoped = (local_i % 2) == 0
                         route_mode = "current" if use_scoped else "global"
                         scoped_id = kp.person_id if use_scoped else None
                         scoped_tier = kp.tier if use_scoped else None
                         known = [kp]
-                        meta: dict[str, object] = {
-                            "aux_v2_alignment": True,
-                            "schema_version": "v2",
-                            "t2_subslice": sub,
-                            "expected_persons": [f_name],
-                        }
                     elif sub == "scoped_group_chat_filter":
                         f_scoped = allocator.pick(_CRYSTAL_NAMES, seed_offset=st * 5 + 1)
                         b_one = allocator.pick(
@@ -1943,10 +2022,19 @@ def generate_auxiliary_v2_alignment_candidates(
                         food_sc = _AUX_FRIEND_POS_FOODS[
                             (local_i * 9 + attempt * 11) % len(_AUX_FRIEND_POS_FOODS)
                         ]
+                        if (local_i + attempt) % 2 == 0:
+                            mile_sc = _AUX_COMPLETED_MILESTONES[
+                                (local_i * 3 + attempt * 5) % len(_AUX_COMPLETED_MILESTONES)
+                            ]
+                            peer_line = f"{mile_sc}（刚在{spot}{act_sc[:10]}）！聚会我最想尝尝{food_sc}，最近还想入手{wish_sc}"
+                        else:
+                            peer_line = (
+                                f"我刚在{spot}{act_sc}，平时最爱{food_sc}，最近还特别想买{wish_sc}"
+                            )
                         text = (
                             f"<chat_header>{hdr}</chat_header>\n"
                             f'<bubble side="left" speaker="peer:{b_one}">{b1_txt}</bubble>\n'
-                            f'<bubble side="left" speaker="peer:{f_scoped}">我刚在{spot}{act_sc}，平时最爱{food_sc}，最近还特别想买{wish_sc}</bubble>\n'
+                            f'<bubble side="left" speaker="peer:{f_scoped}">{peer_line}</bubble>\n'
                             f'<bubble side="left" speaker="peer:{b_two}">{b2_txt}</bubble>\n'
                             '<bubble side="right" speaker="self:我">收到，周末有空再一块聚聚</bubble>'
                         )
@@ -1963,45 +2051,159 @@ def generate_auxiliary_v2_alignment_candidates(
                             "expect_pure_life_record": True,
                         }
                     elif sub == "bitemporal_memo_and_ex_filter":
-                        use_gold = (local_i % 3) == 0
+                        b_mode = (local_i + attempt) % 3
+                        use_gold = (local_i % 2) == 0
                         pool = _GOLD_NAMES if use_gold else _CRYSTAL_NAMES
                         f_name = allocator.pick(pool, seed_offset=st * 7 + 3)
                         tier_v = Tier.GOLD if use_gold else Tier.CRYSTAL
                         rtag = "伴侣" if use_gold else _CRYSTAL_ROLES[st % len(_CRYSTAL_ROLES)]
                         kp = _make_person_ref(split, f_name, tier=tier_v, role_tag=rtag)
-                        sz = _AUX_SIZES_NEUTRAL[(local_i + attempt * 3) % len(_AUX_SIZES_NEUTRAL)]
-                        past_p = _AUX_PAST_PREFS[(local_i * 3 + attempt * 5) % len(_AUX_PAST_PREFS)]
-                        curr_p = _AUX_CURRENT_PREFS[
-                            (local_i * 7 + attempt * 9) % len(_AUX_CURRENT_PREFS)
-                        ]
-                        obs_p = _AUX_OBSOLETE_EX_NOTES[
-                            (local_i * 5 + attempt * 7) % len(_AUX_OBSOLETE_EX_NOTES)
-                        ]
                         vibe_tail = _PURE_LIFE_VIBES[
                             (local_i * 9 + attempt * 11) % len(_PURE_LIFE_VIBES)
                         ]
-                        text = (
-                            f"整理{f_name}上次在{spot}散步聊完核对的档案清单（{vibe_tail[:14]}）：\n"
-                            f"1) {sz}；\n"
-                            f"2) {past_p}；\n"
-                            f"3) {curr_p}；\n"
-                            f"4) {obs_p}。"
-                        )
-                        route_mode = "current"
-                        scoped_id = kp.person_id
-                        scoped_tier = tier_v
-                        known = [kp]
-                        meta = {
-                            "aux_v2_alignment": True,
-                            "schema_version": "v2",
-                            "t2_subslice": sub,
-                            "input_source_override": "text",
-                            "expected_persons": [f_name],
-                            "is_pure_life_record": True,
-                            "expect_pure_life_record": True,
-                        }
+                        out_bm = _OUTING_PLANS[(local_i * 11 + attempt * 7) % len(_OUTING_PLANS)]
+                        if b_mode == 0:
+                            sz = _AUX_SIZES_NEUTRAL[
+                                (local_i + attempt * 3) % len(_AUX_SIZES_NEUTRAL)
+                            ]
+                            past_p = _AUX_PAST_PREFS[
+                                (local_i * 3 + attempt * 5) % len(_AUX_PAST_PREFS)
+                            ]
+                            curr_p = _AUX_CURRENT_PREFS[
+                                (local_i * 7 + attempt * 9) % len(_AUX_CURRENT_PREFS)
+                            ]
+                            obs_p = _AUX_OBSOLETE_EX_NOTES[
+                                (local_i * 5 + attempt * 7) % len(_AUX_OBSOLETE_EX_NOTES)
+                            ]
+                            text = (
+                                f"整理{f_name}上次在{spot}散步聊完核对的档案清单（{vibe_tail[:14]}）：\n"
+                                f"1) {sz}；\n"
+                                f"2) {past_p}；\n"
+                                f"3) {curr_p}；\n"
+                                f"4) {obs_p}。"
+                            )
+                            route_mode = "current"
+                            scoped_id = kp.person_id
+                            scoped_tier = tier_v
+                            known = [kp]
+                            meta = {
+                                "aux_v2_alignment": True,
+                                "schema_version": "v2",
+                                "t2_subslice": sub,
+                                "input_source_override": "text",
+                                "expected_persons": [f_name],
+                                "is_pure_life_record": True,
+                                "expect_pure_life_record": True,
+                            }
+                        elif b_mode == 1:
+                            # Atomic positive + negative preference split + Wednesday-anchored "这周六"/"下周一" deliverable promise
+                            wed_anchors = (
+                                "2026-04-08",
+                                "2026-05-13",
+                                "2026-06-10",
+                                "2026-07-08",
+                                "2026-08-12",
+                                "2026-09-09",
+                                "2026-10-14",
+                            )
+                            cur_dt = wed_anchors[(local_i + attempt) % len(wed_anchors)]
+                            pos_f = _AUX_FRIEND_POS_FOODS[
+                                (local_i * 3 + attempt * 5) % len(_AUX_FRIEND_POS_FOODS)
+                            ]
+                            tb_kw, _, _ = _COLLOQUIAL_MA_TABOOS[
+                                (local_i * 5 + attempt * 7) % len(_COLLOQUIAL_MA_TABOOS)
+                            ]
+                            rel_when, deliv_act = _AUX_DELIVERABLE_PROMISES[
+                                (local_i + attempt * 3) % len(_AUX_DELIVERABLE_PROMISES)
+                            ]
+                            text = (
+                                f"刚跟{f_name}在{spot}聊完{out_bm}顺手记两笔：{f_name}平时最喜欢{pos_f}，但千万不能碰{tb_kw}；"
+                                f"另外我答应过{f_name}{rel_when}{deliv_act}。"
+                            )
+                            route_mode = "global"
+                            scoped_id = None
+                            scoped_tier = None
+                            known = [kp]
+                            meta = {
+                                "aux_v2_alignment": True,
+                                "schema_version": "v2",
+                                "t2_subslice": sub,
+                                "input_source_override": "text",
+                                "expected_persons": [f_name],
+                            }
+                        else:
+                            # Lunar anniversary date + evening taboo OR ambiguous contact travel event + recommendation promise
+                            if ((local_i + attempt) // 3) % 2 == 0:
+                                l_mon = 2 + ((local_i + attempt) % 10)
+                                l_day = 5 + ((local_i * 3 + attempt) % 20)
+                                tb_kw, _, safe_sub = _COLLOQUIAL_MA_TABOOS[
+                                    (local_i * 7 + attempt * 5) % len(_COLLOQUIAL_MA_TABOOS)
+                                ]
+                                text = (
+                                    f"在{spot}散步聊起{out_bm}时{f_name}提到，每年领证纪念日一直按阴历{l_mon}月{l_day}日过，"
+                                    f"还特意叮嘱对{tb_kw}严重过敏平时只喝{safe_sub}。"
+                                )
+                                route_mode = "global"
+                                scoped_id = None
+                                scoped_tier = None
+                                known = [kp]
+                                meta = {
+                                    "aux_v2_alignment": True,
+                                    "schema_version": "v2",
+                                    "t2_subslice": sub,
+                                    "input_source_override": "text",
+                                    "expected_persons": [f_name],
+                                    "expects_lunar": True,
+                                }
+                            else:
+                                dup_aliases = (
+                                    ("老周", "周牧歌", "周景深"),
+                                    ("老林", "林知夏", "林栖月"),
+                                    ("老韩", "韩牧野", "韩清越"),
+                                    ("老许", "许牧辰", "许清欢"),
+                                    ("老唐", "唐书瑶", "唐予宁"),
+                                    ("老秦", "秦望舒", "秦望津"),
+                                )
+                                al_nm, d_nm1, d_nm2 = dup_aliases[
+                                    (local_i + attempt) % len(dup_aliases)
+                                ]
+                                kp_d1 = KnownPersonRef(
+                                    person_id=uuid5(
+                                        T6_PERSON_NAMESPACE, f"aux_t2_dup:{split}:{d_nm1}"
+                                    ),
+                                    display_name=d_nm1,
+                                    aliases=[al_nm],
+                                    tier=Tier.CRYSTAL,
+                                    role_tag="前同事",
+                                )
+                                kp_d2 = KnownPersonRef(
+                                    person_id=uuid5(
+                                        T6_PERSON_NAMESPACE, f"aux_t2_dup:{split}:{d_nm2}"
+                                    ),
+                                    display_name=d_nm2,
+                                    aliases=[al_nm],
+                                    tier=Tier.CRYSTAL,
+                                    role_tag="球友",
+                                )
+                                tr_plan, rec_prom = _AUX_TRAVEL_DEST_PAIRS[
+                                    (local_i + attempt * 3) % len(_AUX_TRAVEL_DEST_PAIRS)
+                                ]
+                                text = f"在{spot}聊完{out_bm}偶遇{al_nm}，他说自己{tr_plan}，还拜托我{rec_prom}（{vibe_tail[:12]}）。"
+                                route_mode = "global"
+                                scoped_id = None
+                                scoped_tier = None
+                                known = [kp_d1, kp_d2]
+                                req_dis_t2 = True
+                                meta = {
+                                    "aux_v2_alignment": True,
+                                    "schema_version": "v2",
+                                    "t2_subslice": sub,
+                                    "input_source_override": "text",
+                                    "is_pure_life_record": True,
+                                    "expect_pure_life_record": True,
+                                }
                     else:
-                        mode_k = local_i % 4
+                        mode_k = (local_i + attempt) % 5
                         if mode_k == 0:
                             p_a = allocator.pick(_CRYSTAL_NAMES, seed_offset=st * 3 + 5)
                             p_b = allocator.pick(
@@ -2082,7 +2284,7 @@ def generate_auxiliary_v2_alignment_candidates(
                             ]
                             text = (
                                 f"在{spot}喝茶闹了个乌龙：{p_1}把她自己一直想买的{gift}"
-                                f"错当成{p_2}偏爱的清单发给{p_3}了，其实{p_2}对{tb_kw}严重忌口平时只换{safe_sub}。"
+                                f"错当成{p_2}偏爱的清单发给{p_3}了，其实{p_2}对{tb_kw}严重忌口平时只爱{safe_sub}。"
                             )
                             route_mode = "global"
                             scoped_id = None
@@ -2097,7 +2299,7 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "is_pure_life_record": True,
                                 "expect_pure_life_record": True,
                             }
-                        else:
+                        elif mode_k == 3:
                             s_nm, s_role, s_off, s_tr, _ = _pick_matched_silver_incident(
                                 st, allocator
                             )
@@ -2116,6 +2318,47 @@ def generate_auxiliary_v2_alignment_candidates(
                                 "t2_subslice": sub,
                                 "input_source_override": "text",
                                 "expected_persons": [s_nm],
+                                "is_pure_life_record": True,
+                                "expect_pure_life_record": True,
+                            }
+                        else:
+                            # Sarcastic praise + blame event(negative) + target's disliked food + unmentioned role distractor
+                            p_main = allocator.pick(_CRYSTAL_NAMES, seed_offset=st * 3 + 41)
+                            p_dist = allocator.pick(
+                                _CRYSTAL_NAMES,
+                                seed_offset=st * 3 + 59,
+                                exclude=frozenset({p_main}),
+                            )
+                            kp_main = _make_person_ref(
+                                split, p_main, tier=Tier.SILVER, role_tag="项目同事"
+                            )
+                            kp_dist = _make_person_ref(
+                                split, p_dist, tier=Tier.CRYSTAL, role_tag="报销财务专员"
+                            )
+                            blame_ev = _AUX_SARCASTIC_BLAME_EVENTS[
+                                (local_i + attempt) % len(_AUX_SARCASTIC_BLAME_EVENTS)
+                            ]
+                            tb_kw, _, _ = _COLLOQUIAL_MA_TABOOS[
+                                (local_i * 3 + attempt * 7) % len(_COLLOQUIAL_MA_TABOOS)
+                            ]
+                            tail_ir = _OUTING_TAILS[
+                                (local_i * 5 + attempt * 9) % len(_OUTING_TAILS)
+                            ]
+                            text = (
+                                f"在{spot}开完会（本来打算{tail_ir[:14]}）真是服了：{p_main}真是年度大善人！"
+                                f"{blame_ev}！太佩服她的操作了，祝她天天吃她最恶心最痛恨的{tb_kw}！"
+                            )
+                            route_mode = "global"
+                            scoped_id = None
+                            scoped_tier = None
+                            known = [kp_main, kp_dist]
+                            meta = {
+                                "aux_v2_alignment": True,
+                                "schema_version": "v2",
+                                "t2_subslice": sub,
+                                "input_source_override": "text",
+                                "expected_persons": [p_main],
+                                "expects_venting_or_irony": True,
                                 "is_pure_life_record": True,
                                 "expect_pure_life_record": True,
                             }
@@ -2143,6 +2386,7 @@ def generate_auxiliary_v2_alignment_candidates(
                         scoped_person_id=scoped_id,
                         scoped_person_tier=scoped_tier,
                         known_persons=known,
+                        requires_disambiguation_hint=req_dis_t2,
                         extra_meta=meta,
                     )
                 )
@@ -2200,7 +2444,7 @@ def generate_auxiliary_v2_alignment_candidates(
             )
             g_step += 1
 
-        # T1_noisy_voice_asr headroom & alignment seeds (60 train + 12 val across 3 sub-slices)
+        # T1_noisy_voice_asr headroom & alignment seeds (80 train + 16 val across 4 sub-slices)
         t1_alias_groups: tuple[tuple[str, str, str, str], ...] = (
             ("小周", "周牧歌", "周景深", "晓周"),
             ("小林", "林知夏", "林栖月", "晓林"),
@@ -2230,27 +2474,28 @@ def generate_auxiliary_v2_alignment_candidates(
             ("钟予晴", "中雨晴"),
         )
         t1_homophone_triples: tuple[tuple[str, str, str, str, str], ...] = (
-            ("褚思源", "楚思远", "卫子衿", "魏子金", "褚清河"),
-            ("蒋沐阳", "讲木杨", "尤清朗", "由清朗", "蒋沐风"),
-            ("施景铄", "师景硕", "孔思齐", "恐思奇", "施景澄"),
-            ("曹沐风", "草木风", "严知行", "言之行", "曹沐雨"),
-            ("华云深", "画云深", "金昭明", "今朝明", "华云起"),
-            ("魏清宁", "未清宁", "陶景澄", "桃景成", "魏清欢"),
-            ("姜牧洲", "江木舟", "戚书昀", "期书云", "姜牧辰"),
-            ("邹知微", "走之微", "喻清泽", "玉清泽", "邹知远"),
-            ("柏景瑞", "百景瑞", "窦思远", "豆思远", "柏景年"),
-            ("章青禾", "张清河", "潘知乐", "盼之乐", "章青松"),
+            ("褚思源", "楚思远", "卫子衿", "魏子金", "纪思源"),
+            ("蒋沐阳", "讲木杨", "尤清朗", "由清朗", "陆沐阳"),
+            ("施景铄", "师景硕", "孔思齐", "恐思奇", "韩景铄"),
+            ("曹沐风", "草木风", "严知行", "言之行", "谢沐风"),
+            ("华云深", "画云深", "金昭明", "今朝明", "顾云深"),
+            ("魏清宁", "未清宁", "陶景澄", "桃景成", "宋清宁"),
+            ("姜牧洲", "江木舟", "戚书昀", "期书云", "周牧洲"),
+            ("邹知微", "走之微", "喻清泽", "玉清泽", "秦知微"),
+            ("柏景瑞", "百景瑞", "窦思远", "豆思远", "林景瑞"),
+            ("章青禾", "张清河", "潘知乐", "盼之乐", "许青禾"),
         )
         t1_subs: tuple[str, ...] = (
             "t1_homonym_disambig",
             "t1_noisy_new_person",
             "t1_two_person_homophone",
+            "t1_single_person_distractor",
         )
         t1_per_sub = 20 if split == "train" else 4
         t1_seq = 0
         for t1_sub in t1_subs:
             for local_i in range(t1_per_sub):
-                origin_id = _mint_aux_origin_id(split, t1_sub[:10], t1_seq)
+                origin_id = _mint_aux_origin_id(split, t1_sub[:12], t1_seq)
                 attempt = 0
                 while True:
                     if attempt >= 240:
@@ -2335,7 +2580,7 @@ def generate_auxiliary_v2_alignment_candidates(
                             "is_pure_life_record": True,
                             "expect_pure_life_record": True,
                         }
-                    else:
+                    elif t1_sub == "t1_two_person_homophone":
                         c1, a1, c2, a2, dist_nm = t1_homophone_triples[
                             (local_i + attempt * 3) % len(t1_homophone_triples)
                         ]
@@ -2361,6 +2606,38 @@ def generate_auxiliary_v2_alignment_candidates(
                             "schema_version": "v2",
                             "t1_subslice": t1_sub,
                             "expected_persons": [c1, c2],
+                            "is_pure_life_record": True,
+                            "expect_pure_life_record": True,
+                        }
+                    else:
+                        # Single spoken friend + same-given-name distractor & role-overlapping distractor in <known_persons>
+                        c1, a1, c_unused, _, same_given_dist = t1_homophone_triples[
+                            (local_i + attempt * 3) % len(t1_homophone_triples)
+                        ]
+                        kp1 = _make_person_ref(split, c1, tier=Tier.GOLD, role_tag="老友")
+                        kp_same_given = _make_person_ref(
+                            split, same_given_dist, tier=Tier.GOLD, role_tag="同城搭子"
+                        )
+                        kp_role_dist = _make_person_ref(
+                            split, c_unused, tier=Tier.CRYSTAL, role_tag="甜品烘焙师"
+                        )
+                        tb_kw, _, safe_sub = _COLLOQUIAL_MA_TABOOS[
+                            (local_i * 3 + attempt * 5) % len(_COLLOQUIAL_MA_TABOOS)
+                        ]
+                        clean_s = (
+                            f"刚回屋随口录一段，傍晚跟{c1}在{spot}{act_p}，"
+                            f"{c1}现在对{tb_kw}严重忌口平时只点{safe_sub}，{vibe_p}。"
+                        )
+                        t1_text = (
+                            f"刚回屋随口录一段 傍晚跟{a1}在{spot}{act_p} "
+                            f"{a1}现在对{tb_kw}严重忌口平时只点{safe_sub} {vibe_p[:16]}"
+                        )
+                        known = [kp1, kp_same_given, kp_role_dist]
+                        t1_meta = {
+                            "aux_v2_alignment": True,
+                            "schema_version": "v2",
+                            "t1_subslice": t1_sub,
+                            "expected_persons": [c1],
                             "is_pure_life_record": True,
                             "expect_pure_life_record": True,
                         }
