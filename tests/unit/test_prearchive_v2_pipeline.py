@@ -2649,3 +2649,86 @@ def test_wise_ft_lora_interpolation_and_atomic_decomposition_seeds(tmp_path: Pat
         if c.resolved_target_task() == "extract_record" and c.deterministic_output_json:
             ver = verify_labeled_sample(c, c.deterministic_output_json, enforce_v2_gate8=True)
             assert ver.passed, f"{c.candidate_id} failed {ver.failed_gate}: {ver.reasons}"
+
+
+def test_merge_split_candidates_preserves_v1_hf_precedence_and_buffer_pool() -> None:
+    """Overlapping raw candidates must not clobber curated v1 HF flags while non-overlapping buffer candidates remain available."""
+    from ml.prearchive.teacher_label_and_verify import (
+        _interleave_candidates_for_stratified_quota,
+        _merge_split_candidates_with_v1_hf,
+    )
+
+    aux_cand = PreArchiveCandidate(
+        candidate_id="aux_t1_001",
+        origin_id="aux:1",
+        split="train",
+        task_family="T1_noisy_voice_asr",
+        input_text="和林知夏约好周六去看摄影展。",
+        extra_meta={"aux_v2_alignment": True},
+    )
+    overlapping_raw = PreArchiveCandidate(
+        candidate_id="t1_train_0001",
+        origin_id="raw:1",
+        split="train",
+        task_family="T1_noisy_voice_asr",
+        input_text="raw uncurated prompt that should not clobber v1_hf",
+        extra_meta={},
+    )
+    buffer_raw_cached = PreArchiveCandidate(
+        candidate_id="t1_train_0950",
+        origin_id="raw:950",
+        split="train",
+        task_family="T1_noisy_voice_asr",
+        input_text="和陈默在操场夜跑聊近况。",
+        extra_meta={},
+    )
+    buffer_raw_uncached = PreArchiveCandidate(
+        candidate_id="t1_train_0951",
+        origin_id="raw:951",
+        split="train",
+        task_family="T1_noisy_voice_asr",
+        input_text="跟周总监对齐了季度排期邮件。",
+        extra_meta={},
+    )
+    v1_row = {
+        "id": "t1_train_0001",
+        "task_family": "T1_noisy_voice_asr",
+        "target_task": "extract_record",
+        "source_dataset": "mindweave/prearchive",
+        "license_tier": "permissive",
+        "conversations": [
+            {
+                "from": "human",
+                "value": (
+                    "<current_date>2027-01-02</current_date>\n"
+                    "<route_mode>global</route_mode>\n"
+                    "<input_source>voice</input_source>\n"
+                    "<known_persons>[]</known_persons>\n"
+                    "<user_input>curated v1 acoustic asr text</user_input>"
+                ),
+            },
+            {"from": "gpt", "value": ExtractRecordOutput().model_dump_json()},
+        ],
+    }
+
+    merged = _merge_split_candidates_with_v1_hf(
+        [overlapping_raw, buffer_raw_uncached, aux_cand, buffer_raw_cached],
+        [v1_row],
+        split="train",
+    )
+    by_id = {c.candidate_id: c for c in merged}
+    assert set(by_id) == {"aux_t1_001", "t1_train_0001", "t1_train_0950", "t1_train_0951"}
+    assert by_id["t1_train_0001"].extra_meta.get("reconstructed_from_v1_hf") is True
+    assert by_id["t1_train_0001"].input_text == "curated v1 acoustic asr text"
+    assert "_v1_extract_gpt_json" in by_id["t1_train_0001"].extra_meta
+
+    ordered = _interleave_candidates_for_stratified_quota(
+        merged,
+        prioritized_ids=frozenset({"t1_train_0950"}),
+    )
+    assert [c.candidate_id for c in ordered] == [
+        "aux_t1_001",
+        "t1_train_0001",
+        "t1_train_0950",
+        "t1_train_0951",
+    ]

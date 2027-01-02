@@ -1174,17 +1174,21 @@ def _interleave_candidates_for_stratified_quota(
         )
         buckets[sub_key].append(c)
 
+    def _candidate_priority_tier(cand: PreArchiveCandidate) -> int:
+        if cand.extra_meta.get("aux_v2_alignment") is True:
+            return 0
+        is_v1 = cand.extra_meta.get("reconstructed_from_v1_hf") is True
+        is_cached = cand.candidate_id in prioritized_ids
+        if is_v1 and is_cached:
+            return 1
+        if is_v1:
+            return 2
+        if is_cached:
+            return 3
+        return 4
+
     for grp in buckets.values():
-        grp.sort(
-            key=lambda c: (
-                0
-                if (
-                    c.extra_meta.get("aux_v2_alignment") is True
-                    or c.candidate_id in prioritized_ids
-                )
-                else 1
-            )
-        )
+        grp.sort(key=_candidate_priority_tier)
 
     ordered_keys = sorted(buckets.keys())
     interleaved: list[PreArchiveCandidate] = []
@@ -1795,6 +1799,36 @@ def _reconstruct_candidate_from_v1_sharegpt_row(
     )
 
 
+def _merge_split_candidates_with_v1_hf(
+    raw_cands: Sequence[PreArchiveCandidate] | None,
+    v1_rows: Sequence[dict[str, Any]],
+    *,
+    split: SplitLiteral,
+) -> list[PreArchiveCandidate]:
+    """Merge `raw_cands` with `v1_rows`, preserving curated v1 HF precedence on overlapping IDs."""
+    raw_list = list(raw_cands or [])
+    if not v1_rows:
+        return raw_list
+
+    merged: list[PreArchiveCandidate] = [
+        c for c in raw_list if c.extra_meta.get("aux_v2_alignment") is True
+    ]
+    seen_cids = {c.candidate_id for c in merged}
+
+    for v1_row in v1_rows:
+        rid = str(v1_row["id"])
+        if rid not in seen_cids:
+            seen_cids.add(rid)
+            merged.append(_reconstruct_candidate_from_v1_sharegpt_row(v1_row, split=split))
+
+    for raw_cand in raw_list:
+        if raw_cand.candidate_id not in seen_cids:
+            seen_cids.add(raw_cand.candidate_id)
+            merged.append(raw_cand)
+
+    return merged
+
+
 def _load_v1_hf_sharegpt_dir_sync(
     reuse_v1_hf_dir: Path | None,
 ) -> tuple[
@@ -2159,13 +2193,12 @@ async def label_and_export_sft_corpora(
             sp,
             required=(strict_production_quotas and reuse_v1_hf_dir is None),
         )
-        merged_list = list(raw_cands or [])
+        merged_list = _merge_split_candidates_with_v1_hf(
+            raw_cands,
+            v1_rows_by_split[sp],
+            split=sp,
+        )
         seen_cids = {c.candidate_id for c in merged_list}
-        for v1_row in v1_rows_by_split[sp]:
-            rid = str(v1_row["id"])
-            if rid not in seen_cids:
-                seen_cids.add(rid)
-                merged_list.append(_reconstruct_candidate_from_v1_sharegpt_row(v1_row, split=sp))
         if strict_production_quotas and reuse_v1_hf_dir is not None and v1_rows_by_split[sp]:
             silver_extras = _build_uncaptioned_silver_v2_extras(
                 v1_rows_by_split[sp],
