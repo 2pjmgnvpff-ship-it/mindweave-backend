@@ -753,8 +753,8 @@ PY
       --host 127.0.0.1
       --port "${TEACHER_PORT}"
       --dtype bfloat16
-      --max-model-len 8192
-      --gpu-memory-utilization 0.90
+      --max-model-len 12288
+      --gpu-memory-utilization 0.92
       --limit-mm-per-prompt '{"image": 1}'
       --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}'
       --trust-remote-code
@@ -941,7 +941,7 @@ else
     --port "${STUDENT_PORT}" \
     --dtype bfloat16 \
     --served-model-name mw-extract-safety-baseline \
-    --max-model-len 8192 \
+    --max-model-len 12288 \
     --gpu-memory-utilization 0.85 \
     --limit-mm-per-prompt '{"image": 1}' \
     --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}' \
@@ -975,7 +975,7 @@ nohup "${VLLM_BIN}" serve "${MERGED_DIR}" \
   --port "${STUDENT_PORT}" \
   --dtype bfloat16 \
   --served-model-name "${SERVED_LORA_MODEL_NAME}" \
-  --max-model-len 8192 \
+  --max-model-len 12288 \
   --gpu-memory-utilization 0.85 \
   --limit-mm-per-prompt '{"image": 1}' \
   --mm-processor-kwargs '{"max_pixels": 786432, "min_pixels": 16384}' \

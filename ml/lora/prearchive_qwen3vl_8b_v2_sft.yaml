@@ -32,7 +32,7 @@ template: qwen3_vl_nothink
 dataset_dir: /mnt/local-scratch/mw_prearchive_v2_work/lf_data
 dataset: mw_prearchive_v2_vision_train,mw_prearchive_v2_text_train
 eval_dataset: mw_prearchive_v2_vision_val,mw_prearchive_v2_text_val
-cutoff_len: 4096
+cutoff_len: 8192
 packing: false
 overwrite_cache: false
 preprocessing_num_workers: 8
@@ -46,7 +46,7 @@ save_total_limit: 3
 eval_strategy: steps
 eval_steps: 200
 per_device_train_batch_size: 1
-per_device_eval_batch_size: 2
+per_device_eval_batch_size: 1
 gradient_accumulation_steps: 16
 learning_rate: 1.0e-4
 num_train_epochs: 1.6

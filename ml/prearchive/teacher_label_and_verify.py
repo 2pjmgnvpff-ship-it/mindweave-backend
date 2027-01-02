@@ -1713,7 +1713,7 @@ async def _call_vllm_teacher(
         "model": teacher_model,
         "messages": [{"role": "user", "content": user_content}],
         "temperature": temperature,
-        "max_tokens": 2048,
+        "max_tokens": 1536,
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": False},
     }
@@ -2253,6 +2253,10 @@ async def label_and_export_sft_corpora(
                             temperature=temp,
                             api_key=teacher_api_key,
                         )
+                    except httpx.HTTPStatusError as exc:
+                        err_body = exc.response.text[:160].replace("\n", " ")
+                        last_reasons = [f"HTTP {exc.response.status_code}: {err_body}"]
+                        continue
                     except httpx.HTTPError as exc:
                         last_reasons = [f"HTTP error: {type(exc).__name__}"]
                         continue
