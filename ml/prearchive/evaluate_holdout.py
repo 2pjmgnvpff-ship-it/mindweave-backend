@@ -1537,7 +1537,7 @@ async def run_golden_125_with_organ1_vllm(
     settings = Settings(
         _env_file=None,
         environment="test",
-        ai_primary_provider="lora",
+        ai_primary_provider="lora_extract",
         ai_fallback_provider="none",
         lora_base_url=vllm_base_url,
         lora_extract_base_url=vllm_base_url,
@@ -1545,7 +1545,7 @@ async def run_golden_125_with_organ1_vllm(
         lora_extract_model=model_name,
     )
     organ1_adapter = OpenAICompatibleAdapter(
-        provider_name="lora",
+        provider_name="lora_extract",
         api_key=api_key,
         base_url=vllm_base_url,
         default_model=model_name,

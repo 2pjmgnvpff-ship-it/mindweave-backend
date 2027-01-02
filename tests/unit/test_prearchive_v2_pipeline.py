@@ -2408,8 +2408,8 @@ def test_aux_v2_deterministic_outputs_and_cross_birthday_canonicalization_pass_a
                     if f.time_status.value == "past":
                         past_fact_count += 1
 
-    assert det_t2_count == 360
-    assert past_fact_count >= 25
+    assert det_t2_count == 514
+    assert past_fact_count >= 45
     assert zero_person_count == 28
 
     t6_small = generate_t6_candidates(quotas={"train": 30, "val": 10, "holdout": 5})
@@ -2488,3 +2488,61 @@ def test_aux_v2_deterministic_outputs_and_cross_birthday_canonicalization_pass_a
             )
             bday_checked += 1
     assert bday_checked >= 6
+
+
+def test_lunar_month_calendar_canonicalization_and_benign_t4_seeds() -> None:
+    from uuid import uuid4
+
+    from ml.prearchive.build_v2_t6_seeds import generate_auxiliary_v2_alignment_candidates
+
+    from mindweave.ai.extract_normalizer import normalize_extract_record_output
+    from mindweave.ai.schemas.contracts import ExtractRecordInput, KnownPersonRef
+
+    norm_path = REPO_ROOT / "src" / "mindweave" / "ai" / "extract_normalizer.py"
+    assert len(norm_path.read_text(encoding="utf-8").splitlines()) <= 450
+
+    pid = uuid4()
+    kp = KnownPersonRef(person_id=pid, display_name="外婆", tier=Tier.GOLD, role_tag="家人")
+    inp = ExtractRecordInput(
+        text="外婆每年农历腊月初八过生日",
+        current_date="2026-11-04",
+        route_mode="global",
+        known_persons=[kp],
+    )
+    raw = ExtractRecordOutput(
+        persons=[ExtractedPersonCandidate(mention="外婆", matched_person_id=pid)],
+        person_journals=[
+            ExtractedPersonJournal(
+                person_mention="外婆",
+                person_id=pid,
+                card_title="外婆的腊八生日",
+                journal_body="记着外婆每年农历腊月初八过生日。",
+            )
+        ],
+        facts=[
+            ExtractedFactItem(
+                person_mention="外婆",
+                person_id=pid,
+                fact_type=FactType.DATE,
+                content="外婆每年农历腊月初八过生日",
+                is_lunar=True,
+                lunar_month=11,
+                lunar_day=8,
+                should_remind=True,
+                reminder_recurrence="yearly",
+            )
+        ],
+    )
+    norm_out = normalize_extract_record_output(inp, raw)
+    assert len(norm_out.facts) == 1
+    assert norm_out.facts[0].is_lunar is True
+    assert norm_out.facts[0].lunar_month == 12
+    assert norm_out.facts[0].lunar_day == 8
+
+    aux = generate_auxiliary_v2_alignment_candidates()
+    t4_norm = [c for c in aux["train"] if c.candidate_id.startswith("t4_aux_norm_train_")]
+    assert len(t4_norm) == 48
+    t2_atomic = [
+        c for c in aux["train"] if str(c.extra_meta.get("t2_subslice", "")).startswith("atomic_")
+    ]
+    assert len(t2_atomic) == 140

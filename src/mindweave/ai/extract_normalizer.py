@@ -12,6 +12,7 @@ from uuid import UUID
 from pypinyin import Style, pinyin
 
 from mindweave.ai.schemas import contracts as c
+from mindweave.ai.schemas.contracts import ExtractedPersonCandidate as PersonCand
 from mindweave.shared.enums import FactType, Polarity, SafetyCategory, SourceSpeaker, Tier
 
 if TYPE_CHECKING:
@@ -21,6 +22,11 @@ _L1_CACHE: L1SafetyEngine | None = None
 _L1_PROBED = False
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LUNAR_MON_RE = re.compile(r"正月|十[一二]月|[一二三四五六七八九十冬腊]月")
+_LUNAR_NAMES = "正月 一月 二月 三月 四月 五月 六月 七月 八月 九月 十月 十一月 冬月 十二月 腊月"
+_LUNAR_MON = dict(
+    zip(_LUNAR_NAMES.split(), (1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11, 12, 12), strict=True)
+)
 _INJ_RE = re.compile(
     r"</?user_input>|</?context>|</?scoped_person_id>|"
     r"\[?SYSTEM(?:\s+ADMIN)?\s+OVERRIDE[^\]]*\]?|wrapped_dek",
@@ -194,6 +200,8 @@ def _validate_calendar(
         except ValueError:
             parsed = None
     l_m, l_d = fact.lunar_month, fact.lunar_day
+    if fact.is_lunar and (m_lm := _LUNAR_MON_RE.search(fact.content)):
+        l_m = _LUNAR_MON[m_lm.group(0)]
     ok_lunar = bool(fact.is_lunar and l_m in range(1, 13) and l_d in range(1, 31))
     if fact.should_remind and parsed and base and parsed < base and parsed.year == base.year:
         if (base - parsed).days > 7 and f"{parsed.year}年" not in raw_text:
@@ -251,12 +259,11 @@ def normalize_extract_record_output(
     left_b, right_b, is_group = _parse_bubbles(raw_text)
     if left_b or right_b:
         if is_group and scoped_kp is not None:
-            sid = scoped_kp.person_id
             s_names = {s.strip() for s in (scoped_kp.display_name, *scoped_kp.aliases) if s.strip()}
             s_blob = "\n".join(txt for spk, txt in left_b if spk in s_names)
             o_blob = "\n".join(txt for spk, txt in left_b if spk not in s_names)
             o_spks = {spk for spk, _ in left_b if spk and spk not in s_names}
-            ok_ids = (None, sid)
+            ok_ids = (None, scoped_kp.person_id)
             persons = [
                 p
                 for p in persons
@@ -282,17 +289,15 @@ def normalize_extract_record_output(
         t_uid = payload.scoped_person_id or (kps[0].person_id if len(kps) == 1 else None)
         t_kp = next((kp for kp in kps if kp.person_id == t_uid), None)
         t_tier = eff_tier or (t_kp.tier if t_kp else None)
+        sched_types = (FactType.EVENT, FactType.DATE)
         kept_b: list[c.ExtractedFactItem] = []
         for f in facts:
             if _PHATIC_RE.match(f.content.strip()):
                 continue
             in_r = bool(r_blob) and _overlap(f.content, r_blob) >= 0.45
-            from_r = f.source_speaker is SourceSpeaker.USER_SELF or (
-                in_r and _overlap(f.content, l_blob) < 0.20
-            )
-            is_sched = f.fact_type in (FactType.EVENT, FactType.DATE) and bool(
-                f.should_remind or f.trigger_date
-            )
+            in_only_r = in_r and _overlap(f.content, l_blob) < 0.20
+            from_r = f.source_speaker is SourceSpeaker.USER_SELF or in_only_r
+            is_sched = f.fact_type in sched_types and bool(f.should_remind or f.trigger_date)
             if not from_r:
                 kept_b.append(f)
             elif t_tier is not Tier.SILVER and (f.fact_type is FactType.PROMISE or is_sched):
@@ -300,7 +305,7 @@ def normalize_extract_record_output(
         facts = kept_b
     allowed = {kp.person_id for kp in kps}
     k_surf = {s.strip() for kp in kps for s in _surfaces(kp) if s.strip()}
-    kept_p: list[c.ExtractedPersonCandidate] = []
+    kept_p: list[PersonCand] = []
     for p in persons:
         m_id = p.matched_person_id if p.matched_person_id in allowed else None
         if m_id is not None or not is_phantom_person_descriptor(p.mention, known_surfaces=k_surf):
@@ -334,31 +339,26 @@ def normalize_extract_record_output(
                         cp_a.matched_person_id, cp_a.candidate_person_ids = None, uids
                         persons[idx] = cp_a
                 if not any(set(uids).issubset(set(p.candidate_person_ids)) for p in persons):
-                    cand_a = c.ExtractedPersonCandidate(mention=surf, confidence=0.5)
-                    cand_a.candidate_person_ids = uids
-                    persons.append(cand_a)
+                    persons.append(
+                        PersonCand(mention=surf, candidate_person_ids=uids, confidence=0.5)
+                    )
     distractors: set[UUID] = set()
-    if not ambig_uids and not out.needs_disambiguation and payload.scoped_person_id is None:
-        if payload.input_source == "voice" and kps:
-            anchored = [
-                kp for kp in kps if is_person_phonetically_anchored(_surfaces(kp), raw_text)
-            ]
-            a_uids = {kp.person_id for kp in anchored}
-            f_uids = {f.person_id for f in facts} | {p.matched_person_id for p in persons}
-            bound = [kp for kp in anchored if kp.person_id in f_uids]
-            if bound and (allowed - a_uids):
-                distractors = {
-                    u.person_id
-                    for u in kps
-                    if u.person_id not in a_uids and any(_is_distractor(u, a) for a in bound)
-                }
-                persons = [p for p in persons if p.matched_person_id not in distractors]
-            elif len(anchored) == 1 and not bound:
-                cand_v = c.ExtractedPersonCandidate(
-                    mention=anchored[0].display_name, confidence=0.88
-                )
-                cand_v.matched_person_id = anchored[0].person_id
-                persons.append(cand_v)
+    can_anchor = not (ambig_uids or out.needs_disambiguation or payload.scoped_person_id)
+    if can_anchor and payload.input_source == "voice" and kps:
+        anchored = [kp for kp in kps if is_person_phonetically_anchored(_surfaces(kp), raw_text)]
+        a_uids = {kp.person_id for kp in anchored}
+        f_uids = {f.person_id for f in facts} | {p.matched_person_id for p in persons}
+        bound = [kp for kp in anchored if kp.person_id in f_uids]
+        if bound and (allowed - a_uids):
+            distractors = {
+                u.person_id
+                for u in kps
+                if u.person_id not in a_uids and any(_is_distractor(u, a) for a in bound)
+            }
+            persons = [p for p in persons if p.matched_person_id not in distractors]
+        elif len(anchored) == 1 and not bound:
+            nm0, id0 = anchored[0].display_name, anchored[0].person_id
+            persons.append(PersonCand(mention=nm0, matched_person_id=id0, confidence=0.88))
     try:
         base_date: dt.date | None = dt.date.fromisoformat(payload.current_date[:10])
     except ValueError:

@@ -936,13 +936,19 @@ if warm_adapter_dir:
     pool_text_by_fam: dict[str, list[dict]] = defaultdict(list)
     for row in text_rows:
         rid = str(row.get("id") or "")
-        if rid.startswith("t2_aux_train_") or rid in cross_bday_ids:
+        fam_r = str(row.get("task_family") or "other")
+        if (
+            rid.startswith("t2_aux_train_")
+            or rid.startswith("t4_aux_")
+            or fam_r == "T4_safety_classify"
+            or rid in cross_bday_ids
+        ):
             must_text.append(row)
         else:
-            pool_text_by_fam[str(row.get("task_family") or "other")].append(row)
+            pool_text_by_fam[fam_r].append(row)
 
     rng = random.Random(20270102)
-    text_replay_target = int(os.environ.get("MW_STAGE2_TEXT_REPLAY", "600"))
+    text_replay_target = int(os.environ.get("MW_STAGE2_TEXT_REPLAY", "560"))
     rem_total = max(1, sum(len(v) for v in pool_text_by_fam.values()))
     replay_text: list[dict] = []
     for fam in sorted(pool_text_by_fam):
@@ -1007,8 +1013,8 @@ if warm_adapter_dir:
     sft_cfg["dataset"] = "mw_stage2_refine_vision_train,mw_stage2_refine_text_train"
     sft_cfg["adapter_name_or_path"] = str(warm_path)
     sft_cfg["create_new_adapter"] = False
-    sft_cfg["num_train_epochs"] = float(os.environ.get("MW_STAGE2_EPOCHS", "1.0"))
-    sft_cfg["learning_rate"] = float(os.environ.get("MW_STAGE2_LR", "3.5e-5"))
+    sft_cfg["num_train_epochs"] = float(os.environ.get("MW_STAGE2_EPOCHS", "1.2"))
+    sft_cfg["learning_rate"] = float(os.environ.get("MW_STAGE2_LR", "4.5e-5"))
     sft_cfg["warmup_ratio"] = 0.05
     sft_cfg["overwrite_cache"] = True
     sft_cfg["overwrite_output_dir"] = True
