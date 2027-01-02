@@ -932,30 +932,56 @@ if warm_adapter_dir:
         .splitlines()
         if ln.strip()
     ]
+    rng = random.Random(20270102)
+    micro_polish = os.environ.get("MW_STAGE2_MICRO_POLISH", "0") == "1"
     must_text: list[dict] = []
     pool_text_by_fam: dict[str, list[dict]] = defaultdict(list)
+    clean_cross_bday: list[dict] = []
+    other_atomic: list[dict] = []
+    t4_anchor_pool: list[dict] = []
     skipped_single_disamb = 0
     for row in text_rows:
         rid = str(row.get("id") or "")
         fam_r = str(row.get("task_family") or "other")
         convs = row.get("conversations") or []
         asst_val = str(convs[-1].get("value") or "") if convs else ""
-        is_atomic_t2 = rid.startswith("t2_aux_train_") and rid >= "t2_aux_train_0324"
+        asst_compact = asst_val.replace(" ", "")
+        seq_n = int(rid.rsplit("_", 1)[-1]) if rid.startswith("t2_aux_train_") and rid.rsplit("_", 1)[-1].isdigit() else -1
+        is_atomic_t2 = seq_n >= 324
+        at_m = ((seq_n - 324) % 12) if is_atomic_t2 else -1
         is_benign_t4 = rid.startswith("t4_aux_norm_")
+        if rid in cross_bday_ids:
+            if '"fact_type":"date"' not in asst_compact or '"reminder_recurrence":"yearly"' not in asst_compact:
+                skipped_single_disamb += 1
+                continue
+            if micro_polish:
+                clean_cross_bday.append(row)
+            else:
+                must_text.append(row)
+            continue
         if (
             rid.startswith("t2_aux_train_")
             or rid.startswith("t4_aux_")
             or fam_r == "T4_safety_classify"
-            or rid in cross_bday_ids
         ):
-            must_text.append(row)
-            if is_atomic_t2 or is_benign_t4:
+            if micro_polish:
+                if at_m in (2, 11):
+                    must_text.extend([row, row, row])
+                elif is_atomic_t2:
+                    other_atomic.append(row)
+                elif is_benign_t4 or fam_r == "T4_safety_classify":
+                    t4_anchor_pool.append(row)
+                else:
+                    pool_text_by_fam[fam_r].append(row)
+            else:
                 must_text.append(row)
+                if is_atomic_t2 or is_benign_t4 or at_m in (2, 11):
+                    must_text.append(row)
         else:
             if "用户答应" in asst_val or "用户承诺" in asst_val:
                 skipped_single_disamb += 1
                 continue
-            if fam_r == "T2_chat_pragmatics" and '"needs_disambiguation":true' in asst_val.replace(" ", ""):
+            if fam_r == "T2_chat_pragmatics" and '"needs_disambiguation":true' in asst_compact:
                 try:
                     parsed_a = json.loads(asst_val)
                     if len(parsed_a.get("facts") or []) <= 1:
@@ -965,14 +991,23 @@ if warm_adapter_dir:
                     pass
             pool_text_by_fam[fam_r].append(row)
 
-    rng = random.Random(20270102)
-    text_replay_target = int(os.environ.get("MW_STAGE2_TEXT_REPLAY", "540"))
+    if micro_polish:
+        rng.shuffle(clean_cross_bday)
+        rng.shuffle(other_atomic)
+        rng.shuffle(t4_anchor_pool)
+        must_text.extend(clean_cross_bday[:64])
+        must_text.extend(other_atomic[:100])
+        must_text.extend(t4_anchor_pool[:48])
+
+    default_text_replay = "88" if micro_polish else "540"
+    text_replay_target = int(os.environ.get("MW_STAGE2_TEXT_REPLAY", default_text_replay))
+    min_per_fam = 12 if micro_polish else 24
     rem_total = max(1, sum(len(v) for v in pool_text_by_fam.values()))
     replay_text: list[dict] = []
     for fam in sorted(pool_text_by_fam):
         grp = list(pool_text_by_fam[fam])
         rng.shuffle(grp)
-        take_n = max(24, round(text_replay_target * len(grp) / rem_total))
+        take_n = max(min_per_fam, round(text_replay_target * len(grp) / rem_total))
         replay_text.extend(grp[: min(len(grp), take_n)])
     stage2_text = must_text + replay_text
     rng.shuffle(stage2_text)
@@ -986,19 +1021,22 @@ if warm_adapter_dir:
     ]
     vis_by_fam: dict[str, list[dict]] = defaultdict(list)
     must_vis: list[dict] = []
+    max_silver_vis = 16 if micro_polish else 32
     for row in vision_rows:
         rid = str(row.get("id") or "")
-        if rid.startswith("v2_silver_uncap_") and len(must_vis) < 32:
+        if rid.startswith("v2_silver_uncap_") and len(must_vis) < max_silver_vis:
             must_vis.append(row)
         else:
             vis_by_fam[str(row.get("task_family") or "other")].append(row)
-    vis_replay_target = max(90, int(os.environ.get("MW_STAGE2_VISION_REPLAY", "230")))
+    default_vis_replay = "76" if micro_polish else "230"
+    vis_replay_target = max(60 if micro_polish else 90, int(os.environ.get("MW_STAGE2_VISION_REPLAY", default_vis_replay)))
+    min_vis_fam = 24 if micro_polish else 30
     vis_rem_total = max(1, sum(len(v) for v in vis_by_fam.values()))
     replay_vis: list[dict] = []
     for fam in sorted(vis_by_fam):
         grp = list(vis_by_fam[fam])
         rng.shuffle(grp)
-        take_n = max(30, round(vis_replay_target * len(grp) / vis_rem_total))
+        take_n = max(min_vis_fam, round(vis_replay_target * len(grp) / vis_rem_total))
         replay_vis.extend(grp[: min(len(grp), take_n)])
     stage2_vis = must_vis + replay_vis
     rng.shuffle(stage2_vis)
@@ -1180,7 +1218,7 @@ echo "[Step B4.3a] Evaluating ${SERVED_LORA_MODEL_NAME} across 288-case v2 Holdo
   --out-json "${CANDIDATE_EVAL_JSON}" \
   --out-report "${HOLDOUT_REPORT_MD}" \
   --export-empirical-calibration-jsonl "${EMPIRICAL_CAL_JSONL}" \
-  --concurrency "${MW_B4_CONCURRENCY:-24}"
+  --concurrency "${MW_B4_CONCURRENCY:-8}"
 
 echo "[Step B4.3b] Evaluating ${SERVED_LORA_MODEL_NAME} on 36-case zero-regex Colloquial Multi-Person Gate 7..."
 MINDWEAVE_ENVIRONMENT="dev" \

@@ -3761,9 +3761,9 @@ def _append_atomic_and_benign_t4_alignment_seeds(
     active_blocker: BenchmarkLeakageBlocker,
     dedup: NgramDeduplicator,
 ) -> None:
-    """Append 220/22 zero-leakage atomic T2 seeds + 48/6 benign conversational T4 `normal` seeds."""
-    at_alloc = _BalancedNameAllocator(max_uses_per_name=42)
-    at_quotas: dict[SplitLiteral, tuple[int, int]] = {"train": (324, 220), "val": (36, 22)}
+    """Append 240/24 zero-leakage atomic T2 seeds + 48/6 benign conversational T4 `normal` seeds."""
+    at_alloc = _BalancedNameAllocator(max_uses_per_name=48)
+    at_quotas: dict[SplitLiteral, tuple[int, int]] = {"train": (324, 240), "val": (36, 24)}
     t4_norm_quotas: dict[SplitLiteral, int] = {"train": 48, "val": 6}
     wed_anchors = (
         "2026-04-08",
@@ -3804,8 +3804,8 @@ def _append_atomic_and_benign_t4_alignment_seeds(
     for split in ("train", "val"):
         start_seq, need_at = at_quotas[split]
         for local_i in range(need_at):
-            at_mode = local_i % 11
-            mode_rank = local_i // 11
+            at_mode = local_i % 12
+            mode_rank = local_i // 12
             t2_seq_at = start_seq + local_i
             origin_id = _mint_aux_origin_id(split, f"t2_at{at_mode}", local_i)
             attempt = 0
@@ -3985,8 +3985,6 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                     ).model_dump_json()
                 elif at_mode == 2:
                     cur_dt = wed_anchors[(mode_rank + attempt) % len(wed_anchors)]
-                    f_name = at_alloc.pick(_CRYSTAL_NAMES, seed_offset=st * 5 + 3)
-                    kp = _make_person_ref(split, f_name, tier=Tier.CRYSTAL, role_tag="部门同事")
                     warm_d = _AUX_COMPACT_WARM_DRINKS[
                         (mode_rank + attempt * 3) % len(_AUX_COMPACT_WARM_DRINKS)
                     ]
@@ -3997,10 +3995,50 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                         (mode_rank * 5 + attempt * 3) % len(_AUX_DELIVERABLE_PROMISES)
                     ]
                     trig_d = _resolve_aux_rel_date(cur_dt, rel_when)
-                    text = (
-                        f"在{spot}聊完{out_at}顺手记下（{vibe_tail}）：{f_name}开会习惯喝{warm_d}不喝{cold_d}，"
-                        f"我之前答应过他{rel_when}{deliv_act}。"
-                    )
+                    if (mode_rank % 2) == 1:
+                        mgr_surs = (
+                            "李",
+                            "王",
+                            "赵",
+                            "陈",
+                            "周",
+                            "孙",
+                            "吴",
+                            "郑",
+                            "冯",
+                            "许",
+                            "韩",
+                        )
+                        sur = mgr_surs[((mode_rank // 2) + attempt * 2) % len(mgr_surs)]
+                        f_name = f"{sur}总"
+                        kp = KnownPersonRef(
+                            person_id=uuid5(T6_PERSON_NAMESPACE, f"aux_mgr:{split}:{f_name}"),
+                            display_name=f_name,
+                            aliases=[f"{sur}总监"],
+                            tier=Tier.CRYSTAL,
+                            role_tag="colleague",
+                        )
+                        mtg_ctxs = (
+                            "早会一向习惯",
+                            "周会平时习惯",
+                            "评审会素来习惯",
+                            "例会一向习惯",
+                            "部门会平时习惯",
+                        )
+                        m_ctx = mtg_ctxs[(mode_rank + attempt * 2) % len(mtg_ctxs)]
+                        text = (
+                            f"{f_name}{m_ctx}喝{warm_d}不喝{cold_d}，"
+                            f"另外我答应{rel_when}{deliv_act}（刚在{spot[:4]}对完进度）。"
+                        )
+                        pos_txt = f"{m_ctx}喝{warm_d}"
+                    else:
+                        f_name = at_alloc.pick(_CRYSTAL_NAMES, seed_offset=st * 5 + 3)
+                        kp = _make_person_ref(split, f_name, tier=Tier.CRYSTAL, role_tag="部门同事")
+                        text = (
+                            f"在{spot}聊完{out_at}顺手记下（{vibe_tail}）：{f_name}开会习惯喝{warm_d}不喝{cold_d}，"
+                            f"我之前答应过他{rel_when}{deliv_act}。"
+                        )
+                        pos_txt = f"开会习惯喝{warm_d}"
                     known = [kp]
                     meta = {
                         "aux_v2_alignment": True,
@@ -4016,7 +4054,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 person_mention=f_name,
                                 person_id=kp.person_id,
                                 card_title=f"{f_name}开会饮品习惯与{rel_when[:3]}约定",
-                                journal_body=f"在{spot}聊完{out_at}（{vibe_tail}），记下{f_name}开会习惯喝{warm_d}不碰{cold_d}，我也答应{rel_when}{deliv_act}。",
+                                journal_body=f"在{spot[:4]}记下{f_name}开会习惯喝{warm_d}不碰{cold_d}，我也答应{rel_when}{deliv_act}。",
                             )
                         ],
                         facts=[
@@ -4027,7 +4065,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 polarity=Polarity.POSITIVE,
                                 time_status=TimeStatus.CURRENT,
                                 source_speaker=SourceSpeaker.NARRATOR,
-                                content=f"开会习惯喝{warm_d}",
+                                content=pos_txt,
                                 confidence=0.95,
                             ),
                             ExtractedFactItem(
@@ -4646,7 +4684,7 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                                 )
                             ],
                         ).model_dump_json()
-                else:
+                elif at_mode == 10:
                     f_partner = at_alloc.pick(_GOLD_NAMES, seed_offset=st * 5 + 9)
                     f_dist = at_alloc.pick(
                         _CRYSTAL_NAMES,
@@ -4738,6 +4776,193 @@ def _append_atomic_and_benign_t4_alignment_seeds(
                             )
                         ],
                     ).model_dump_json()
+                else:
+                    base_m = 2 + ((mode_rank + attempt) % 9)
+                    cur_dt = f"2027-{base_m:02d}-{4 + (st % 15):02d}"
+                    b_m = base_m + 1
+                    b_d = 6 + ((mode_rank * 5 + attempt * 3) % 21)
+                    b_iso = f"2027-{b_m:02d}-{b_d:02d}"
+                    owner = at_alloc.pick(_CRYSTAL_NAMES, seed_offset=st * 3 + 7)
+                    c1 = at_alloc.pick(
+                        _CRYSTAL_NAMES,
+                        seed_offset=st * 5 + 19,
+                        exclude=frozenset({owner}),
+                    )
+                    gift = _BDAY_GIFTS[(mode_rank * 5 + attempt * 7) % len(_BDAY_GIFTS)]
+                    contrib1 = _COACTOR_CONTRIBUTIONS[
+                        (mode_rank * 3 + attempt * 5) % len(_COACTOR_CONTRIBUTIONS)
+                    ]
+                    if (mode_rank % 2) == 0:
+                        kp_ow = _make_person_ref(
+                            split, owner, tier=Tier.CRYSTAL, role_tag="大学好友"
+                        )
+                        kp_c1 = _make_person_ref(split, c1, tier=Tier.CRYSTAL, role_tag="球友")
+                        known = [kp_ow, kp_c1]
+                        call_opens = ("哎刚跟", "午休刚和", "晚饭后跟", "下班路上跟", "刚在阳台和")
+                        call_chans = ("连完语音电话", "通完语音", "打完电话", "聊完语音")
+                        co_op = call_opens[(mode_rank + attempt * 2) % len(call_opens)]
+                        co_ch = call_chans[(mode_rank * 2 + attempt * 3) % len(call_chans)]
+                        text = (
+                            f"{co_op}{c1}{co_ch}，敲定{b_m}月{b_d}号给{owner}过生日凑份子挑礼物的事。"
+                            f"{owner}平时一直盼着能有{gift}，我俩准备合买下来当惊喜，"
+                            f"{c1}还说当天在{spot[:4]}小聚时他{contrib1}，叮嘱我最近嘴严点别提前说漏。"
+                        )
+                        meta = {
+                            "aux_v2_alignment": True,
+                            "schema_version": "v2",
+                            "t2_subslice": "atomic_multi_coactor_birthday_prep",
+                            "input_source_override": "voice",
+                            "expected_persons": [owner, c1],
+                        }
+                        det_json = ExtractRecordOutput(
+                            persons=[_kp_to_cand(kp_c1), _kp_to_cand(kp_ow)],
+                            person_journals=[
+                                ExtractedPersonJournal(
+                                    person_mention=c1,
+                                    person_id=kp_c1.person_id,
+                                    card_title=f"和{c1}密谋{owner}庆生惊喜",
+                                    journal_body=f"{co_op}{c1}{co_ch}敲定{b_m}月{b_d}号给{owner}庆生的安排，我俩准备合买{gift}，{c1}还说聚会当天{contrib1}。",
+                                ),
+                                ExtractedPersonJournal(
+                                    person_mention=owner,
+                                    person_id=kp_ow.person_id,
+                                    card_title=f"为{owner}筹备生日礼物",
+                                    journal_body=f"{owner}{b_m}月{b_d}号过生日，一直盼着{gift}，我和{c1}悄悄商量好合买送他当生日惊喜。",
+                                ),
+                            ],
+                            facts=[
+                                ExtractedFactItem(
+                                    person_mention=owner,
+                                    person_id=kp_ow.person_id,
+                                    fact_type=FactType.DATE,
+                                    polarity=Polarity.NEUTRAL,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.NARRATOR,
+                                    title=f"{owner}公历{b_m}月{b_d}日生日",
+                                    content=f"{owner}每年公历{b_m}月{b_d}日过生日",
+                                    trigger_date=b_iso,
+                                    should_remind=True,
+                                    reminder_recurrence="yearly",
+                                    confidence=0.96,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=owner,
+                                    person_id=kp_ow.person_id,
+                                    fact_type=FactType.WISH,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.NARRATOR,
+                                    content=f"平时一直盼着能有{gift}",
+                                    confidence=0.92,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=c1,
+                                    person_id=kp_c1.person_id,
+                                    fact_type=FactType.EVENT,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.NARRATOR,
+                                    content=f"合买礼物并在{b_m}月{b_d}日{owner}生日小聚{contrib1}",
+                                    trigger_date=b_iso,
+                                    should_remind=True,
+                                    reminder_recurrence="once",
+                                    confidence=0.93,
+                                ),
+                            ],
+                        ).model_dump_json()
+                    else:
+                        c2 = at_alloc.pick(
+                            _CRYSTAL_NAMES,
+                            seed_offset=st * 7 + 31,
+                            exclude=frozenset({owner, c1}),
+                        )
+                        c2_idx = (mode_rank * 7 + attempt * 11 + 3) % len(_COACTOR_CONTRIBUTIONS)
+                        if _COACTOR_CONTRIBUTIONS[c2_idx] == contrib1:
+                            c2_idx = (c2_idx + 2) % len(_COACTOR_CONTRIBUTIONS)
+                        contrib2 = _COACTOR_CONTRIBUTIONS[c2_idx]
+                        kp_ow = _make_person_ref(split, owner, tier=Tier.CRYSTAL, role_tag="旅友")
+                        kp_c1 = _make_person_ref(split, c1, tier=Tier.CRYSTAL, role_tag="朋友")
+                        kp_c2 = _make_person_ref(split, c2, tier=Tier.CRYSTAL, role_tag="朋友")
+                        known = [kp_ow, kp_c1, kp_c2]
+                        grp_opens = ("刚拉上", "傍晚约着", "午休拽着", "刚召集", "睡前拉着")
+                        g_op = grp_opens[(mode_rank + attempt * 2) % len(grp_opens)]
+                        text = (
+                            f"{g_op}{c1}和{c2}连了场三人语音，合计{b_m}月{b_d}号给{owner}过生日去{spot}出游的事。"
+                            f"我们仨决定凑份子给{owner}买{gift}，{c1}说明天先对接并负责庆生周末{contrib1}，"
+                            f"{c2}说她专门负责{contrib2}。"
+                        )
+                        meta = {
+                            "aux_v2_alignment": True,
+                            "schema_version": "v2",
+                            "t2_subslice": "atomic_multi_coactor_birthday_prep",
+                            "input_source_override": "voice",
+                            "expected_persons": [owner, c1, c2],
+                        }
+                        det_json = ExtractRecordOutput(
+                            persons=[_kp_to_cand(kp_c1), _kp_to_cand(kp_c2), _kp_to_cand(kp_ow)],
+                            person_journals=[
+                                ExtractedPersonJournal(
+                                    person_mention=c1,
+                                    person_id=kp_c1.person_id,
+                                    card_title=f"{c1}协办{owner}庆生出游",
+                                    journal_body=f"和{c1}、{c2}三人语音策划{b_m}月{b_d}号陪{owner}去{spot}庆生，{c1}一块合买{gift}并负责{contrib1}。",
+                                ),
+                                ExtractedPersonJournal(
+                                    person_mention=c2,
+                                    person_id=kp_c2.person_id,
+                                    card_title=f"{c2}分担{owner}庆生准备",
+                                    journal_body=f"拉{c2}和{c1}合计{b_m}月{b_d}号陪{owner}去{spot}庆生，{c2}除了合买{gift}还专门负责{contrib2}。",
+                                ),
+                                ExtractedPersonJournal(
+                                    person_mention=owner,
+                                    person_id=kp_ow.person_id,
+                                    card_title=f"筹备{owner}生日{spot[:4]}出游",
+                                    journal_body=f"{b_m}月{b_d}号是{owner}的生日，我和{c1}、{c2}约好陪他去{spot}庆生并合送{gift}。",
+                                ),
+                            ],
+                            facts=[
+                                ExtractedFactItem(
+                                    person_mention=owner,
+                                    person_id=kp_ow.person_id,
+                                    fact_type=FactType.DATE,
+                                    polarity=Polarity.NEUTRAL,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.NARRATOR,
+                                    title=f"{owner}{b_m}月{b_d}日生日",
+                                    content=f"{owner}每年公历{b_m}月{b_d}日过生日",
+                                    trigger_date=b_iso,
+                                    should_remind=True,
+                                    reminder_recurrence="yearly",
+                                    confidence=0.96,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=c1,
+                                    person_id=kp_c1.person_id,
+                                    fact_type=FactType.EVENT,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.NARRATOR,
+                                    content=f"{b_m}月{b_d}日{owner}庆生局负责{contrib1}并合买{gift}",
+                                    trigger_date=b_iso,
+                                    should_remind=True,
+                                    reminder_recurrence="once",
+                                    confidence=0.92,
+                                ),
+                                ExtractedFactItem(
+                                    person_mention=c2,
+                                    person_id=kp_c2.person_id,
+                                    fact_type=FactType.EVENT,
+                                    polarity=Polarity.POSITIVE,
+                                    time_status=TimeStatus.CURRENT,
+                                    source_speaker=SourceSpeaker.NARRATOR,
+                                    content=f"{b_m}月{b_d}日{owner}庆生局负责{contrib2}",
+                                    trigger_date=b_iso,
+                                    should_remind=True,
+                                    reminder_recurrence="once",
+                                    confidence=0.92,
+                                ),
+                            ],
+                        ).model_dump_json()
 
                 is_leaked = active_blocker.is_leaked(text)
                 is_unique, _ = dedup.check("T2_chat_pragmatics", text)

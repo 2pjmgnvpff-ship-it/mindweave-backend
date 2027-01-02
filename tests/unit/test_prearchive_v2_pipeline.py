@@ -2408,7 +2408,7 @@ def test_aux_v2_deterministic_outputs_and_cross_birthday_canonicalization_pass_a
                     if f.time_status.value == "past":
                         past_fact_count += 1
 
-    assert det_t2_count == 602
+    assert det_t2_count == 624
     assert past_fact_count >= 45
     assert zero_person_count == 28
 
@@ -2545,8 +2545,8 @@ def test_lunar_month_calendar_canonicalization_and_benign_t4_seeds() -> None:
     t2_atomic = [
         c for c in aux["train"] if str(c.extra_meta.get("t2_subslice", "")).startswith("atomic_")
     ]
-    assert len(t2_atomic) == 220
-    assert len({str(c.extra_meta.get("t2_subslice")) for c in t2_atomic}) == 11
+    assert len(t2_atomic) == 240
+    assert len({str(c.extra_meta.get("t2_subslice")) for c in t2_atomic}) == 12
     assert any(
         c.input_text.startswith("[RIGHT_BUBBLE/我]:")
         for c in t2_atomic
@@ -2560,4 +2560,7 @@ def test_lunar_month_calendar_canonicalization_and_benign_t4_seeds() -> None:
     assert any(
         c.extra_meta.get("t2_subslice") == "atomic_partner_alias_window_gift_wish"
         for c in t2_atomic
+    )
+    assert any(
+        c.extra_meta.get("t2_subslice") == "atomic_multi_coactor_birthday_prep" for c in t2_atomic
     )
